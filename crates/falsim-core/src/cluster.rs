@@ -3913,7 +3913,7 @@ impl ClusterRun {
         if let Some(found) = all.iter().find(|r| r.manifest.name == query) {
             return Ok(found.clone());
         }
-        bail!("no cluster run matching {query:?}")
+        bail!("no cluster run matching {query:?} in {}", home.clusters().display())
     }
 
     /// Omitting the selector is unambiguous only for a single node.
@@ -4582,6 +4582,16 @@ impl ClusterRun {
         compare: CompareMachine,
         selection: Option<(usize, Option<u64>)>,
     ) -> Result<ReplayCapture> {
+        self.replay_observed(home, compare, selection, None)
+    }
+
+    pub(crate) fn replay_observed(
+        &self,
+        home: &Home,
+        compare: CompareMachine,
+        selection: Option<(usize, Option<u64>)>,
+        trace: Option<&mut crate::tracing::Collector>,
+    ) -> Result<ReplayCapture> {
         let dir_lock_name = self
             .dir
             .file_name()
@@ -4648,6 +4658,7 @@ impl ClusterRun {
         };
         let mut compared = Vec::new();
         let mut observer = ReplayObserver {
+            trace,
             actual_nodes: vec![Vec::new(); node_count],
             actual_net: Vec::new(),
             cluster_step_limit: None,
@@ -5613,18 +5624,44 @@ pub(crate) struct ReplayCapture {
     pub keyframe: Option<u64>,
 }
 
-struct ReplayObserver {
+struct ReplayObserver<'a> {
+    trace: Option<&'a mut crate::tracing::Collector>,
     actual_nodes: Vec<Vec<(u64, Vec<u8>)>>,
     actual_net: Vec<NetEvent>,
     cluster_step_limit: Option<u64>,
 }
 
-impl ClusterObserver for ReplayObserver {
+impl ClusterObserver for ReplayObserver<'_> {
+    fn tracepoints(&self, node: usize) -> Option<&falsim_vmm::tracepoint::Tracepoints> {
+        self.trace.as_ref()?.points(node)
+    }
+
+    fn trace_hit(&mut self, node: usize, boot: u32, ns: u64, hit: falsim_vmm::tracepoint::Hit) {
+        if let Some(trace) = &mut self.trace {
+            trace.hit(node, boot, ns, hit);
+        }
+    }
+
+    fn trace_event(&mut self, node: usize, boot: u32, ns: u64, event: &Event) {
+        if let Some(trace) = &mut self.trace {
+            trace.record(node, boot, ns, event);
+        }
+    }
+
+    fn net_tx_frame(&mut self, ns: u64, node: usize, frame: &[u8]) {
+        if let Some(trace) = &mut self.trace {
+            trace.packet(ns, node, frame);
+        }
+    }
+
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
         self.actual_nodes[node].push((step, record.to_vec()));
     }
 
     fn net_event(&mut self, event: &NetEvent) {
+        if let Some(trace) = &mut self.trace {
+            trace.network(event);
+        }
         self.actual_net.push(event.clone());
     }
 
@@ -5638,7 +5675,7 @@ impl ClusterObserver for ReplayObserver {
 /// or the cluster finishes.
 fn advance_cluster_to(
     cluster: &mut Cluster,
-    observer: &mut ReplayObserver,
+    observer: &mut ReplayObserver<'_>,
     target_ns: u64,
     target_step: u64,
 ) -> Result<ClusterStop> {

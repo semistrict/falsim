@@ -26,7 +26,7 @@ Falsim runs Linux workloads and multi-node distributed clusters inside determini
 - **Sub-10ms branching exploration**: in-RAM dirty-page checkpointing and parallel coverage-guided exploration (`falsim cluster explore`) with automatic failure deduplication and delta-debugging reproducer minimization.
 - **Antithesis SDK compatibility**: built-in universal zero-dependency `/usr/lib/libvoidstar.so` shim, JSONL assertion/property catalog, guidance hill-climbing, v2 coverage leases, and deterministic edge pausing.
 - **gRPC control plane and async Python SDK**: drive live clusters programmatically via `falsim cluster serve` and `from falsim import Cluster` (plus SDKs for C, Rust, Go, Python, Java, and shell).
-- **Time-travel debugging**: exact replay, `falsim gdb` with reverse debugging, memory blame (`falsim blame`), process/file inspection (`ps`, `cat`, `files`, `shell`), and `.fls` run sharing.
+- **Time-travel debugging**: exact replay, [retroactive tracing](docs/tracing.md), `falsim gdb` with reverse debugging, memory blame (`falsim blame`), process/file inspection (`ps`, `cat`, `files`, `shell`), and `.fls` run sharing.
 
 ## Install
 

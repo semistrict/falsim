@@ -36,6 +36,7 @@ use crate::exit;
 
 /// Top-level `falsim cluster` command.
 #[derive(clap::Args)]
+#[command(after_help = "Use falsim trace RUN -o trace.jsonl to inspect a recorded workload.")]
 pub(crate) struct ClusterArgs {
     #[command(subcommand)]
     pub(crate) action: ClusterAction,

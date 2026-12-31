@@ -255,6 +255,48 @@ const TARGET_XML: &str = r#"<?xml version="1.0"?>
 </feature>
 </target>"#;
 
+#[cfg(target_arch = "x86_64")]
+pub fn read_cpu(machine: &crate::Machine, regs: &mut RegsWithBases) -> anyhow::Result<()> {
+    let r = machine.registers()?;
+    let s = machine.special_registers()?;
+    // gdb's order: rax rbx rcx rdx rsi rdi rbp rsp r8 to r15.
+    let gprs: [u64; 16] = [
+        r.rax, r.rbx, r.rcx, r.rdx, r.rsi, r.rdi, r.rbp, r.rsp, r.r8, r.r9, r.r10, r.r11, r.r12,
+        r.r13, r.r14, r.r15,
+    ];
+    let core = &mut regs.core;
+    core.regs = gprs;
+    core.rip = r.rip;
+    core.eflags = r.rflags as u32;
+    core.segments.cs = s.cs.selector.into();
+    core.segments.ss = s.ss.selector.into();
+    core.segments.ds = s.ds.selector.into();
+    core.segments.es = s.es.selector.into();
+    core.segments.fs = s.fs.selector.into();
+    core.segments.gs = s.gs.selector.into();
+
+    // The CPU's own bases: a thread's in user space, the kernel's per-CPU
+    // GS base in the kernel. The CPU has no orig_rax; only a thread
+    // that entered the kernel saved one.
+    regs.orig_rax = None;
+    regs.fs_base = Some(s.fs.base);
+    regs.gs_base = Some(s.gs.base);
+    Ok(())
+}
+
+#[cfg(target_arch = "aarch64")]
+pub fn read_cpu(machine: &crate::Machine, regs: &mut AArch64CoreRegs) -> anyhow::Result<()> {
+    let r = machine.arm64_registers()?;
+    regs.x = r.x;
+    regs.sp = r.sp;
+    regs.pc = r.pc;
+    regs.cpsr = r.cpsr;
+    regs.v = r.v;
+    regs.fpcr = r.fpcr;
+    regs.fpsr = r.fpsr;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     // The register packet against the target description: every byte the

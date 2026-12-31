@@ -2538,6 +2538,23 @@ class Cluster:
         resp = await self._grpc.invoke(lambda s: s.PruneClusters(req))
         return json.loads(resp.json)
 
+    async def trace(
+        self,
+        output: Union[str, os.PathLike[str]],
+        *,
+        cluster: Optional[str] = None,
+        plan: Optional[Union[str, os.PathLike[str]]] = None,
+    ) -> Dict[str, Any]:
+        """Export JSON Lines after a verified replay. See docs/tracing.md."""
+        req = cluster_pb2.TraceRequest(output=self._host_path(output))
+        if plan is not None:
+            req.plan = self._host_path(plan)
+        resolved = self._resolve_cluster(cluster)
+        if resolved is not None:
+            req.cluster = resolved
+        resp = await self._grpc.invoke(lambda s: s.Trace(req))
+        return json.loads(resp.json)
+
     async def replay(
         self,
         cluster: Optional[str] = None,

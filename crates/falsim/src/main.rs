@@ -302,6 +302,24 @@ enum Command {
     Events(cmd::view::EventsArgs),
     /// Run a run's inputs again and check the trace comes out identical.
     Replay(cmd::view::ReplayArgs),
+    /// Trace a recording without changing the workload. Verify every keyframe.
+    ///
+    /// By default export process events, network events and transmitted Ethernet
+    /// frames for every node. A JSON plan can select events, network, packets
+    /// and hardware tracepoints. Each target names a node, a matching host
+    /// program and points with at (function or file:line), print (expressions),
+    /// when, assert and stack (frame count). See docs/tracing.md.
+    #[command(after_help = "Example plan for a binary with debug symbols:\n{\"targets\":[{\"node\":\"ledger\",\"program\":\"server/ledger\",\"points\":[{\"at\":\"credit\",\"print\":[\"id\",\"slots[slot]\"],\"stack\":3}]}]}")]
+    Trace {
+        /// Recording ID or prefix.
+        run: String,
+        /// JSON plan. Program paths are relative to this file.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Write verified JSON Lines here, or use - for stdout.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Gather what a bug report about a run needs, and print a link that
     /// opens a GitHub issue filled in with it.
     ///
@@ -416,6 +434,7 @@ impl Command {
             | Command::Layer(_)
             | Command::Check(_)
             | Command::Fork(_)
+            | Command::Trace { .. }
             | Command::Replay(_)
             | Command::Bugreport(_)
             | Command::Export(_)
@@ -452,6 +471,7 @@ impl Command {
             | Command::Where(_)
             | Command::Threads(_)
             | Command::Blame(_)
+            | Command::Trace { .. }
             | Command::Replay(_)
             | Command::Bugreport(_)
             | Command::Export(_)
@@ -585,6 +605,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Log(args) => cmd::view::log(&home, args),
         Command::Ps(args) => cmd::view::ps(&home, args),
         Command::Events(args) => cmd::view::events(&home, args),
+        Command::Trace { run, plan, output } => {
+            let recording = falsim_core::cluster::ClusterRun::find(&home, &run)?;
+            if output.as_os_str() == "-" {
+                let report = falsim_core::tracing::write_trace(
+                    &home, &recording, plan.as_deref(), &mut std::io::stdout().lock(),
+                )?;
+                eprintln!("{report}");
+            } else {
+                let report = falsim_core::tracing::trace(&home, &recording, plan.as_deref(), &output)?;
+                println!("{report}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Replay(args) => cmd::view::replay(&home, args),
         Command::Bugreport(args) => cmd::bugreport::bugreport(&home, args),
         Command::Generate(args) => cmd::setup::generate(args),

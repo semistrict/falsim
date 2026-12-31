@@ -1,0 +1,17 @@
+{
+  "packets": true,
+  "targets": [
+    {
+      "node": "ledger",
+      "program": "server/ledger",
+      "points": [
+        {
+          "at": "credit",
+          "print": ["id", "amount", "slot", "slots[slot]", "balance"],
+          "assert": "balance + amount <= 300",
+          "stack": 3
+        }
+      ]
+    }
+  ]
+}
