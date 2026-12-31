@@ -783,6 +783,9 @@ pub struct PulledImageInfo {
     pub digest: String,
     pub image_hash: String,
     pub erofs_path: PathBuf,
+    /// Additional EROFS devices below erofs_path, in OverlayFS priority order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<falsim_trace::manifest::Layer>,
 }
 
 /// Pre-pulls and caches every OCI `image` (and builds every `build` Dockerfile)
@@ -829,6 +832,7 @@ pub fn pull_cluster_images(
             digest: resolved.digest,
             image_hash: resolved.image_hash,
             erofs_path: resolved.image_path,
+            layers: resolved.layers,
         });
     }
     Ok(out)
@@ -862,6 +866,7 @@ pub fn pull_targets(
             digest: img.digest,
             image_hash: img.image_hash,
             erofs_path: img.image_path,
+            layers: img.layers,
         });
     }
     Ok(out)
@@ -1954,8 +1959,8 @@ fn validate_manifest_node_root(node: &ClusterNodeManifest) -> Result<()> {
 /// Validates the pure-data manifest invariants enforced by
 /// [`config_from_manifest`] (format version, network config JSON, `stop_when`,
 /// per-node `role`, memory bounds, and `(disk_image, disk_image_hash)` pairs)
-/// and returns every image path (`spec.image` and `disk_image`) named by
-/// `manifest`.
+/// and returns every image path (`spec.image`, `spec.layers` and `disk_image`)
+/// named by `manifest`.
 pub(crate) fn validate_manifest_and_collect_images(
     manifest: &ClusterManifest,
 ) -> Result<Vec<PathBuf>> {
@@ -1968,6 +1973,12 @@ pub(crate) fn validate_manifest_and_collect_images(
     for node in &manifest.nodes {
         parse_role(Some(&node.role))?;
         validate_manifest_node_root(node)?;
+        anyhow::ensure!(
+            node.spec.job.layers as usize == node.spec.layers.len(),
+            "layer count mismatch for node {:?}",
+            node.name
+        );
+        images.extend(node.spec.layers.iter().map(|l| l.path.clone()));
         if let Some(img) = &node.spec.image {
             images.push(img.clone());
         }
@@ -2181,6 +2192,47 @@ impl PreparedClusterTemplate {
         &self.base.id
     }
 
+    /// Old minimized OCI reproducers pin one filesystem. Keep the resolved
+    /// runtime defaults, rebuild the original job archive and check the
+    /// resulting cluster ID against the artifact before starting any VM.
+    pub(crate) fn with_legacy_oci_roots(
+        mut self,
+        inputs: &[crate::explore::ReproducerNodeInput],
+    ) -> Result<Self> {
+        let manifest = &mut self.base.manifest;
+        let config = &mut self.base.cluster_config;
+        for ((node, machine), pinned) in manifest.nodes.iter_mut().zip(&mut config.nodes).zip(inputs)
+        {
+            if node.oci_digest.is_none() || !pinned.lower_hashes.is_empty() {
+                continue;
+            }
+            let (Some(path), Some(hash)) = (&pinned.root_image, &pinned.root_image_hash) else {
+                continue;
+            };
+            let path = Path::new(path);
+            if !path.is_file() || crate::image::hash_file(path)? != *hash {
+                continue;
+            }
+            node.spec.image = Some(path.to_owned());
+            node.spec.image_hash = Some(hash.clone());
+            node.spec.layers.clear();
+            node.spec.job.layers = 0;
+            let restored = node.spec.config()?;
+            machine.config.image = restored.image;
+            machine.config.layers = restored.layers;
+            machine.config.initrd = restored.initrd;
+        }
+        manifest.id = compute_cluster_id(
+            &manifest.nodes,
+            &manifest.network_json,
+            config.stop_when,
+            config.max_virtual_ns,
+            config.slice_ns,
+        );
+        self.base.id = manifest.id.clone();
+        Ok(self)
+    }
+
     fn effective_nemesis(&self, schedule: u64, nemesis_enabled: bool) -> Option<NemesisConfig> {
         if let Some(n) = &self.spec_nemesis {
             if schedule != 0 || nemesis_enabled {
@@ -2215,6 +2267,9 @@ impl PreparedClusterTemplate {
             self.base_jitter_ns
         };
         cfg.network.fault_window = fault_window;
+        if let Some(end) = cfg.network.recovery_at_ns {
+            cfg.network.fault_window.end = cfg.network.fault_window.end.min(end);
+        }
         cfg.network.nemesis = self.effective_nemesis(schedule, nemesis_enabled);
         cfg.network.buggify_enabled = buggify_enabled;
 
@@ -2837,9 +2892,27 @@ pub fn prepare_cluster(
     }
 
     let mut faults = Vec::new();
+    let mut signal_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
+    let mut recovery_at_ns = None;
     for f in &spec_file.faults {
         let at_ns = f.at_ms.saturating_mul(1_000_000);
         let kind = match f.kind.as_str() {
+            "recover" => {
+                if f.after_signal.is_some() || recovery_at_ns.is_some() || at_ns == 0
+                    || max_virtual_ns.is_none_or(|end| at_ns >= end)
+                    || !roles.contains(&NodeRole::Driver) {
+                    bail!("recover requires a driver and a single absolute 0 < at_ms < max_virtual_ms");
+                }
+                recovery_at_ns = Some(at_ns);
+                continue;
+            }
+            "buggify_on" => FaultKind::SetBuggify { enabled: true },
+            "buggify_off" => FaultKind::SetBuggify { enabled: false },
+            "pause" | "resume" => {
+                let target = f.node.as_ref().context("pause/resume requires a node")?;
+                let node = *name_to_idx.get(target).context("unknown pause/resume target")?;
+                if f.kind == "pause" { FaultKind::Pause { node } } else { FaultKind::Resume { node } }
+            }
             "partition" => {
                 let mut groups = Vec::new();
                 for g in &f.groups {
@@ -2944,6 +3017,13 @@ pub fn prepare_cluster(
             }
             other => bail!("unknown fault kind {other:?}"),
         };
+        if let Some(name) = &f.after_signal {
+            if name.trim().is_empty() || f.until_ms.is_some_and(|end| end <= f.at_ms) {
+                bail!("after_signal needs a nonempty signal and until_ms greater than at_ms");
+            }
+            signal_faults.entry(name.clone()).or_default().push((at_ns, kind));
+            continue;
+        }
         faults.push(ScheduledFault {
             at_ns,
             at_step: None,
@@ -3052,6 +3132,8 @@ pub fn prepare_cluster(
     }
     let switch_seed = mix64(opts.seed ^ opts.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let net_config = NetSwitchConfig {
+        recovery_at_ns,
+        signal_faults,
         node_count: spec_file.nodes.len(),
         latency_ns,
         jitter_ns: effective_jitter_ns,
@@ -3094,6 +3176,7 @@ pub fn prepare_cluster(
             );
         }
         let mut oci_digest = None;
+        let mut layers = Vec::new();
         let mut oci_config: Option<crate::oci::OciImageConfig> = None;
         let (image, image_hash, root_kind, nix_bins, root_blk) = if has_oci {
             let cache_key = (n.build.clone(), n.image.clone());
@@ -3123,6 +3206,7 @@ pub fn prepare_cluster(
                 r
             };
             oci_digest = Some(resolved.digest);
+            layers = resolved.layers;
             oci_config = Some(resolved.config);
             (
                 Some(resolved.image_path),
@@ -3228,7 +3312,7 @@ pub fn prepare_cluster(
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox: Sandbox::Shared,
-            layers: 0,
+            layers: layers.len().try_into()?,
             boot: None,
             net: Some(NetConfig {
                 interface: "eth0".into(),
@@ -3290,7 +3374,7 @@ pub fn prepare_cluster(
             kernel_debug: guest.kernel_debug.clone(),
             image,
             image_hash,
-            layers: Vec::new(),
+            layers,
             mem_mib: n.mem_mib.unwrap_or(default_mem),
             cores: n.cores.unwrap_or(default_cores),
             seed: node_seed,
@@ -3374,7 +3458,23 @@ pub fn prepare_cluster(
         falsim_vmm::cpu::check_nested(&kvm, opts.cpu)?;
     }
 
-    let network_json = serde_json::to_value(&net_config)?;
+    let mut cluster_config = ClusterConfig {
+        nodes: node_configs,
+        network: net_config,
+        stop_when,
+        max_virtual_ns,
+        stop_at_step: None,
+        slice_ns,
+        parallel: cluster_parallel_enabled(),
+    };
+
+    if let Some(at) = recovery_at_ns {
+        if cluster_config.network.faults.iter().any(|f| f.at_ns >= at) {
+            bail!("scripted faults must precede recovery");
+        }
+        crate::explore::schedule_recovery(&mut cluster_config, at);
+    }
+    let network_json = serde_json::to_value(&cluster_config.network)?;
     let id = compute_cluster_id(&node_manifests, &network_json, stop_when, max_virtual_ns, slice_ns);
     let created = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -3409,16 +3509,6 @@ pub fn prepare_cluster(
         buggify_sites: BTreeMap::new(),
         explore_branch: None,
         recorded_by: crate::VERSION.to_string(),
-    };
-
-    let cluster_config = ClusterConfig {
-        nodes: node_configs,
-        network: net_config,
-        stop_when,
-        max_virtual_ns,
-        stop_at_step: None,
-        slice_ns,
-        parallel: cluster_parallel_enabled(),
     };
 
     Ok(PreparedCluster {
@@ -3968,7 +4058,11 @@ impl ClusterRun {
             return ClusterRun::open(&path.canonicalize()?);
         }
         let mut runs = Self::list(home)?;
-        let index = Self::index(&runs, query)?;
+        let index = Self::index(&runs, query).map_err(|error| {
+            let root = home.clusters();
+            let searched = home.entry_dir().unwrap_or(&root);
+            anyhow::anyhow!("{error} (searched {})", searched.display())
+        })?;
         Ok(runs.swap_remove(index))
     }
 
@@ -4073,6 +4167,7 @@ impl ClusterRun {
                 .as_ref()
                 .map(|c| c.source.clone())
                 .unwrap_or_else(|| Source::Image {
+                    oci_digest: nm.oci_digest.clone(),
                     root: nm
                         .spec
                         .image
@@ -4686,6 +4781,16 @@ impl ClusterRun {
         compare: CompareMachine,
         selection: Option<(usize, Option<u64>)>,
     ) -> Result<ReplayCapture> {
+        self.replay_observed(home, compare, selection, None)
+    }
+
+    pub(crate) fn replay_observed(
+        &self,
+        home: &Home,
+        compare: CompareMachine,
+        selection: Option<(usize, Option<u64>)>,
+        trace: Option<&mut crate::tracing::Collector>,
+    ) -> Result<ReplayCapture> {
         let dir_lock_name = self
             .dir
             .file_name()
@@ -4752,6 +4857,7 @@ impl ClusterRun {
         };
         let mut compared = Vec::new();
         let mut observer = ReplayObserver {
+            trace,
             actual_nodes: vec![Vec::new(); node_count],
             actual_net: Vec::new(),
             cluster_step_limit: None,
@@ -5741,18 +5847,44 @@ pub(crate) struct ReplayCapture {
     pub keyframe: Option<u64>,
 }
 
-struct ReplayObserver {
+struct ReplayObserver<'a> {
+    trace: Option<&'a mut crate::tracing::Collector>,
     actual_nodes: Vec<Vec<(u64, Vec<u8>)>>,
     actual_net: Vec<NetEvent>,
     cluster_step_limit: Option<u64>,
 }
 
-impl ClusterObserver for ReplayObserver {
+impl ClusterObserver for ReplayObserver<'_> {
+    fn tracepoints(&self, node: usize) -> Option<&falsim_vmm::tracepoint::Tracepoints> {
+        self.trace.as_ref()?.points(node)
+    }
+
+    fn trace_hit(&mut self, node: usize, boot: u32, ns: u64, hit: falsim_vmm::tracepoint::Hit) {
+        if let Some(trace) = &mut self.trace {
+            trace.hit(node, boot, ns, hit);
+        }
+    }
+
+    fn trace_event(&mut self, node: usize, boot: u32, ns: u64, event: &Event) {
+        if let Some(trace) = &mut self.trace {
+            trace.record(node, boot, ns, event);
+        }
+    }
+
+    fn net_tx_frame(&mut self, ns: u64, node: usize, frame: &[u8]) {
+        if let Some(trace) = &mut self.trace {
+            trace.packet(ns, node, frame);
+        }
+    }
+
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
         self.actual_nodes[node].push((step, record.to_vec()));
     }
 
     fn net_event(&mut self, event: &NetEvent) {
+        if let Some(trace) = &mut self.trace {
+            trace.network(event);
+        }
         self.actual_net.push(event.clone());
     }
 
@@ -5766,7 +5898,7 @@ impl ClusterObserver for ReplayObserver {
 /// or the cluster finishes.
 fn advance_cluster_to(
     cluster: &mut Cluster,
-    observer: &mut ReplayObserver,
+    observer: &mut ReplayObserver<'_>,
     target_ns: u64,
     target_step: u64,
 ) -> Result<ClusterStop> {
@@ -6852,15 +6984,13 @@ pub(crate) struct InMemoryJudgeObserver {
 }
 
 impl InMemoryJudgeObserver {
-    const MARK_SIGNAL_SEQ_BASE: u64 = 1u64 << 62;
-
     fn next_mark_seq_from(signals: &[falsim_vmm::control::ControlSignal]) -> u64 {
         signals
             .iter()
-            .filter(|s| s.seq >= Self::MARK_SIGNAL_SEQ_BASE)
+            .filter(|s| s.seq >= crate::guest_control::SYNTHETIC_MARK_SEQ_BASE)
             .map(|s| s.seq.saturating_add(1))
             .max()
-            .unwrap_or(Self::MARK_SIGNAL_SEQ_BASE)
+            .unwrap_or(crate::guest_control::SYNTHETIC_MARK_SEQ_BASE)
     }
 
     pub(crate) fn new(nodes: usize) -> Self {
@@ -6879,7 +7009,7 @@ impl InMemoryJudgeObserver {
             pending_guest_control: Vec::new(),
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
-            next_mark_signal_seq: Self::MARK_SIGNAL_SEQ_BASE,
+            next_mark_signal_seq: crate::guest_control::SYNTHETIC_MARK_SEQ_BASE,
         }
     }
 
@@ -7389,6 +7519,13 @@ impl ClusterRun {
             failure_reasons.push("cluster paused unexpectedly before completion".into());
         }
 
+        crate::recovery::check(
+            cluster.switch_config().recovery_at_ns,
+            &outcome,
+            observer.signals(),
+            &mut failure_reasons,
+        );
+
         Ok(ClusterEvalResult {
             passed: failure_reasons.is_empty(),
             stop: outcome.stop,
@@ -7435,6 +7572,7 @@ impl ClusterRun {
             let started = Instant::now();
             let deadline = wall_timeout.map(|d| started + d);
             let stop_when = cfg.stop_when;
+            let recovery_at_ns = cfg.network.recovery_at_ns;
             let node_meta: Vec<(String, NodeRole)> = cfg
                 .nodes
                 .iter()
@@ -7483,6 +7621,13 @@ impl ClusterRun {
                 if outcome.stop == ClusterStop::Paused {
                     failure_reasons.push("cluster paused unexpectedly before completion".into());
                 }
+
+                crate::recovery::check(
+                    recovery_at_ns,
+                    &outcome,
+                    observer.signals(),
+                    &mut failure_reasons,
+                );
 
                 return Ok(ClusterEvalResult {
                     passed: failure_reasons.is_empty(),
@@ -11070,6 +11215,68 @@ mod keyframe_file_tests {
             spec_err.to_string().contains("0..=1_000_000"),
             "ClusterSpecFile must reject sched_fuzz_ppm > 1_000_000: {spec_err}"
         );
+    }
+
+    #[test]
+    fn legacy_oci_reproducer_restores_only_the_verified_root() {
+        let dir = std::env::temp_dir().join(format!("falsim-oci-repro-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let home = Home::at(dir.join("home")).unwrap();
+        let root = dir.join("old.erofs");
+        let top = dir.join("top.erofs");
+        // Replay uses the recorded CPU settings. Preparing a new cluster
+        // would probe the host's KVM device just to choose those settings.
+        let mut manifest = crate::cluster_session::test_cluster_manifest(&["app"]);
+        let node = &mut manifest.nodes[0];
+        node.oci_digest = Some("source".into());
+        node.spec.kernel = dir.join("kernel");
+        node.spec.initrd = dir.join("initrd");
+        for path in [&node.spec.kernel, &node.spec.initrd, &root, &top] {
+            fs::write(path, path.as_os_str().as_encoded_bytes()).unwrap();
+        }
+        node.spec.job.root = Root::Image;
+        node.spec.image = Some(root.clone());
+        node.spec.image_hash = Some(crate::image::hash_file(&root).unwrap());
+        let cluster_config = config_from_manifest(&home, &manifest).unwrap();
+        manifest.id = compute_cluster_id(
+            &manifest.nodes,
+            &manifest.network_json,
+            cluster_config.stop_when,
+            cluster_config.max_virtual_ns,
+            cluster_config.slice_ns,
+        );
+        let old = PreparedClusterTemplate {
+            base: PreparedCluster {
+                id: manifest.id.clone(),
+                manifest,
+                cluster_config,
+            },
+            base_latency_ns: 0,
+            base_jitter_ns: 0,
+            spec_nemesis: None,
+            default_nemesis: NemesisConfig::default(),
+        };
+        let pinned = crate::explore::ReproducerNodeInput::from_manifest(old.base_manifest());
+        let mut layered = old.clone();
+        let node = &mut layered.base.manifest.nodes[0];
+        node.spec.image = Some(top.clone());
+        node.spec.image_hash = Some(crate::image::hash_file(&top).unwrap());
+        node.spec.layers.push(falsim_trace::manifest::Layer {
+            path: root.clone(),
+            hash: crate::image::hash_file(&root).unwrap(),
+        });
+        node.spec.job.layers = 1;
+        layered.base.cluster_config.nodes[0].config = node.spec.config().unwrap();
+        let restored = layered.clone().with_legacy_oci_roots(&pinned).unwrap();
+        assert_eq!(restored.base_id(), old.base_id());
+        let machine = &restored.base.cluster_config.nodes[0].config;
+        assert_eq!(machine.image.as_ref(), Some(&root));
+        assert!(machine.layers.is_empty());
+        assert_eq!(machine.initrd, old.base.cluster_config.nodes[0].config.initrd);
+        fs::write(&root, b"changed").unwrap();
+        let rejected = layered.with_legacy_oci_roots(&pinned).unwrap();
+        assert_ne!(rejected.base_id(), old.base_id());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

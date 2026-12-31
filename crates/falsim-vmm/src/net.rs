@@ -257,6 +257,27 @@ impl Default for BranchConfig {
 }
 
 impl BranchConfig {
+    /// Apply the same boundary before configuring node disks and the switch,
+    /// both on a live branch and when forking a saved checkpoint.
+    pub(crate) fn for_recovery(&self, now: u64, recovery: Option<u64>) -> std::borrow::Cow<'_, Self> {
+        let Some(at) = recovery else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        let mut b = self.clone();
+        b.fault_window.end = b.fault_window.end.min(at);
+        b.delayed_faults
+            .retain(|(delay, _)| now.saturating_add(*delay) < at);
+        if now >= at {
+            b.buggify_enabled = false;
+            b.force_buggify.clear();
+            b.disk_faults = None;
+            b.nemesis = None;
+            b.faults.clear();
+            b.link_overrides.clear();
+        }
+        std::borrow::Cow::Owned(b)
+    }
+
     /// Rejects recursive `FaultKind::ApplyBranch` nested inside a branch's
     /// immediate or delayed fault lists.
     pub fn validate_no_nested_apply_branch(&self) -> Result<(), &'static str> {
@@ -385,6 +406,12 @@ pub struct NemesisConfig {
 /// Static configuration of the virtual L2 switch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetSwitchConfig {
+    /// Fixed recovery boundary, also visible to drivers at GET /recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_at_ns: Option<u64>,
+    /// Relative times, scheduled into the existing checkpointed dynamic queue.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub signal_faults: BTreeMap<String, Vec<(u64, FaultKind)>>,
     pub node_count: usize,
     pub latency_ns: u64,
     pub jitter_ns: u64,
@@ -445,6 +472,8 @@ where
 impl Default for NetSwitchConfig {
     fn default() -> NetSwitchConfig {
         NetSwitchConfig {
+            signal_faults: BTreeMap::new(),
+            recovery_at_ns: None,
             node_count: 0,
             latency_ns: DEFAULT_LATENCY_NS,
             jitter_ns: 0,
@@ -841,11 +870,29 @@ fn tcp_flags_class(flags: u8) -> u8 {
     }
 }
 
-/// Extracts a compact protocol key from an Ethernet frame for black-box switch
-/// coverage. Validates IP version, declared packet/transport lengths, IPv4
-/// fragmentation, and complete TCP/UDP headers so Ethernet padding, truncated
-/// packets, and non-initial fragments never produce false switch features.
 fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
+    let packet = transport(frame)?;
+    Some(FrameCoverageKey {
+        proto: packet.proto,
+        src_port: norm_port(packet.src_port),
+        dst_port: norm_port(packet.dst_port),
+        flags_class: packet.flags_class,
+        size_bucket: payload_size_bucket(packet.payload.len()),
+    })
+}
+
+/// A TCP segment or UDP datagram, without Ethernet padding.
+#[derive(Debug)]
+pub struct Transport<'a> {
+    pub proto: u8,
+    pub src_port: u16,
+    pub dst_port: u16,
+    pub payload: &'a [u8],
+    flags_class: u8,
+}
+
+/// Use the same header and length checks for coverage and replay tracing.
+pub fn transport(frame: &[u8]) -> Option<Transport<'_>> {
     if frame.len() < 14 {
         return None;
     }
@@ -896,13 +943,12 @@ fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
             if data_off < 20 || l4.checked_add(data_off)? > l4_end {
                 return None;
             }
-            let payload_len = l4_end - (l4 + data_off);
-            Some(FrameCoverageKey {
+            Some(Transport {
                 proto,
-                src_port: norm_port(sp),
-                dst_port: norm_port(dp),
+                src_port: sp,
+                dst_port: dp,
                 flags_class: tcp_flags_class(frame[l4 + 13]),
-                size_bucket: payload_size_bucket(payload_len),
+                payload: &frame[l4 + data_off..l4_end],
             })
         }
         17 => {
@@ -915,13 +961,12 @@ fn parse_frame_coverage_key(frame: &[u8]) -> Option<FrameCoverageKey> {
             if udp_len < 8 || l4.checked_add(udp_len)? > l4_end {
                 return None;
             }
-            let payload_len = udp_len - 8;
-            Some(FrameCoverageKey {
+            Some(Transport {
                 proto,
-                src_port: norm_port(sp),
-                dst_port: norm_port(dp),
+                src_port: sp,
+                dst_port: dp,
                 flags_class: 0,
-                size_bucket: payload_size_bucket(payload_len),
+                payload: &frame[l4 + 8..l4 + udp_len],
             })
         }
         _ => None,
@@ -1066,12 +1111,13 @@ impl NetSwitch {
             .as_ref()
             .map_or(u64::MAX, |n| n.tick_ns.max(1));
         let node_count = config.node_count;
-        let control = crate::control::ControlPlane::new(
+        let mut control = crate::control::ControlPlane::new(
             config.control_ip,
             config.control_nodes.clone(),
             config.buggify_enabled,
             config.seed,
         );
+        control.recovery_at_ns = config.recovery_at_ns;
         NetSwitch {
             config,
             macs,
@@ -1157,12 +1203,13 @@ impl NetSwitch {
             .values()
             .map(|&inc| u64::from(inc))
             .sum();
-        let control = crate::control::ControlPlane::restore(
+        let mut control = crate::control::ControlPlane::restore(
             config.control_ip,
             config.control_nodes.clone(),
             config.seed,
             state.control,
         );
+        control.recovery_at_ns = config.recovery_at_ns;
         NetSwitch {
             config,
             macs,
@@ -1225,6 +1272,9 @@ impl NetSwitch {
     ) {
         self.config.seed = seed;
         self.config.fault_window = fault_window;
+        if let Some(end) = self.config.recovery_at_ns {
+            self.config.fault_window.end = self.config.fault_window.end.min(end);
+        }
         if let Some(j) = jitter_ns {
             self.config.jitter_ns = j;
         }
@@ -1475,6 +1525,7 @@ impl NetSwitch {
         self.next_timed_fault_idx = self.timed_faults.len();
         self.next_pinned_fault_idx = self.pinned_faults.len();
         self.dynamic_faults.clear();
+        self.config.signal_faults.clear();
         self.nemesis_enabled = false;
         self.next_nemesis_ns = u64::MAX;
     }
@@ -1635,6 +1686,34 @@ impl NetSwitch {
         }
     }
 
+    fn schedule_signals(&mut self, signals: &[crate::control::ControlSignal]) {
+        let end = self
+            .config
+            .recovery_at_ns
+            .unwrap_or(u64::MAX)
+            .min(self.config.fault_window.end);
+        for sig in signals {
+            if sig.barrier || sig.ns >= end {
+                continue;
+            }
+            let Some(actions) = self.config.signal_faults.get(&sig.name).cloned() else {
+                continue;
+            };
+            for (delay, mut kind) in actions {
+                let at = sig.ns.saturating_add(delay);
+                if at >= end {
+                    continue;
+                }
+                if let FaultKind::StallDisk { until_ns, .. }
+                | FaultKind::SetDiskError { until_ns, .. } = &mut kind
+                {
+                    *until_ns = sig.ns.saturating_add(*until_ns).min(end);
+                }
+                self.schedule_dynamic_fault(at, kind);
+            }
+        }
+    }
+
     /// Dispatches one HTTP request received over `virtio-vsock` from `src`.
     pub fn on_vsock_http(
         &mut self,
@@ -1647,6 +1726,7 @@ impl NetSwitch {
             return (Vec::new(), Vec::new());
         }
         let ctrl_out = self.control.on_vsock_http(now_ns, src, conn_id, req_bytes);
+        self.schedule_signals(&ctrl_out.signals);
         (ctrl_out.signals, ctrl_out.vsock_responses)
     }
 
@@ -1686,6 +1766,7 @@ impl NetSwitch {
                 self.host_rx.extend(ctrl_out.host_rx);
             }
             signals = ctrl_out.signals;
+            self.schedule_signals(&signals);
             if dst_mac == crate::control::CONTROL_MAC {
                 return signals;
             }
@@ -3427,6 +3508,8 @@ mod tests {
     #[test]
     fn deterministic_routing_partitions_and_snapshot_roundtrip() {
         let cfg = NetSwitchConfig {
+            recovery_at_ns: None,
+            signal_faults: BTreeMap::new(),
             node_count: 3,
             latency_ns: 1_000_000,
             jitter_ns: 500_000,
@@ -3617,6 +3700,8 @@ mod tests {
     #[test]
     fn stateless_link_rng_is_independent_of_cross_link_commit_order() {
         let cfg = NetSwitchConfig {
+            recovery_at_ns: None,
+            signal_faults: BTreeMap::new(),
             node_count: 3,
             latency_ns: 1_000_000,
             jitter_ns: 500_000,
@@ -3935,6 +4020,90 @@ mod tests {
     }
 
     #[test]
+    fn recovery_limits_repeated_signal_sequences_across_restore() {
+        let pause = FaultKind::Pause { node: 0 };
+        let resume = FaultKind::Resume { node: 0 };
+        let cfg = NetSwitchConfig {
+            node_count: 1,
+            recovery_at_ns: Some(100),
+            signal_faults: BTreeMap::from([(
+                "ready".into(),
+                vec![
+                    (0, pause.clone()),
+                    (0, resume.clone()),
+                    (
+                        1,
+                        FaultKind::StallDisk {
+                            node: 0,
+                            until_ns: 30,
+                        },
+                    ),
+                    (10, FaultKind::Crash { node: 0 }),
+                ],
+            )]),
+            ..Default::default()
+        };
+        let mut sw = NetSwitch::new(cfg.clone());
+        let mut signal = crate::control::ControlSignal {
+            seq: 0,
+            ns: 90,
+            node: 0,
+            name: "ready".into(),
+            payload: String::new(),
+            barrier: false,
+            conn_id: None,
+        };
+        sw.schedule_signals(std::slice::from_ref(&signal));
+        assert_eq!(
+            sw.dynamic_faults(),
+            &[
+                (90, pause),
+                (90, resume),
+                (
+                    91,
+                    FaultKind::StallDisk {
+                        node: 0,
+                        until_ns: 100
+                    }
+                )
+            ]
+        );
+        let mut restored = NetSwitch::restore(cfg, sw.snapshot());
+        restored.set_dynamic_faults(sw.dynamic_faults().to_vec());
+        signal.ns = 99;
+        restored.schedule_signals(std::slice::from_ref(&signal));
+        assert_eq!(restored.dynamic_faults().len(), 5);
+        signal.ns = 100;
+        restored.schedule_signals(std::slice::from_ref(&signal));
+        assert_eq!(restored.dynamic_faults().len(), 5);
+        restored.disarm_future_faults();
+        signal.ns = 90;
+        restored.schedule_signals(&[signal]);
+        assert!(restored.dynamic_faults().is_empty());
+    }
+
+    #[test]
+    fn recovery_blocks_branch_faults_from_the_boundary_onward() {
+        let b = BranchConfig {
+            buggify_enabled: true,
+            force_buggify: vec![(42, true)],
+            disk_faults: Some(Default::default()),
+            nemesis: Some(Default::default()),
+            faults: vec![FaultKind::Pause { node: 0 }],
+            delayed_faults: vec![(9, FaultKind::Heal), (10, FaultKind::Heal)],
+            ..Default::default()
+        };
+        assert_eq!(&*b.for_recovery(100, None), &b);
+        let before = b.for_recovery(90, Some(100));
+        assert!(before.buggify_enabled);
+        assert_eq!(before.delayed_faults.len(), 1);
+        let after = b.for_recovery(100, Some(100));
+        assert!(!after.buggify_enabled);
+        assert!(after.force_buggify.is_empty() && after.disk_faults.is_none());
+        assert!(after.nemesis.is_none() && after.faults.is_empty() && after.delayed_faults.is_empty());
+    }
+
+    #[test]
     fn dynamic_faults_fire_in_order_and_respect_max_crashed() {
         let cfg = NetSwitchConfig {
             node_count: 3,
@@ -4069,6 +4238,7 @@ mod tests {
         let base_udp = udp_frame(0, 1, 7000, 7001, 4);
         let mut padded_udp = base_udp.clone();
         padded_udp.resize(base_udp.len() + 200, 0);
+        assert_eq!(transport(&padded_udp).unwrap().payload, &base_udp[base_udp.len() - 4..]);
         assert_eq!(
             parse_frame_coverage_key(&base_udp),
             parse_frame_coverage_key(&padded_udp),
@@ -4100,6 +4270,9 @@ mod tests {
         opt_tcp[l4 + 2..l4 + 4].copy_from_slice(&4222u16.to_be_bytes());
         opt_tcp[l4 + 12] = 0x60; // data_off=24
         opt_tcp[l4 + 13] = 0x18; // PSH+ACK
+        let segment = transport(&opt_tcp).unwrap();
+        assert_eq!(segment.src_port, 49_152);
+        assert_eq!(segment.payload, &opt_tcp[l4 + 24..l4 + 64]);
         let parsed = parse_frame_coverage_key(&opt_tcp).expect("valid options TCP");
         assert_eq!(parsed.src_port, 0);
         assert_eq!(parsed.dst_port, 4222);

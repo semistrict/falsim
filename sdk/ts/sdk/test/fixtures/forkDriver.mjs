@@ -48,6 +48,14 @@ async function main() {
   );
   assert.equal(await sim.fork(() => sim.fork(async () => 42n)), 42n);
 
+  const links = async () => (await sim.status()).active_partitions.length;
+  assert.equal(await sim.compareRecovery(links, { heal: () => sim.network.heal() }), 0);
+  await assert.rejects(
+    sim.compareRecovery(links, { cut: () => sim.network.partition("svc", "driver") }),
+    /cut differs/,
+  );
+  assert.equal(await links(), 0);
+
   // Level-1 whole-cluster fork: 2 outer branches.
   const outer = await sim.fork(["outer-a", "outer-b"], { name: "outer" });
   if (outer.branch === "outer-a") {

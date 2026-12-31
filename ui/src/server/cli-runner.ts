@@ -92,13 +92,19 @@ export function listOciCache(): OciCachedImage[] {
       if (!/^sha256:[0-9a-f]{64}$/.test(digest)) continue;
       const erofsPath = path.join(falsimHome, "blobs", "sha256", digest.slice(7));
       if (!fs.existsSync(erofsPath)) continue;
+      const lower = JSON.parse(String(row.lower_layers ?? "[]")) as [string, string][];
+      const paths = lower.map(([id]) =>
+        /^sha256:[0-9a-f]{64}$/.test(id) ? path.join(falsimHome, "blobs", "sha256", id.slice(7)) : "",
+      );
+      if (paths.some((file) => !fs.existsSync(file))) continue;
       const cfg = JSON.parse(String(row.runtime_json)) as Record<string, unknown>;
       images.push({
         reference: String(row.name ?? row.source_digest),
         digest: String(row.source_digest),
         platform: `linux/${String(row.arch)}`,
         erofsPath,
-        erofsBytes: Number(row.byte_len),
+        erofsBytes: paths.reduce((bytes, file) => bytes + fs.statSync(file).size, Number(row.byte_len)),
+        erofsLayers: paths.length + 1,
         entrypoint: Array.isArray(cfg.entrypoint) ? cfg.entrypoint.map(String) : [],
         cmd: Array.isArray(cfg.cmd) ? cfg.cmd.map(String) : [],
         env: Array.isArray(cfg.env) ? cfg.env.map(String) : [],

@@ -3428,6 +3428,12 @@ impl WarmCluster {
             }
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
+        crate::recovery::check(
+            self.cluster.switch_config().recovery_at_ns,
+            &outcome,
+            observer.signals(),
+            &mut failure_reasons,
+        );
         let trace = match capture_trace_from_ns {
             Some(_) => Some(build_run_trace(
                 &mut self.cluster,
@@ -3713,7 +3719,7 @@ fn seal_input_file(
     Ok(res)
 }
 
-type NodeInputDigests = ([u8; 32], Option<[u8; 32]>, Option<[u8; 32]>);
+type NodeInputDigests = ([u8; 32], Option<[u8; 32]>, Option<[u8; 32]>, Vec<[u8; 32]>);
 
 /// Seals mutable external kernel and rootfs files under `cache_parent/.inputs`,
 /// pins `disk_image_hash` for `VirtualDisk::open` fd verification, and returns
@@ -3783,7 +3789,13 @@ fn seal_config_and_cache_key(
             None
         };
 
-        node_digests.push((kh, ih, dh));
+        let mut layers = Vec::new();
+        for path in &mut node.config.layers {
+            let (sealed, digest) = seal_input_file(cache_parent, path, &mut sealed_memo)?;
+            *path = sealed;
+            layers.push(digest);
+        }
+        node_digests.push((kh, ih, dh, layers));
     }
 
     let key = warm_root_cache_key_with_digests(
@@ -3871,7 +3883,7 @@ fn warm_root_cache_key_with_digests(
     }
 
     h.update(&(base_config.nodes.len() as u64).to_le_bytes());
-    for (node, (kh, ih, dh)) in base_config.nodes.iter().zip(node_digests.iter()) {
+    for (node, (kh, ih, dh, layers)) in base_config.nodes.iter().zip(node_digests.iter()) {
         // Normalize host-specific input file paths before serializing `node`
         // because exact content digests (`kh`, `ih`, `dh`) uniquely identify
         // those inputs independently of sealed path location.
@@ -3881,6 +3893,11 @@ fn warm_root_cache_key_with_digests(
         }
         norm.config.kernel = PathBuf::new();
         norm.config.image = norm.config.image.as_ref().map(|_| PathBuf::new());
+        if !layers.is_empty() {
+            norm.config.layers.clear();
+            h.update(b"falsim-erofs-layers");
+            h.update(&bincode::serialize(layers)?);
+        }
         norm.config.root_blk = norm.config.root_blk.as_ref().map(|_| PathBuf::new());
         norm.config.disk_image = norm.config.disk_image.as_ref().map(|_| PathBuf::new());
         norm.config.disk_image_hash = *dh;
@@ -3939,7 +3956,13 @@ fn warm_root_cache_key_with_signal(
             Some(disk_img) => Some(hash_file_cached(disk_img, &mut file_hashes)?),
             None => None,
         };
-        digests.push((kh, ih, dh));
+        let layers = node
+            .config
+            .layers
+            .iter()
+            .map(|path| hash_file_cached(path, &mut file_hashes))
+            .collect::<Result<_>>()?;
+        digests.push((kh, ih, dh, layers));
     }
     warm_root_cache_key_with_digests(base_config, root_until_ns, warm_until_signal, &digests)
 }
@@ -10378,6 +10401,8 @@ pub struct ReproducerNodeInput {
     pub root_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub root_image_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lower_hashes: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10385,7 +10410,7 @@ pub struct ReproducerNodeInput {
 }
 
 impl ReproducerNodeInput {
-    fn from_manifest(manifest: &falsim_trace::cluster::ClusterManifest) -> Vec<Self> {
+    pub(crate) fn from_manifest(manifest: &falsim_trace::cluster::ClusterManifest) -> Vec<Self> {
         manifest
             .nodes
             .iter()
@@ -10393,6 +10418,7 @@ impl ReproducerNodeInput {
                 name: n.name.clone(),
                 root_image: n.spec.image.as_ref().map(|p| p.display().to_string()),
                 root_image_hash: n.spec.image_hash.clone(),
+                lower_hashes: n.spec.layers.iter().map(|l| l.hash.clone()).collect(),
                 disk_image: n.disk_image.as_ref().map(|p| p.display().to_string()),
                 disk_image_hash: n.disk_image_hash.clone(),
             })
@@ -10548,6 +10574,15 @@ fn apply_quiesce_faults(
     root_until_ns: u64,
     quiesce_ms: u64,
 ) -> Result<Option<u64>> {
+    if let Some(at) = cfg.network.recovery_at_ns {
+        if root_until_ns >= at
+            || (quiesce_ms > 0
+                && cfg.max_virtual_ns != at.checked_add(quiesce_ms.saturating_mul(1_000_000)))
+        {
+            bail!("recover must follow warmup and agree with quiesce_ms");
+        }
+        return Ok(Some(at));
+    }
     if quiesce_ms == 0 {
         return Ok(None);
     }
@@ -10563,6 +10598,12 @@ fn apply_quiesce_faults(
         );
     }
     let quiesce_at_ns = max_ns - quiesce_ns;
+    schedule_recovery(cfg, quiesce_at_ns);
+    Ok(Some(quiesce_at_ns))
+}
+
+pub(crate) fn schedule_recovery(cfg: &mut ClusterConfig, quiesce_at_ns: u64) {
+    let strict = cfg.network.recovery_at_ns.is_some();
     let push = |faults: &mut Vec<falsim_vmm::net::ScheduledFault>, kind: FaultKind| {
         faults.push(falsim_vmm::net::ScheduledFault {
             at_ns: quiesce_at_ns,
@@ -10570,17 +10611,48 @@ fn apply_quiesce_faults(
             kind,
         });
     };
-    push(&mut cfg.network.faults, FaultKind::SetNemesis { enabled: false });
+    push(
+        &mut cfg.network.faults,
+        FaultKind::SetNemesis { enabled: false },
+    );
+    if strict {
+        cfg.network.fault_window.end = cfg.network.fault_window.end.min(quiesce_at_ns);
+        push(
+            &mut cfg.network.faults,
+            FaultKind::SetBuggify { enabled: false },
+        );
+        push(
+            &mut cfg.network.faults,
+            FaultKind::SetEdgePause {
+                ppm: 0,
+                adaptive: false,
+            },
+        );
+    }
     push(&mut cfg.network.faults, FaultKind::Heal);
     push(&mut cfg.network.faults, FaultKind::UnclogAll);
     for (idx, node) in cfg.nodes.iter().enumerate() {
-        if node.role == NodeRole::Driver {
+        if strict && node_has_disk(node) {
+            push(
+                &mut cfg.network.faults,
+                FaultKind::SetDiskFaults {
+                    node: idx,
+                    faults: Default::default(),
+                },
+            );
+        }
+        if !strict && node.role == NodeRole::Driver {
             continue;
         }
         push(&mut cfg.network.faults, FaultKind::Resume { node: idx });
-        push(&mut cfg.network.faults, FaultKind::Restart { node: idx });
+        if node.role != NodeRole::Driver {
+            push(&mut cfg.network.faults, FaultKind::Restart { node: idx });
+        }
         if node_has_disk(node) {
-            push(&mut cfg.network.faults, FaultKind::UnstallDisk { node: idx });
+            push(
+                &mut cfg.network.faults,
+                FaultKind::UnstallDisk { node: idx },
+            );
             push(
                 &mut cfg.network.faults,
                 FaultKind::SetDiskError {
@@ -10599,7 +10671,6 @@ fn apply_quiesce_faults(
         );
     }
     cfg.network.faults.sort_by_key(|f| f.at_ns);
-    Ok(Some(quiesce_at_ns))
 }
 
 /// Result returned by [`replay_minimized_reproducer_with_record`] (shared by
@@ -10720,8 +10791,22 @@ fn prepare_verified_reproducer_template(
         &repro.spec_source,
         &run_opts,
     )?;
+    let template = if template.base_id().as_str() != repro.base_cluster_id {
+        template.with_legacy_oci_roots(&repro.node_inputs)?
+    } else {
+        template
+    };
     let actual_nodes = &template.base_manifest().nodes;
     for (actual, expected) in actual_nodes.iter().zip(&repro.node_inputs) {
+        if actual
+            .spec
+            .layers
+            .iter()
+            .map(|layer| &layer.hash)
+            .ne(&expected.lower_hashes)
+        {
+            bail!("reproducer lower layer mismatch for node {:?}", actual.name);
+        }
         if actual.spec.image_hash != expected.root_image_hash {
             bail!(
                 "reproducer root image hash mismatch for node {:?}: expected {:?}, got {:?}",
@@ -17613,6 +17698,19 @@ mod tests {
         assert_eq!(k0, warm_root_cache_key(&cfg, 50_000_000).unwrap());
         assert_ne!(k0, warm_root_cache_key(&cfg, 100_000_000).unwrap());
         assert_ne!(k0, warm_root_cache_key(&make_cfg(2), 50_000_000).unwrap());
+
+        let mut layered = cfg.clone();
+        let lower = dir.join("lower.erofs");
+        std::fs::write(&lower, b"base").unwrap();
+        layered.nodes[0].config.layers.push(lower.clone());
+        let key = warm_root_cache_key(&layered, 50_000_000).unwrap();
+        assert_ne!(key, k0);
+        let (sealed, sealed_key) =
+            seal_config_and_cache_key(&dir, &layered, 50_000_000, None).unwrap();
+        assert_eq!(key, sealed_key);
+        std::fs::write(&lower, b"new base").unwrap();
+        assert_ne!(key, warm_root_cache_key(&layered, 50_000_000).unwrap());
+        assert_eq!(key, warm_root_cache_key(&sealed, 50_000_000).unwrap());
 
         // Modifying kernel, rootfs, or disk bytes in place must invalidate key.
         std::fs::write(&kernel, b"kernel-v2").unwrap();

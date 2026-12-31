@@ -912,7 +912,7 @@ function SpecsAndOciStudioPage() {
                       >
                         <span className="truncate text-foreground">{img.reference}</span>
                         <span className="shrink-0 text-muted-foreground">
-                          {formatBytes(img.erofsBytes)}
+                          {img.erofsLayers > 1 && `${img.erofsLayers} layers · `}{formatBytes(img.erofsBytes)}
                         </span>
                       </div>
                     ))}
@@ -1042,6 +1042,22 @@ function SpecsAndOciStudioPage() {
                             })
                           }
                         />
+                      </div>
+                      <div>
+                        <FieldLabel>Start recovery (ms)</FieldLabel>
+                        <Input
+                          type="number"
+                          min={1}
+                          placeholder="Optional"
+                          value={parsedSpec.faults?.find((f) => f.kind === "recover")?.at_ms ?? ""}
+                          onChange={(e) => updateSpec((draft) => {
+                            draft.faults = (draft.faults ?? []).filter((f) => f.kind !== "recover");
+                            if (e.target.value) draft.faults.push({kind:"recover", at_ms:Number(e.target.value)});
+                          })}
+                        />
+                        <p className="mt-1 text-xs text-muted-foreground">
+                          Every driver must send falsim.verified after recovery starts and before the virtual time limit.
+                        </p>
                       </div>
                       <div>
                         <FieldLabel>Default RAM (MiB)</FieldLabel>
@@ -1646,6 +1662,9 @@ function SpecsAndOciStudioPage() {
                   </Button>
                 </CardHeader>
                 <CardContent className="p-3">
+                  <p className="mb-2 text-xs text-muted-foreground">
+                    Use after_signal on a fault to time it from a guest signal. Set FALSIM_SYSCALL_FAULTS in a node’s environment to target individual filesystem calls with BUGGIFY.
+                  </p>
                   <Textarea
                     rows={26}
                     value={specJson}

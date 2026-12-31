@@ -111,6 +111,9 @@ fn write_export(
     let encoder = zstd::Encoder::new(file, COMPRESSION_LEVEL)?;
     let mut tar = tar::Builder::new(encoder);
     tar.mode(tar::HeaderMode::Deterministic);
+    // Kernels and image layers can have holes on the exporting host.
+    // The importer accepts regular files only. Let zstd compress the zeros.
+    tar.sparse(false);
 
     // Keyframes a run shares with another travel in a replayable export as
     // its own, so the manifest names no other run's.
@@ -456,6 +459,15 @@ mod tests {
     fn archives_restore_selected_recording_inputs_and_siblings() {
         let (from, to) = (home("from"), home("to"));
         let run = replayable_run(&from, "example");
+        // A sparse input must still travel as a regular tar member.
+        let kernel = from.root().join("kernel");
+        File::options()
+            .write(true)
+            .open(&kernel)
+            .unwrap()
+            .set_len(65536)
+            .unwrap();
+        let expected_kernel = fs::read(&kernel).unwrap();
         let file = from.root().join("example.fls");
         let mut db = SessionDb::open_readwrite(&cluster_db_path(&run.dir)).unwrap();
         let mut store = Store::open(&cluster_chunks_dir(&run.dir)).unwrap();
@@ -489,7 +501,7 @@ mod tests {
                     .kernel
                     .starts_with(cluster_chunks_dir(&recording.dir))
             );
-            assert_eq!(fs::read(&node.spec.kernel).unwrap(), b"kernel");
+            assert_eq!(fs::read(&node.spec.kernel).unwrap(), expected_kernel);
             assert_eq!(fs::read(&node.spec.initrd).unwrap(), b"initrd");
         }
         export(&from, &run, Contents::View, &file).unwrap();

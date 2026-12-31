@@ -359,7 +359,7 @@ fn regular_file_size(info: &str) -> Option<u64> {
 
 /// A line of /proc/<pid>/maps: `start-end perms offset dev inode path`,
 /// with the path padded out to a column. None for a line with no file.
-fn parse_line(line: &str) -> Option<Mapping> {
+pub(crate) fn parse_line(line: &str) -> Option<Mapping> {
     let mut rest = line;
     let mut fields = [""; 5];
     for field in &mut fields {

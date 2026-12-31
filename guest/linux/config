@@ -71,6 +71,8 @@ CONFIG_TRANSPARENT_HUGEPAGE_MADVISE=y
 # Filesystems: the read-only input image, an overlay for writes on top of
 # it, and tmpfs for /build and /tmp.
 CONFIG_EROFS_FS=y
+# OverlayFS reads opaque directory markers from OCI layers.
+CONFIG_EROFS_FS_XATTR=y
 CONFIG_EROFS_FS_ZIP=y
 CONFIG_EXT4_FS=y
 CONFIG_OVERLAY_FS=y

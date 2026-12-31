@@ -77,9 +77,14 @@ falsim: run c22dd764f03fb646 exited:0 after 1797 steps, 0.019s virtual, 0.183s w
 ```
 
 Falsim passes `--platform linux/<guest_arch>` to `docker build` (so Apple
-Silicon hosts build `linux/arm64` and x86_64 hosts build `linux/amd64`), packs
-the image into a content-addressed EROFS root managed by `falsim gc`, and
-caches it by image ID so repeated runs skip rebuilding or re-exporting. You can
+Silicon hosts build `linux/arm64` and x86_64 hosts build `linux/amd64`).
+Falsim caches each layer as a read-only EROFS filesystem. Changing the last
+layer reuses the converted base. Docker still checks the build context
+for `--dockerfile`. An unchanged image ID skips the export. In the JSON
+output of `falsim pull`, `erofs_path` is the top layer and
+`layers` lists any lower devices in mount order with their hashes.
+`falsim show` reproduces the stack with `--root` for the top image and
+one `--layer` per lower EROFS image, newest first. You can
 override the command after `--` (for example `falsim run --image mylib -- make
 check`), override `--cwd`, `--env`, `--user`, or `--entrypoint`, or pass
 `--root` for a plain directory, `.erofs` image, or `docker export` tarball.

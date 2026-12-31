@@ -363,6 +363,13 @@ fn finish(
     swcount_active: bool,
     ebpf_guards: ebpf::EbpfAttachments,
 ) -> Result<()> {
+    if let Some((_, rules)) = job.env.iter().find(|(key, _)| key == "FALSIM_SYSCALL_FAULTS") {
+        if rules.is_empty() {
+            return Err("empty FALSIM_SYSCALL_FAULTS".into());
+        }
+        fs::write("/proc/falsim-io", rules)
+            .map_err(|e| format!("installing FALSIM_SYSCALL_FAULTS: {e}"))?;
+    }
     let status = spawn_and_reap(job, root, swcount_active)?;
     // Detach eBPF hooks once the workload and all its children are reaped so
     // post-exit init housekeeping (`nar_hash`, `libc::sync`) never fires user
@@ -700,7 +707,8 @@ fn image_root(job: &Job, image_device: &str) -> Result<()> {
         0,
         &format!("lowerdir={lower},upperdir=/rw/upper,workdir=/rw/work"),
     )?;
-    default_hosts(Path::new(IMAGE_LOWER), Path::new(IMAGE_ROOT))?;
+    // The image can have a hosts file in any of its read-only layers.
+    default_hosts(Path::new(IMAGE_ROOT), Path::new(IMAGE_ROOT))?;
     default_libvoidstar(Path::new(IMAGE_ROOT), &job.env)?;
     for dir in ["/dev", "/proc", "/sys"] {
         let target = format!("{IMAGE_ROOT}{dir}");

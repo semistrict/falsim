@@ -2647,6 +2647,18 @@ export class Cluster<TNodeName extends string = string> {
     return this.grpc.invokeJson("PruneClusters", req);
   }
 
+  /** Export JSON Lines after a verified replay. See docs/tracing.md. */
+  async trace(
+    output: PathInput,
+    opts: { cluster?: string; plan?: PathInput } = {},
+  ): Promise<Record<string, unknown>> {
+    const req: Record<string, unknown> = { output: this.hostPath(output) };
+    if (opts.plan !== undefined) req.plan = this.hostPath(opts.plan);
+    const resolved = this.resolveCluster(opts.cluster);
+    if (resolved !== undefined) req.cluster = resolved;
+    return this.grpc.invokeJson("Trace", req);
+  }
+
   async replay(
     clusterOrOpts?: string | { cluster?: string; machine?: string },
     maybeOpts?: { machine?: string },
@@ -3126,6 +3138,8 @@ export function createRunsClient(opts: ClusterOptions = {}) {
     show: (cluster?: string) => withClient((c) => c.show(cluster)),
     remove: (...clusters: string[]) => withClient((c) => c.remove(...clusters)),
     prune: (o?: Parameters<Cluster["prune"]>[0]) => withClient((c) => c.prune(o)),
+    trace: (output: PathInput, opts?: Parameters<Cluster["trace"]>[1]) =>
+      withClient((c) => c.trace(output, opts)),
     replay: (cluster: string, o?: { machine?: string }) => withClient((c) => c.replay(cluster, o)),
     fork: (cluster: string, at: Duration, o?: Omit<Parameters<Cluster["fork"]>[1], "cluster">) =>
       withClient((c) => c.fork(at, { ...o, cluster })),

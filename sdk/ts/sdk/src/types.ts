@@ -749,6 +749,7 @@ export interface NetworkSpecFile {
 
 /** Scripted fault entry in a wire spec (`FaultSpecFile`). */
 export interface FaultSpecFile {
+  after_signal?: string;
   at_ms: number;
   kind: string;
   groups?: string[][];

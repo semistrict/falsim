@@ -75,7 +75,8 @@ pub(crate) fn guest_disk_stats_json(stats: Option<falsim_vmm::disk::DiskStats>) 
     }
 }
 
-const SYNTHETIC_MARK_SEQ_BASE: u64 = 1u64 << 62;
+/// Antithesis marks use a separate sequence range from switch-issued signals.
+pub(crate) const SYNTHETIC_MARK_SEQ_BASE: u64 = 1u64 << 62;
 
 /// Canonical `/sim/signals` serialization shared between `WarmCluster` and
 /// `ClusterSession` so cursor semantics (`cursor > since_seq`) and JSON shape

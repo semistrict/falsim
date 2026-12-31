@@ -72,6 +72,7 @@ service ClusterService {
   rpc RemoveClusters(RemoveClustersRequest) returns (RemoveClustersResponse);
   rpc PruneClusters(PruneClustersRequest) returns (JsonResponse);
   rpc Replay(ReplayRequest) returns (JsonResponse);
+  rpc Trace(TraceRequest) returns (JsonResponse);
   rpc Fork(ForkRequest) returns (JsonResponse);
   rpc ExportPcap(ExportPcapRequest) returns (JsonResponse);
   rpc ExportVideo(ExportVideoRequest) returns (JsonResponse);
@@ -367,6 +368,12 @@ message PruneClustersRequest {
   optional string verdict = 4;
   bool invalid = 5;
   bool dry_run = 6;
+}
+
+message TraceRequest {
+  optional string cluster = 1;
+  string plan = 2;
+  string output = 3;
 }
 
 message ReplayRequest {

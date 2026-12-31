@@ -332,6 +332,24 @@ enum Command {
     Events(cmd::view::EventsArgs),
     /// Replay the run and compare node traces, network events and machine state.
     Replay(cmd::view::ReplayArgs),
+    /// Trace a recording without changing the workload. Verify every keyframe.
+    ///
+    /// By default export process events, network events and transmitted Ethernet
+    /// frames for every node. A JSON plan can select events, network, packets
+    /// and hardware tracepoints. Each target names a node, a matching host
+    /// program and points with at (function or file:line), print (expressions),
+    /// when, assert and stack (frame count). See docs/tracing.md.
+    #[command(after_help = "Example plan for a binary with debug symbols:\n{\"targets\":[{\"node\":\"ledger\",\"program\":\"server/ledger\",\"points\":[{\"at\":\"credit\",\"print\":[\"id\",\"slots[slot]\"],\"stack\":3}]}]}")]
+    Trace {
+        /// Recording ID or prefix.
+        run: String,
+        /// JSON plan. Program paths are relative to this file.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Write verified JSON Lines here, or use - for stdout.
+        #[arg(short, long)]
+        output: PathBuf,
+    },
     /// Gather what a bug report about a run needs, and print a link that
     /// opens a GitHub issue filled in with it.
     ///
@@ -459,6 +477,7 @@ impl Command {
             | Command::Layer(_)
             | Command::Check(_)
             | Command::Fork(_)
+            | Command::Trace { .. }
             | Command::Replay(_)
             | Command::Bugreport(_)
             | Command::Export(_)
@@ -495,6 +514,7 @@ impl Command {
             | Command::Where(_)
             | Command::Threads(_)
             | Command::Blame(_)
+            | Command::Trace { .. }
             | Command::Replay(_)
             | Command::Bugreport(_)
             | Command::Export(_)
@@ -661,6 +681,19 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Log(args) => cmd::view::log(&home, args),
         Command::Ps(args) => cmd::view::ps(&home, args),
         Command::Events(args) => cmd::view::events(&home, args),
+        Command::Trace { run, plan, output } => {
+            let recording = falsim_core::cluster::ClusterRun::find(&home, &run)?;
+            if output.as_os_str() == "-" {
+                let report = falsim_core::tracing::write_trace(
+                    &home, &recording, plan.as_deref(), &mut std::io::stdout().lock(),
+                )?;
+                eprintln!("{report}");
+            } else {
+                let report = falsim_core::tracing::trace(&home, &recording, plan.as_deref(), &output)?;
+                println!("{report}");
+            }
+            Ok(ExitCode::SUCCESS)
+        }
         Command::Replay(args) => cmd::view::replay(&home, args),
         Command::Bugreport(args) => cmd::bugreport::bugreport(&home, args),
         Command::Generate(args) => cmd::setup::generate(args),
@@ -734,12 +767,7 @@ mod tests {
     }
 
     #[test]
-    fn a_store_layer_goes_with_a_derivation_or_with_store_paths() {
-        // A layer holds store paths for a derivation's builder, as with
-        // `falsim nix --layer`, or for a command over store paths. Parses
-        // run and check with a layer beside each, and beside a root: a
-        // command in a root filesystem has no store to layer, and a run
-        // recorded already has its layers.
+    fn layers_go_with_a_derivation_store_paths_or_a_prepared_root() {
         let parses = |line: &str| Cli::try_parse_from(line.split_whitespace()).is_ok();
         assert!(parses("falsim check nixpkgs#hello --layer a.erofs"));
         assert!(parses(
@@ -752,8 +780,10 @@ mod tests {
         assert!(parses(
             "falsim run --store-path p --layer a.erofs --layer b.erofs -- true"
         ));
-        assert!(!parses("falsim run --layer a.erofs --root r -- true"));
-        assert!(!parses("falsim check --layer a.erofs --root r -- true"));
+        assert!(parses("falsim run --layer a.erofs --root r -- true"));
+        assert!(parses("falsim check --layer a.erofs --root r -- true"));
+        assert!(!parses("falsim run --layer a.erofs --image app -- true"));
+        assert!(!parses("falsim check --layer a.erofs --dockerfile f -- true"));
         assert!(!parses("falsim check --run abc --layer a.erofs"));
     }
 
@@ -929,6 +959,7 @@ mod tests {
         assert!(cli.find_subcommand("cluster").is_none());
         for name in [
             "serve",
+            "trace",
             "explore",
             "merge-reports",
             "from-compose",
@@ -947,6 +978,7 @@ mod tests {
         }
         let parses = |line: &str| Cli::try_parse_from(line.split_whitespace()).is_ok();
         for line in [
+            "falsim trace @ --plan plan.json -o trace.jsonl",
             "falsim run compose.yaml --name api --epoch 17 --clock exits --mem 256 --seed 9 --nemesis",
             "falsim run --root root -- echo ok",
             "falsim test compose.yaml --seed 0 --schedule 0 --verify-replay every",

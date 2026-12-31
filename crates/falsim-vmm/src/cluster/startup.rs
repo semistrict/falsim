@@ -155,15 +155,18 @@ impl Cluster {
         batch: &[(usize, u64, u64, u64, bool)],
         deadline: Option<Instant>,
         expired: Option<&std::sync::atomic::AtomicBool>,
-        trace: bool,
+        obs: &dyn ClusterObserver,
     ) -> Result<Vec<(usize, SliceReply)>> {
         if batch.iter().all(|b| self.nodes[b.0].startup.is_none()) {
-            return self.dispatch_batch(batch, deadline, expired, trace);
+            return self.dispatch_batch(batch, deadline, expired, obs);
         }
+        let trace = obs.wants_trace_records();
         let mut live = Vec::new();
         let mut replies = Vec::new();
         for &grant @ (i, local, cluster, steps, skip) in batch {
             if let Some(j @ Journal::Replay { .. }) = &mut self.nodes[i].startup {
+                // A recorded slice cannot answer a new hardware tracepoint.
+                anyhow::ensure!(obs.tracepoints(i).is_none(), StartupMismatch(i));
                 let (count, mut reply): (usize, SliceReply) =
                     j.replay(Input::Slice(local, cluster, steps, skip, trace))?;
                 let Journal::Replay { records, .. } = j else {
@@ -176,7 +179,7 @@ impl Cluster {
                 live.push(grant);
             }
         }
-        let executed = self.dispatch_batch(&live, deadline, expired, trace)?;
+        let executed = self.dispatch_batch(&live, deadline, expired, obs)?;
         for ((i, mut reply), &(_, local, cluster, steps, skip)) in executed.into_iter().zip(&live) {
             if let Some(j) = &mut self.nodes[i].startup {
                 let records = std::mem::take(&mut reply.events.records);
@@ -196,6 +199,28 @@ impl Cluster {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_slice_events_keep_the_records_and_serial_layout() -> Result<()> {
+        let events = SliceEvents {
+            hits: vec![crate::tracepoint::Hit {
+                local_ns: 3,
+                step: 7,
+                pid: 8,
+                tid: 9,
+                data: "private observation".into(),
+            }],
+            records: vec![(7, vec![1, 2])],
+            serial: vec![(8, b'x')],
+        };
+        let stored = bincode::serialize(&(&events.records, &events.serial))?;
+        assert_eq!(bincode::serialize(&events)?, stored);
+        let restored: SliceEvents = bincode::deserialize(&stored)?;
+        assert!(restored.hits.is_empty());
+        assert_eq!(restored.records, events.records);
+        assert_eq!(restored.serial, events.serial);
+        Ok(())
+    }
 
     #[test]
     fn startup_requires_ordered_grants_clocks_and_complete_frames() -> Result<()> {

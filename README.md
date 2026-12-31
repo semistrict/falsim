@@ -12,6 +12,7 @@
 <p align="center">
   <a href="docs/tutorial-nix.md">Nix tutorial</a> ·
   <a href="docs/tutorial-container.md">Container tutorial</a> ·
+  <a href="docs/recovery.md">Recovery testing</a> ·
   <a href="docs/design.md">Design</a> ·
   <a href="sdk/README.md">SDKs</a> ·
   <a href="https://github.com/semistrict/falsim/releases">Releases</a>
@@ -27,7 +28,7 @@ Falsim runs Linux workloads and multi-node distributed clusters inside determini
 - **Antithesis SDK compatibility**: built-in universal zero-dependency `/usr/lib/libvoidstar.so` shim, JSONL assertion/property catalog, guidance hill-climbing, v2 coverage leases, and deterministic edge pausing.
 - [Rust tests](sdk/README.md#rust-tests-with-cargo-and-nextest) run inside a simulated cluster with `#[falsim_test::test]`. Select cases with `cargo test` or `cargo nextest run`.
 - **gRPC control plane and async Python SDK**: drive live clusters programmatically via `falsim serve` and `from falsim import Cluster` (plus SDKs for C, Rust, Go, Python, Java, and shell).
-- **Time-travel debugging**: exact replay, `falsim gdb` with reverse debugging, memory blame (`falsim blame`), process/file inspection (`ps`, `cat`, `files`, `shell`), and `.fls` run sharing.
+- **Time-travel debugging**: exact replay, [retroactive tracing](docs/tracing.md), `falsim gdb` with reverse debugging, memory blame (`falsim blame`), process/file inspection (`ps`, `cat`, `files`, `shell`), and `.fls` run sharing.
 
 ## Install
 

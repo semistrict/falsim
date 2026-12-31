@@ -17,6 +17,7 @@ for p in \
   falsim-time.patch \
   falsim-cpus.patch \
   falsim-sched-fuzz.patch \
+  falsim-io.patch \
   falsim-arm64.patch \
   falsim-arm64-nested-kvm.patch; do
   if ! patch -p1 -d "$LINUX_SRC" --dry-run -R -s -f < "$REPO_ROOT/guest/linux/$p" >/dev/null 2>&1; then
@@ -29,6 +30,7 @@ cp "$REPO_ROOT/guest/linux/falsim_sdk.c" "$LINUX_SRC/fs/ext4/falsim_sdk.c"
 cp "$REPO_ROOT/guest/linux/falsim_common.h" "$LINUX_SRC/arch/arm64/kernel/falsim_common.h"
 cp "$REPO_ROOT/guest/linux/falsim_common.c" "$LINUX_SRC/arch/arm64/kernel/falsim_common.c"
 cp "$REPO_ROOT/guest/linux/falsim_bpf.c" "$LINUX_SRC/arch/arm64/kernel/falsim_bpf.c"
+cp "$REPO_ROOT/guest/linux/falsim_io.c" "$LINUX_SRC/arch/arm64/kernel/falsim_io.c"
 cp "$REPO_ROOT/guest/linux/arm64/falsim.c" "$LINUX_SRC/arch/arm64/kernel/falsim.c"
 
 echo "=== 2. Configuring & building ARM64 Linux $LINUX_VERSION Image ==="

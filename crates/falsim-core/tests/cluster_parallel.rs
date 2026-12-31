@@ -365,6 +365,7 @@ fn partitioned_node_decoupling_and_heal_equivalence() {
     // cleanly re-synchronize at the 300ms heal barrier.
     let faults = vec![
         FaultSpecFile {
+            after_signal: None,
             at_ms: 50,
             kind: "partition".into(),
             groups: vec![vec!["s1".into(), "cli".into()], vec!["s2".into()]],
@@ -374,6 +375,7 @@ fn partitioned_node_decoupling_and_heal_equivalence() {
             io_error_ppm: None,
         },
         FaultSpecFile {
+            after_signal: None,
             at_ms: 300,
             kind: "heal".into(),
             groups: Vec::new(),
@@ -3234,6 +3236,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         },
         faults: vec![
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 150,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -3243,6 +3246,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
                 io_error_ppm: None,
             },
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 200,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -3401,6 +3405,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         },
         faults: vec![
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 250,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -3410,6 +3415,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 io_error_ppm: None,
             },
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 1_350,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -3419,6 +3425,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 io_error_ppm: None,
             },
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 1_600,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -3428,6 +3435,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
                 io_error_ppm: None,
             },
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 2_700,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -4259,6 +4267,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
             faults: vec![
                 // Ordinary crash + restart preserves /data/sentinel (incarnation stays 0).
                 FaultSpecFile {
+                    after_signal: None,
                     at_ms: 250,
                     kind: "crash".into(),
                     groups: Vec::new(),
@@ -4268,6 +4277,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     io_error_ppm: None,
                 },
                 FaultSpecFile {
+                    after_signal: None,
                     at_ms: 450,
                     kind: "restart".into(),
                     groups: Vec::new(),
@@ -4278,6 +4288,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                 },
                 // ReplaceNode on running srv wipes /data and bumps incarnation to 1.
                 FaultSpecFile {
+                    after_signal: None,
                     at_ms: 950,
                     kind: "replace_node".into(),
                     groups: Vec::new(),
@@ -4288,6 +4299,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                 },
                 // Crash srv then ReplaceNode on crashed srv wipes /data again (incarnation 2).
                 FaultSpecFile {
+                    after_signal: None,
                     at_ms: 1_550,
                     kind: "crash".into(),
                     groups: Vec::new(),
@@ -4297,6 +4309,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                     io_error_ppm: None,
                 },
                 FaultSpecFile {
+                    after_signal: None,
                     at_ms: 1_750,
                     kind: "replace_node".into(),
                     groups: Vec::new(),
@@ -4838,6 +4851,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
             ..NetworkSpecFile::default()
         },
         faults: vec![FaultSpecFile {
+            after_signal: None,
             at_ms: 80,
             kind: "partition".into(),
             groups: vec![vec!["n0".into()], vec!["n1".into()]],
@@ -5021,6 +5035,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
         },
         faults: vec![
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 80,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -5030,6 +5045,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
                 io_error_ppm: None,
             },
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 140,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -5039,6 +5055,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
                 io_error_ppm: None,
             },
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 160,
                 kind: "replace_node".into(),
                 groups: Vec::new(),
@@ -5675,6 +5692,7 @@ fn arm_after_mount_protects_boot_and_fast_restart_while_failing_workload_io() {
         network: NetworkSpecFile::default(),
         faults: vec![
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 400,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -5684,6 +5702,7 @@ fn arm_after_mount_protects_boot_and_fast_restart_while_failing_workload_io() {
                 io_error_ppm: None,
             },
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 600,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -5823,6 +5842,7 @@ fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
         network: NetworkSpecFile::default(),
         faults: vec![
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 150,
                 kind: "stall_disk".into(),
                 groups: Vec::new(),
@@ -5832,6 +5852,7 @@ fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
                 io_error_ppm: None,
             },
             FaultSpecFile {
+                after_signal: None,
                 at_ms: 550,
                 kind: "set_disk_error".into(),
                 groups: Vec::new(),
@@ -6417,6 +6438,100 @@ fn callback_fork_wall_timeout_and_host_error_preserve_pending_request() {
         .replay(&home_err, CompareMachine::Every)
         .expect("replay recovered run");
     assert!(rep_ok.identical, "{rep_ok:?}");
+}
+
+#[test]
+fn recovery_syscall_rules_and_triggered_crash_replay() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("recovery");
+    let root = tmp.dir.join("root");
+    fs::create_dir(&root).unwrap();
+    let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/guest/recovery.c");
+    assert!(
+        std::process::Command::new("cc")
+            .args(["-static", "-O2", "-o"])
+            .arg(root.join("driver"))
+            .arg(src)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let mut spec = three_node_tcp_spec(Vec::new(), 500);
+    spec.network = NetworkSpecFile::default();
+    let mut driver = node_spec("driver", "10.0.0.2", "driver", "", 0, 0);
+    driver.root = Some(root);
+    driver.command = vec!["/driver".into()];
+    driver.env.push(format!(
+        "FALSIM_SYSCALL_FAULTS={}",
+        [
+            "pwrite64 short=2 1 1000000 driver /tmp/wal",
+            "fsync EIO 1 1000000 * /tmp/wal",
+            "fdatasync ENOSPC 1 1000000 * /tmp/wal",
+            "dirsync ENOSPC 1 1000000 * /tmp",
+            "ftruncate EIO 0 1000000 * /tmp/wal",
+            "renameat2 EIO 0 1000000 * /tmp/wal",
+            "unlinkat EIO 0 1000000 * wal",
+            "openat EMFILE 0 1000000 * wal",
+        ]
+        .join(";")
+    ));
+    spec.nodes = vec![
+        node_spec("peer", "10.0.0.1", "service", "sleep 30", 0, 0),
+        driver,
+    ];
+    spec.faults = serde_json::from_value(serde_json::json!([
+        {"at_ms": 0, "kind":"buggify_on"},
+        {"at_ms": 5, "after_signal": "written", "kind":"crash", "node":"peer"},
+        {"at_ms": 2000, "kind":"recover"}
+    ]))
+    .unwrap();
+    let opts = ClusterRunOptions {
+        seed: 42,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        ..ClusterRunOptions::default()
+    };
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        &tmp.dir,
+        &serde_json::to_string(&spec).unwrap(),
+        &opts,
+    )
+    .unwrap();
+    let run = ClusterRun::record(&tmp.home, &prep, Keyframes::Take, false, None).unwrap();
+    assert!(run.manifest.verdict.passed(), "{:?}", run.manifest.verdict);
+    assert_eq!(
+        run.manifest.outcome.as_ref().unwrap().nodes[0].boot_count,
+        2
+    );
+    assert!(
+        run.replay(&tmp.home, CompareMachine::Every)
+            .unwrap()
+            .identical
+    );
+    spec.nodes[1] = node_spec("driver", "10.0.0.2", "driver", "exit 0", 0, 0);
+    let prep = prepare_cluster(
+        &tmp.home,
+        &guest,
+        &spec,
+        &tmp.dir,
+        &serde_json::to_string(&spec).unwrap(),
+        &opts,
+    )
+    .unwrap();
+    let eval = ClusterRun::evaluate_in_memory(prep.cluster_config, None).unwrap();
+    assert!(
+        !eval.passed
+            && eval
+                .failure_reasons
+                .iter()
+                .any(|s| s.contains("missing falsim.verified"))
+    );
 }
 
 #[path = "../examples/independent/workload.rs"]

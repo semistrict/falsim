@@ -22,7 +22,7 @@ pub mod export;
 pub mod forward;
 pub mod frame_strip;
 pub mod gc;
-pub mod gdb_regs;
+pub use falsim_vmm::gdb_regs;
 pub mod guest_control;
 pub mod guest_path;
 pub mod home;
@@ -38,7 +38,9 @@ pub mod oci;
 pub mod pmu;
 pub mod progress;
 pub mod prune;
+mod recovery;
 pub mod run;
+pub mod tracing;
 pub mod scorecard;
 pub mod session_db;
 #[cfg(test)]
@@ -48,7 +50,7 @@ mod surface_parity_tests;
 pub mod source_cache;
 pub mod source_lists;
 pub mod state;
-pub mod threads;
+pub use falsim_vmm::threads;
 pub mod tree;
 pub(crate) mod video_overlay;
 
