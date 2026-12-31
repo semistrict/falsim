@@ -77,6 +77,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
             }],
         },
         faults: vec![FaultSpecFile {
+            after_signal: Some("commit".into()),
             at_ms: 1_200,
             kind: "set_disk_error".to_string(),
             groups: vec![vec!["n1".to_string()], vec!["n2".to_string()]],
@@ -315,6 +316,7 @@ x-falsim:
         drop_ppm: 1000
   faults:
     - at_ms: 1200
+      after_signal: commit
       kind: set_disk_error
       node: n1
       until_ms: 2400
@@ -439,6 +441,7 @@ services:
     assert_eq!(spec.network.subnet.as_deref(), Some("10.42.0.0/24"));
     assert_eq!(spec.network.links.len(), 1);
     assert_eq!(spec.faults.len(), 1);
+    assert_eq!(spec.faults[0].after_signal.as_deref(), Some("commit"));
     assert_eq!(spec.faults[0].until_ms, Some(2_400));
     assert_eq!(spec.faults[0].io_error_ppm, Some(50_000));
 

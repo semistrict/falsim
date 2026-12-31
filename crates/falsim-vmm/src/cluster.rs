@@ -9151,6 +9151,8 @@ impl Cluster {
     ) -> Result<RewindStats> {
         let cp = &self.checkpoints[&id];
         let cp_cluster_ns = cp.cluster_ns;
+        let branch = branch.map(|b| b.for_recovery(cp_cluster_ns, cp.switch_config.recovery_at_ns));
+        let branch = branch.as_deref();
         let cp_cluster_step = cp.cluster_step;
         let cp_switch_config = cp.switch_config.clone();
         let cp_switch = cp.switch.clone();
@@ -9775,6 +9777,8 @@ impl Cluster {
         branch
             .validate_no_nested_apply_branch()
             .map_err(|msg| anyhow!("{msg}"))?;
+        let branch = branch.for_recovery(self.cluster_ns, self.switch.config().recovery_at_ns);
+        let branch = branch.as_ref();
         let prev_base_seeds: Vec<u64> = self.nodes.iter().map(|n| n.cfg.base_seed).collect();
         let prev_active_schedules: Vec<falsim_trace::schedule::Schedule> =
             self.nodes.iter().map(|n| n.active_schedule.clone()).collect();
@@ -12915,16 +12919,12 @@ impl Cluster {
             for (tx_cns, src, _seq, frame) in all_tx {
                 obs.net_tx_frame(tx_cns, src, &frame);
                 let signals = self.switch.on_tx(tx_cns, src, frame, &mut net_events);
-                for sig in &signals {
-                    obs.control_signal(sig);
-                }
+                self.observe_signals(signals, obs);
             }
             all_vsock.sort_by_key(|&(vs_cns, src, seq, conn_id, _)| (vs_cns, src, seq, conn_id));
             for (vs_cns, src, _seq, conn_id, req) in all_vsock {
                 let (signals, resps) = self.switch.on_vsock_http(vs_cns, src, conn_id, &req);
-                for sig in &signals {
-                    obs.control_signal(sig);
-                }
+                self.observe_signals(signals, obs);
                 for (dst, cid, resp) in resps {
                     self.deliver_or_defer_vsock_response(dst, vs_cns, cid, resp)?;
                 }
@@ -13660,6 +13660,19 @@ impl Cluster {
             }
         }
         Ok(())
+    }
+
+    fn observe_signals(
+        &self,
+        signals: Vec<crate::control::ControlSignal>,
+        obs: &mut dyn ClusterObserver,
+    ) {
+        for mut sig in signals {
+            if self.switch.config().recovery_at_ns.is_some() && sig.is_recovery_event() {
+                sig.stamp_recovery(self.node_boot_count(sig.node), self.node_incarnation(sig.node));
+            }
+            obs.control_signal(&sig);
+        }
     }
 
     fn flush_net_events(&self, events: &mut Vec<NetEvent>, obs: &mut dyn ClusterObserver) {

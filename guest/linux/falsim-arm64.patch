@@ -234,7 +234,7 @@ index fc5d1a0c38b3..15450e9478e6 100644
  			   syscall.o proton-pack.o idle.o patching.o pi/	\
  			   jump_label.o
  
-+obj-$(CONFIG_FALSIM_GUEST)		+= falsim.o falsim_common.o falsim_bpf.o
++obj-$(CONFIG_FALSIM_GUEST)		+= falsim.o falsim_common.o falsim_bpf.o falsim_io.o
 +
  obj-$(CONFIG_COMPAT)			+= sys32.o signal32.o			\
  					   sys_compat.o

@@ -7,6 +7,8 @@
  */
 
 import net from "node:net";
+import { isDeepStrictEqual } from "node:util";
+import { setTimeout as sleep } from "node:timers/promises";
 import { deserialize, serialize } from "node:v8";
 
 export const DEFAULT_CONTROL_URL = "http://falsim";
@@ -214,6 +216,56 @@ export class GuestClient {
       throw new GuestError(`GET /meta failed (${res.status}): ${res.body.toString("utf8")}`);
     }
     return JSON.parse(res.body.toString("utf8")) as GuestMeta;
+  }
+
+  async waitRecovery(timeoutMs = 30000): Promise<number> {
+    const deadline = performance.now() + timeoutMs;
+    while (performance.now() < deadline) {
+      const res = await httpRequest(this.baseUrl, "GET", "/recovery", {
+        timeoutMs: Math.max(1, deadline - performance.now()),
+      });
+      if (res.status !== 200) throw new GuestError("Configure a recover fault", res.status);
+      const state = JSON.parse(res.body.toString("utf8")) as {
+        ready: boolean;
+        at_ns: number;
+        now_ns: number;
+      };
+      if (state.ready) return state.at_ns;
+      await sleep(Math.min(50, (state.at_ns - state.now_ns) / 1e6));
+    }
+    throw new GuestError("Recovery deadline exceeded");
+  }
+
+  async invoke(
+    key: string,
+    op: "read" | "write" | "delete",
+    value?: string,
+    deadlineMs?: number,
+  ): Promise<number> {
+    const event = await this.signal("falsim.invoke", { key, op, value, deadline_ms: deadlineMs });
+    if (!Number.isSafeInteger(event.seq)) throw new GuestError("Invalid operation id");
+    return Number(event.seq);
+  }
+
+  async complete(
+    id: number,
+    status: "ok" | "rejected" | "unknown",
+    value?: string | null,
+  ): Promise<void> {
+    await this.signal("falsim.return", { id, status, value });
+  }
+
+  async owner(key: string, owner: string, epoch: number): Promise<void> {
+    if (!Number.isSafeInteger(epoch)) throw new GuestError("Invalid ownership epoch");
+    await this.signal("falsim.owner", { key, owner, epoch });
+  }
+
+  async observe(key: string, value: string | null): Promise<void> {
+    await this.signal("falsim.observe", { key, value });
+  }
+
+  async verified(): Promise<void> {
+    await this.signal("falsim.verified");
   }
 
   /** Emits a one-way signal via `POST /signal/<name>`. */
@@ -599,6 +651,29 @@ export class GuestSimClient {
     calls: Array<() => Promise<unknown>>;
     results: Promise<Array<{ result?: string; error?: string }>>;
   };
+
+  /** Compare variants of one snapshot. The caller's cluster stays untouched. */
+  async compareRecovery<T>(
+    observe: () => Promise<T>,
+    variants: Record<string, () => Promise<unknown>>,
+    equivalent: (baseline: T, actual: T) => boolean = isDeepStrictEqual,
+  ): Promise<T> {
+    const entries = Object.entries(variants);
+    if (!entries.length) throw new GuestError("Supply at least one recovery variant");
+    const baseline = this.fork(observe);
+    const results = entries.map(([, action]) =>
+      this.fork(async () => {
+        await action();
+        return observe();
+      }),
+    );
+    const [expected, ...actual] = await Promise.all([baseline, ...results]);
+    for (const [i, result] of actual.entries()) {
+      if (!equivalent(expected, result))
+        throw new GuestError(`Recovery variant ${entries[i][0]} differs from baseline`);
+    }
+    return expected;
+  }
 
   /** Run a callback in a disposable cluster copy, or branch into named leaves. */
   fork<T>(fn: () => Promise<T>): Promise<T>;

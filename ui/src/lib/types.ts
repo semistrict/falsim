@@ -71,6 +71,9 @@ export interface NetworkSpecFile {
 }
 
 export interface FaultSpecFile {
+  after_signal?: string;
+  until_ms?: number;
+  io_error_ppm?: number;
   at_ms: number;
   kind: string;
   groups?: string[][];

@@ -39,6 +39,18 @@ async def main():
     assert errors[1] == (0, 2)
     assert isinstance(errors[2], ValueError) and "48000 bytes" in str(errors[2])
     assert await sim.fork(lambda: sim.fork(lambda: trial(0))) == (0, 2)
+
+    async def links():
+        return len((await sim.status())["active_partitions"])
+
+    assert await sim.compare_recovery(links, {"heal": sim.network.heal}) == 0
+    try:
+        await sim.compare_recovery(links, {"cut": lambda: sim.network.partition("svc", "peer")})
+    except AssertionError as err:
+        assert "cut" in str(err)
+    else:
+        raise AssertionError("missed inconsistent branch")
+    assert await links() == 0
     await sim.report(values)
 
 

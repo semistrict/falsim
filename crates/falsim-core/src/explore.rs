@@ -2977,6 +2977,7 @@ impl WarmCluster {
             }
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
+        crate::recovery::check(self.cluster.switch_config().recovery_at_ns, &outcome, &observer.recovery_signals, &mut failure_reasons);
         let trace = match capture_trace_from_ns {
             Some(_) => Some(build_run_trace(
                 &mut self.cluster,
@@ -3061,6 +3062,8 @@ static WARM_ROOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct WarmRootMeta {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    recovery_signals: Vec<falsim_vmm::control::ControlSignal>,
     version: u32,
     cache_key: String,
     /// BLAKE3 hex digest of the keyframe, cryptographically binding the persisted
@@ -3508,6 +3511,7 @@ fn save_warm_root(
     let keyframe =
         crate::cluster::encode_keyframe(&kf).context("encoding warm-root cluster keyframe")?;
     let meta = WarmRootMeta {
+        recovery_signals: root_observer.recovery_signals.clone(),
         version: WARM_ROOT_CACHE_VERSION,
         cache_key: cache_key.to_string(),
         kf_blake3: blake3::hash(&keyframe).to_hex().to_string(),
@@ -3730,7 +3734,7 @@ fn load_warm_root(
     // while publishing `meta.sched_fuzz_events` so the campaign total keeps
     // pre-crash warm-up perturbations identical to a cold boot.
     let root_sched_fuzz_baseline = cluster.total_sched_fuzz_events().unwrap_or(0);
-    let root_observer = InMemoryJudgeObserver::from_warm_root(
+    let mut root_observer = InMemoryJudgeObserver::from_warm_root(
         meta.statuses,
         meta.failed_assertions,
         meta.lifecycle_resets,
@@ -3738,6 +3742,7 @@ fn load_warm_root(
         meta.guidance,
         meta.properties,
     );
+    root_observer.recovery_signals = meta.recovery_signals;
     let boot_ms = boot_started.elapsed().as_millis() as u64;
     if falsim_vmm::profile_stats::enabled() {
         eprintln!(
@@ -10082,6 +10087,15 @@ fn apply_quiesce_faults(
     root_until_ns: u64,
     quiesce_ms: u64,
 ) -> Result<Option<u64>> {
+    if let Some(at) = cfg.network.recovery_at_ns {
+        if root_until_ns >= at
+            || (quiesce_ms > 0
+                && cfg.max_virtual_ns != at.checked_add(quiesce_ms.saturating_mul(1_000_000)))
+        {
+            bail!("recover must follow warmup and agree with quiesce_ms");
+        }
+        return Ok(Some(at));
+    }
     if quiesce_ms == 0 {
         return Ok(None);
     }
@@ -10097,6 +10111,12 @@ fn apply_quiesce_faults(
         );
     }
     let quiesce_at_ns = max_ns - quiesce_ns;
+    schedule_recovery(cfg, quiesce_at_ns);
+    Ok(Some(quiesce_at_ns))
+}
+
+pub(crate) fn schedule_recovery(cfg: &mut ClusterConfig, quiesce_at_ns: u64) {
+    let strict = cfg.network.recovery_at_ns.is_some();
     let push = |faults: &mut Vec<falsim_vmm::net::ScheduledFault>, kind: FaultKind| {
         faults.push(falsim_vmm::net::ScheduledFault {
             at_ns: quiesce_at_ns,
@@ -10104,17 +10124,48 @@ fn apply_quiesce_faults(
             kind,
         });
     };
-    push(&mut cfg.network.faults, FaultKind::SetNemesis { enabled: false });
+    push(
+        &mut cfg.network.faults,
+        FaultKind::SetNemesis { enabled: false },
+    );
+    if strict {
+        cfg.network.fault_window.end = cfg.network.fault_window.end.min(quiesce_at_ns);
+        push(
+            &mut cfg.network.faults,
+            FaultKind::SetBuggify { enabled: false },
+        );
+        push(
+            &mut cfg.network.faults,
+            FaultKind::SetEdgePause {
+                ppm: 0,
+                adaptive: false,
+            },
+        );
+    }
     push(&mut cfg.network.faults, FaultKind::Heal);
     push(&mut cfg.network.faults, FaultKind::UnclogAll);
     for (idx, node) in cfg.nodes.iter().enumerate() {
-        if node.role == NodeRole::Driver {
+        if strict && node_has_disk(node) {
+            push(
+                &mut cfg.network.faults,
+                FaultKind::SetDiskFaults {
+                    node: idx,
+                    faults: Default::default(),
+                },
+            );
+        }
+        if !strict && node.role == NodeRole::Driver {
             continue;
         }
         push(&mut cfg.network.faults, FaultKind::Resume { node: idx });
-        push(&mut cfg.network.faults, FaultKind::Restart { node: idx });
+        if node.role != NodeRole::Driver {
+            push(&mut cfg.network.faults, FaultKind::Restart { node: idx });
+        }
         if node_has_disk(node) {
-            push(&mut cfg.network.faults, FaultKind::UnstallDisk { node: idx });
+            push(
+                &mut cfg.network.faults,
+                FaultKind::UnstallDisk { node: idx },
+            );
             push(
                 &mut cfg.network.faults,
                 FaultKind::SetDiskError {
@@ -10133,7 +10184,6 @@ fn apply_quiesce_faults(
         );
     }
     cfg.network.faults.sort_by_key(|f| f.at_ns);
-    Ok(Some(quiesce_at_ns))
 }
 
 /// Result returned by [`replay_minimized_reproducer_with_record`] (shared by
@@ -17142,6 +17192,7 @@ mod tests {
         SessionDb::create(&cluster_db_path(&bad), "fork_tree").unwrap();
         let bad_kf_bytes = b"not-a-ckf";
         let good_meta = WarmRootMeta {
+            recovery_signals: Vec::new(),
             version: WARM_ROOT_CACHE_VERSION,
             cache_key: k_disk.clone(),
             kf_blake3: blake3::hash(bad_kf_bytes).to_hex().to_string(),

@@ -3101,6 +3101,18 @@ impl ClusterSession {
     /// Applies an interactive fault right now and records it at
     /// `(cluster_ns, Some(cluster_step))` for exact standalone replay.
     fn apply_interactive_fault(&mut self, kind: FaultKind) -> Result<()> {
+        if self.switch_config().recovery_at_ns.is_some_and(|at| self.cluster_ns() >= at)
+            && !matches!(
+                kind,
+                FaultKind::SendInput { .. } | FaultKind::HidEvents { .. }
+                    | FaultKind::ControlRelease { .. } | FaultKind::Heal | FaultKind::HealLinks { .. }
+                    | FaultKind::Resume { .. } | FaultKind::UnstallDisk { .. }
+                    | FaultKind::UnclogLink { .. } | FaultKind::UnclogNode { .. } | FaultKind::UnclogAll
+                    | FaultKind::SetBuggify { enabled: false } | FaultKind::SetNemesis { enabled: false }
+            )
+        {
+            bail!("cannot inject faults during recovery");
+        }
         let fault = ScheduledFault {
             at_ns: self.cluster.cluster_ns(),
             at_step: Some(self.cluster.cluster_step()),
@@ -4317,8 +4329,11 @@ impl ClusterSession {
         }
         crate::cluster::append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
 
+        let before_checks = failure_reasons.len();
+        crate::recovery::check(net_cfg.recovery_at_ns, &outcome, &self.recorder.signals, &mut failure_reasons);
         let verdict = match verdict_override {
-            Some(true) => ClusterVerdict::Passed,
+            Some(true) if before_checks == failure_reasons.len() => ClusterVerdict::Passed,
+            Some(true) => ClusterVerdict::Failed { reasons: failure_reasons },
             Some(false) => {
                 if let Some(reason) = failure_reason {
                     failure_reasons.insert(0, reason);

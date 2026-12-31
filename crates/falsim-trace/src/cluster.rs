@@ -129,6 +129,9 @@ pub struct LinkSpecFile {
 /// One scripted fault entry in a cluster spec file.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultSpecFile {
+    /// Reapply on each matching guest signal. Both times are offsets from its timestamp.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_signal: Option<String>,
     pub at_ms: u64,
     /// `"partition"`, `"asymmetric_partition"`, `"heal"`, `"crash"`,
     /// `"restart"`, `"replace_node"`, `"stall_disk"`, `"unstall_disk"`,

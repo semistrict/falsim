@@ -68,6 +68,48 @@ const liveEnv = process.env.FALSIM_SKIP_E2E === "1" ? null : findLiveFalsimEnv()
 
 describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
   test(
+    "enforces recovery after a signal-triggered fault",
+    { skip: !liveEnv || process.env.FALSIM_RUN_TS_E2E !== "1" },
+    async () => {
+      assert.ok(liveEnv);
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-recovery-"));
+      try {
+        const entryPoint = path.join(tmp, "recovery.test.ts");
+        fs.writeFileSync(entryPoint, "");
+        await using cluster = new Cluster({
+          entryPoint,
+          name: "recovery",
+          falsimBin: liveEnv.bin,
+          maxVirtual: "15s",
+          faults: [
+            { kind: "recover", at_ms: 3000 },
+            { kind: "pause", node: "peer", at_ms: 1, after_signal: "written" },
+          ],
+        });
+        cluster.addNode("peer", ["/falsim/tools/bin/sleep", "30"], { role: "service" });
+        cluster.addNode("driver", ["node", "/build/recovery.mjs"], {
+          role: "driver",
+          memMib: 256,
+          image: "node:22-alpine",
+          files: collectGuestSdkFiles({
+            "/build/recovery.mjs": fs.readFileSync(
+              path.join(THIS_DIR, "fixtures", "recovery.mjs"),
+              "utf8",
+            ),
+          }),
+        });
+        const report = await cluster.runForkTree();
+        assert.equal(report.verdict, "passed", JSON.stringify(report));
+        assert.equal(
+          (await cluster.replay({ cluster: report.root_cluster_id!, machine: "every" })).identical,
+          true,
+        );
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+  test(
     "runs Node.js guest using falsim/guest (/dev/falsim, /dev/falsim-cov, http://falsim) with filesystem inspection and replay",
     { skip: !liveEnv || process.env.FALSIM_RUN_TS_E2E !== "1" },
     async () => {
