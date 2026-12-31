@@ -34,10 +34,137 @@ pub const DEFAULT_MAX_FORK_DEPTH: usize = 8;
 /// Maximum branch fan-out allowed in a single guest `POST /fork` call.
 pub const MAX_BRANCHES_PER_FORK: usize = 256;
 
+/// Maximum raw file bytes buffered by an in-guest `POST /sim/cat` clone inspection.
+pub(crate) const MAX_GUEST_CAT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum listing bytes buffered by an in-guest `POST /sim/files` clone inspection.
+pub(crate) const MAX_GUEST_FILES_BYTES: usize = 4 * 1024 * 1024;
+
+/// Execution step budget for a single in-guest `cat` or `files` clone inspection.
+pub(crate) const MAX_GUEST_INSPECT_STEPS: u64 = 2_000_000;
+
 /// JSON body returned with HTTP `409 Conflict` when a guest calls
 /// `POST /fork` during `falsim explore` (which owns the fork tree).
 pub(crate) const REJECT_EXPLORE_FORK_BODY: &str =
     r#"{"ok":false,"error":"POST /fork is not supported inside falsim explore (explore owns the fork tree); run via falsim cluster run or falsim test"}"#;
+
+/// Deterministic guest projection of [`falsim_vmm::disk::DiskStats`] that omits
+/// host-dependent physical backing-file allocation (`backing_file_bytes`).
+pub(crate) fn guest_disk_stats_json(stats: Option<falsim_vmm::disk::DiskStats>) -> Value {
+    match stats {
+        None => Value::Null,
+        Some(s) => json!({
+            "capacity_bytes": s.capacity_bytes,
+            "reads": s.reads,
+            "writes": s.writes,
+            "fua_writes": s.fua_writes,
+            "flushes": s.flushes,
+            "bytes_read": s.bytes_read,
+            "bytes_written": s.bytes_written,
+            "committed_blocks": s.committed_blocks,
+            "dirty_sectors": s.dirty_sectors,
+            "dirty_dropped_on_crash": s.dirty_dropped_on_crash,
+            "power_losses": s.power_losses,
+            "partial_flushed_on_crash": s.partial_flushed_on_crash,
+            "torn_sectors_on_crash": s.torn_sectors_on_crash,
+            "io_errors_injected": s.io_errors_injected,
+            "total_delay_ns": s.total_delay_ns,
+        }),
+    }
+}
+
+/// Canonical `/sim/signals` serialization shared between `WarmCluster` and
+/// `ClusterSession` so cursor semantics (`seq > since_seq`) and JSON shape
+/// (including `conn_id`) stay identical across warm runs and failure recording.
+pub(crate) fn format_signals_json(
+    signals: &[ControlSignal],
+    node_names: &[String],
+    since_seq: u64,
+) -> Value {
+    let list: Vec<Value> = signals
+        .iter()
+        .filter(|s| s.seq > since_seq)
+        .map(|s| {
+            let node = node_names
+                .get(s.node)
+                .cloned()
+                .unwrap_or_else(|| format!("node-{}", s.node));
+            json!({
+                "seq": s.seq,
+                "ns": s.ns,
+                "node": node,
+                "name": s.name,
+                "payload": s.payload,
+                "barrier": s.barrier,
+                "conn_id": s.conn_id,
+            })
+        })
+        .collect();
+    json!({ "ok": true, "signals": list })
+}
+
+/// Canonical `/sim/status` payload shared by `WarmCluster` and
+/// `ClusterSession` in `explore_compat` mode so warm exploration and
+/// `record_failing_lineage` emit byte-for-byte identical status JSON.
+pub(crate) fn explore_status_json(
+    cluster: &falsim_vmm::cluster::Cluster,
+    node_names: &[String],
+    node_roles: &[falsim_vmm::cluster::NodeRole],
+    statuses: &[Option<i32>],
+) -> Result<Value> {
+    let outcomes = cluster.node_outcomes();
+    let ctrl = &cluster.switch_config().control_nodes;
+    let nodes: Vec<Value> = node_names
+        .iter()
+        .zip(node_roles.iter())
+        .enumerate()
+        .map(|(i, (name, role))| {
+            let o = &outcomes[i];
+            let meta = ctrl.get(i);
+            let exit_code = statuses.get(i).copied().flatten().map(|raw| {
+                if (raw & 0x7f) == 0 {
+                    (raw >> 8) & 0xff
+                } else {
+                    128 + (raw & 0x7f)
+                }
+            });
+            json!({
+                "name": name,
+                "ip": meta.map(|m| m.ip.as_str()).unwrap_or(""),
+                "role": match role {
+                    falsim_vmm::cluster::NodeRole::Driver => "driver",
+                    falsim_vmm::cluster::NodeRole::Service => "service",
+                },
+                "zone": meta.and_then(|m| m.zone.as_deref()),
+                "rack": meta.and_then(|m| m.rack.as_deref()),
+                "dc": meta.and_then(|m| m.dc.as_deref()),
+                "step": o.steps,
+                "local_ns": o.local_ns,
+                "boot_count": o.boot_count,
+                "incarnation": o.incarnation,
+                "crashed": o.crashed,
+                "paused": cluster.node_is_paused(i),
+                "exited": cluster.node_exited(i),
+                "exit_code": exit_code,
+            })
+        })
+        .collect();
+    let active_partitions: Vec<(String, String)> = cluster
+        .active_partitions()
+        .into_iter()
+        .map(|(a, b)| (node_names[a].clone(), node_names[b].clone()))
+        .collect();
+    Ok(json!({
+        "cluster_ns": cluster.cluster_ns(),
+        "cluster_step": cluster.cluster_step(),
+        "nemesis_enabled": cluster.nemesis_enabled(),
+        "buggify_enabled": cluster.buggify_enabled(),
+        "stats": cluster.switch_stats(),
+        "active_partitions": active_partitions,
+        "probes": cluster.probes()?,
+        "nodes": nodes,
+    }))
+}
 
 /// HTTP response returned to a guest for one `POST http://falsim/sim/<op>` call.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -120,7 +247,9 @@ pub(crate) trait GuestControlTarget {
     fn set_buggify(&mut self, enabled: bool) -> Result<()>;
 
     fn status_json(&self) -> Result<Value>;
-    fn coverage(&self) -> Result<BTreeMap<String, falsim_vmm::coverage::Coverage>>;
+    fn coverage(&self) -> Result<BTreeMap<String, falsim_vmm::coverage::Coverage>> {
+        bail!("coverage is not available during warm exploration")
+    }
     fn probes(&self) -> Result<BTreeMap<String, u64>>;
     fn buggify_sites(&self) -> Result<BTreeMap<String, bool>>;
     fn net_events_json(&self, _since: usize, _limit: Option<usize>) -> Result<Value> {
@@ -155,7 +284,9 @@ pub(crate) trait GuestControlTarget {
     }
     fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>>;
     fn signals_json(&self, since_seq: u64) -> Value;
-    fn record_guest_report(&mut self, payload: Value);
+    fn record_guest_report(&mut self, _payload: Value) -> Result<()> {
+        bail!("report is not collected during warm exploration")
+    }
 }
 
 impl GuestControlTarget for ClusterSession {
@@ -286,11 +417,17 @@ impl GuestControlTarget for ClusterSession {
     }
 
     fn status_json(&self) -> Result<Value> {
+        if self.is_explore_compat() {
+            return self.explore_status_json();
+        }
         let st = ClusterSession::status(self)?;
         Ok(serde_json::to_value(st).unwrap_or_else(|_| json!({})))
     }
 
     fn coverage(&self) -> Result<BTreeMap<String, falsim_vmm::coverage::Coverage>> {
+        if self.is_explore_compat() {
+            bail!("coverage is not available during warm exploration");
+        }
         ClusterSession::coverage(self)
     }
 
@@ -371,14 +508,28 @@ impl GuestControlTarget for ClusterSession {
         if self.is_explore_compat() {
             bail!("cat is not available during warm exploration");
         }
-        ClusterSession::cat_inspection(self, node, path, pid)
+        ClusterSession::cat_inspection_bounded(
+            self,
+            node,
+            path,
+            pid,
+            MAX_GUEST_CAT_BYTES,
+            MAX_GUEST_INSPECT_STEPS,
+        )
     }
 
     fn list_files(&mut self, node: &str, path: &str, pid: Option<u32>) -> Result<FilesResult> {
         if self.is_explore_compat() {
             bail!("files is not available during warm exploration");
         }
-        ClusterSession::files(self, node, path, pid)
+        ClusterSession::files_bounded(
+            self,
+            node,
+            path,
+            pid,
+            MAX_GUEST_FILES_BYTES,
+            MAX_GUEST_INSPECT_STEPS,
+        )
     }
 
     fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>> {
@@ -386,12 +537,15 @@ impl GuestControlTarget for ClusterSession {
     }
 
     fn signals_json(&self, since_seq: u64) -> Value {
-        let signals = ClusterSession::signals(self, since_seq);
-        json!({ "ok": true, "signals": signals })
+        format_signals_json(self.raw_signals(), self.node_names(), since_seq)
     }
 
-    fn record_guest_report(&mut self, payload: Value) {
+    fn record_guest_report(&mut self, payload: Value) -> Result<()> {
+        if self.is_explore_compat() {
+            bail!("report is not collected during warm exploration");
+        }
         ClusterSession::record_guest_report(self, payload);
+        Ok(())
     }
 }
 
@@ -594,6 +748,28 @@ fn parse_clog_mode(s: Option<&str>) -> std::result::Result<ClogMode, (u16, Value
     }
 }
 
+fn optional_pid(body: &Value) -> std::result::Result<Option<u32>, (u16, Value)> {
+    let Some(val) = body.get("pid") else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(pid_u64) = val.as_u64() else {
+        return Err((
+            400,
+            json!({ "ok": false, "error": "field \"pid\" must be a positive integer in 1..=2147483647" }),
+        ));
+    };
+    if pid_u64 == 0 || pid_u64 > i32::MAX as u64 {
+        return Err((
+            400,
+            json!({ "ok": false, "error": format!("field \"pid\" ({pid_u64}) must be in 1..={}", i32::MAX) }),
+        ));
+    }
+    Ok(Some(pid_u64 as u32))
+}
+
 fn err_resp(err: anyhow::Error) -> (u16, Value) {
     (400, json!({ "ok": false, "error": format!("{err:#}") }))
 }
@@ -628,7 +804,10 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
             Ok(v) => v,
             Err((status, val)) => return GuestControlResponse::json(status, val),
         };
-        let pid = body.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+        let pid = match optional_pid(&body) {
+            Ok(p) => p,
+            Err((status, val)) => return GuestControlResponse::json(status, val),
+        };
         return match session.cat_file(&node, &path, pid) {
             Ok(Inspection::Contents(bytes)) => GuestControlResponse::bytes(200, bytes),
             Ok(Inspection::NotFound(msg)) => {
@@ -1218,7 +1397,10 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let pid = body.get("pid").and_then(Value::as_u64).map(|p| p as u32);
+            let pid = match optional_pid(&body) {
+                Ok(p) => p,
+                Err(e) => return e,
+            };
             match session.list_files(&node, &path, pid) {
                 Ok(res) => (
                     200,
@@ -1240,7 +1422,10 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
                 Err(e) => return e,
             };
             match session.disk_stats(&node) {
-                Ok(stats) => (200, json!({ "ok": true, "node": node, "stats": stats })),
+                Ok(stats) => (
+                    200,
+                    json!({ "ok": true, "node": node, "stats": guest_disk_stats_json(stats) }),
+                ),
                 Err(e) => err_resp(e),
             }
         }
@@ -1250,8 +1435,10 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
         }
         "report" => {
             let payload = body.get("data").cloned().unwrap_or(body);
-            session.record_guest_report(payload);
-            (200, json!({ "ok": true }))
+            match session.record_guest_report(payload) {
+                Ok(()) => (200, json!({ "ok": true })),
+                Err(e) => err_resp(e),
+            }
         }
 
         _ => (
@@ -2912,7 +3099,9 @@ mod tests {
         fn signals_json(&self, _since_seq: u64) -> Value {
             json!({ "ok": true, "signals": [] })
         }
-        fn record_guest_report(&mut self, _payload: Value) {}
+        fn record_guest_report(&mut self, _payload: Value) -> Result<()> {
+            Ok(())
+        }
     }
 
     fn ctl_sig(op: &str, payload: Value) -> ControlSignal {
@@ -2996,5 +3185,26 @@ mod tests {
         );
         assert_eq!(resp.status, 200);
         assert_eq!(parse_json(&resp)["found"], json!(true));
+
+        // Invalid PIDs (0, negative, > i32::MAX, non-integer) are rejected with 400.
+        for bad_pid in [json!(0), json!(-1), json!(4_294_967_297u64), json!("1")] {
+            for op in ["cat", "files"] {
+                let resp = dispatch_guest_control_on(
+                    &mut target,
+                    &ctl_sig(op, json!({ "node": "n1", "path": "/etc", "pid": bad_pid })),
+                );
+                assert_eq!(resp.status, 400, "op={op} pid={bad_pid}");
+            }
+        }
+
+        // guest_disk_stats_json omits host backing_file_bytes.
+        let ds = guest_disk_stats_json(Some(falsim_vmm::disk::DiskStats {
+            capacity_bytes: 1024,
+            backing_file_bytes: 999_999,
+            io_errors_injected: 2,
+            ..falsim_vmm::disk::DiskStats::default()
+        }));
+        assert!(ds.get("backing_file_bytes").is_none());
+        assert_eq!(ds["io_errors_injected"], json!(2));
     }
 }

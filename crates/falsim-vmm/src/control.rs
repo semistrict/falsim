@@ -645,15 +645,36 @@ impl ControlPlane {
         match conn.state.clone() {
             ControlConnState::Established => {
                 if !data.is_empty() {
+                    let mut overflowed = false;
                     if seq == conn.guest_seq {
                         let room = MAX_REQ_BYTES.saturating_sub(conn.req_buf.len());
                         let take = data.len().min(room);
+                        overflowed = data.len() > room;
                         conn.req_buf.extend_from_slice(&data[..take]);
                         conn.guest_seq = conn.guest_seq.wrapping_add(data.len() as u32);
                     }
                     match try_parse_http_request(&conn.req_buf) {
                         ParseHttp::Incomplete { expect_continue } => {
-                            if expect_continue && !conn.continue_sent {
+                            if overflowed || conn.req_buf.len() >= MAX_REQ_BYTES {
+                                conn.tx_buf = format_http_response(
+                                    413,
+                                    "application/json",
+                                    br#"{"ok":false,"error":"request exceeds 64 KiB control buffer limit"}"#,
+                                );
+                                conn.tx_offset = 0;
+                                conn.state = ControlConnState::Sending { fin_sent: false };
+                                let mut frames = Vec::new();
+                                flush_tx_segments(
+                                    ctrl_ip,
+                                    key,
+                                    &mut conn,
+                                    &mut self.state.next_ip_id,
+                                    &mut frames,
+                                );
+                                for f in frames {
+                                    out.frames.push((now_ns, src_node, f));
+                                }
+                            } else if expect_continue && !conn.continue_sent {
                                 conn.continue_sent = true;
                                 let cont = b"HTTP/1.1 100 Continue\r\n\r\n";
                                 self.state.next_ip_id = self.state.next_ip_id.wrapping_add(1);
@@ -1194,6 +1215,8 @@ fn format_http_response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8>
         204 => "No Content",
         400 => "Bad Request",
         404 => "Not Found",
+        409 => "Conflict",
+        413 => "Payload Too Large",
         500 => "Internal Server Error",
         _ => "OK",
     };

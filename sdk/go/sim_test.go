@@ -62,4 +62,11 @@ func TestSimClientControlCalls(t *testing.T) {
 	if len(paths) != 8 {
 		t.Fatalf("expected 8 requests, got %d: %v", len(paths), paths)
 	}
+	// Explicit empty non-nil slices must fail instead of silently acting like nil.
+	if _, err := client.Partition([]string{"n1"}, []string{}, true); err == nil {
+		t.Fatalf("expected error for empty non-nil Partition peer slice")
+	}
+	if _, err := client.Heal([]string{}, nil); err == nil {
+		t.Fatalf("expected error for empty non-nil Heal group slice")
+	}
 }

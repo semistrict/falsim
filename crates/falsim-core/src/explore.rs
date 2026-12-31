@@ -2541,10 +2541,8 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
 
     fn restart(&mut self, node: &str) -> Result<u32> {
         let idx = self.resolve_node(node)?;
-        if !self.cluster.node_is_crashed(idx) {
-            self.apply_fault(FaultKind::Crash { node: idx })?;
-        }
-        self.apply_fault(FaultKind::Restart { node: idx })?;
+        self.cluster
+            .restart_node_transactional(idx, self.observer)?;
         self.observer.clear_status(idx);
         Ok(self.cluster.node_boot_count(idx))
     }
@@ -2647,65 +2645,13 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
     }
 
     fn status_json(&self) -> Result<serde_json::Value> {
-        let outcomes = self.cluster.node_outcomes();
-        let ctrl = &self.cluster.switch_config().control_nodes;
-        let nodes: Vec<serde_json::Value> = self
-            .node_meta
-            .iter()
-            .enumerate()
-            .map(|(i, (name, role))| {
-                let o = &outcomes[i];
-                let meta = ctrl.get(i);
-                let exit_code = self.observer.statuses[i].map(decode_exit_code);
-                serde_json::json!({
-                    "name": name,
-                    "ip": meta.map(|m| m.ip.as_str()).unwrap_or(""),
-                    "role": match role {
-                        NodeRole::Driver => "driver",
-                        NodeRole::Service => "service",
-                    },
-                    "zone": meta.and_then(|m| m.zone.as_deref()),
-                    "rack": meta.and_then(|m| m.rack.as_deref()),
-                    "dc": meta.and_then(|m| m.dc.as_deref()),
-                    "step": o.steps,
-                    "local_ns": o.local_ns,
-                    "boot_count": o.boot_count,
-                    "incarnation": o.incarnation,
-                    "crashed": o.crashed,
-                    "paused": self.cluster.node_is_paused(i),
-                    "exited": self.cluster.node_exited(i),
-                    "exit_code": exit_code,
-                })
-            })
-            .collect();
-        let active_partitions: Vec<(String, String)> = self
-            .cluster
-            .active_partitions()
-            .into_iter()
-            .map(|(a, b)| (self.node_names[a].clone(), self.node_names[b].clone()))
-            .collect();
-        Ok(serde_json::json!({
-            "cluster_ns": self.cluster.cluster_ns(),
-            "cluster_step": self.cluster.cluster_step(),
-            "nemesis_enabled": self.cluster.nemesis_enabled(),
-            "buggify_enabled": self.cluster.buggify_enabled(),
-            "stats": self.cluster.switch_stats(),
-            "active_partitions": active_partitions,
-            "probes": self.cluster.probes()?,
-            "nodes": nodes,
-        }))
-    }
-
-    fn coverage(&self) -> Result<BTreeMap<String, Coverage>> {
-        let mut out = BTreeMap::new();
-        for (i, cov) in self.cluster.coverage()?.into_iter().enumerate() {
-            if let Some(c) = cov
-                && let Some(name) = self.node_names.get(i)
-            {
-                out.insert(name.clone(), c);
-            }
-        }
-        Ok(out)
+        let roles: Vec<NodeRole> = self.node_meta.iter().map(|(_, r)| *r).collect();
+        crate::guest_control::explore_status_json(
+            self.cluster,
+            self.node_names,
+            &roles,
+            &self.observer.statuses,
+        )
     }
 
     fn probes(&self) -> Result<BTreeMap<String, u64>> {
@@ -2722,40 +2668,11 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
     }
 
     fn signals_json(&self, since_seq: u64) -> serde_json::Value {
-        let signals: Vec<serde_json::Value> = self
-            .observer
-            .signals()
-            .iter()
-            .filter(|s| s.seq >= since_seq)
-            .map(|s| {
-                let node = self
-                    .node_names
-                    .get(s.node)
-                    .cloned()
-                    .unwrap_or_else(|| format!("node-{}", s.node));
-                serde_json::json!({
-                    "seq": s.seq,
-                    "ns": s.ns,
-                    "node": node,
-                    "name": s.name,
-                    "payload": s.payload,
-                    "barrier": s.barrier,
-                })
-            })
-            .collect();
-        serde_json::json!({ "ok": true, "signals": signals })
-    }
-
-    fn record_guest_report(&mut self, payload: serde_json::Value) {
-        self.observer.record_guest_report(payload);
-    }
-}
-
-fn decode_exit_code(raw_status: i32) -> i32 {
-    if (raw_status & 0x7f) == 0 {
-        (raw_status >> 8) & 0xff
-    } else {
-        128 + (raw_status & 0x7f)
+        crate::guest_control::format_signals_json(
+            self.observer.signals(),
+            self.node_names,
+            since_seq,
+        )
     }
 }
 
@@ -2811,7 +2728,7 @@ fn service_warm_guest_control(
     Ok(serviced)
 }
 
-fn run_warm_with_guest_control(
+pub(crate) fn run_warm_with_guest_control(
     cluster: &mut Cluster,
     observer: &mut InMemoryJudgeObserver,
     node_names: &[String],
@@ -3906,6 +3823,9 @@ fn warm_root_cache_key_with_digests(
     let mut h = blake3::Hasher::new();
     h.update(b"falsim-warm-root-v");
     h.update(&WARM_ROOT_CACHE_VERSION.to_le_bytes());
+    // Invalidate pre-PR#63 warm roots that lacked guest-control signal tracking
+    // while keeping WARM_ROOT_CACHE_VERSION=1 so GC still scans legacy rows.
+    h.update(b"guest-ctl-v1");
     h.update(std::env::consts::OS.as_bytes());
     h.update(&[0]);
     h.update(std::env::consts::ARCH.as_bytes());

@@ -19,7 +19,9 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import os
 import pickle
+import threading
 from typing import Any, Awaitable, Callable, Dict, Iterable, Optional, Tuple, TypeVar, overload
 from urllib.parse import quote, urlsplit
 
@@ -32,18 +34,130 @@ from .cov import (
     state_clear,
     state_tag,
 )
-from .marks import (
-    FAIL,
-    PASS,
-    SKIP,
-    always,
-    point,
-    sometimes,
-    test_begin,
-    test_end,
-    unreachable,
-)
 from .types import ClusterError
+
+# --- In-guest /dev/falsim assertion & test marks (pure stdlib, fork-safe) ---
+
+_MARK_DEVICES = ("/dev/falsim", "/falsim/mark")
+_MARK_PREFIX = "falsim-sdk 1"
+_MARK_LINE_MAX = 4000
+
+PASS = "pass"
+FAIL = "fail"
+SKIP = "skip"
+
+_mark_lock = threading.Lock()
+_mark_sent: set[str] = set()
+_mark_fd: Optional[int] = None
+_mark_opened = False
+
+
+def _mark_before_fork() -> None:
+    _mark_lock.acquire()
+
+
+def _mark_after_parent() -> None:
+    _mark_lock.release()
+
+
+def _mark_after_child() -> None:
+    global _mark_lock
+    _mark_lock = threading.Lock()
+    _mark_sent.clear()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(
+        before=_mark_before_fork,
+        after_in_parent=_mark_after_parent,
+        after_in_child=_mark_after_child,
+    )
+
+
+def _mark_device() -> Optional[int]:
+    global _mark_fd, _mark_opened
+    with _mark_lock:
+        if not _mark_opened:
+            fd: Optional[int] = None
+            for path in _MARK_DEVICES:
+                try:
+                    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CLOEXEC)
+                    break
+                except OSError:
+                    fd = None
+            _mark_fd = fd
+            _mark_opened = True
+        return _mark_fd
+
+
+def _mark_say(words: str) -> None:
+    fd = _mark_device()
+    if fd is None:
+        return
+    line = (
+        f"{_MARK_PREFIX} {words}".replace("\r", " ").replace("\n", " ").encode()[:_MARK_LINE_MAX]
+        + b"\n"
+    )
+    try:
+        os.write(fd, line)
+    except OSError:
+        pass
+
+
+def _mark_say_once(key: str, words: Callable[[], str]) -> None:
+    if _mark_device() is None:
+        return
+    with _mark_lock:
+        if key in _mark_sent:
+            return
+        _mark_sent.add(key)
+    _mark_say(words())
+
+
+def _mark_with(words: str, message: str) -> str:
+    return f"{words} {message}" if message else words
+
+
+def always(cond: bool, id: str, message: str = "") -> bool:
+    """Assert that ``cond`` holds every time execution reaches this site."""
+    if cond:
+        _mark_say_once(f"always pass {id}", lambda: f"always pass {id}")
+    else:
+        _mark_say_once(f"always fail {id}", lambda: _mark_with(f"always fail {id}", message))
+    return bool(cond)
+
+
+def sometimes(cond: bool, id: str) -> bool:
+    """Record that some run should make ``cond`` true at this site."""
+    words = f"sometimes {'hit' if cond else 'miss'} {id}"
+    _mark_say_once(words, lambda: words)
+    return bool(cond)
+
+
+def unreachable(id: str, message: str = "") -> None:
+    """Mark a branch that no run should ever execute."""
+    _mark_say_once(f"unreachable {id}", lambda: _mark_with(f"unreachable {id}", message))
+
+
+def point() -> None:
+    """Emit a zero-byte schedule point on ``/dev/falsim``."""
+    fd = _mark_device()
+    if fd is None:
+        return
+    try:
+        os.write(fd, b"")
+    except OSError:
+        pass
+
+
+def test_begin(name: str) -> None:
+    """Mark the start of a named test."""
+    _mark_say(f"test-begin {name}")
+
+
+def test_end(name: str, result: str) -> None:
+    """Mark the end of a named test with ``PASS``, ``FAIL``, or ``SKIP``."""
+    _mark_say(f"test-end {result} {name}")
 
 _T = TypeVar("_T")
 
@@ -143,11 +257,58 @@ async def _http_request(
             if ":" in line:
                 k, v = line.split(":", 1)
                 resp_headers[k.strip().lower()] = v.strip()
+        te = resp_headers.get("transfer-encoding", "").strip().lower()
+        if te:
+            if te != "chunked":
+                raise ClusterError(f"unsupported Transfer-Encoding {te!r} from {base_url}{path}")
+            resp_body = _decode_chunked_body(resp_body, f"{base_url}{path}")
+        elif "content-length" in resp_headers:
+            try:
+                expected = int(resp_headers["content-length"])
+            except ValueError as exc:
+                raise ClusterError(
+                    f"invalid Content-Length {resp_headers['content-length']!r} from {base_url}{path}"
+                ) from exc
+            if expected < 0 or len(resp_body) != expected:
+                raise ClusterError(
+                    f"incomplete HTTP response body from {base_url}{path}: "
+                    f"expected {expected} bytes, got {len(resp_body)}"
+                )
         return status, resp_headers, resp_body
 
     if timeout is None:
         return await _exchange()
     return await asyncio.wait_for(_exchange(), timeout=timeout)
+
+
+def _decode_chunked_body(raw: bytes, target: str) -> bytes:
+    parts = []
+    offset = 0
+    saw_end = False
+    while offset < len(raw):
+        line_end = raw.find(b"\r\n", offset)
+        if line_end < 0:
+            raise ClusterError(f"truncated chunk header from {target}")
+        size_hex = raw[offset:line_end].decode("iso-8859-1").split(";", 1)[0].strip()
+        try:
+            size = int(size_hex, 16)
+        except ValueError as exc:
+            raise ClusterError(f"invalid chunk size {size_hex!r} from {target}") from exc
+        if size < 0:
+            raise ClusterError(f"negative chunk size from {target}")
+        offset = line_end + 2
+        if size == 0:
+            if raw[offset : offset + 2] != b"\r\n":
+                raise ClusterError(f"truncated final chunk trailer from {target}")
+            saw_end = True
+            break
+        if offset + size + 2 > len(raw) or raw[offset + size : offset + size + 2] != b"\r\n":
+            raise ClusterError(f"truncated chunk body from {target}")
+        parts.append(raw[offset : offset + size])
+        offset += size + 2
+    if not saw_end:
+        raise ClusterError(f"unterminated chunked body from {target}")
+    return b"".join(parts)
 
 
 class GuestClient:

@@ -65,18 +65,36 @@ function encodePayload(payload: unknown): { body: Buffer; contentType: string } 
 function decodeChunkedBody(raw: Buffer): Buffer {
   const parts: Buffer[] = [];
   let offset = 0;
+  let sawEnd = false;
   while (offset < raw.length) {
     const lineEnd = raw.indexOf("\r\n", offset);
-    if (lineEnd < 0) break;
+    if (lineEnd < 0) {
+      throw new GuestError("truncated chunk header in HTTP response");
+    }
     const sizeHex = raw.subarray(offset, lineEnd).toString("latin1").split(";", 1)[0].trim();
     const size = Number.parseInt(sizeHex, 16);
     if (!Number.isFinite(size) || size < 0) {
       throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
     }
     offset = lineEnd + 2;
-    if (size === 0) break;
+    if (size === 0) {
+      if (raw.subarray(offset, offset + 2).toString("latin1") !== "\r\n") {
+        throw new GuestError("truncated final chunk trailer in HTTP response");
+      }
+      sawEnd = true;
+      break;
+    }
+    if (
+      offset + size + 2 > raw.length ||
+      raw.subarray(offset + size, offset + size + 2).toString("latin1") !== "\r\n"
+    ) {
+      throw new GuestError("truncated chunk body in HTTP response");
+    }
     parts.push(raw.subarray(offset, offset + size));
     offset += size + 2; // skip trailing \r\n
+  }
+  if (!sawEnd) {
+    throw new GuestError("unterminated chunked HTTP response body");
   }
   return Buffer.concat(parts);
 }
@@ -188,8 +206,37 @@ async function httpRequest(
           respHeaders[k] = v;
         }
       }
-      const te = (respHeaders["transfer-encoding"] ?? "").toLowerCase();
-      const decodedBody = te.includes("chunked") ? decodeChunkedBody(respBody) : respBody;
+      const te = (respHeaders["transfer-encoding"] ?? "").trim().toLowerCase();
+      let decodedBody: Buffer;
+      if (te.length > 0) {
+        if (te !== "chunked") {
+          finish(new GuestError(`unsupported Transfer-Encoding ${JSON.stringify(te)} from ${baseUrl}${reqPath}`));
+          return;
+        }
+        try {
+          decodedBody = decodeChunkedBody(respBody);
+        } catch (err) {
+          finish(err instanceof Error ? err : new GuestError(String(err)));
+          return;
+        }
+      } else if ("content-length" in respHeaders) {
+        const expected = Number.parseInt(respHeaders["content-length"], 10);
+        if (!Number.isFinite(expected) || expected < 0 || String(expected) !== respHeaders["content-length"].trim()) {
+          finish(new GuestError(`invalid Content-Length ${JSON.stringify(respHeaders["content-length"])} from ${baseUrl}${reqPath}`));
+          return;
+        }
+        if (respBody.length !== expected) {
+          finish(
+            new GuestError(
+              `incomplete HTTP response body from ${baseUrl}${reqPath}: expected ${expected} bytes, got ${respBody.length}`,
+            ),
+          );
+          return;
+        }
+        decodedBody = respBody;
+      } else {
+        decodedBody = respBody;
+      }
       finish(null, { status, headers: respHeaders, body: decodedBody });
     });
   });

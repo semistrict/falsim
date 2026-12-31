@@ -5,11 +5,18 @@
 
 use std::io::{self, Read, Write};
 use std::net::TcpStream;
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
 /// Default host:port for the virtual cluster coordinator inside a guest VM.
 pub const DEFAULT_CONTROL_ADDR: &str = "falsim:80";
+
+/// Default per-request timeout for ordinary control RPCs (`fork` has no timeout).
+pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Maximum total HTTP request size accepted by the virtual coordinator (64 KiB).
+pub const MAX_REQUEST_BYTES: usize = 64 * 1024;
 
 /// Raw HTTP response returned by [`SimClient::request`].
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -23,6 +30,7 @@ pub struct HttpResponse {
 pub struct SimClient {
     addr: String,
     host_header: String,
+    timeout: Option<Duration>,
 }
 
 impl Default for SimClient {
@@ -41,7 +49,17 @@ impl SimClient {
             .filter(|s| !s.is_empty())
             .unwrap_or("falsim")
             .to_string();
-        Self { addr, host_header }
+        Self {
+            addr,
+            host_header,
+            timeout: Some(DEFAULT_TIMEOUT),
+        }
+    }
+
+    /// Overrides the timeout for ordinary control calls (`None` disables timeout).
+    pub fn with_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Sends one HTTP/1.1 request to the virtual coordinator and returns `(status, body)`.
@@ -52,7 +70,17 @@ impl SimClient {
         content_type: Option<&str>,
         body: &[u8],
     ) -> io::Result<HttpResponse> {
-        let mut stream = TcpStream::connect(&self.addr)?;
+        self.request_with_timeout(method, path, content_type, body, self.timeout)
+    }
+
+    fn request_with_timeout(
+        &self,
+        method: &str,
+        path: &str,
+        content_type: Option<&str>,
+        body: &[u8],
+        timeout: Option<Duration>,
+    ) -> io::Result<HttpResponse> {
         let mut head = format!(
             "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
             self.host_header
@@ -65,7 +93,19 @@ impl SimClient {
             ));
         }
         head.push_str("\r\n");
-        let mut req_buf = Vec::with_capacity(head.len() + body.len());
+        let total_req_len = head.len().saturating_add(body.len());
+        if total_req_len > MAX_REQUEST_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{method} {path} request ({total_req_len} bytes) exceeds {MAX_REQUEST_BYTES}-byte coordinator limit"
+                ),
+            ));
+        }
+        let mut stream = TcpStream::connect(&self.addr)?;
+        stream.set_read_timeout(timeout)?;
+        stream.set_write_timeout(timeout)?;
+        let mut req_buf = Vec::with_capacity(total_req_len);
         req_buf.extend_from_slice(head.as_bytes());
         req_buf.extend_from_slice(body);
         stream.write_all(&req_buf)?;
@@ -78,7 +118,8 @@ impl SimClient {
             .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
         let head_str = String::from_utf8_lossy(&raw[..sep]);
-        let status_line = head_str.lines().next().unwrap_or("");
+        let mut lines = head_str.lines();
+        let status_line = lines.next().unwrap_or("");
         let status = status_line
             .split_whitespace()
             .nth(1)
@@ -89,14 +130,61 @@ impl SimClient {
                     format!("invalid HTTP status line: {status_line:?}"),
                 )
             })?;
-        let body = raw[sep + 4..].to_vec();
+        let mut content_length: Option<usize> = None;
+        let mut transfer_encoding: Option<String> = None;
+        for line in lines {
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if key == "content-length" {
+                    let parsed = val.parse::<usize>().map_err(|_| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("invalid Content-Length: {val:?}"),
+                        )
+                    })?;
+                    content_length = Some(parsed);
+                } else if key == "transfer-encoding" {
+                    transfer_encoding = Some(val.to_ascii_lowercase());
+                }
+            }
+        }
+        let raw_body = &raw[sep + 4..];
+        let body = if let Some(te) = transfer_encoding {
+            if te != "chunked" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("unsupported Transfer-Encoding: {te:?}"),
+                ));
+            }
+            decode_chunked(raw_body)?
+        } else if let Some(expected) = content_length {
+            if raw_body.len() != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "incomplete HTTP response body: expected {expected} bytes, got {}",
+                        raw_body.len()
+                    ),
+                ));
+            }
+            raw_body.to_vec()
+        } else {
+            raw_body.to_vec()
+        };
         Ok(HttpResponse { status, body })
     }
 
-    fn post_json(&self, path: &str, payload: &Value) -> io::Result<Value> {
+    fn post_json_with_timeout(
+        &self,
+        path: &str,
+        payload: &Value,
+        timeout: Option<Duration>,
+    ) -> io::Result<Value> {
         let encoded = serde_json::to_vec(payload)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-        let resp = self.request("POST", path, Some("application/json"), &encoded)?;
+        let resp =
+            self.request_with_timeout("POST", path, Some("application/json"), &encoded, timeout)?;
         if !(200..300).contains(&resp.status) {
             let text = String::from_utf8_lossy(&resp.body);
             return Err(io::Error::other(format!(
@@ -110,6 +198,10 @@ impl SimClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    fn post_json(&self, path: &str, payload: &Value) -> io::Result<Value> {
+        self.post_json_with_timeout(path, payload, self.timeout)
     }
 
     /// Invokes `POST /sim/<op>` with a JSON object payload.
@@ -139,9 +231,10 @@ impl SimClient {
                 .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
             None => Vec::new(),
         };
+        let escaped = percent_encode_segment(name);
         let resp = self.request(
             "POST",
-            &format!("/signal/{name}"),
+            &format!("/signal/{escaped}"),
             Some("application/json"),
             &encoded,
         )?;
@@ -174,7 +267,8 @@ impl SimClient {
         if let Some(w) = max_workers {
             body["max_workers"] = json!(w);
         }
-        self.post_json("/fork", &body)
+        // Fork calls can span long-running child branches; leave read timeout disabled.
+        self.post_json_with_timeout("/fork", &body, None)
     }
 
     pub fn partition(&self, a: &[&str], b: Option<&[&str]>, symmetric: bool) -> io::Result<Value> {
@@ -308,6 +402,67 @@ impl SimClient {
     }
 }
 
+fn percent_encode_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for &b in input.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+fn decode_chunked(raw: &[u8]) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    let mut saw_end = false;
+    while offset < raw.len() {
+        let Some(rel) = raw[offset..].windows(2).position(|w| w == b"\r\n") else {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated chunk size line",
+            ));
+        };
+        let line = std::str::from_utf8(&raw[offset..offset + rel])
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let hex = line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(hex, 16).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid chunk size {hex:?}"),
+            )
+        })?;
+        offset += rel + 2;
+        if size == 0 {
+            if raw.get(offset..offset + 2) != Some(b"\r\n") {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated final chunk trailer",
+                ));
+            }
+            saw_end = true;
+            break;
+        }
+        if offset + size + 2 > raw.len() || &raw[offset + size..offset + size + 2] != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated chunk body",
+            ));
+        }
+        out.extend_from_slice(&raw[offset..offset + size]);
+        offset += size + 2;
+    }
+    if !saw_end {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "unterminated chunked response",
+        ));
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use std::io::{Read, Write};
@@ -316,15 +471,15 @@ mod tests {
 
     use serde_json::json;
 
-    use super::SimClient;
+    use super::{MAX_REQUEST_BYTES, SimClient};
 
     #[test]
-    fn sim_client_sends_typed_json_and_raw_cat_bytes() {
+    fn sim_client_sends_typed_json_percent_encodes_and_validates_framing() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock control server");
         let addr = listener.local_addr().unwrap();
 
         let server = thread::spawn(move || {
-            for expected in 0..3 {
+            for expected in 0..5 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut req_bytes = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -351,16 +506,28 @@ mod tests {
                     }
                 }
                 let req = String::from_utf8_lossy(&req_bytes);
-                let resp = if expected == 0 {
-                    assert!(req.starts_with("POST /sim/stall-disk HTTP/1.1"));
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
-                } else if expected == 1 {
-                    assert!(req.starts_with("POST /sim/cat HTTP/1.1"));
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 9\r\n\r\nraw\x00bytes"
-                } else {
-                    "HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"ok\":false}"
+                let resp: &[u8] = match expected {
+                    0 => {
+                        assert!(req.starts_with("POST /sim/stall-disk HTTP/1.1"));
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}"
+                    }
+                    1 => {
+                        assert!(req.starts_with("POST /sim/cat HTTP/1.1"));
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 9\r\n\r\nraw\x00bytes"
+                    }
+                    2 => {
+                        assert!(req.starts_with("POST /signal/db%20ready%3F%251 HTTP/1.1"));
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n"
+                    }
+                    3 => {
+                        // Short body relative to declared Content-Length must fail closed.
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\n\r\nshort"
+                    }
+                    _ => {
+                        b"HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 12\r\n\r\n{\"ok\":false}"
+                    }
                 };
-                stream.write_all(resp.as_bytes()).expect("write response");
+                stream.write_all(resp).expect("write response");
                 let _ = stream.shutdown(std::net::Shutdown::Both);
             }
         });
@@ -368,7 +535,16 @@ mod tests {
         let client = SimClient::new(addr.to_string());
         assert_eq!(client.stall_disk("db", 20).unwrap(), json!({ "ok": true }));
         assert_eq!(client.cat("db", "/etc/hostname").unwrap(), b"raw\x00bytes");
+        assert_eq!(
+            client.signal("db ready?%1", None).unwrap(),
+            json!({ "ok": true })
+        );
+        assert!(client.cat("db", "/truncated").is_err());
         assert!(client.fork(&[json!("a")], None, None).is_err());
+
+        // Oversized request is rejected client-side before connecting.
+        let huge = "x".repeat(MAX_REQUEST_BYTES);
+        assert!(client.report(json!(huge)).is_err());
 
         server.join().expect("server thread");
     }

@@ -78,6 +78,31 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_http_request_rejects_truncated_content_length(self) -> None:
+        reader = asyncio.StreamReader()
+        reader.feed_data(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+            b"Content-Length: 10\r\n\r\nshort"
+        )
+        reader.feed_eof()
+        writer = mock.Mock(spec=asyncio.StreamWriter)
+        writer.drain = mock.AsyncMock()
+        writer.wait_closed = mock.AsyncMock()
+        with mock.patch.object(
+            asyncio, "open_connection", return_value=(reader, writer)
+        ):
+            with self.assertRaisesRegex(guest.ClusterError, "expected 10 bytes, got 5"):
+                await guest.sim.node("db").cat("/data/wal.log")
+
+    def test_mark_fork_child_clears_dedup_set(self) -> None:
+        guest._mark_sent.add("always pass parent-only")
+        guest._mark_before_fork()
+        try:
+            guest._mark_after_child()
+            self.assertEqual(len(guest._mark_sent), 0)
+        finally:
+            guest._mark_sent.clear()
+
 
 if __name__ == "__main__":
     unittest.main()

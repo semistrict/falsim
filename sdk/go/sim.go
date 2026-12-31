@@ -16,11 +16,18 @@ import (
 // DefaultControlURL is the cluster virtual coordinator endpoint inside a guest VM.
 const DefaultControlURL = "http://falsim"
 
+// DefaultTimeout is applied to ordinary control RPCs (Fork has no timeout).
+const DefaultTimeout = 30 * time.Second
+
+// MaxRequestBytes mirrors the virtual coordinator's 64 KiB request buffer cap.
+const MaxRequestBytes = 64 * 1024
+
 // SimClient talks to `http://falsim/sim/*` and `POST http://falsim/fork` from
 // inside a cluster guest VM. Zero third-party dependencies.
 type SimClient struct {
-	BaseURL string
-	HTTP    *http.Client
+	BaseURL  string
+	HTTP     *http.Client
+	ForkHTTP *http.Client
 }
 
 // NewSimClient constructs a guest simulation control client for baseURL
@@ -30,8 +37,9 @@ func NewSimClient(baseURL string) *SimClient {
 		baseURL = DefaultControlURL
 	}
 	return &SimClient{
-		BaseURL: strings.TrimRight(baseURL, "/"),
-		HTTP:    &http.Client{},
+		BaseURL:  strings.TrimRight(baseURL, "/"),
+		HTTP:     &http.Client{Timeout: DefaultTimeout},
+		ForkHTTP: &http.Client{},
 	}
 }
 
@@ -74,11 +82,21 @@ func (c *SimClient) client() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
+	return &http.Client{Timeout: DefaultTimeout}
+}
+
+func (c *SimClient) forkClient() *http.Client {
+	if c.ForkHTTP != nil {
+		return c.ForkHTTP
+	}
 	return &http.Client{}
 }
 
-func (c *SimClient) postJSON(path string, body []byte) ([]byte, error) {
-	resp, err := c.client().Post(c.BaseURL+path, "application/json", bytes.NewReader(body))
+func (c *SimClient) postJSONWith(client *http.Client, path string, body []byte) ([]byte, error) {
+	if len(body)+len(path)+256 > MaxRequestBytes {
+		return nil, fmt.Errorf("POST %s body (%d bytes) exceeds 64 KiB coordinator request limit", path, len(body))
+	}
+	resp, err := client.Post(c.BaseURL+path, "application/json", bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -91,6 +109,10 @@ func (c *SimClient) postJSON(path string, body []byte) ([]byte, error) {
 		return nil, fmt.Errorf("POST %s failed (HTTP %d): %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
 	}
 	return data, nil
+}
+
+func (c *SimClient) postJSON(path string, body []byte) ([]byte, error) {
+	return c.postJSONWith(c.client(), path, body)
 }
 
 // Meta fetches `GET /meta` (this node's identity and cluster peer list).
@@ -153,7 +175,7 @@ func (c *SimClient) Fork(branches []any, name string, maxWorkers int) (*ForkResu
 	if err != nil {
 		return nil, err
 	}
-	resp, err := c.postJSON("/fork", raw)
+	resp, err := c.postJSONWith(c.forkClient(), "/fork", raw)
 	if err != nil {
 		return nil, err
 	}
@@ -165,21 +187,35 @@ func (c *SimClient) Fork(branches []any, name string, maxWorkers int) (*ForkResu
 }
 
 // Partition isolates node group `a` from `b` (or from all other nodes if `b` is nil).
+// An explicitly empty non-nil slice is rejected rather than silently treated as nil.
 func (c *SimClient) Partition(a, b []string, symmetric bool) (map[string]any, error) {
+	if len(a) == 0 {
+		return nil, fmt.Errorf("Partition requires non-empty node group a")
+	}
 	body := map[string]any{"a": a, "symmetric": symmetric}
-	if len(b) > 0 {
+	if b != nil {
+		if len(b) == 0 {
+			return nil, fmt.Errorf("Partition peer group b must be nil (all peers) or non-empty")
+		}
 		body["b"] = b
 	}
 	return c.Call("partition", body)
 }
 
 // Heal restores network connectivity between `a` and `b` (or all nodes if `a` is nil).
+// Explicitly empty non-nil slices are rejected rather than silently clearing all partitions.
 func (c *SimClient) Heal(a, b []string) (map[string]any, error) {
 	body := map[string]any{}
-	if len(a) > 0 {
+	if a != nil {
+		if len(a) == 0 {
+			return nil, fmt.Errorf("Heal group a must be nil (heal all) or non-empty")
+		}
 		body["a"] = a
 	}
-	if len(b) > 0 {
+	if b != nil {
+		if len(b) == 0 {
+			return nil, fmt.Errorf("Heal group b must be nil (all peers) or non-empty")
+		}
 		body["b"] = b
 	}
 	return c.Call("heal", body)

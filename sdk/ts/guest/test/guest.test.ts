@@ -463,7 +463,7 @@ describe("in-guest http://falsim control-plane client", () => {
         }
         if (req.url === "/sim/cat") {
           res.writeHead(200, { "Content-Type": "application/octet-stream" });
-          res.end(Buffer.from("ok\n", "utf8"));
+          res.end(Buffer.from([0x6f, 0x6b, 0x00, 0xff]));
           return;
         }
         if (req.url === "/sim/files") {
@@ -558,9 +558,32 @@ describe("in-guest http://falsim control-plane client", () => {
       const diskErr = await sim.node("db").setDiskError(100_000, { durationMs: 50 });
       assert.equal(diskErr.io_error_ppm, 100_000);
       const file = await sim.node("db").cat("/etc/hostname");
-      assert.equal(file.toString("utf8"), "ok\n");
+      assert.deepEqual(file, Buffer.from([0x6f, 0x6b, 0x00, 0xff]));
       const dir = await sim.node("db").files("/etc");
       assert.equal(dir.found, true);
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("GuestSimClient fails closed on truncated Content-Length raw cat response", async () => {
+    const net = await import("node:net");
+    const server = net.createServer((socket) => {
+      socket.once("data", () => {
+        socket.end(
+          "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\nConnection: close\r\n\r\nshort",
+        );
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const sim = new GuestSimClient(`http://127.0.0.1:${addr.port}`);
+    try {
+      await assert.rejects(
+        () => sim.node("db").cat("/data/wal.log"),
+        /expected 10 bytes, got 5/,
+      );
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }

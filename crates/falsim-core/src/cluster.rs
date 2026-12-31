@@ -6642,13 +6642,25 @@ pub(crate) struct InMemoryJudgeObserver {
     pending_guest_control: Vec<falsim_vmm::control::ControlSignal>,
     /// Pending `POST http://falsim/fork` requests (rejected cleanly in explore).
     pending_guest_fork: Vec<falsim_vmm::control::ControlSignal>,
-    /// Non-internal guest control signals recorded so far in this branch.
+    /// Non-internal guest control signals (and synthetic Antithesis lifecycle
+    /// mark signals) recorded so far in this branch.
     signals: Vec<falsim_vmm::control::ControlSignal>,
-    /// Structured payloads submitted via `POST /sim/report`.
-    guest_reports: Vec<serde_json::Value>,
+    /// Next sequence number for synthetic mark signals (matches `SessionRecorder`).
+    next_mark_signal_seq: u64,
 }
 
 impl InMemoryJudgeObserver {
+    const MARK_SIGNAL_SEQ_BASE: u64 = 1u64 << 62;
+
+    fn next_mark_seq_from(signals: &[falsim_vmm::control::ControlSignal]) -> u64 {
+        signals
+            .iter()
+            .filter(|s| s.seq >= Self::MARK_SIGNAL_SEQ_BASE)
+            .map(|s| s.seq.saturating_add(1))
+            .max()
+            .unwrap_or(Self::MARK_SIGNAL_SEQ_BASE)
+    }
+
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
             statuses: vec![None; nodes],
@@ -6665,7 +6677,7 @@ impl InMemoryJudgeObserver {
             pending_guest_control: Vec::new(),
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
-            guest_reports: Vec::new(),
+            next_mark_signal_seq: Self::MARK_SIGNAL_SEQ_BASE,
         }
     }
 
@@ -6679,6 +6691,7 @@ impl InMemoryJudgeObserver {
         signals: Vec<falsim_vmm::control::ControlSignal>,
     ) -> Self {
         let nodes = statuses.len();
+        let next_mark_signal_seq = Self::next_mark_seq_from(&signals);
         let guidance_map = guidance
             .into_iter()
             .map(|g| ((g.node, g.id.clone()), g))
@@ -6698,7 +6711,7 @@ impl InMemoryJudgeObserver {
             pending_guest_control: Vec::new(),
             pending_guest_fork: Vec::new(),
             signals,
-            guest_reports: Vec::new(),
+            next_mark_signal_seq,
         }
     }
 
@@ -6835,10 +6848,6 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn signals(&self) -> &[falsim_vmm::control::ControlSignal] {
         &self.signals
-    }
-
-    pub(crate) fn record_guest_report(&mut self, payload: serde_json::Value) {
-        self.guest_reports.push(payload);
     }
 
     pub(crate) fn clear_status(&mut self, node: usize) {
@@ -7004,12 +7013,20 @@ impl ClusterObserver for InMemoryJudgeObserver {
                             hits: 1,
                         });
                 }
-                if !self.signal_matched
-                    && let Some(target) = self.stop_on_signal.as_deref()
-                    && let Some((name, _)) = event.antithesis_signal()
-                    && name == target
-                {
-                    self.signal_matched = true;
+                if let Some((name, payload)) = event.antithesis_signal() {
+                    let seq = self.next_mark_signal_seq;
+                    self.next_mark_signal_seq = seq.saturating_add(1);
+                    let ns = self.node_slice_ns.get(node).copied().unwrap_or(0);
+                    let sig = falsim_vmm::control::ControlSignal {
+                        seq,
+                        ns,
+                        node,
+                        name,
+                        payload,
+                        barrier: false,
+                        conn_id: None,
+                    };
+                    self.control_signal(&sig);
                 }
             }
             _ => {}
@@ -7129,10 +7146,18 @@ impl ClusterRun {
             .iter()
             .map(|n| (n.name.clone(), n.role))
             .collect();
+        let node_names: Vec<String> = node_meta.iter().map(|(n, _)| n.clone()).collect();
 
         let mut cluster = Cluster::boot(cfg, DirtyLog::Off)?;
         let mut observer = InMemoryJudgeObserver::new(node_meta.len());
-        let outcome = cluster.run(&mut observer, None, deadline)?;
+        let outcome = crate::explore::run_warm_with_guest_control(
+            &mut cluster,
+            &mut observer,
+            &node_names,
+            &node_meta,
+            None,
+            deadline,
+        )?;
         let wall_ms = started.elapsed().as_millis() as u64;
 
         let mut failure_reasons = Vec::new();

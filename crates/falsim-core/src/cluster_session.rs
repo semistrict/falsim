@@ -2553,6 +2553,29 @@ impl ClusterSession {
         self.cluster.switch_config()
     }
 
+    /// Returns the canonical explore-mode `/sim/status` JSON payload shared
+    /// with `WarmCluster` so `record_failing_lineage` produces byte-identical
+    /// responses to warm exploration.
+    pub(crate) fn explore_status_json(&self) -> Result<serde_json::Value> {
+        let roles: Vec<falsim_vmm::cluster::NodeRole> = self
+            .prepared
+            .manifest
+            .nodes
+            .iter()
+            .map(|n| parse_role(Some(&n.role)))
+            .collect::<Result<_>>()?;
+        crate::guest_control::explore_status_json(
+            &self.cluster,
+            &self.node_names,
+            &roles,
+            &self.recorder.statuses,
+        )
+    }
+
+    pub(crate) fn raw_signals(&self) -> &[ControlSignal] {
+        &self.recorder.signals
+    }
+
     /// Returns the live status of the cluster and every node.
     pub fn status(&self) -> Result<ClusterStatus> {
         let active_partitions = self
@@ -3265,13 +3288,34 @@ impl ClusterSession {
         Ok(self.cluster.node_boot_count(idx))
     }
 
-    /// Cold-reboots `node` (crashing it first if it is currently running).
+    /// Cold-reboots `node` transactionally (crashing it first if it is
+    /// currently running). If restarting fails, the live VM, unflushed disk,
+    /// switch state, and recorded fault timeline remain unchanged.
     pub fn restart(&mut self, node: &str) -> Result<u32> {
         let idx = self.node_index(node)?;
-        if !self.cluster.node_is_crashed(idx) {
-            self.apply_interactive_fault(FaultKind::Crash { node: idx })?;
+        let at_ns = self.cluster.cluster_ns();
+        let at_step_crash = self.cluster.cluster_step();
+        let did_crash = self
+            .cluster
+            .restart_node_transactional(idx, &mut self.recorder)?;
+        if did_crash {
+            self.recorded_faults.push(ScheduledFault {
+                at_ns,
+                at_step: Some(at_step_crash),
+                kind: FaultKind::Crash { node: idx },
+            });
+            self.recorded_faults.push(ScheduledFault {
+                at_ns,
+                at_step: Some(at_step_crash.saturating_add(1)),
+                kind: FaultKind::Restart { node: idx },
+            });
+        } else {
+            self.recorded_faults.push(ScheduledFault {
+                at_ns,
+                at_step: Some(at_step_crash),
+                kind: FaultKind::Restart { node: idx },
+            });
         }
-        self.apply_interactive_fault(FaultKind::Restart { node: idx })?;
         // Reset exit status for the new boot so wait_exit tracks the rebooted process.
         self.recorder.statuses[idx] = None;
         Ok(self.cluster.node_boot_count(idx))
@@ -3641,6 +3685,30 @@ impl ClusterSession {
         cat_on_machine(&mut cloned, step, pid, path)
     }
 
+    /// Reads raw file bytes from a live node's filesystem via a non-destructive
+    /// VM clone, enforcing stdout byte and execution step limits for guest calls.
+    pub(crate) fn cat_inspection_bounded(
+        &mut self,
+        node: &str,
+        path: &str,
+        pid: Option<u32>,
+        max_bytes: usize,
+        max_steps: u64,
+    ) -> Result<Inspection> {
+        let idx = self.node_index(node)?;
+        let (mut cloned, step) = self
+            .cluster
+            .clone_node_machine(idx, &self.recorder.node_records[idx])?;
+        crate::inspect::cat_on_machine_bounded(
+            &mut cloned,
+            step,
+            pid,
+            path,
+            Some(max_bytes),
+            Some(max_steps),
+        )
+    }
+
     /// Reads a file from a live node's filesystem via a non-destructive VM
     /// clone (zero perturbation to the live simulation!).
     pub fn cat(&mut self, node: &str, path: &str, pid: Option<u32>) -> Result<CatResult> {
@@ -3655,6 +3723,33 @@ impl ClusterSession {
             .cluster
             .clone_node_machine(idx, &self.recorder.node_records[idx])?;
         files_result_from_inspection(path, list_on_machine(&mut cloned, step, pid, path)?)
+    }
+
+    /// Like [`ClusterSession::files`], enforcing output byte and execution step
+    /// limits for in-guest `/sim/files` calls.
+    pub(crate) fn files_bounded(
+        &mut self,
+        node: &str,
+        path: &str,
+        pid: Option<u32>,
+        max_bytes: usize,
+        max_steps: u64,
+    ) -> Result<FilesResult> {
+        let idx = self.node_index(node)?;
+        let (mut cloned, step) = self
+            .cluster
+            .clone_node_machine(idx, &self.recorder.node_records[idx])?;
+        files_result_from_inspection(
+            path,
+            crate::inspect::list_on_machine_bounded(
+                &mut cloned,
+                step,
+                pid,
+                path,
+                Some(max_bytes),
+                Some(max_steps),
+            )?,
+        )
     }
 
     fn source_inputs(&self) -> Result<Vec<Option<falsim_store::Hash>>> {

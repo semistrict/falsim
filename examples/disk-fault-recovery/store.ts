@@ -78,8 +78,9 @@ const server = http.createServer(async (req, res) => {
       } catch (err) {
         probe("store.append_io_error");
         const message = err instanceof Error ? err.message : String(err);
+        const code = (err as NodeJS.ErrnoException)?.code ?? null;
         res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ ok: false, error: message }));
+        res.end(JSON.stringify({ ok: false, code, error: message }));
       }
       return;
     }
