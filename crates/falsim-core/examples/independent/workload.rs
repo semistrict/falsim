@@ -33,7 +33,11 @@ pub(crate) fn exercise(
     } else {
         fs::write(&app, include_bytes!("service.sh"))?;
         let initrd = root.join("initrd");
-        fs::copy(&guest.initrd, &initrd)?;
+        // The replacement test needs a writable copy even for read-only Nix inputs.
+        std::io::copy(
+            &mut fs::File::open(&guest.initrd)?,
+            &mut fs::File::create_new(&initrd)?,
+        )?;
         guest.initrd = initrd;
     }
     fs::write(root.join("browser/client.sh"), include_bytes!("client.sh"))?;
