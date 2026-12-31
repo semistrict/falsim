@@ -1048,7 +1048,7 @@ fn write_ipv4_tcp_checksum(frame: &mut [u8], ihl: usize, ip_tot_len: usize) {
 ///   checksum field seeded to the VirtIO 1.2 §5.1.6.4.1 pseudo-header sum
 ///   including full `tcp_len`). Note that `NetSwitch` applies link delay,
 ///   drop, and duplication decisions per coalesced super-frame as an
-///   intentional performance tradeoff for `cluster explore`.
+///   intentional performance tradeoff for `falsim explore`.
 /// - TSO4 frames with a custom/smaller `gso_size` or total length `<= 1514`
 ///   are segmented at TX using the exact requested `gso_size` so MSS semantics
 ///   are never lost.

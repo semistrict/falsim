@@ -91,6 +91,30 @@ example cases and a property test. Each generated sequence of transfers and
 each fast-check shrink runs in a disposable copy of both VMs. Run the suite
 with `pnpm exec vp test run examples/seeded-users/index.test.ts`.
 
+## Cluster examples with directory mounts
+
+[Ping-pong](ping-pong/compose.yaml), [fragile RPC](fragile-rpc/compose.yaml)
+and [disk power loss](disk-power-loss/compose.yaml) run BusyBox from an OCI
+image. Each Compose file mounts its local `guest/` directory read-only at
+`/build`. Edit the scripts and rerun the TypeScript entry point from the
+repository root. The boot image stays the same.
+
+```console
+$ node npm/falsim/bin/falsim.js run examples/ping-pong/index.ts
+```
+
+[Nix HTTP](nix-http/compose.yaml) gets its programs from Nix and mounts
+the static site and client script separately. [Direct I/O](ebpf-direct-io/compose.yaml)
+mounts both the Python worker and the guest SDK.
+
+## control-http-rust
+
+The [Rust port of control-http](control-http-rust/README.md) runs two
+HTTP servers and a Tokio test driver. It checks partition isolation in
+disposable copies, then records and replays a recovery scenario per peer.
+Run `cargo nextest run --locked` or `cargo test --locked` from
+`examples/control-http-rust`.
+
 ## disk-fault-recovery
 
 A two-node durable write-ahead log (`store` with a 16 MiB VirtIO-blk disk
@@ -245,3 +269,10 @@ $ npx falsim explore ebpf-direct-io/index.ts --case fix --branches 4
 ```
 
 See [`ebpf-direct-io/README.md`](ebpf-direct-io/README.md).
+
+## ebpf-direct-io-rust
+
+The [Aya example](ebpf-direct-io-rust/README.md) uses the same Compose
+service with two kernel hooks written in Rust. Tokio tests replay a clean
+run and one where the third write reaches the page cache. The latter
+must fail the kernel invariant even though the worker exits successfully.

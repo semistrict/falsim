@@ -13,7 +13,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
-import { Cluster, defineWorkload, readRelativeFile } from "falsim";
+import { Cluster, defineWorkload } from "falsim";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 const DEFAULT_IMAGE = path.join(REPO_ROOT, "target", "arm64-erofs", "nested-falsim.erofs");
@@ -28,14 +28,12 @@ export default defineWorkload({
       keyframes: true,
       falsimBin: process.env.FALSIM_BIN || (fs.existsSync(DEFAULT_BIN) ? DEFAULT_BIN : undefined),
     });
-    const node = sim.addNode("n1", ["/bin/sh", "/tmp/run_examples.sh"], {
+    const node = sim.addNode("n1", ["/bin/sh", "/build/run_examples.sh"], {
       role: "driver",
       root: process.env.FALSIM_NESTED_FALSIM_IMAGE || DEFAULT_IMAGE,
       memMib: 1024,
       nestedKvm: true,
-      files: {
-        "/tmp/run_examples.sh": readRelativeFile(import.meta.url, "./run_examples.sh"),
-      },
+      mounts: [{ source: new URL("./guest", import.meta.url), target: "/build", readOnly: true }],
     });
     await sim.start();
     const t0 = performance.now();

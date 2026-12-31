@@ -7,7 +7,7 @@
 //!   pre-fork snapshot caching uses only host-configured directories and keys.
 //! - Every fault and every HTTP response is recorded via
 //!   [`ClusterSession::apply_interactive_fault`] and `FaultKind::ControlRelease`
-//!   so `falsim cluster replay --machine every` reproduces runs bit-for-bit.
+//!   so `falsim replay --machine every` reproduces runs bit-for-bit.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -46,7 +46,7 @@ pub(crate) const MAX_GUEST_INSPECT_STEPS: u64 = 2_000_000;
 /// JSON body returned with HTTP `409 Conflict` when a guest calls
 /// `POST /fork` during `falsim explore` (which owns the fork tree).
 pub(crate) const REJECT_EXPLORE_FORK_BODY: &str =
-    r#"{"ok":false,"error":"POST /fork is not supported inside falsim explore (explore owns the fork tree); run via falsim cluster run or falsim test"}"#;
+    r#"{"ok":false,"error":"POST /fork is not supported inside falsim explore (explore owns the fork tree); run via falsim run or falsim test"}"#;
 
 /// Deterministic guest projection of [`falsim_vmm::disk::DiskStats`] that omits
 /// host-dependent physical backing-file allocation (`backing_file_bytes`).
@@ -208,8 +208,8 @@ impl GuestControlResponse {
     }
 }
 
-/// Execution target shared by `ClusterSession` (`falsim cluster run`,
-/// `falsim test`, `falsim cluster serve`) and `WarmCluster` (`falsim explore`)
+/// Execution target shared by `ClusterSession` (`falsim run`,
+/// `falsim test`, `falsim serve`) and `WarmCluster` (`falsim explore`)
 /// so every `http://falsim/sim/<op>` guest control call goes through one
 /// authoritative dispatcher.
 pub(crate) trait GuestControlTarget {
@@ -1513,53 +1513,9 @@ impl Default for ForkRunOptions {
     }
 }
 
-/// Outcome of one branch (or nested fork subtree) spawned by `POST /fork`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ForkBranchResult {
-    pub index: usize,
-    pub depth: usize,
-    pub branch: Value,
-    pub verdict: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub exit_code: Option<i32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cluster_id: Option<String>,
-    pub cluster_ns: u64,
-    pub wall_ms: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub error: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reports: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub driver_logs: Vec<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub children: Vec<ForkBranchResult>,
-    #[serde(skip)]
-    pub recorded: bool,
-    #[serde(skip)]
-    pub tx_frames: u64,
-    #[serde(skip)]
-    pub dropped_frames: u64,
-}
-
-/// Aggregated report returned by [`run_fork_tree`] / gRPC `RunForkTree`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ForkRunReport {
-    pub verdict: String,
-    pub cache_hit: bool,
-    pub total_leaves: usize,
-    pub passed_leaves: usize,
-    pub failed_leaves: usize,
-    pub wall_ms: u64,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub root_cluster_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub reports: Vec<Value>,
-    #[serde(default)]
-    pub branches: Vec<ForkBranchResult>,
-    #[serde(skip)]
-    pub root_run: Option<crate::cluster::ClusterRun>,
-}
+pub use falsim_trace::cluster::ForkBranchResult;
+/// The server retains the local root recording alongside the wire report.
+pub type ForkRunReport = falsim_trace::cluster::ForkRunReport<crate::cluster::ClusterRun>;
 
 #[derive(Clone, Debug, Deserialize)]
 struct GuestForkRequest {
@@ -1572,6 +1528,8 @@ struct GuestForkRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedForkMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup: Option<crate::cluster_session::startup::Prefixes>,
     node: String,
     #[serde(default = "default_fork_barrier_name")]
     barrier_name: String,
@@ -1580,6 +1538,20 @@ struct CachedForkMeta {
     max_workers: Option<usize>,
     #[serde(default)]
     reports: Vec<Value>,
+}
+
+pub(crate) fn cached_prefixes(request: &str) -> Option<crate::cluster_session::startup::Prefixes> {
+    serde_json::from_str::<CachedForkMeta>(request)
+        .ok()?
+        .startup
+}
+
+pub(crate) fn startup_ids(request: &str) -> Result<Vec<i64>> {
+    let meta: CachedForkMeta = serde_json::from_str(request)?;
+    Ok(meta
+        .startup
+        .map(|prefixes| prefixes.snapshot_ids())
+        .unwrap_or_default())
 }
 
 fn default_fork_barrier_name() -> String {
@@ -1715,7 +1687,7 @@ fn first_leaf_matching(
 }
 
 /// Publishes one deterministic aggregate trial result to `FALSIM_RESULT_FILE`
-/// when a forked tree or test suite runs under `falsim cluster check -- <script>`,
+/// when a forked tree or test suite runs under `falsim check -- <script>`,
 /// avoiding concurrent overwrites by individual fork leaves and propagating
 /// write failures so missing result files can never masquerade as a pass.
 pub fn publish_fork_tree_result_file(report: &ForkRunReport) -> Result<()> {
@@ -1849,6 +1821,26 @@ pub fn try_run_fork_tree_for_spec(
     opts: &ForkRunOptions,
     inputs: Option<(&falsim_trace::cluster::ClusterSpecFile, &Path)>,
 ) -> Result<Option<ForkRunReport>> {
+    try_run_cached_tree(home, opts, inputs, None)
+}
+
+/// Use the same resolved boot artifacts for the cache probe and a fresh boot.
+pub fn try_run_fork_tree_for_guest(
+    home: &Home,
+    opts: &ForkRunOptions,
+    guest: &crate::Guest,
+    spec: &falsim_trace::cluster::ClusterSpecFile,
+    base: &Path,
+) -> Result<Option<ForkRunReport>> {
+    try_run_cached_tree(home, opts, Some((spec, base)), Some(guest))
+}
+
+fn try_run_cached_tree(
+    home: &Home,
+    opts: &ForkRunOptions,
+    inputs: Option<(&falsim_trace::cluster::ClusterSpecFile, &Path)>,
+    guest: Option<&crate::Guest>,
+) -> Result<Option<ForkRunReport>> {
     if let Some(over) = &opts.branches_override
         && over.is_empty()
     {
@@ -1887,6 +1879,27 @@ pub fn try_run_fork_tree_for_spec(
         && !crate::cluster::sources_match(home, spec, base, &snapshot.manifest)?
     {
         return Ok(None);
+    }
+    if snapshot
+        .manifest
+        .nodes
+        .iter()
+        .any(|n| n.spec.job.sources.is_some())
+    {
+        let Some(guest) = guest.cloned().or_else(|| crate::Guest::from_env().ok()) else {
+            return Ok(None);
+        };
+        // Restore opens the recorded paths. A different selection must go
+        // through preparation even if the old files still exist.
+        if snapshot
+            .manifest
+            .nodes
+            .iter()
+            .any(|node| node.spec.kernel != guest.kernel || node.spec.initrd != guest.initrd)
+            || !crate::cluster_session::startup::boot_matches(&snapshot.manifest)?
+        {
+            return Ok(None);
+        }
     }
     let decoded = Arc::new(snapshot);
 
@@ -1991,6 +2004,9 @@ pub fn run_fork_tree_in_place(
             .timeout_ns
             .map(|d| session.cluster_ns().saturating_add(d));
         let wall_deadline = opts.wall_timeout.map(|d| Instant::now() + d);
+        if let Some(key) = &opts.cache_key {
+            session.begin_startup(key, virtual_deadline, wall_deadline)?;
+        }
         run_until_exit_or_fork(session, virtual_deadline, wall_deadline, opts, &sem, 0)?
     };
 
@@ -2440,10 +2456,13 @@ fn persist_fork_snapshot(
         .and_then(|s| s.to_str())
         .context("invalid entry directory")?
         .to_owned();
-    let allow_cache =
-        depth == 0 && opts.cache_key.is_some() && !session.guest_inspected_mounted_sources();
-    let request = if allow_cache {
-        Some(serde_json::to_string(&CachedForkMeta {
+    let key = opts
+        .cache_key
+        .as_deref()
+        .filter(|_| depth == 0 && !session.guest_inspected_mounted_sources());
+    let (snap_id, decoded) = session.persist_fork(req.name.as_deref(), key, |startup| {
+        Ok(serde_json::to_string(&CachedForkMeta {
+            startup,
             node: node_name.to_owned(),
             barrier_name: barrier_name.to_owned(),
             name: req.name.clone(),
@@ -2451,21 +2470,7 @@ fn persist_fork_snapshot(
             max_workers: req.max_workers,
             reports: prefix_reports.to_vec(),
         })?)
-    } else {
-        None
-    };
-    let cache = request
-        .as_deref()
-        .zip(if allow_cache {
-            opts.cache_key.as_deref()
-        } else {
-            None
-        })
-        .map(|(request, key)| crate::session_db::CacheEntry {
-            key,
-            fork_request: Some(request),
-        });
-    let (snap_id, decoded) = session.persist_fork(req.name.as_deref(), cache)?;
+    })?;
     Ok((tree_dir, tree_dir_name, snap_id, Arc::new(decoded)))
 }
 

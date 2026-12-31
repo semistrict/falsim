@@ -6533,3 +6533,57 @@ fn recovery_syscall_rules_and_triggered_crash_replay() {
                 .any(|s| s.contains("missing falsim.verified"))
     );
 }
+
+#[path = "../examples/independent/workload.rs"]
+mod independent;
+
+#[test]
+fn independent_startup_reuse_and_offline_replay() -> anyhow::Result<()> {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return Ok(());
+    };
+    // Capture the normal echo stream, including the actual worker selection.
+    // A correct result alone cannot distinguish a partial hit from a cold boot.
+    const CHILD: &str = "FALSIM_TEST_CAPTURE_STARTUP";
+    if std::env::var_os(CHILD).is_some() {
+        let home = TempHome::new("independent");
+        return independent::exercise(
+            &home.dir,
+            false,
+            guest,
+            ClusterRunOptions {
+                cpu,
+                ..Default::default()
+            },
+        );
+    }
+    let output = std::process::Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "independent_startup_reuse_and_offline_replay",
+            "--nocapture",
+        ])
+        .env(CHILD, "1")
+        .output()?;
+    let echo = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{echo}");
+    assert_eq!(
+        echo.matches("reused VM startup: browser").count(),
+        1,
+        "{echo}"
+    );
+    let edit = echo
+        .split_once("Editing the app")
+        .unwrap()
+        .1
+        .split_once("RESULT carol v2")
+        .unwrap()
+        .0;
+    assert!(!edit.contains("[browser] BROWSER READY"), "{echo}");
+    assert_eq!(echo.matches("[app] READY app v2").count(), 1, "{echo}");
+    assert!(
+        echo.contains("fork startup cache miss: startup input changed for node 1"),
+        "{echo}"
+    );
+    Ok(())
+}

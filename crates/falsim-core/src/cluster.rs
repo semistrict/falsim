@@ -1,6 +1,6 @@
 //! Multi-node deterministic cluster engine: spec parsing, recording,
 //! replaying, cluster keyframes, node seeking, forking, and schedule/fault
-//! exploration (`falsim cluster check`).
+//! exploration (`falsim check`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -93,7 +93,7 @@ const CKF_VERSION: u32 = 16;
 /// Error returned when a persisted cluster manifest, keyframe, or saved
 /// snapshot carries a format version newer than this build supports.
 ///
-/// Both `falsim gc` and `falsim cluster prune --invalid` check for this error
+/// Both `falsim gc` and `falsim prune --invalid` check for this error
 /// so an older binary advises upgrading `falsim` instead of deleting artifacts
 /// created by a newer build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -836,7 +836,7 @@ pub fn pull_cluster_images(
 
 /// Resolves and caches OCI images from zero or more spec/Compose file paths
 /// and/or standalone OCI image references (single authority shared by CLI
-/// `falsim cluster pull` and gRPC `PullImages`).
+/// `falsim pull` and gRPC `PullImages`).
 pub fn pull_targets(
     home: &Home,
     spec_paths: &[PathBuf],
@@ -1752,6 +1752,7 @@ pub(crate) fn validate_v3_cluster_keyframe_ram(
 }
 
 pub(crate) struct ClusterAssets {
+    pub unused_startups: HashSet<i64>,
     pub sources: falsim_store::PageSet,
     pub hashes: Vec<[u8; 32]>,
     pub images: Vec<PathBuf>,
@@ -1803,9 +1804,18 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
 
     // Snapshot stream IDs below are internal and do not own source caches.
     let run_ids = runs_by_id.keys().cloned().collect();
+    let mut unused_startups = HashSet::new();
     if db.session_kind()? == "fork_tree" {
-        for saved in db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_SAVED)? {
-            let snapshot = crate::cluster_session::decode_tree_snapshot(dir, saved.snap_id)?;
+        unused_startups = db.unused_startups()?;
+        let mut saved_rows =
+            db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_SAVED)?;
+        saved_rows.extend(db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_STARTUP)?);
+        for saved in saved_rows {
+            let snapshot =
+                crate::cluster_session::read_tree_snapshot(&mut db, saved.snap_id, &saved.kind)?;
+            if unused_startups.contains(&saved.snap_id) {
+                continue;
+            }
             walk_sources(
                 &db_path,
                 &snapshot.manifest,
@@ -1820,9 +1830,21 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
             );
         }
     }
+    let unused_streams: HashSet<_> = unused_startups
+        .iter()
+        .copied()
+        .map(crate::session_db::snap_stream_id)
+        .collect();
     let rows = db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
     let mut grouped: BTreeMap<Option<String>, Vec<DecodedKeyframeFile>> = BTreeMap::new();
     for row in &rows {
+        if row
+            .run_id
+            .as_ref()
+            .is_some_and(|id| unused_streams.contains(id))
+        {
+            continue;
+        }
         let kf = parse_keyframe_file(&row.payload).with_context(|| {
             format!(
                 "decoding recorded cluster keyframe snap_id={} in {} (repair or remove the cluster before running gc)",
@@ -1891,6 +1913,7 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         &crate::session_db::cluster_chunks_dir(dir),
     )?;
     Ok(ClusterAssets {
+        unused_startups,
         sources,
         hashes: local_hashes,
         images,
@@ -2602,14 +2625,24 @@ pub(crate) fn sources_match(
             return Ok(false);
         }
         let (tree, config) = prepare_sources(home, n, base, job.uid, job.gid)?;
-        match (&job.sources, tree, config, prev.source_inputs) {
-            (None, None, None, None) => {}
-            (Some(saved), Some(current), Some(config), Some(inputs))
-                if current.mounts == saved.mounts && config.matches_snapshot(saved.root, inputs)? => {}
-            _ => return Ok(false),
+        if !node_sources_match(prev, tree.as_ref(), config.as_ref())? {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub(crate) fn node_sources_match(
+    prev: &ClusterNodeManifest,
+    current: Option<&falsim_init::SourceTree>,
+    config: Option<&falsim_vmm::source_fs::SourceConfig>,
+) -> Result<bool> {
+    match (&prev.spec.job.sources, current, config, prev.source_inputs) {
+        (None, None, None, None) => Ok(true),
+        (Some(saved), Some(current), Some(config), Some(inputs))
+            if current.mounts == saved.mounts => config.matches_snapshot(saved.root, inputs),
+        _ => Ok(false),
+    }
 }
 
 /// Resolves a [`ClusterSpecFile`] into a deterministic [`PreparedCluster`].
@@ -3907,53 +3940,78 @@ impl ClusterRun {
                 }
             }
         }
-        runs.sort_by_key(|r| std::cmp::Reverse(r.manifest.created));
+        // SQLite orders equal timestamps by run id within each entry point.
+        // Break ties across stores independently of read_dir iteration order.
+        runs.sort_by(|a, b| {
+            b.manifest
+                .created
+                .cmp(&a.manifest.created)
+                .then_with(|| a.dir.cmp(&b.dir))
+        });
         Ok(runs)
     }
 
-    /// Finds a cluster run by id, prefix, name, `@N`, or directory path.
+    /// Finds a recording by id, prefix, name, `@N`, or directory path.
     pub fn find(home: &Home, query: &str) -> Result<ClusterRun> {
-        let as_path = Path::new(query);
-        if crate::session_db::has_cluster_db(as_path) {
-            return ClusterRun::open(as_path);
+        let path = Path::new(query);
+        if crate::session_db::has_cluster_db(path) {
+            return ClusterRun::open(&path.canonicalize()?);
         }
-        let all = ClusterRun::list(home)?;
-        if let Some(rest) = query.strip_prefix('@') {
-            let n: usize = if rest.is_empty() {
-                1
-            } else {
-                rest.parse()
-                    .with_context(|| format!("invalid cluster index {query:?}"))?
-            };
-            if n == 0 || n > all.len() {
-                bail!("no cluster run {query} ({} recorded)", all.len());
+        let mut runs = Self::list(home)?;
+        let index = Self::index(&runs, query)?;
+        Ok(runs.swap_remove(index))
+    }
+
+    fn index(runs: &[Self], query: &str) -> Result<usize> {
+        crate::run::select_recording(runs, query, |r| (r.manifest.id.as_str(), &r.manifest.name))
+    }
+
+    /// Resolve a batch against a single listing, so concurrent recordings
+    /// cannot change the meaning of @N between arguments.
+    pub(crate) fn selected<'a>(runs: &'a [Self], query: &str) -> Result<&'a Self> {
+        let path = Path::new(query);
+        if crate::session_db::has_cluster_db(path) {
+            let dir = path.canonicalize()?;
+            return runs
+                .iter()
+                .find(|run| run.dir == dir)
+                .with_context(|| format!("no recording in this project at {query:?}"));
+        }
+        Ok(&runs[Self::index(runs, query)?])
+    }
+
+    /// A name may itself contain a colon (for example an image tag).
+    /// Prefer a complete name to the RUN:NODE shorthand.
+    pub fn find_node<'a>(
+        home: &Home,
+        query: &'a str,
+        node: Option<&'a str>,
+    ) -> Result<(Self, Option<&'a str>)> {
+        if let Some((id, name)) = query.rsplit_once(':')
+            && !id.is_empty()
+            && !name.is_empty()
+            && !crate::session_db::has_cluster_db(Path::new(query))
+        {
+            let mut runs = Self::list(home)?;
+            if let Some(i) = runs.iter().position(|r| r.manifest.name == query) {
+                return Ok((runs.swap_remove(i), node));
             }
-            return Ok(all[n - 1].clone());
-        }
-        let matches: Vec<&ClusterRun> = all
-            .iter()
-            .filter(|r| r.manifest.id.as_str().starts_with(query))
-            .collect();
-        if matches.len() == 1 {
-            return Ok(matches[0].clone());
-        }
-        if matches.len() > 1 {
-            if matches.iter().all(|r| r.manifest.id == matches[0].manifest.id) {
-                bail!("cluster {query:?} exists in multiple entry points, select a recording with @N");
+            if node.is_some() {
+                bail!("supply the node only once");
             }
-            bail!(
-                "cluster prefix {query:?} matches {} runs; give more digits",
-                matches.len()
-            );
+            return Ok((Self::selected(&runs, id)?.clone(), Some(name)));
         }
-        if let Some(found) = all.iter().find(|r| r.manifest.name == query) {
-            return Ok(found.clone());
-        }
-        bail!("no cluster run matching {query:?}")
+        Ok((Self::find(home, query)?, node))
+    }
+
+    /// Only command jobs have the inputs for reproducing a command line
+    /// and for step-based schedule changes.
+    pub fn is_command(&self) -> bool {
+        matches!(self.manifest.nodes.as_slice(), [node] if node.command.is_some())
     }
 
     /// Omitting the selector is unambiguous only for a single node.
-    fn resolve_node_name<'a>(&'a self, name: &'a str) -> Result<&'a str> {
+    pub fn resolve_node_name<'a>(&'a self, name: &'a str) -> Result<&'a str> {
         if !name.is_empty() {
             return Ok(name);
         }
@@ -4177,7 +4235,7 @@ impl ClusterRun {
     /// or before `from_ms`) and samples `node_name`'s paravirtual framebuffer
     /// (`/dev/fb0`) at `opts.fps` virtual frames per second, writing a
     /// deterministic screencast (`.mp4`, `.webm`, `.gif`, `.png`, or `.raw`)
-    /// synced to the exact same virtual-time axis as `falsim cluster pcap`.
+    /// synced to the exact same virtual-time axis as `falsim pcap`.
     pub fn export_video(
         &self,
         home: &Home,
@@ -5161,11 +5219,25 @@ impl ClusterRun {
     /// Resolve every selector to a recorded run and lock all affected stores
     /// before removing anything. An unreadable store cannot identify a run.
     pub fn remove_many(home: &Home, queries: &[String]) -> Result<Vec<String>> {
+        let runs = Self::list(home)?;
+        let targets = queries
+            .iter()
+            .map(|q| Self::selected(&runs, q))
+            .collect::<Result<Vec<_>>>()?;
+        Self::remove_selected(home, &targets, false)
+    }
+
+    /// Preserve the selected store as well as the id. Equal ids in different
+    /// entry points are separate recordings, even for a mixed batch.
+    pub(crate) fn remove_selected(
+        home: &Home,
+        runs: &[&Self],
+        dry_run: bool,
+    ) -> Result<Vec<String>> {
         let _in_use = home.in_use()?;
-        let mut targets = Vec::with_capacity(queries.len());
+        let mut targets = Vec::with_capacity(runs.len());
         let mut seen_runs = HashSet::new();
-        for q in queries {
-            let run = ClusterRun::find(home, q)?;
+        for run in runs {
             let dir_name = run
                 .dir
                 .file_name()
@@ -5201,13 +5273,17 @@ impl ClusterRun {
 
         // A recording may have disappeared between lookup and locking. Check
         // the rows again under the leases before deleting the first one.
-        let mut databases = HashMap::new();
+        let mut databases = BTreeMap::new();
         for (dir_name, run_id) in &targets {
             let db = match databases.entry(dir_name) {
-                std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
+                std::collections::btree_map::Entry::Occupied(entry) => entry.into_mut(),
+                std::collections::btree_map::Entry::Vacant(entry) => {
                     let path = crate::session_db::cluster_db_path(&home.clusters().join(dir_name));
-                    entry.insert(crate::session_db::SessionDb::open_readwrite(&path)?)
+                    entry.insert(if dry_run {
+                        crate::session_db::SessionDb::open_readonly(&path)?
+                    } else {
+                        crate::session_db::SessionDb::open_readwrite(&path)?
+                    })
                 }
             };
             if db.read_run_manifest(run_id)?.is_none() {
@@ -5215,17 +5291,23 @@ impl ClusterRun {
             }
         }
 
-        let mut removed = Vec::with_capacity(targets.len());
-        for (dir_name, run_id) in &targets {
-            let db = databases.get_mut(dir_name).expect("validated entry");
-            let remaining = db.delete_run(run_id)?;
-            let dir = home.clusters().join(dir_name);
-            if remaining == 0 && !db.has_snapshots()? && !crate::explore::has_warm_roots(&dir)? {
-                databases.remove(dir_name);
-                fs::remove_dir_all(&dir)
-                    .with_context(|| format!("removing empty store {}", dir.display()))?;
+        let removed = targets.iter().map(|(_, id)| id.clone()).collect();
+        if !dry_run {
+            for (dir_name, mut db) in databases {
+                let ids: Vec<_> = targets
+                    .iter()
+                    .filter(|(dir, _)| dir == dir_name)
+                    .map(|(_, id)| id.as_str())
+                    .collect();
+                let remaining = db.delete_runs(&ids)?;
+                let dir = home.clusters().join(dir_name);
+                if remaining == 0 && !db.has_snapshots()? && !crate::explore::has_warm_roots(&dir)?
+                {
+                    drop(db);
+                    fs::remove_dir_all(&dir)
+                        .with_context(|| format!("removing empty store {}", dir.display()))?;
+                }
             }
-            removed.push(run_id.clone());
         }
         Ok(removed)
     }
@@ -7312,7 +7394,7 @@ impl ClusterRun {
         })
     }
 
-    /// Evaluates one `cluster check` / narrowing trial with the exact same
+    /// Evaluates one `falsim check` / narrowing trial with the exact same
     /// guest-control contract as the recorded baseline: runs purely in memory
     /// when the guest never calls `/sim/*` or `/fork`, and falls back to an
     /// unpublished `ClusterSession` when it does so `/sim/report`, `/sim/cat`,
@@ -7486,7 +7568,7 @@ pub(crate) fn format_reason(r: &Reason) -> String {
     }
 }
 
-/// Summary of one explored schedule in `falsim cluster check`.
+/// Summary of one explored schedule in `falsim check`.
 #[derive(Clone, Debug)]
 pub struct ClusterCheckEntry {
     pub seed: u64,
@@ -7500,7 +7582,7 @@ pub struct ClusterCheckEntry {
     pub differs: bool,
 }
 
-/// Narrowed fault window from `falsim cluster check`.
+/// Narrowed fault window from `falsim check`.
 #[derive(Clone, Debug)]
 pub struct ClusterNarrowed {
     pub schedule: u64,
@@ -7511,7 +7593,7 @@ pub struct ClusterNarrowed {
     pub passing: Option<ClusterRun>,
 }
 
-/// Full result of `falsim cluster check`.
+/// Full result of `falsim check`.
 #[derive(Clone, Debug)]
 pub struct ClusterCheckResult {
     pub baseline: ClusterRun,

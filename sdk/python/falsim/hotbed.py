@@ -5,7 +5,7 @@ Activated when ``FALSIM_BACKEND=hotbed`` or ``backend="hotbed"`` is passed to
 ``$HOTBED_FALSIM_URL/explore`` (or ``/run``), streams ``application/x-ndjson``
 progress updates, downloads requested local artifacts (``repro.json``,
 ``report.html``) from ``GET /runs/<run_id>/artifacts/<name>``, and returns the
-standard exploration report dict without spawning ``falsim cluster serve`` or
+standard exploration report dict without spawning ``falsim serve`` or
 requiring local ``/dev/kvm``.
 """
 

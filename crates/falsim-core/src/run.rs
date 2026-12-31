@@ -871,7 +871,7 @@ impl Run {
         }
     }
 
-    pub(crate) fn cluster(&self) -> Result<Option<(ClusterRun, usize)>> {
+    pub fn cluster(&self) -> Result<Option<(ClusterRun, usize)>> {
         let Some((path, id, node)) = &self.cluster_node else {
             return Ok(None);
         };
@@ -1727,15 +1727,11 @@ impl Run {
     /// wins over ids that start with it, so a run named `a` is found even
     /// when another run's id starts with an `a`.
     pub fn find(home: &Home, what: &str) -> Result<Run> {
+        #[cfg(test)]
         let path = Path::new(what);
         #[cfg(test)]
         if path.join(MANIFEST).exists() {
             return Run::open(path);
-        }
-        if let Some((id, node)) = what.split_once(':')
-            && !id.is_empty() && !node.is_empty()
-        {
-            return ClusterRun::find(home, id)?.node_run(node);
         }
         #[cfg(test)]
         {
@@ -1745,50 +1741,16 @@ impl Run {
             }
         }
 
-        if crate::session_db::has_cluster_db(path) {
-            return Run::open(path);
-        }
-        let mut runs = Self::list(home)?;
-        if let Some(nth) = newest_index(what)? {
-            if nth > runs.len() {
-                bail!("there are {} runs, so {what} is past the oldest; see `falsim ls`", runs.len());
-            }
-            return Ok(runs.remove(nth - 1));
-        }
-        if runs.iter().filter(|r| r.manifest.id.as_str() == what).count() > 1 {
-            bail!("run {what:?} exists in multiple entry points, select a recording with @N");
-        }
-        if let Some(index) = runs.iter().position(|r| r.manifest.id.as_str() == what)
-            .or_else(|| runs.iter().position(|r| r.manifest.name == what)) {
+        #[cfg(test)]
+        if !crate::session_db::has_cluster_db(path) && !Run::dirs_starting(home, "")?.is_empty() {
+            let mut runs = Self::list(home)?;
+            let index =
+                select_recording(&runs, what, |r| (r.manifest.id.as_str(), &r.manifest.name))
+                    .map_err(|e| Run::unreadable(home, what).unwrap_or(e))?;
             return Ok(runs.remove(index));
         }
-        let mut matches: Vec<_> = runs.into_iter().filter(|r| r.manifest.id.as_str().starts_with(what)).collect();
-        if matches.is_empty()
-            && let Ok(cluster) = ClusterRun::find(home, what)
-        {
-            return cluster.node_run("");
-        }
-        match matches.len() {
-            0 => {
-                #[cfg(test)]
-                if let Some(error) = Run::unreadable(home, what) {
-                    return Err(error);
-                }
-                bail!("no run matches {what:?}; see `falsim ls`")
-            }
-            1 => Ok(matches.remove(0)),
-            n => {
-                matches.sort_by_cached_key(|r| newest_first(r.manifest.created, &r.dir));
-                let mut message = format!("{n} runs match {what:?}; give more of the id:");
-                for run in matches.iter().take(CANDIDATES_SHOWN) {
-                    message.push_str(&format!("\n  {}  {}", run.manifest.id, run.manifest.name));
-                }
-                if n > CANDIDATES_SHOWN {
-                    message.push_str(&format!("\n  and {} more", n - CANDIDATES_SHOWN));
-                }
-                Err(anyhow::anyhow!(message))
-            }
-        }
+        let (run, node) = ClusterRun::find_node(home, what, None)?;
+        run.node_run(node.unwrap_or_default())
     }
 
     /// The directories in the home's runs directory whose names start with
@@ -1862,6 +1824,54 @@ impl Unreadable {
             dir: dir.to_path_buf(),
             reason: error.root_cause().to_string(),
             written,
+        }
+    }
+}
+
+/// Resolve against the same newest-first order used for listing. A full
+/// id wins over a name, and a name wins over a partial id.
+pub(crate) fn select_recording<T>(
+    runs: &[T],
+    what: &str,
+    fields: impl Fn(&T) -> (&str, &str),
+) -> Result<usize> {
+    if let Some(nth) = newest_index(what)? {
+        if nth > runs.len() {
+            bail!(
+                "there are {} runs, so {what} is past the oldest; see `falsim ls`",
+                runs.len()
+            );
+        }
+        return Ok(nth - 1);
+    }
+    let mut exact = runs.iter().enumerate().filter(|(_, r)| fields(r).0 == what);
+    if let Some((index, _)) = exact.next() {
+        if exact.next().is_some() {
+            bail!("run {what:?} exists in multiple entry points, select a recording with @N");
+        }
+        return Ok(index);
+    }
+    if let Some(index) = runs.iter().position(|r| fields(r).1 == what) {
+        return Ok(index);
+    }
+    let matches: Vec<_> = runs
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| fields(r).0.starts_with(what))
+        .collect();
+    match matches.as_slice() {
+        [] => bail!("no run matches {what:?}; see `falsim ls`"),
+        [(i, _)] => Ok(*i),
+        many => {
+            let mut message = format!("{} runs match {what:?}; give more of the id:", many.len());
+            for (_, r) in many.iter().take(CANDIDATES_SHOWN) {
+                let (id, name) = fields(r);
+                message.push_str(&format!("\n  {id}  {name}"));
+            }
+            if many.len() > CANDIDATES_SHOWN {
+                message.push_str(&format!("\n  and {} more", many.len() - CANDIDATES_SHOWN));
+            }
+            bail!(message)
         }
     }
 }
@@ -2519,7 +2529,19 @@ pub(crate) mod tests {
             assert_eq!(Run::find(&scoped, &format!("{id}:main")).unwrap().dir, dir);
         }
         assert!(Run::find(&home, id).unwrap_err().to_string().contains("multiple entry points"));
-        assert_ne!(Run::find(&home, "@1").unwrap().dir, Run::find(&home, "@2").unwrap().dir);
+        let first = Run::find(&home, "@1").unwrap().dir;
+        let second = Run::find(&home, "@2").unwrap().dir;
+        assert_ne!(first, second);
+        assert!(
+            crate::prune::remove_recordings(&home, &["@2".into(), "missing".into()], false)
+                .is_err()
+        );
+        assert_eq!(ClusterRun::list(&home).unwrap().len(), 2);
+        crate::prune::remove_recordings(&home, &["@2".into()], true).unwrap();
+        assert_eq!(ClusterRun::list(&home).unwrap().len(), 2);
+        crate::prune::remove_recordings(&home, &["@2".into()], false).unwrap();
+        assert_eq!(Run::find(&home, id).unwrap().dir, first);
+        assert!(Run::find(&home, "@2").is_err());
         fs::remove_dir_all(root).unwrap();
     }
 

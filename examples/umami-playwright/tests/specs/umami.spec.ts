@@ -7,7 +7,7 @@
  */
 
 import { sim } from "falsim/guest";
-import { APP_URL, expect, test } from "./fixtures.ts";
+import { APP_URL, expect, test } from "../fixtures.ts";
 
 test("creates a website via UI and persists it in Postgres", async ({ page, umami }) => {
   await umami.createWebsite("Falsim Demo", "falsim.local");

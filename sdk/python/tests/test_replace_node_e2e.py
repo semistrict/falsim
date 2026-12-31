@@ -1,5 +1,5 @@
 """End-to-end Python SDK test for Cluster.replace_node / NodeHandle.replace_node
-and Nemesis(replace_prob_ppm=...) against a live `falsim cluster serve` daemon.
+and Nemesis(replace_prob_ppm=...) against a live `falsim serve` daemon.
 
 Skipped automatically when `/dev/kvm`, `FALSIM_BIN`, `FALSIM_KERNEL`, or
 `FALSIM_INITRD` are not available.

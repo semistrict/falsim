@@ -52,7 +52,6 @@ def command(path, arm):
     (path / "spec.json").write_text(json.dumps(spec))
     return [
         BIN,
-        "cluster",
         "run",
         "spec.json",
         "--clock",
@@ -131,7 +130,7 @@ def main():
     out = args.out.resolve()
     out.mkdir(parents=True)
     images = subprocess.check_output(
-        [BIN, "cluster", "pull", "--json", f"docker-daemon:{IMAGE}"]
+        [BIN, "pull", "--json", f"docker-daemon:{IMAGE}"]
     )
     (out / "images.json").write_bytes(images)
     changes = []

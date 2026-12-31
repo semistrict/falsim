@@ -10,7 +10,7 @@ Read [docs/internals/surface-parity.md](docs/internals/surface-parity.md). Ident
 
 ## File-Path Bulk I/O
 
-Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, large guest file exports) by accepting host file paths and writing directly to disk in `falsim cluster serve`, returning only compact structured metadata over gRPC. Keep gRPC unary payloads small and structured instead of piping bulk blobs.
+Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, large guest file exports) by accepting host file paths and writing directly to disk in `falsim serve`, returning only compact structured metadata over gRPC. Keep gRPC unary payloads small and structured instead of piping bulk blobs.
 
 - **Centralized host path resolution**: Route every host path field in the Python SDK through `_host_path()` (`sdk/python/falsim/cluster.py`), every host path field in the TypeScript SDK through `hostPath()` (`sdk/ts/sdk/src/paths.ts`), and every relative path in `crates/falsim-core/src/cluster_grpc.rs` through the server's `resolve_path` workdir helper; never pass raw `os.fspath` or unnormalized `PathBuf` directly to `std::fs`.
 
@@ -19,7 +19,7 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
 - Keep `sdk/python/falsim/` **async-only** (`asyncio` + pure-Python `grpclib`/`protobuf`; keep `falsim.guest` inside cluster VMs pure Python stdlib with zero third-party dependencies).
 - Keep the package modular by concern (`cluster.py`, `node.py`, `grpc_client.py`, `hid.py`, `types.py`, `guest.py`, `_proto/`). Host callers import `from falsim import Cluster`. Guest code inside cluster VMs imports `from falsim.guest import meta, signal, sim`.
 - Keep in-guest locks fork-safe (`os.register_at_fork`) so multithreaded guests that call `fork()` never inherit a locked probe or region mutex.
-- Before finishing any CLI or SDK change, run Clippy as described below and exercise affected methods end-to-end through their actual interfaces. Test local host RPCs against `falsim cluster serve` and guest controls inside a running cluster.
+- Before finishing any CLI or SDK change, run Clippy as described below and exercise affected methods end-to-end through their actual interfaces. Test local host RPCs against `falsim serve` and guest controls inside a running cluster.
 
 ## TypeScript SDK Architecture
 

@@ -1,6 +1,6 @@
 //! Coverage-guided warm cluster exploration over a pool of worker processes.
 //!
-//! Each worker runs in its own OS process (`falsim cluster _explore-worker`),
+//! Each worker runs in its own OS process (`falsim _explore-worker`),
 //! away from the others' Linux `mmap_lock` and KVM MMU notifier traffic. It
 //! boots the cluster once up to `root_until_ns`, takes one in-RAM
 //! [`Cluster::checkpoint`] there, and then runs lineages: rewind to the root,
@@ -1274,7 +1274,7 @@ fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<Option
     }
     if hdr[..4] != FRAME_MAGIC {
         bail!(
-            "invalid explore worker IPC magic {:?} (worker binary did not run `cluster _explore-worker`)",
+            "invalid explore worker IPC magic {:?} (worker binary did not run `falsim _explore-worker`)",
             &hdr[..4]
         );
     }
@@ -2335,7 +2335,7 @@ fn effective_branch_sample_ns(
 /// Lightweight [`crate::guest_control::GuestControlTarget`] adapter over a
 /// [`WarmCluster`]'s `Cluster` + `InMemoryJudgeObserver` so
 /// `http://falsim/sim/<op>` guest control calls execute identically under
-/// `falsim explore` and `falsim cluster run`.
+/// `falsim explore` and `falsim run`.
 struct WarmGuestControl<'a> {
     cluster: &'a mut Cluster,
     observer: &'a mut InMemoryJudgeObserver,
@@ -4406,7 +4406,7 @@ impl WarmCluster {
     }
 }
 
-/// Entrypoint for `falsim cluster _explore-worker`: boots one warm sequential
+/// Entrypoint for `falsim _explore-worker`: boots one warm sequential
 /// cluster, takes an in-RAM root checkpoint at `root_until_ns`, and serves
 /// lineage runs over stdin/stdout until `Shutdown` or EOF.
 pub fn run_explore_worker_stdio() -> Result<()> {
@@ -4606,7 +4606,7 @@ impl WorkerHandle {
         if std::env::var_os(WORKER_ACTIVE_ENV).is_some() {
             return Err(WorkerInitError::Fatal(anyhow!(
                 "refusing to recursively spawn explore worker process: binary ignored \
-                 `cluster _explore-worker` (dispatch `falsim_core::explore::run_explore_worker_stdio()` \
+                 `falsim _explore-worker` (dispatch `falsim_core::explore::run_explore_worker_stdio()` \
                  or set `FALSIM_EXPLORE_WORKER_BIN`)"
             )));
         }
@@ -4614,7 +4614,7 @@ impl WorkerHandle {
             falsim_vmm::affinity::pin_current_thread(cpu);
         }
         let mut child = Command::new(exe)
-            .args(["cluster", "_explore-worker"])
+            .args(["_explore-worker"])
             .env(WORKER_ACTIVE_ENV, "1")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -5161,7 +5161,7 @@ pub struct SearchResult {
 pub const COVERAGE_DIGEST_VERSION: u32 = 1;
 
 /// Compact deterministic coverage digest emitted by one exploration shard so
-/// `falsim cluster merge-reports` computes exact cross-shard coverage unions.
+/// `falsim merge-reports` computes exact cross-shard coverage unions.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExploreCoverageDigest {
     pub format_version: u32,
@@ -6139,9 +6139,9 @@ struct Entry {
     features_count: usize,
     /// Compact hashes of novel features discovered by this entry (capped).
     novel_feature_hashes: Vec<u64>,
-    /// The host time its run took, about what a child of it costs: a child
-    /// replays the entry's run to its fork and runs on from there.
-    wall_ms: u64,
+    /// Absolute simulated work, including the prefix restored from a checkpoint.
+    /// Host elapsed time varies with load and must not affect seeded choices.
+    cluster_step: u64,
 }
 
 /// Key in the capped secondary frontier pool (cross-node concurrent probe pairs
@@ -6915,21 +6915,11 @@ impl<'a> Search<'a> {
     /// reuse across bursts.
     fn pick_target(&mut self, wid: usize) -> (Target, usize, u64, u16) {
         let root_ns = self.root_ns;
-        let full_ms = |e: &Entry| -> f64 {
-            let w = e.wall_ms.max(1) as f64;
-            if e.report.parent.is_none() {
-                return w;
-            }
-            let from = e.report.lineage.last().map_or(0, |s| s.from_ns);
-            let span = e.end_ns.saturating_sub(root_ns).max(1) as f64;
-            let rem = e.end_ns.saturating_sub(from).max(1) as f64;
-            // Scale a checkpoint-cached tail's wall time up to a full run's
-            // equivalent so late-forked entries don't get a 10x bias for
-            // having almost no runway left.
-            w * (span / rem).min(10.0)
-        };
-        let mean_ms =
-            self.corpus.iter().map(full_ms).sum::<f64>() / self.corpus.len().max(1) as f64;
+        // A restored worker resumes at the saved step. Its final step already
+        // includes the prefix, so only discount the next worker's cached part.
+        let full_steps = |e: &Entry| e.cluster_step.max(1) as f64;
+        let mean_steps =
+            self.corpus.iter().map(full_steps).sum::<f64>() / self.corpus.len().max(1) as f64;
         let completed = self.completed_runs.max(1);
         let root_runs = self.root_runs.max(1);
         let has_features = !self.earliest.is_empty();
@@ -7015,7 +7005,7 @@ impl<'a> Search<'a> {
                     };
                     let wins = self.secondary_wins.get(&key).copied().unwrap_or(0.0);
                     let entry = &self.corpus[pt.entry];
-                    let base = full_ms(entry);
+                    let base = full_steps(entry);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let cached_ns = self.worker_cached_ns(wid, pt.entry, pt.at_ns);
                     let expected = if cached_ns > root_ns {
@@ -7025,7 +7015,7 @@ impl<'a> Search<'a> {
                     } else {
                         base
                     };
-                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let cost = (expected / mean_steps).clamp(0.1, 10.0);
                     let runway =
                         (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let picks = f64::from(pt.picks);
@@ -7110,7 +7100,7 @@ impl<'a> Search<'a> {
                 .map(|(idx, pt)| {
                     let progress = ((pt.value as f64 + 1.0) / (best + 1.0)).powi(2);
                     let entry = &self.corpus[pt.entry];
-                    let base = full_ms(entry);
+                    let base = full_steps(entry);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let cached_ns = self.worker_cached_ns(wid, pt.entry, pt.at_ns);
                     let expected = if cached_ns > root_ns {
@@ -7120,7 +7110,7 @@ impl<'a> Search<'a> {
                     } else {
                         base
                     };
-                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let cost = (expected / mean_steps).clamp(0.1, 10.0);
                     let runway =
                         (entry.end_ns.saturating_sub(pt.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let picks = f64::from(pt.picks);
@@ -7318,7 +7308,7 @@ impl<'a> Search<'a> {
                     };
                     let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
                     let entry = &self.corpus[ep.entry];
-                    let base = full_ms(entry);
+                    let base = full_steps(entry);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let cached_ns = self.worker_cached_ns(wid, ep.entry, ep.at_ns);
                     let expected = if cached_ns > root_ns {
@@ -7328,7 +7318,7 @@ impl<'a> Search<'a> {
                     } else {
                         base
                     };
-                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let cost = (expected / mean_steps).clamp(0.1, 10.0);
                     let runway =
                         (entry.end_ns.saturating_sub(ep.at_ns) as f64 / span).clamp(0.05, 1.0);
                     let decay = (1.0 + picks) * (1.0 + picks);
@@ -7387,7 +7377,7 @@ impl<'a> Search<'a> {
                     let picks = f64::from(point_picks.get(&key).copied().unwrap_or(0));
                     let wins = self.feature_wins.get(f).copied().unwrap_or(0.0);
                     let entry = &self.corpus[entry_idx];
-                    let base = full_ms(entry);
+                    let base = full_steps(entry);
                     let span = entry.end_ns.saturating_sub(root_ns).max(1) as f64;
                     let cached_ns = self.worker_cached_ns(wid, entry_idx, t);
                     let expected = if cached_ns > root_ns {
@@ -7397,7 +7387,7 @@ impl<'a> Search<'a> {
                     } else {
                         base
                     };
-                    let cost = (expected / mean_ms).clamp(0.1, 10.0);
+                    let cost = (expected / mean_steps).clamp(0.1, 10.0);
                     let runway = (entry.end_ns.saturating_sub(t) as f64 / span).clamp(0.05, 1.0);
                     let decay = (1.0 + picks) * (1.0 + picks);
                     (
@@ -9235,7 +9225,7 @@ impl<'a> Search<'a> {
                 drawn_buggify: coverage.buggify_sites,
                 features_count: total_run_features,
                 novel_feature_hashes,
-                wall_ms: outcome.wall_ms,
+                cluster_step: outcome.cluster_step,
             });
         }
         if admitted_to_corpus || total_new_features > 0 {
@@ -10664,7 +10654,7 @@ pub(crate) fn schedule_recovery(cfg: &mut ClusterConfig, quiesce_at_ns: u64) {
 }
 
 /// Result returned by [`replay_minimized_reproducer_with_record`] (shared by
-/// CLI `falsim cluster replay-repro` and gRPC `ClusterService.ReplayReproducer`).
+/// CLI `falsim replay-repro` and gRPC `ClusterService.ReplayReproducer`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ReplayReproducerReport {
     pub name: String,
@@ -10681,7 +10671,7 @@ pub struct ReplayReproducerReport {
 }
 
 /// Result returned by [`minimize_reproducer_artifact`] (shared by CLI
-/// `falsim cluster minimize` and gRPC `ClusterService.MinimizeReproducer`).
+/// `falsim minimize` and gRPC `ClusterService.MinimizeReproducer`).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MinimizeReproducerReport {
     pub name: String,
@@ -12585,7 +12575,7 @@ pub fn default_explore_jobs(node_count: usize) -> usize {
 }
 
 /// High-level options for [`explore_cluster_spec`] (shared by CLI
-/// `falsim cluster explore` and gRPC `ClusterService.Explore`).
+/// `falsim explore` and gRPC `ClusterService.Explore`).
 #[derive(Clone, Debug)]
 pub struct ExploreSpecOptions {
     pub mode: ExploreMode,
@@ -12665,8 +12655,8 @@ pub struct ExploreSpecOptions {
     pub minimize_out: Option<PathBuf>,
     /// Optional host path to atomically export the first failing branch as a
     /// standalone reproducer JSON without requiring inline minimization (so it
-    /// can be replayed or minimized later via `falsim cluster replay-repro` /
-    /// `falsim cluster minimize`).
+    /// can be replayed or minimized later via `falsim replay-repro` /
+    /// `falsim minimize`).
     pub repro_out: Option<PathBuf>,
     /// Optional host path to atomically write a self-contained HTML campaign
     /// property scorecard.
@@ -12684,7 +12674,7 @@ pub struct ExploreSpecOptions {
     /// Optional host path to atomically write the JSON [`ExploreReport`].
     pub report_out: Option<PathBuf>,
     /// Optional host path to atomically write a compact [`ExploreCoverageDigest`]
-    /// for exact cross-shard coverage merging in `falsim cluster merge-reports`.
+    /// for exact cross-shard coverage merging in `falsim merge-reports`.
     pub coverage_out: Option<PathBuf>,
     /// Optional host path to load a persisted exploration corpus JSON file
     /// (`--corpus-in`) to seed the run's frontier from prior runs. Overrides
@@ -14645,16 +14635,37 @@ mod tests {
         assert_eq!(s.earliest[&feature(2)], (0, 900));
     }
 
-    /// Of two features of the same kind, the one whose entry's run took a
-    /// tenth the time is picked about ten times as often.
+    #[test]
+    fn guided_targets_ignore_host_timing() {
+        let cfg = config(ExploreMode::Guided);
+        let choices = |times: [u64; 2]| {
+            let mut search = Search::new(&cfg, 0, 2, 1);
+            for (probe, wall_ms) in [1u16, 2].into_iter().zip(times) {
+                let job = search.next_job().expect("root");
+                let mut run = result(&[(feature(probe), 5)], 10);
+                run.outcome.wall_ms = wall_ms;
+                run.outcome.cluster_step = 100;
+                search.take(job, run);
+            }
+            (0..64)
+                .map(|_| search.pick_target(0).1)
+                .collect::<Vec<_>>()
+        };
+        let picks = choices([1, 100]);
+        assert!(picks.contains(&0) && picks.contains(&1));
+        assert_eq!(picks, choices([100, 1]));
+    }
+
+    /// Of two features of the same kind, the one whose run took a tenth
+    /// as many simulated steps is picked about ten times as often.
     #[test]
     fn cheap_entries_are_picked_more() {
         let cfg = config(ExploreMode::Guided);
         let mut s = Search::new(&cfg, 0, 0, 1);
-        for (probe, wall_ms) in [(1u16, 100u64), (2, 1_000)] {
+        for (probe, steps) in [(1u16, 100u64), (2, 1_000)] {
             let job = s.next_job().expect("a job");
             let mut r = result(&[(feature(probe), 5)], 10);
-            r.outcome.wall_ms = wall_ms;
+            r.outcome.cluster_step = steps;
             s.take(job, r);
         }
         let mut picks = [0u32; 2];
@@ -14786,7 +14797,7 @@ mod tests {
         for probe in [1u16, 2] {
             let job = s.next_job().expect("root");
             let mut r = result(&[(feature(probe), 800)], 1_000);
-            r.outcome.wall_ms = 500;
+            r.outcome.cluster_step = 500;
             s.take(job, r);
         }
         s.note_worker_cache(0, 0, 800);
@@ -15255,7 +15266,8 @@ mod tests {
                     // Random high-entropy noise max-probe.
                     r.coverage.max_values.push((0, 9003, noisy_max, noisy_max_at));
                 }
-                r.outcome.wall_ms = (t - ROOT_NS) / MS;
+                r.outcome.cluster_step = (t - ROOT_NS) / MS;
+                r.outcome.wall_ms = r.outcome.cluster_step;
                 if failed {
                     r.outcome.passed = false;
                     r.outcome.failure_reasons = vec!["streak".into()];

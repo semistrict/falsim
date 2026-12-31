@@ -19,7 +19,7 @@ BIN = Path(os.environ.get("FALSIM_BIN", ROOT / "target/release/falsim")).resolve
 
 
 def cluster(*args):
-    return json.loads(subprocess.check_output([BIN, "cluster", *args]))
+    return json.loads(subprocess.check_output([BIN, *args]))
 
 
 def prepare(out, browser):
@@ -33,23 +33,29 @@ def prepare(out, browser):
         node["image"] = "docker-daemon:" + node["image"]
         for mount in node.get("mounts", []):
             path = (EXAMPLE / mount["source"]).resolve(strict=True)
-            if not mount["read_only"] or not path.is_file():
-                raise ValueError(f"expected read-only file at {path}")
+            if not mount["read_only"]:
+                raise ValueError(f"expected read-only mount at {path}")
             mount["source"] = str(path)
-            sources[path] = path.read_bytes()
+            for source in sorted(path.rglob("*")) if path.is_dir() else [path]:
+                if source.is_file():
+                    sources[source] = source.read_bytes()
     if not sources:
         raise ValueError("Compose did not produce any source mounts")
     inline = copy.deepcopy(spec)
     for node in inline["nodes"]:
         for mount in node.pop("mounts", []):
             path = Path(mount["source"])
-            node["files"].append(
-                dict(
-                    path=mount["target"],
-                    contents=sources[path].decode(),
-                    mode=path.stat().st_mode & 0o7555,
+            for source, data in sources.items():
+                if not source.is_relative_to(path):
+                    continue
+                target = Path(mount["target"]) / source.relative_to(path)
+                node["files"].append(
+                    dict(
+                        path=str(target),
+                        contents=data.decode(),
+                        mode=source.stat().st_mode & 0o7555,
+                    )
                 )
-            )
     images = cluster("pull", "--json", *(node["image"] for node in spec["nodes"]))
     metadata = dict(
         images=images["images"],
@@ -67,7 +73,6 @@ def run(directory, spec, arm, workers):
     (directory / "spec.json").write_text(json.dumps(spec))
     cmd = [
         BIN,
-        "cluster",
         "run",
         "spec.json",
         "--json",

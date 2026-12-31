@@ -170,7 +170,7 @@ def sample(build, worker, config, args, folder, profile=None):
     document = spec(mode, size, width, nodes, args.seed, args.dirty_mib, args.image, window)
     (project / "test.json").write_text(json.dumps(document))
     env = {**build.env, "FALSIM_PROGRESS": "off", "FALSIM_BENCH_CALLBACKS": "1"}
-    cmd = [build.launcher, "cluster"]
+    cmd = [build.launcher]
     monitor = Monitor(profile, args.perf)
     workers = min(args.workers or cores, width)
     argv = [
@@ -418,7 +418,7 @@ def run(args):
     for build in builds:
         image = json.loads(
             subprocess.check_output(
-                [build.launcher, "cluster", "pull", "--json", args.image],
+                [build.launcher, "pull", "--json", args.image],
                 env=build.env,
                 timeout=args.timeout,
             )

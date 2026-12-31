@@ -1,8 +1,8 @@
 //! End-to-end integration tests for immutable read-only ext4 rootfs backing via
 //! both `/dev/pmem0` (local `.ext4` files) and read-only `virtio-blk` over
 //! `nbd+unix://` (coexisting with writable `/data` `virtio-blk`), plus sharded
-//! `falsim cluster explore` (`--shard`, `--coverage-out`, `--report-out`,
-//! `--known-probes-file`, `--progress json`) and `falsim cluster merge-reports`.
+//! `falsim explore` (`--shard`, `--coverage-out`, `--report-out`,
+//! `--known-probes-file`, `--progress json`) and `falsim merge-reports`.
 //!
 //! Skips cleanly when `/dev/kvm`, `FALSIM_KERNEL`/`FALSIM_INITRD`, `mkfs.ext4`,
 //! or static `busybox` are unavailable.
@@ -457,7 +457,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
     assert_eq!(hash_before, hash_after, "backing ext4 image was mutated");
 
     // 3. Sharded CLI explore (0/2 and 1/2) over nbd+unix:// + --progress json +
-    // --known-probes-file + --coverage-out + `falsim cluster merge-reports`.
+    // --known-probes-file + --coverage-out + `falsim merge-reports`.
     let spec_nbd_path = tmp.0.join("spec-nbd.json");
     fs::write(&spec_nbd_path, &spec_nbd_json).expect("write spec-nbd.json");
     let probes_path = tmp.0.join("known-probes.json");
@@ -476,7 +476,6 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
             .args([
                 "--progress",
                 "json",
-                "cluster",
                 "explore",
             ])
             .arg(&spec_nbd_path)
@@ -505,7 +504,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
             .arg(&cov_path)
             .arg("--json")
             .output()
-            .expect("spawn falsim cluster explore");
+            .expect("spawn falsim explore");
         assert!(
             out.status.success(),
             "shard {idx} explore failed ({}):\nstdout:\n{}\nstderr:\n{}",
@@ -540,7 +539,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
     let merged_json_path = tmp.0.join("merged.json");
     let merged_html = tmp.0.join("merged.html");
     let merge_out = Command::new(falsim_bin)
-        .args(["cluster", "merge-reports"])
+        .args(["merge-reports"])
         .args(&shard_reports)
         .arg("--coverage")
         .args(&shard_digests)
@@ -550,7 +549,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         .arg(&merged_html)
         .arg("--json")
         .output()
-        .expect("spawn falsim cluster merge-reports");
+        .expect("spawn falsim merge-reports");
     assert!(
         merge_out.status.success(),
         "merge-reports failed: {}",

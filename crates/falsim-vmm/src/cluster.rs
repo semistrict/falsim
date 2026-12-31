@@ -219,7 +219,7 @@ pub trait ClusterObserver {
         false
     }
     /// Optional exact guest step at which `node` must pause mid-slice (used by
-    /// `falsim cluster seek` / `cat` / `files` / `gdb` in parallel mode).
+    /// `falsim shell` / `cat` / `files` / `gdb` in parallel mode).
     fn node_step_limit(&self, _node: usize) -> Option<u64> {
         None
     }
@@ -2692,7 +2692,7 @@ fn worker_loop(
 /// each OS process may hold at most one VM).
 #[cfg(not(target_os = "macos"))]
 pub fn run_process_worker_stdio() -> Result<()> {
-    bail!("cluster _worker is only used on macOS Hypervisor.framework")
+    bail!("_worker is only used on macOS Hypervisor.framework")
 }
 
 #[cfg(target_os = "macos")]
@@ -3018,7 +3018,7 @@ mod proc_worker {
         }
         if hdr[..4] != FRAME_MAGIC {
             bail!(
-                "invalid cluster worker IPC magic {:?} (worker binary did not run `cluster _worker`)",
+                "invalid cluster worker IPC magic {:?} (worker binary did not run `falsim _worker`)",
                 &hdr[..4]
             );
         }
@@ -3045,7 +3045,7 @@ mod proc_worker {
             if std::env::var_os(WORKER_ACTIVE_ENV).is_some() {
                 bail!(
                     "refusing to recursively spawn macOS HVF cluster worker for node {name}: \
-                     the spawned binary ignored `cluster _worker` (dispatch \
+                     the spawned binary ignored `falsim _worker` (dispatch \
                      `falsim_vmm::cluster::run_process_worker_stdio()` or set \
                      `FALSIM_CLUSTER_WORKER_BIN` to the `falsim` executable)"
                 );
@@ -3055,7 +3055,7 @@ mod proc_worker {
                 _ => std::env::current_exe().context("locating current rewind executable")?,
             };
             let mut child = Command::new(&exe)
-                .args(["cluster", "_worker"])
+                .args(["_worker"])
                 .env(WORKER_ACTIVE_ENV, "1")
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
@@ -4747,7 +4747,11 @@ pub struct NodeCoverageMeta {
     pub syscall_clear_gen: u64,
 }
 
+mod startup;
+pub use startup::{StartupMismatch, STARTUP_BYTES};
+
 struct LiveNode {
+    startup: Option<startup::Journal>,
     #[cfg(target_os = "macos")]
     node_idx: usize,
     cfg: ClusterNodeConfig,
@@ -4972,6 +4976,15 @@ impl LiveNode {
     }
 
     fn deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
+        if self.startup.is_none() {
+            return self.live_deliver_rx_frame(frame);
+        }
+        self.device_call(startup::Input::Ethernet(frame), |node| {
+            node.live_deliver_rx_frame(frame)
+        })
+    }
+
+    fn live_deliver_rx_frame(&mut self, frame: &[u8]) -> Result<bool> {
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let Some(m) = opt.as_mut() else {
@@ -5001,6 +5014,15 @@ impl LiveNode {
     }
 
     fn deliver_vsock_response(&mut self, conn_id: u64, resp: Vec<u8>) -> Result<()> {
+        if self.startup.is_none() {
+            return self.live_deliver_vsock_response(conn_id, resp);
+        }
+        self.device_call(startup::Input::Vsock(conn_id, &resp), |node| {
+            node.live_deliver_vsock_response(conn_id, resp.clone())
+        })
+    }
+
+    fn live_deliver_vsock_response(&mut self, conn_id: u64, resp: Vec<u8>) -> Result<()> {
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 let Some(m) = opt.as_mut() else {
@@ -5086,6 +5108,15 @@ impl LiveNode {
     }
 
     fn advance_idle_to(&mut self, target_local: u64) -> Result<()> {
+        if self.startup.is_none() {
+            return self.live_advance_idle_to(target_local);
+        }
+        self.device_call(startup::Input::Idle(target_local), |node| {
+            node.live_advance_idle_to(target_local)
+        })
+    }
+
+    fn live_advance_idle_to(&mut self, target_local: u64) -> Result<()> {
         match &mut self.backend {
             NodeBackend::Local(opt) => {
                 if let Some(m) = opt.as_mut() {
@@ -7818,6 +7849,7 @@ impl Cluster {
                 let mut live_cfg = node_cfg.clone();
                 live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
                 nodes.push(LiveNode {
+                    startup: None,
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
                     cfg: live_cfg,
@@ -7897,6 +7929,7 @@ impl Cluster {
                 let mut live_cfg = node_cfg.clone();
                 live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
                 nodes.push(LiveNode {
+                    startup: None,
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
                     cfg: live_cfg,
@@ -8095,6 +8128,7 @@ impl Cluster {
                     .unwrap_or_else(|| live_cfg.config.schedule.clone());
                 let fast_restart = live_cfg.config.fast_restart;
                 let mut live = LiveNode {
+                    startup: None,
                     node_idx: idx,
                     cfg: live_cfg,
                     backend: NodeBackend::Worker(worker),
@@ -8277,6 +8311,7 @@ impl Cluster {
                 .unwrap_or_else(|| live_cfg.config.schedule.clone());
             let fast_restart = live_cfg.config.fast_restart;
             let mut live = LiveNode {
+                startup: None,
                 #[cfg(target_os = "macos")]
                 node_idx: idx,
                 cfg: live_cfg,
@@ -11482,6 +11517,7 @@ impl Cluster {
                 incarnation: node.incarnation,
             });
         }
+        self.startup_boundary()?;
         Ok(ClusterKeyframe {
             cluster_step: self.cluster_step,
             cluster_ns: self.cluster_ns,
@@ -13410,7 +13446,7 @@ impl Cluster {
         })
     }
 
-    fn execute_batch(
+    fn dispatch_batch(
         &mut self,
         batch: &[(usize, u64, u64, u64, bool)],
         deadline: Option<Instant>,
@@ -13673,7 +13709,7 @@ impl Cluster {
     }
 
     /// Enables live host-to-guest TCP bridging on non-80 ports of `CONTROL_MAC`
-    /// for interactive read-only fork inspection (`falsim cluster forward`).
+    /// for interactive read-only fork inspection (`falsim inspect`).
     pub fn enable_host_bridge(&mut self, fallback_ip: [u8; 4]) {
         self.switch.enable_host_bridge(fallback_ip);
     }
@@ -14338,6 +14374,7 @@ mod tests {
             parallel: false,
         };
         let node = LiveNode {
+            startup: None,
             #[cfg(target_os = "macos")]
             node_idx: 0,
             cfg: node_cfg,
@@ -14781,6 +14818,7 @@ mod tests {
         #[cfg(not(target_os = "macos"))]
         let _ = idx;
         LiveNode {
+            startup: None,
             #[cfg(target_os = "macos")]
             node_idx: idx,
             cfg: dummy_node_cfg(name),
