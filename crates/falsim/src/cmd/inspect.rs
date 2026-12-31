@@ -427,7 +427,10 @@ pub(crate) fn diagnose(home: &Home, args: DiagnoseArgs) -> Result<ExitCode> {
         println!("{}", serde_json::to_string(&report)?);
         report
     } else {
-        let temp = tempfile::tempdir()?;
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()?;
         let output = temp.path().join("result");
         eprintln!("falsim: diagnostic output from a resumed fork at step {}", args.step);
         let report = diagnose::run(home, &recording, request, &output)?;

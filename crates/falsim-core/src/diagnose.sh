@@ -5,14 +5,14 @@ pid=$1
 count=$2
 shift 2
 dir=$("$B" mktemp -d /tmp/falsim-diagnose.XXXXXX)
-invoke() {
+# Shift off the paths only in the subshell that runs the command.
+(
     shift "$count"
     kill -CONT "$pid"
     code=0
     ("$@") </dev/null >"$dir/stdout" 2>"$dir/stderr" || code=$?
     printf '%s\n' "$code" >"$dir/status"
-}
-invoke "$@"
+)
 i=0
 while [ "$i" -lt "$count" ]; do
     if [ -f "$1" ]; then

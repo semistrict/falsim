@@ -51,6 +51,7 @@ def record(case):
 
 
 def check(directory, report):
+    assert directory.stat().st_mode & 0o777 == 0o700
     assert report["observation"] == "resumed_fork" and report["exit_code"] == 0, report
     assert json.loads((directory / "result.json").read_bytes()) == report
     assert b"Created" in (directory / "stdout").read_bytes()
@@ -95,6 +96,9 @@ async def verify(case, run):
     # A command argument is data, including quotes, newlines and metacharacters.
     arg = "x'\n$(echo bad)\t$PATH"
     assert subprocess.check_output([*cmd, "--", "printf", "%s", arg]) == arg.encode()
+    # The helper must not shadow a requested command with a shell function.
+    absent = subprocess.run([*cmd, "--", "invoke", "true"], capture_output=True)
+    assert absent.returncode == 127 and b"invoke" in absent.stderr, absent
     for extra, reason in [
         (["--timeout-ms", "250", "--", "sh", "-c", "while :; do :; done"], b"timed out"),
         (["--export", DUMP, "--", "true"], b"missing diagnostic file"),

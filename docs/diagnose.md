@@ -17,7 +17,9 @@ jq '.threadDump.threadContainers[].threads[] | select(.name == "parked-credit")'
   investigation/artifacts/threads.json
 ```
 
-The output directory must be new. Its parent must exist. Without `-o` the
+The output directory must be new. Its parent must exist. Falsim creates
+the directory with owner-only access and refuses to replace a directory
+created while the command runs. Without `-o` the
 CLI forwards stdout and stderr after the command finishes. With `-o` it
 writes raw `stdout`, `stderr` and a `result.json` summary and prints the
 summary. Both modes return the command's exit code. Each `--export` copies

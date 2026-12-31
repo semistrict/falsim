@@ -13,6 +13,7 @@ workspace = true
 
 [dependencies]
 tempfile = "3"
+rustix = { version = "1", features = ["fs"] }
 falsim-init = { version = "0.5.0", path = "../falsim-init" }
 falsim-trace = { version = "0.5.0", path = "../falsim-trace" }
 falsim-store = { version = "0.5.0", path = "../falsim-store" }

@@ -2681,7 +2681,9 @@ export class Cluster<TNodeName extends string = string> {
     };
     const resolved = this.resolveCluster(opts.cluster);
     if (resolved !== undefined) req.cluster = resolved;
-    return this.grpc.invokeJson("Diagnose", req);
+    // Only the server knows when preparation and replay have completed
+    // and the diagnostic timeout starts.
+    return this.grpc.invokeJson("Diagnose", req, null);
   }
 
   /** Export JSON Lines after a verified replay. See docs/tracing.md. */

@@ -9,6 +9,7 @@ use falsim_vmm::Input;
 use serde::Serialize;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::Duration;
@@ -219,6 +220,20 @@ impl Capture {
     }
 }
 
+fn stage(parent: &Path) -> io::Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+}
+
+fn publish(mut staged: tempfile::TempDir, output: &Path) -> io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    // The destination may have appeared during replay or capture.
+    renameat_with(CWD, staged.path(), CWD, output, RenameFlags::NOREPLACE)?;
+    staged.disable_cleanup(true);
+    Ok(())
+}
+
 /// Run one command after resuming the target. Publish the whole directory
 /// on completion, including for nonzero command exit codes.
 pub fn run(home: &Home, run: &ClusterRun, request: Request, output: &Path) -> Result<Report> {
@@ -228,7 +243,7 @@ pub fn run(home: &Home, run: &ClusterRun, request: Request, output: &Path) -> Re
     ensure!(timeout_ms > 0, "diagnostic timeout must be positive");
     ensure!(!output.try_exists()?, "diagnostic output already exists");
     let parent = output.parent().context("invalid output directory")?;
-    let staged = tempfile::tempdir_in(parent)?;
+    let staged = stage(parent)?;
     let name = run.resolve_node_name(&request.node)?;
     let node = run.node_run(name)?;
     let step = node.check_step(request.step)?;
@@ -291,13 +306,37 @@ pub fn run(home: &Home, run: &ClusterRun, request: Request, output: &Path) -> Re
         missing_artifacts,
     };
     fs::write(dir.join("result.json"), serde_json::to_vec(&report)?)?;
-    fs::rename(dir, output)?;
+    publish(staged, output)?;
     Ok(report)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publication_is_private_and_never_replaces_a_late_destination() -> Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let parent = tempfile::tempdir()?;
+        let output = parent.path().join("result");
+        let staged = stage(parent.path())?;
+        let scratch = staged.path().to_owned();
+        assert_eq!(fs::metadata(&scratch)?.mode() & 0o777, 0o700);
+        fs::write(scratch.join("stdout"), b"private")?;
+        fs::create_dir(&output)?;
+        let original = fs::metadata(&output)?.ino();
+        assert_eq!(
+            publish(staged, &output).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::metadata(&output)?.ino(), original);
+        assert!(fs::read_dir(&output)?.next().is_none());
+        assert!(!scratch.try_exists()?);
+        fs::remove_dir(&output)?;
+        publish(stage(parent.path())?, &output)?;
+        assert_eq!(fs::metadata(output)?.mode() & 0o777, 0o700);
+        Ok(())
+    }
 
     fn response(status: &[u8], key: &str, kind: tar::EntryType) -> Vec<u8> {
         let mut archive = tar::Builder::new(Vec::new());
