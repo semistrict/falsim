@@ -1,0 +1,4 @@
+.astro/
+.cloudflare/
+dist/
+options/

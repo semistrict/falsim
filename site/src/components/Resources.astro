@@ -1,0 +1,32 @@
+---
+import { repo } from "../links";
+
+const guides = [
+  ["Test recovery", "Crash a database after a write and check which records survive the restart.", "docs/recovery.md"],
+  ["Trace a failure", "Add a trace point to a recording and inspect what the program did before it failed.", "docs/tracing.md"],
+  ["Check a property", "Write an assertion in your application and test it across seeds and thread schedules.", "docs/tutorial-properties.md"],
+];
+---
+<section class="wrap" aria-labelledby="guides">
+  <h2 class="label" id="guides">Field guides</h2>
+  <div>
+    {guides.map(([title, detail, path]) => (
+      <a href={repo + "/blob/main/" + path}>
+        <h3>{title} <span aria-hidden="true">↗</span></h3>
+        <p>{detail}</p>
+      </a>
+    ))}
+  </div>
+</section>
+<style>
+  section { padding: 64px 0 82px; border-bottom: 1px solid var(--line); }
+  div { display:grid; grid-template-columns:repeat(3, 1fr); gap: 5%; margin-top:28px; }
+  h3 { font-size:clamp(19px,1.9vw,29px); letter-spacing:-.04em; }
+  p { margin-top:10px; font-size:16px; color:var(--sub); }
+  a:hover { text-decoration:none; }
+  a:hover h3 { text-decoration:underline; text-underline-offset:4px; }
+  @media(max-width:850px) {
+    div { grid-template-columns:1fr; gap:28px; }
+    section { padding:48px 0; }
+  }
+</style>

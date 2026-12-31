@@ -1,0 +1,27 @@
+---
+import Actions from "../components/Actions.astro";
+import Machine from "../components/Machine.astro";
+---
+<section class="wrap">
+  <div>
+    <p class="label">Deterministic simulation testing</p>
+    <h1>Make failures<br/>repeatable<span>.</span></h1>
+    <p class="intro">Falsim runs Linux workloads in deterministic virtual machines. Catch a race condition once, replay it bit for bit, then branch from the moment it went wrong.</p>
+    <Actions />
+  </div>
+  <Machine />
+</section>
+<style>
+  section { display:grid; grid-template-columns: 50% 50%; align-items:center; padding:clamp(42px,4.5vw,74px) 0; }
+  .label { display:flex; align-items:center; gap:12px; }
+  .label::before { content:""; width:10px; height:10px; background:var(--accent); }
+  h1 { font-size: clamp(48px, 6.65vw, 97px); font-weight: 800; letter-spacing:-.051em; line-height:1.06; margin:30px 0 26px; }
+  span { color:var(--accent); }
+  .intro { max-width: 475px; width:92%; font-size:clamp(17px,1.4vw,21px); color:var(--sub); letter-spacing:-.018em; margin-bottom: 38px; }
+  @media(max-width:850px) {
+    section { grid-template-columns:1fr; gap:24px; }
+    .intro { width:auto; max-width:540px; margin-bottom:26px; }
+    h1 { font-size:clamp(44px,12.5vw,80px); margin:22px 0; }
+    .label { font-size:11px; }
+  }
+</style>

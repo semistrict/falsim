@@ -1,0 +1,70 @@
+---
+import Actions from "../components/Actions.astro";
+---
+<section>
+  <div class="wrap">
+    <div class="copy">
+      <p class="label"><span aria-hidden="true">▶▶</span> Deterministic simulation</p>
+      <h1>Falsim</h1>
+      <p class="intro">Give your Linux cluster a rewind button. Catch a flaky test, replay the exact run and fork a new timeline.</p>
+      <Actions />
+    </div>
+    <svg viewBox="0 0 560 445" role="img" aria-label="A leaping pixel rabbit with two echoes of its earlier positions">
+      <defs>
+        <path id="hare" d="M0 14h2v-2h3v-2h3V9h9V7h-3V6h-3V4H9V2H8V0h6v1h3v1h2v2h2V2h-1V0h5v2h2v3h1v2h3v2h2v2h2v4h-2v1h-6v2h6v-1h3v4h-2v1H24v-2h-3v1h-6v-1h-3v2H9v2H2v-3h3v-2H2v-1H0Z" />
+        <path id="spark" d="M-3-14h6v9h4v2h7v6H7v2H3v9h-6V5h-4V3h-7v-6h7v-2h4Z"/>
+      </defs>
+      <g fill="#d5ff49">
+        <use href="#spark" x="122" y="87"/><use href="#spark" x="513" y="69"/>
+        <use href="#spark" x="363" y="358"/>
+      </g>
+      <path d="M32 139h45m-12 25h68m-129 55h112m-68 33h41m-61 78h102m-69 18h33M410 310h89" stroke="#92deff" stroke-width="4"/>
+      <g transform="translate(45 135) scale(8)" fill="var(--bg)" stroke="#778ffb" stroke-width=".45">
+        <use href="#hare"/>
+        <use href="#hare" x="10" y="-3" stroke="#74e9ff"/>
+        <g class="jump">
+          <use href="#hare" x="20" y="-6" fill="#0b1e95" stroke="none"/>
+          <g transform="translate(20 -7)" stroke="none">
+            <use href="#hare" fill="#fffcef"/>
+            <path d="M11 2h3v1h3v2h2v1h-4V5h-2V4h-2Z" fill="#fa9388"/>
+            <path d="M28 10h2v3h-2zM34 13h1v1h-1z" fill="#071871"/>
+            <path d="M27 14h2v1h-2Z" fill="#fa9388"/>
+            <path d="M5 19h4v-2h3v3H9v2H5zm10-1h6v2h-6zm9 1h7v2h-7zM2 16h3v2H2z" fill="#b7cffb"/>
+            <path d="M21 8h2v3h1v3h2v2h-3v-2h-1v-2h-1v-2h-5V8Z" fill="#fa513e"/>
+            <path d="M21 9h-6V8h-5V7H4v2h5v1h5v1h7Z" fill="#ff6543"/>
+          </g>
+        </g>
+      </g>
+      <path d="M6 42h6v6H6zm281 14h6v6h-6zm170 300h7v7h-7zm-224 42h6v6h-6zM153 356h8v8h-8z" fill="#fffcef"/>
+    </svg>
+  </div>
+  <svg class="floor" viewBox="0 0 1440 105" preserveAspectRatio="none" aria-hidden="true">
+    <defs>
+      <pattern id="ground" width="36" height="36" patternUnits="userSpaceOnUse">
+        <path d="M0 0h18v18H0zm18 18h18v18H18Z" fill="#1429b6"/>
+      </pattern>
+    </defs>
+    <path d="M0 72H1440V105H0Z" fill="url(#ground)"/>
+    <path d="M0 67H1440M75 65V47h20v20m930 0V48h20v19m247 0V39h28V16h58v24h25v27" fill="#2339dd" stroke="#fffcef" stroke-width="5"/>
+    <path d="M185 66V52h-8m8 9h10V48h9m970 18V49h-10v-8m10 16h12V36m-36 30V55h-9" fill="none" stroke="#d5ff49" stroke-width="6" />
+  </svg>
+</section>
+<style>
+  section { overflow:hidden; }
+  .wrap { display:grid; grid-template-columns: 49% 51%; align-items:center; padding:clamp(64px,7vw,106px) 0 0; }
+  .copy { position:relative; z-index:1; }
+  .label { color:var(--accent); }
+  .label span { letter-spacing:-.14em; margin-right:6px; }
+  h1 { font: 400 clamp(72px,11.6vw,167px)/1.06 "Archivo Black",sans-serif; letter-spacing:-.06em; margin: 12px 0 24px -.05em; text-shadow: 0 .06em #0b1e95; }
+  .intro { font-size:clamp(16px,1.37vw,21px); max-width:480px; margin-bottom:36px; width:90%; letter-spacing:-.025em; }
+  svg { width:100%; display:block; shape-rendering:crispEdges; }
+  .floor { height:clamp(58px,8vw,138px); }
+  .jump { animation:leap 2.4s steps(4) 2; }
+  @keyframes leap { 50% { transform: translateY(-2px); } }
+  @media(max-width:900px) {
+    .wrap { grid-template-columns:1fr; padding-top:48px; }
+    h1 { font-size:clamp(76px,23vw,138px); }
+    .intro { width:auto; margin-bottom:24px; }
+    svg:not(.floor) { max-width:460px; margin: 16px auto -20px; }
+  }
+</style>

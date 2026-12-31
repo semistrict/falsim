@@ -1,0 +1,76 @@
+---
+import Actions from "../components/Actions.astro";
+const lanes = [
+  { y: 64, hue: "#98ffde", label: "Replay", x: 1030 },
+  { y: 183, hue: "#ff947e", label: "Failure", x: 890 },
+  { y: 308, hue: "#a9bfff", label: "New schedule", x: 1090 },
+];
+const threads = Array.from({length: 33}, (_,i) => i - 16);
+---
+<section>
+  <div class="wrap">
+    <p class="label">Deterministic Linux VMs & clusters</p>
+    <h1>One run. <em>Every outcome.</em></h1>
+    <p class="intro">Replay a distributed system failure down to the instruction. Rewind the whole cluster and try a different schedule.</p>
+    <Actions />
+  </div>
+  <svg viewBox="0 0 1440 368" role="img" aria-label="A timeline forks at a checkpoint into an exact replay, the original failure, and a new schedule.">
+    <defs>
+      <pattern id="ticks" width="20" height="368" patternUnits="userSpaceOnUse">
+        <path d="M0 350v7" stroke="#57756e" />
+      </pattern>
+      <radialGradient id="glow">
+        <stop stop-color="#51fabb" stop-opacity=".17"/>
+        <stop offset="1" stop-color="#51fabb" stop-opacity="0"/>
+      </radialGradient>
+      <linearGradient id="stream">
+        <stop stop-color="#5a938a"/><stop offset="1" stop-color="#b7fff5"/>
+      </linearGradient>
+    </defs>
+    <ellipse cx="561" cy="183" rx="680" ry="172" fill="url(#glow)"/>
+    <rect width="1440" height="368" fill="url(#ticks)"/>
+    {Array.from({length:15}, (_,i)=><path d={`M${i*100} 12V355`} stroke="#b6f4e1" opacity=".07" stroke-dasharray="2 6"/>)}
+    <g fill="none">
+      {threads.map(t=><path stroke="url(#stream)" opacity={0.82-Math.abs(t)*.035} d={`M-20 ${92+t*5}C180 ${330-t*11} 294 ${72+t*9} 470 ${168+t*1.6}Q510 183 560 183`}/>)}
+      {lanes.map(({y,hue},i)=><g stroke={hue}>
+        {threads.map(t=>{
+          const k = t * (i===1 ? .42 : 1);
+          return <path opacity={.57-Math.abs(t)*.028} d={`M560 183C720 183 742 ${y+k*3.8} 866 ${y+k*.42}S1110 ${y-3*k} 1230 ${y+k*.7}S1360 ${y+k*6} 1450 ${y+k*2}`}/>;
+        })}
+        <path class="pulse" d={`M560 183C720 183 742 ${y} 866 ${y}H1440`} stroke-width="2"/>
+      </g>)}
+    </g>
+    {[{x:560,y:183,hue:"#bbffed",label:"Checkpoint"}, ...lanes].map(({x,y,hue,label}) => (
+      <g transform={`translate(${x},${y})`} fill={hue}>
+        <circle r="10" fill="#080e10" stroke={hue}/>
+        <circle class="pin" r="5"/>
+        <text y="-39" text-anchor="middle">{label}</text>
+      </g>
+    ))}
+  </svg>
+</section>
+<style>
+  section { padding:clamp(64px,6.5vw,110px) 0 26px; text-align:center; overflow:hidden; }
+  .label { color:var(--accent); letter-spacing:.13em; }
+  h1 { font-size:clamp(60px,7.7vw,125px); line-height:1; letter-spacing:-.05em; font-weight:500; margin:22px 0; }
+  em { font:italic 1.09em/1 "Instrument Serif", serif; letter-spacing:-.02em; color:var(--accent); }
+  .intro { font-size:clamp(18px,1.5vw,22px); letter-spacing:-.02em; max-width:610px; margin:auto; color:var(--sub); }
+  section :global(.actions) { margin-top:32px; justify-content:center; }
+  svg { width:100%; display:block; margin-top:6px; }
+  text { font: 500 14px var(--mono); }
+  .pin { filter: drop-shadow(0 0 8px currentColor); }
+  .pulse { stroke-dasharray: 32 970; animation: flow 5s linear 1 forwards; }
+  @keyframes flow { to { stroke-dashoffset:-1002; } }
+  @media(max-width: 900px) {
+    em { display:block; }
+    svg { width:135%; margin-left:-22%; margin-top:25px; }
+    text { font-size:18px; }
+  }
+  @media(max-width:600px) {
+    h1 { font-size:clamp(44px,14vw,75px); }
+    .label { font-size:10px; }
+    .intro { font-size:17px; }
+    svg { width:192%; margin-left:-62%; }
+    text { font-size:24px; }
+  }
+</style>
