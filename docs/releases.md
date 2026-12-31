@@ -146,6 +146,27 @@ At runtime, `npm/falsim/bin/falsim.js` resolves `releaseTag` from
 users upgrading from `0.3.0` to `0.3.1` reuse their cached `v0.3.0` native
 binaries instead of downloading them again.
 
+## Rust packages on crates.io
+
+Install the CLI with `cargo install --locked falsim`. The crate builds the
+host executable. Use the matching GitHub release for the guest kernel and
+initrd.
+
+Pushing a tag that matches `v<VERSION>` publishes the Rust crates after
+the GitHub release succeeds. Snapshots, npm-only tags and manual workflow
+runs skip crates.io. The workflow checks both workspaces before uploading.
+During the dry run it uses the local guest init because that version may
+still be missing from crates.io. It then publishes `falsim-init` from its
+own workspace and lets Cargo publish the main workspace in dependency order.
+The internal test crates have `publish = false`.
+
+For each new crate, the first upload requires a verified crates.io account
+and a token scoped to publishing that crate. In the crate's settings, add
+a [trusted publisher](https://crates.io/docs/trusted-publishing) for GitHub
+repository `semistrict/falsim`, workflow `release.yml`, with no environment.
+Configure this for `falsim-init`, `falsim-store`, `falsim-trace`, `falsim-vmm`,
+`falsim-core` and `falsim`. Later releases use a temporary OIDC token.
+
 ## Retention and manual backfill
 
 - **Retention**: Automatic pruning runs after each `main` snapshot publish and
