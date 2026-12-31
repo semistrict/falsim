@@ -757,13 +757,36 @@ impl SourceConfig {
     /// Only cached setup selection checks host freshness. Explicit restore
     /// and replay use the saved observations even if the checkout is gone.
     pub fn matches_snapshot(&self, boot: Hash, inputs: Hash) -> Result<bool> {
-        let catalog = Objects::open(&self.database, false)?;
-        let store = Layer::child(&self.database, inputs, true)?;
         let new = Layer::child(&self.database, self.root, true)?;
         let old = Layer::child(&self.database, boot, true)?;
         if new.state.bindings != old.state.bindings || new.state.next != old.state.next {
             return Ok(false);
         }
+        self.matches_inputs(&Objects::open(&self.database, false)?, inputs)
+    }
+
+    /// Probe the registered paths directly. Looking up a cached result must
+    /// not write a new boot layer or allocate a live branch for every leaf.
+    pub fn matches_mounts(&self, mounts: &[(PathBuf, bool)]) -> Result<bool> {
+        let catalog = Objects::open(&self.database, false)?;
+        let boot = Layer::child(&self.database, self.root, true)?;
+        if boot.state.next != mounts.len() as u64 + 3 {
+            return Ok(false);
+        }
+        for (index, (path, read_only)) in mounts.iter().enumerate() {
+            let id = index as u64 + 3;
+            if catalog.path(&self.root, id)?.as_deref()
+                != Some(path.canonicalize()?.as_os_str().as_bytes())
+                || read_inode(&boot, id)?.read_only != *read_only
+            {
+                return Ok(false);
+            }
+        }
+        self.matches_inputs(&catalog, self.inputs)
+    }
+
+    fn matches_inputs(&self, catalog: &Objects, inputs: Hash) -> Result<bool> {
+        let store = Layer::child(&self.database, inputs, true)?;
         for id in 1..store.state.next {
             if id == 2 {
                 continue;
@@ -773,7 +796,7 @@ impl SourceConfig {
                 continue;
             }
             let origin = node.origin.as_ref().context("missing input origin")?;
-            let path = self.input_path(&catalog, &node)?;
+            let path = self.input_path(catalog, &node)?;
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 return Ok(false);
             };

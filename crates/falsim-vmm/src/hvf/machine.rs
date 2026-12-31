@@ -126,6 +126,14 @@ impl std::fmt::Debug for Machine {
 
 impl Machine {
     pub(crate) fn create(config: &Config, dirty_log: DirtyLog) -> Result<Machine> {
+        Self::create_with_image(config, dirty_log, None)
+    }
+
+    pub(crate) fn create_with_image(
+        config: &Config,
+        dirty_log: DirtyLog,
+        image: Option<&crate::memory::RamImage>,
+    ) -> Result<Machine> {
         if config.mem_bytes > MEM_MAX || config.mem_bytes < (64 << 20) {
             bail!("VM memory must be between 64 MiB and {} MiB", MEM_MAX >> 20);
         }
@@ -141,7 +149,7 @@ impl Machine {
 
         let vm = HvfVm::create_with_options(config.nested_kvm, config.virtio_devices)?;
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
-        let ram = Mapping::anonymous(ram_len)?;
+        let ram = Mapping::for_machine(ram_len, image)?;
         let _advice = ram.prefer_huge_pages();
 
         let ram_flags = sys::HV_MEMORY_READ | sys::HV_MEMORY_WRITE | sys::HV_MEMORY_EXEC;

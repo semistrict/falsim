@@ -93,21 +93,39 @@ pub trait SpecExt {
     fn config(&self) -> Result<Config>;
 }
 
+pub(crate) fn spec_id(
+    spec: &Spec,
+    files: &mut std::collections::HashMap<PathBuf, String>,
+) -> RunId {
+    let mut inputs = spec.clone();
+    inputs.image = None;
+    for layer in &mut inputs.layers {
+        layer.path = PathBuf::new();
+    }
+    inputs.kernel_debug = None;
+    let mut content = |p: &Path| {
+        files
+            .entry(p.to_owned())
+            .or_insert_with(|| {
+                // A kernel and initrd are usually shared by every node.
+                // Bound the work to one read of each file per identity check.
+                let mut h = blake3::Hasher::new();
+                h.update_mmap(p)
+                    .map(|h| h.finalize().to_hex().to_string())
+                    .unwrap_or_else(|_| p.display().to_string())
+            })
+            .clone()
+    };
+    inputs.kernel = PathBuf::from(content(&spec.kernel));
+    inputs.initrd = PathBuf::from(content(&spec.initrd));
+    let bytes = serde_json::to_vec(&inputs).expect("a spec always serializes");
+    let hash = blake3::hash(&bytes).to_hex();
+    RunId::of_hash(&hash).expect("a BLAKE3 hash in hex is longer than a run id")
+}
+
 impl SpecExt for Spec {
     fn id(&self) -> RunId {
-        let mut inputs = self.clone();
-        inputs.image = None;
-        for layer in &mut inputs.layers {
-            layer.path = PathBuf::new();
-        }
-        inputs.kernel_debug = None;
-        let content =
-            |p: &Path| crate::image::hash_file(p).unwrap_or_else(|_| p.display().to_string());
-        inputs.kernel = PathBuf::from(content(&self.kernel));
-        inputs.initrd = PathBuf::from(content(&self.initrd));
-        let bytes = serde_json::to_vec(&inputs).expect("a spec always serializes");
-        let hash = blake3::hash(&bytes).to_hex();
-        RunId::of_hash(&hash).expect("a BLAKE3 hash in hex is longer than a run id")
+        spec_id(self, &mut Default::default())
     }
 
     fn rng_seed(&self) -> [u8; 32] {

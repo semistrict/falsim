@@ -401,6 +401,7 @@ impl Tree {
 /// a command.
 #[derive(Debug, Default)]
 struct KeptPages {
+    image: Option<std::sync::Arc<crate::memory::RamImage>>,
     /// Where each page's contents start in `bytes`.
     at: HashMap<Page, usize>,
     bytes: Vec<u8>,
@@ -558,6 +559,7 @@ impl KeptPages {
         #[cfg(not(target_os = "linux"))]
         let bytes: Vec<u8> = Vec::with_capacity(pages * PAGE_SIZE);
         KeptPages {
+            image: None,
             at: HashMap::with_capacity(pages),
             bytes,
             holder: None,
@@ -575,6 +577,10 @@ impl KeptPages {
 
     /// Page `page`'s contents, if kept.
     fn get(&self, page: Page) -> Option<&[u8]> {
+        if let Some(image) = &self.image {
+            let at = page as usize * PAGE_SIZE;
+            return image.bytes.get(at..at + PAGE_SIZE);
+        }
         let at = *self.at.get(&page)?;
         Some(&self.bytes[at..at + PAGE_SIZE])
     }
@@ -1433,6 +1439,17 @@ impl Machine {
             bail!("checkpoint {id:?} is not the current leaf anchor");
         }
         self.release_checkpoint_inner(id, true)
+    }
+
+    pub(crate) fn keep_restore_image(
+        &mut self,
+        image: Option<std::sync::Arc<crate::memory::RamImage>>,
+    ) {
+        if let Some(image) = image {
+            self.checkpoints.origin_pages.image = Some(image);
+        } else {
+            self.cache_restored_origin_pages();
+        }
     }
 
     /// Populates `checkpoints.origin_pages` from the non-zero restored pages
