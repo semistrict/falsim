@@ -320,6 +320,10 @@ def plan_steps(
             Step("test_check_changed", (sys.executable, "-m", "unittest", "-v", "tools/test_check_changed.py")),
         ),
         (
+            {"tools/ci/probe_kvm.py", "tools/ci/test_probe_kvm.py", ".github/workflows/ci.yml"},
+            Step("test_probe_kvm", (sys.executable, "-m", "unittest", "-v", "tools/ci/test_probe_kvm.py")),
+        ),
+        (
             {"tools/format-freeze.py", "tools/test_format_freeze.py"},
             Step("test_format_freeze", (sys.executable, "-m", "unittest", "-v", "tools/test_format_freeze.py")),
         ),
@@ -419,11 +423,16 @@ def plan_steps(
     # Summarize heavier CI jobs that still run remotely.
     ci_also: list[str] = []
     if matched_filters.get("rust"):
-        ci_also.extend(["vm-tests-core", "vm-tests-cluster", "nested-kvm", "nested-kvm-stock-linux"])
+        ci_also.extend([
+            "lint-and-test-arm64", "build-musl-arm64", "vm-tests-core",
+            "vm-tests-cluster", "nested-kvm", "nested-kvm-stock-linux",
+        ])
     if matched_filters.get("rust") or matched_filters.get("python_sdk") or matched_filters.get("go_sdk"):
-        ci_also.append("vm-tests-sdk")
-    if matched_filters.get("arm64_initrd"):
-        ci_also.append("arm64-initrd")
+        ci_also.extend(["vm-tests-sdk", "build-guest-arm64", "vm-tests-arm64"])
+    if matched_filters.get("python_sdk"):
+        ci_also.append("python-sdk-arm64")
+    if matched_filters.get("web_ui"):
+        ci_also.append("web-ui-arm64")
     return steps, ci_also, skipped_notes
 
 

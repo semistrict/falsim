@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds only the missing x86_64 guest artifacts via Nix and stages
+# Builds only the missing native guest artifacts via Nix and stages
 # dereferenced copies under .ci-guest/ for actions/cache.
 set -euo pipefail
 
@@ -35,7 +35,11 @@ for i in "${!names[@]}"; do
   out="$(jq -r ".[$i].outputs.out" "$outputs_json")"
   case "$name" in
     kernel)
-      install -Dm644 "$out/vmlinux" .ci-guest/kernel/vmlinux
+      kernel=vmlinux
+      if [ "$(uname -m)" = aarch64 ]; then
+        kernel=Image
+      fi
+      install -Dm644 "$out/$kernel" ".ci-guest/kernel/$kernel"
       ;;
     initrd)
       install -Dm644 "$out/initrd" .ci-guest/initrd/initrd

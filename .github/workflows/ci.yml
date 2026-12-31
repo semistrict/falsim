@@ -29,7 +29,6 @@ jobs:
       python_sdk: ${{ github.event_name != 'pull_request' || steps.filter.outputs.python_sdk == 'true' }}
       web_ui: ${{ github.event_name != 'pull_request' || steps.filter.outputs.web_ui == 'true' }}
       vm_sdk: ${{ github.event_name != 'pull_request' || steps.filter.outputs.rust == 'true' || steps.filter.outputs.python_sdk == 'true' || steps.filter.outputs.go_sdk == 'true' }}
-      arm64_initrd: ${{ github.event_name == 'pull_request' && steps.filter.outputs.arm64_initrd == 'true' }}
       release_tools: ${{ github.event_name != 'pull_request' || steps.filter.outputs.release_tools == 'true' }}
     steps:
       - uses: dorny/paths-filter@v3
@@ -77,12 +76,6 @@ jobs:
               - 'tools/stage-ts-sdk.mjs'
               - 'VERSION'
               - '.github/workflows/ci.yml'
-            arm64_initrd:
-              - 'crates/falsim-init/**'
-              - 'crates/falsim-swcount/**'
-              - 'sdk/c/libvoidstar.c'
-              - 'nix/guest.nix'
-              - 'flake.lock'
             release_tools:
               - '.github/workflows/release.yml'
               - '.github/workflows/ci.yml'
@@ -126,7 +119,7 @@ jobs:
 
       - name: Guardrail and tool unit tests
         run: |
-          python3 -m unittest -v tools/test_check_rules.py tools/test_check_changed.py tools/test_format_freeze.py tools/test_test_weakening.py
+          python3 -m unittest -v tools/test_check_rules.py tools/test_check_changed.py tools/test_format_freeze.py tools/test_test_weakening.py tools/ci/test_probe_kvm.py
           node --test tools/setup-worktree.test.mjs .github/scripts/test-delta.test.cjs
 
   release-tools:
@@ -140,10 +133,8 @@ jobs:
       - name: Release script unit tests
         run: python3 -m unittest -v tools/test_publish_release.py
 
-  # Builds the x86_64 guest kernel, initrd, and stock VM at most once per
-  # content hash and stores them in actions/cache so the five VM jobs restore
-  # them in seconds without installing Nix. On push to main, cache misses also
-  # populate the falsim Cachix cache.
+  # Share the build steps, but keep separate job outputs so each VM job can
+  # restore its own architecture's guest as soon as it is ready.
   build-guest:
     needs: [changes]
     if: needs.changes.outputs.vm_sdk == 'true'
@@ -153,15 +144,20 @@ jobs:
       kernel-key: ${{ steps.keys.outputs.kernel }}
       initrd-key: ${{ steps.keys.outputs.initrd }}
       stock-vm-key: ${{ steps.keys.outputs.stock-vm }}
-    steps:
+    steps: &guest-steps
       - uses: actions/checkout@v4
 
       - id: keys
         name: Compute guest cache keys
         run: |
-          echo "kernel=v1-guest-kernel-x86_64-${{ hashFiles('guest/linux/**', 'nix/kernel.nix', 'flake.lock') }}" >> "$GITHUB_OUTPUT"
-          echo "initrd=v1-guest-initrd-x86_64-${{ hashFiles('crates/falsim-init/Cargo.toml', 'crates/falsim-init/Cargo.lock', 'crates/falsim-init/src/**', 'sdk/c/libvoidstar.c', 'nix/guest.nix', 'flake.lock') }}" >> "$GITHUB_OUTPUT"
-          echo "stock-vm=v1-stock-vm-x86_64-${{ hashFiles('nix/stock-vm.nix', 'crates/falsim-core/tests/guest/l2_linux_sdk.c', 'sdk/c/**', 'flake.lock') }}" >> "$GITHUB_OUTPUT"
+          arch=$(uname -m)
+          echo "kernel=v1-guest-kernel-$arch-${{ hashFiles('guest/linux/**', 'nix/kernel.nix', 'flake.nix', 'flake.lock') }}" >> "$GITHUB_OUTPUT"
+          initrd=${{ hashFiles('crates/falsim-init/Cargo.toml', 'crates/falsim-init/Cargo.lock', 'crates/falsim-init/src/**', 'sdk/c/libvoidstar.c', 'nix/guest.nix', 'flake.nix', 'flake.lock') }}
+          if [ "$arch" = aarch64 ]; then
+            initrd="$initrd-${{ hashFiles('crates/falsim-swcount/Cargo.toml', 'crates/falsim-swcount/Cargo.lock', 'crates/falsim-swcount/.cargo/config.toml', 'crates/falsim-swcount/src/**') }}"
+          fi
+          echo "initrd=v1-guest-initrd-$arch-$initrd" >> "$GITHUB_OUTPUT"
+          echo "stock-vm=v1-stock-vm-x86_64-${{ hashFiles('nix/stock-vm.nix', 'crates/falsim-core/tests/guest/l2_linux_sdk.c', 'sdk/c/**', 'flake.nix', 'flake.lock') }}" >> "$GITHUB_OUTPUT"
 
       - id: kernel-cache
         uses: actions/cache@v4
@@ -176,7 +172,7 @@ jobs:
           key: ${{ steps.keys.outputs.initrd }}
 
       - id: stock-vm-cache
-        if: needs.changes.outputs.rust == 'true'
+        if: runner.arch == 'X64' && needs.changes.outputs.rust == 'true'
         uses: actions/cache@v4
         with:
           path: .ci-guest/stock-vm
@@ -188,11 +184,11 @@ jobs:
           KERNEL_HIT: ${{ steps.kernel-cache.outputs.cache-hit }}
           INITRD_HIT: ${{ steps.initrd-cache.outputs.cache-hit }}
           STOCK_VM_HIT: ${{ steps.stock-vm-cache.outputs.cache-hit }}
-          NEED_RUST: ${{ needs.changes.outputs.rust }}
+          NEED_STOCK_VM: ${{ steps.stock-vm-cache.outcome == 'success' }}
         run: |
           need_kernel=$([ "$KERNEL_HIT" = "true" ] && echo false || echo true)
           need_initrd=$([ "$INITRD_HIT" = "true" ] && echo false || echo true)
-          if [ "$NEED_RUST" = "true" ] && [ "$STOCK_VM_HIT" != "true" ]; then
+          if [ "$NEED_STOCK_VM" = "true" ] && [ "$STOCK_VM_HIT" != "true" ]; then
             need_stock_vm=true
           else
             need_stock_vm=false
@@ -215,8 +211,7 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      # Push x86_64 guest outputs to Cachix on main pushes; pull requests read
-      # from Cachix only.
+      # Only pushes to main can populate Cachix.
       - uses: cachix/cachix-action@v18
         if: steps.plan.outputs.need_nix == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main'
         with:
@@ -236,6 +231,23 @@ jobs:
           NEED_INITRD: ${{ steps.plan.outputs.need_initrd }}
           NEED_STOCK_VM: ${{ steps.plan.outputs.need_stock_vm }}
         run: bash tools/ci/build-guest.sh
+
+      - name: Verify staged ARM64 guest files
+        if: runner.arch == 'ARM64'
+        run: |
+          test -s .ci-guest/kernel/Image
+          test -s .ci-guest/initrd/initrd
+
+  build-guest-arm64:
+    needs: [changes]
+    if: needs.changes.outputs.vm_sdk == 'true'
+    # The symbol extraction tests need dump.erofs --cat, absent in Ubuntu 24.04.
+    runs-on: &arm-runner ubuntu-26.04-arm
+    timeout-minutes: 60
+    outputs:
+      kernel-key: ${{ steps.keys.outputs.kernel }}
+      initrd-key: ${{ steps.keys.outputs.initrd }}
+    steps: *guest-steps
 
   # Compiles the falsim CLI and VM integration test binaries once with a single
   # Rust cache and uploads per-suite tarballs for the five VM test jobs.
@@ -313,7 +325,9 @@ jobs:
     if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    steps:
+    env:
+      MUSL_TARGET: x86_64-unknown-linux-musl
+    steps: &musl-steps
       - uses: actions/checkout@v4
 
       - name: Install musl-tools
@@ -324,37 +338,56 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ env.MUSL_TARGET }}
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: nested-kvm-musl
+          shared-key: nested-kvm-${{ env.MUSL_TARGET }}
 
       # Skip LTO and debuginfo for the inner test binary: opt-level=1 keeps the
       # static binary small and fast while cutting build time from ~3m to ~15s.
-      - name: Build static falsim for nested KVM
+      - name: Build and smoke-test static falsim
         env:
           CARGO_PROFILE_RELEASE_LTO: "off"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
         run: |
-          cargo build --locked --release -p falsim --target x86_64-unknown-linux-musl
+          cargo build --locked --release -p falsim --target "$MUSL_TARGET"
+          "target/$MUSL_TARGET/release/falsim" --version
           mkdir -p .ci-artifacts
-          tar -cf .ci-artifacts/falsim-musl.tar -C target/x86_64-unknown-linux-musl/release falsim
+          tar -cf .ci-artifacts/falsim-musl.tar -C "target/$MUSL_TARGET/release" falsim
 
       - uses: actions/upload-artifact@v4
         with:
-          name: falsim-musl-bin
+          name: ${{ runner.arch == 'ARM64' && 'falsim-musl-bin-arm64' || 'falsim-musl-bin' }}
           path: .ci-artifacts/falsim-musl.tar
           retention-days: 1
           compression-level: 1
           if-no-files-found: error
 
-  lint-and-test:
+  build-musl-arm64:
     needs: [changes]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-latest
+    runs-on: *arm-runner
+    timeout-minutes: 30
+    env:
+      MUSL_TARGET: aarch64-unknown-linux-musl
+    steps: *musl-steps
+
+  lint-and-test:
+    name: lint-and-test${{ matrix.suffix }}
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    strategy: &linux
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            suffix: ""
+          - runner: *arm-runner
+            suffix: "-arm64"
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -363,13 +396,11 @@ jobs:
         run: |
           sudo apt-get update -o Acquire::Languages=none
           sudo apt-get install -y --no-install-recommends erofs-utils
+          dump.erofs --help 2>&1 | grep -F -- '--cat'
 
-      - name: Open /dev/kvm to the build user
-        run: |
-          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
-            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
-          sudo udevadm control --reload-rules
-          sudo udevadm trigger --name-match=kvm
+      - name: Check KVM availability for unit tests
+        id: kvm
+        run: python3 tools/ci/probe_kvm.py
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -378,7 +409,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: lint-and-test
+          shared-key: lint-and-test${{ matrix.suffix }}
           workspaces: |
             . -> target
             crates/falsim-init -> crates/falsim-init/target
@@ -389,13 +420,48 @@ jobs:
       - name: Guest init clippy
         run: (cd crates/falsim-init && cargo clippy --locked --all-targets -- -D warnings)
 
+      - name: ARM64 software branch counter
+        if: runner.arch == 'ARM64'
+        working-directory: crates/falsim-swcount
+        run: |
+          cargo clippy --locked --lib --tests -- -D warnings
+          cargo test --locked --lib
+
       - name: Unit tests
-        run: cargo test --locked --workspace --lib --bins
+        env:
+          KVM_AVAILABLE: ${{ steps.kvm.outputs.available }}
+        run: |
+          args=()
+          if [ "$KVM_AVAILABLE" = false ]; then
+            # These tests require KVM even without a guest image. Cluster
+            # preparation queries the host's IPA width through extras_for.
+            # Opening /dev/kvm alone can succeed without KVM_CREATE_VM.
+            args+=(
+              --skip cluster::keyframe_file_tests::cluster_id_preserves_legacy_replace_zero_and_distinguishes_heterogeneous_roots
+              --skip cluster::keyframe_file_tests::compute_cluster_id_distinguishes_coverage_and_preserves_legacy
+              --skip cluster::pcap_tests::manifest_disk_image_pair_validation_is_symmetric_across_gc_and_restore
+              --skip cluster::pcap_tests::prepared_template_matches_prepare_cluster_exactly
+              --skip cluster::tests::failed_local_node_keyframe_preserves_dirty_ram_pages_across_retry
+              --skip kvm_arm64::machine::tests::arm64_kvm_executes_guest_mmio_and_state_roundtrip
+              --skip kvm_arm64::machine::tests::arm64_kvm_hardware_and_software_debugging
+              --skip kvm_arm64::machine::tests::kvm_arm64_gicv3_snapshot_preserves_spi_state_across_cold_and_inplace_restore
+              --skip kvm_arm64::machine::tests::kvm_arm64_in_place_restore_runs_the_restored_code
+              --skip kvm_arm64::machine::tests::kvm_arm64_in_place_rewind_and_restore_flush_stale_tlb_entries
+            )
+          fi
+          cargo test --locked --workspace --lib --bins -- "${args[@]}"
 
       # Keep --workspace so Cargo reuses the unified workspace feature set
       # instead of recompiling falsim-init through falsim-core for formats.
       - name: Format parity test
-        run: cargo test --locked --workspace --test formats -- --nocapture
+        run: |
+          # The checked-in keyframes encode x86 KVM registers. All other
+          # samples, including their pinned hashes, apply on both platforms.
+          args=()
+          if [ "$(uname -m)" = aarch64 ]; then
+            args+=(--skip the_keyframe_sample_reads_and_writes_back)
+          fi
+          cargo test --locked --workspace --test formats -- --nocapture "${args[@]}"
 
   # End-to-end KVM integration suites (standalone VirtIO, coverage, Go GC)
   # using the guest images from build-guest and test binaries from build-rust.
@@ -759,9 +825,11 @@ jobs:
         run: cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings
 
   web-ui:
+    name: web-ui${{ matrix.suffix }}
     needs: [changes]
     if: needs.changes.outputs.web_ui == 'true'
-    runs-on: ubuntu-latest
+    strategy: *linux
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -806,9 +874,11 @@ jobs:
           node tools/package-npm.mjs --skip-ui-build --allow-empty-checksums
 
   python-sdk:
+    name: python-sdk${{ matrix.suffix }}
     needs: [changes]
     if: needs.changes.outputs.python_sdk == 'true'
-    runs-on: ubuntu-latest
+    strategy: *linux
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
@@ -830,61 +900,95 @@ jobs:
       - name: Test
         run: python -m pytest sdk/python/tests
 
-  # Verifies the ARM64 initramfs (including falsim-swcount) on PRs that touch
-  # guest userspace so ARM64 regressions fail before reaching main.
-  arm64-initrd:
-    needs: [changes]
-    if: needs.changes.outputs.arm64_initrd == 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 30
+  # Compile the CLI and integration suites even when the hosted ARM runner
+  # lacks KVM. Probe and run on the same machine. The nested suites above
+  # require x86 VMX/SVM and the stock Firecracker guest is x86_64 only.
+  vm-tests-arm64:
+    needs: [changes, build-guest-arm64]
+    if: needs.changes.outputs.vm_sdk == 'true'
+    runs-on: *arm-runner
+    timeout-minutes: 90
     steps:
       - uses: actions/checkout@v4
 
-      - uses: cachix/install-nix-action@v31
+      - id: kvm
+        name: Check KVM and nested virtualization
+        run: python3 tools/ci/probe_kvm.py
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
         with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
+          shared-key: vm-tests-build-arm64
 
-      - uses: cachix/cachix-action@v18
-        with:
-          name: falsim
-          skipPush: true
+      - name: Build and test the native CLI
+        run: cargo test --locked --workspace --test home
 
-      - name: Build the ARM64 initramfs
-        run: nix build -L --no-link .#initrd
-
-  # Pushes the ARM64 guest kernel, its debug output, and the initramfs to the
-  # binary cache nix/module.nix names. The x86_64 guest outputs are pushed by
-  # build-guest above. A sentinel cache skips Nix when no ARM64 guest input
-  # changed since the last main build.
-  push-guest-to-cachix-arm64:
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-
-      - id: arm64-cache
-        uses: actions/cache@v4
-        with:
-          path: .ci-guest/arm64-cachix-pushed
-          key: v1-cachix-guest-arm64-${{ hashFiles('guest/linux/**', 'crates/falsim-init/Cargo.toml', 'crates/falsim-init/Cargo.lock', 'crates/falsim-init/src/**', 'crates/falsim-swcount/Cargo.toml', 'crates/falsim-swcount/Cargo.lock', 'crates/falsim-swcount/.cargo/config.toml', 'crates/falsim-swcount/src/**', 'sdk/c/libvoidstar.c', 'nix/kernel.nix', 'nix/guest.nix', 'flake.lock') }}
-
-      - uses: cachix/install-nix-action@v31
-        if: steps.arm64-cache.outputs.cache-hit != 'true'
-        with:
-          extra_nix_config: |
-            experimental-features = nix-command flakes
-
-      - uses: cachix/cachix-action@v18
-        if: steps.arm64-cache.outputs.cache-hit != 'true'
-        with:
-          name: falsim
-          authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
-
-      - name: Build and push the ARM64 guest kernel and initramfs
-        if: steps.arm64-cache.outputs.cache-hit != 'true'
+      - name: Install VM test dependencies
+        if: steps.kvm.outputs.available == 'true'
         run: |
-          nix build -L --no-link .#kernel .#initrd
-          mkdir -p .ci-guest
-          date -u +%Y-%m-%dT%H:%M:%SZ > .ci-guest/arm64-cachix-pushed
+          sudo apt-get update -o Acquire::Languages=none
+          sudo apt-get install -y --no-install-recommends clang erofs-utils
+          if ! command -v go >/dev/null 2>&1; then
+            sudo apt-get install -y --no-install-recommends golang-go
+          fi
+
+      - uses: actions/cache/restore@v4
+        if: steps.kvm.outputs.available == 'true'
+        with:
+          path: .ci-guest/kernel
+          key: ${{ needs.build-guest-arm64.outputs.kernel-key }}
+          fail-on-cache-miss: true
+
+      - uses: actions/cache/restore@v4
+        if: steps.kvm.outputs.available == 'true'
+        with:
+          path: .ci-guest/initrd
+          key: ${{ needs.build-guest-arm64.outputs.initrd-key }}
+          fail-on-cache-miss: true
+
+      - name: Configure ARM64 guest
+        if: steps.kvm.outputs.available == 'true'
+        run: |
+          test -s .ci-guest/kernel/Image
+          test -s .ci-guest/initrd/initrd
+          echo "FALSIM_KERNEL=$PWD/.ci-guest/kernel/Image" >> "$GITHUB_ENV"
+          echo "FALSIM_INITRD=$PWD/.ci-guest/initrd/initrd" >> "$GITHUB_ENV"
+          clang --version
+          go version
+          mkfs.erofs --version
+
+      - name: Build integration suites and run them when KVM is available
+        env:
+          RUST_CHANGED: ${{ needs.changes.outputs.rust }}
+          KVM_AVAILABLE: ${{ steps.kvm.outputs.available }}
+        run: |
+          args=(--test explore)
+          if [ "$RUST_CHANGED" = true ]; then
+            args+=(--test standalone_virtio --test coverage --test go_gc --test cluster_parallel)
+          fi
+          if [ "$KVM_AVAILABLE" = false ]; then
+            args+=(--no-run)
+          fi
+          cargo test --locked --workspace --no-fail-fast "${args[@]}" -- --nocapture
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: sdk/python/pyproject.toml
+
+      - name: Python SDK against the native CLI
+        env:
+          KVM_AVAILABLE: ${{ steps.kvm.outputs.available }}
+        run: |
+          pip install ./sdk/python pytest pytest-xdist
+          export FALSIM_BIN="$PWD/target/debug/falsim"
+          test -x "$FALSIM_BIN"
+          args=()
+          if [ "$KVM_AVAILABLE" = false ]; then
+            # The prune test supplies dummy guest files, but cluster serve
+            # still opens /dev/kvm before accepting any RPCs.
+            args+=(-k 'not test_prune_and_remove_unreadable_end_to_end')
+          fi
+          python -m pytest -n auto -v "${args[@]}" sdk/python/tests
