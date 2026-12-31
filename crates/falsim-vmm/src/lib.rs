@@ -16,6 +16,7 @@ pub mod checkpoint;
 pub mod cluster;
 pub mod control;
 pub mod coverage;
+pub mod source_fs;
 pub mod syscall_names;
 pub mod virtio_blk;
 pub mod virtio_console;
@@ -857,6 +858,8 @@ pub struct Config {
     /// before calling [`Machine::boot`] to reuse an already-open disk).
     #[serde(default)]
     pub disk_attached: bool,
+    #[serde(default)]
+    pub sources: Option<source_fs::SourceConfig>,
     /// Enable nested hardware virtualization (EL2 + GICv3 on Apple Silicon HVF /
     /// ARM64 KVM, or VMX/SVM on x86_64 KVM) so the guest can expose `/dev/kvm`.
     #[serde(default)]
@@ -1705,7 +1708,9 @@ impl Machine {
             .virtio_devices
             .then_some(())
             .and(top.coverage)
-            .map(|(info, _)| virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)));
+            .map(|(info, _)| {
+                virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)).with_sources(config)
+            });
         let virtio_vsock = config
             .virtio_devices
             .then(virtio_vsock::VirtioVsock::default);
@@ -2826,12 +2831,12 @@ impl Machine {
                 let Some(vfs) = self.virtio_fs.as_mut() else {
                     unreachable!()
                 };
-                let outcome = vfs.write_with_dax(
+                let outcome = vfs.write_at(
                     offset,
                     val,
                     0,
                     &mut self.dev.ram,
-                    PAGE_SIZE as u64,
+                    virtio_fs::FsAccess::new(PAGE_SIZE as u64, self.dev.epoch, self.dev.clock.now),
                     |prev_mappings, staged_mappings| {
                         let Some(cov) = cov_region else {
                             bail!("virtio-fs DAX remap requested without coverage region");
@@ -6566,6 +6571,7 @@ mod machine_tests {
             disk_image_hash: None,
             disk_dir: None,
             disk_attached: false,
+            sources: None,
             nested_kvm: false,
             x86_nested_phys_bits: None,
             coverage: false,

@@ -4760,6 +4760,7 @@ struct NodeCheckpointState {
 }
 
 struct ClusterCheckpoint {
+    source_heads: Vec<(i64, falsim_store::Hash)>,
     switch_config: NetSwitchConfig,
     switch: NetSwitchState,
     switch_replacements: u64,
@@ -8517,6 +8518,16 @@ impl Cluster {
         if self.dirty_log != DirtyLog::On {
             bail!("Cluster::checkpoint requires DirtyLog::On");
         }
+        // Workers are quiescent here. Checkpoint each input head alongside
+        // the writable root already kept in the VirtioFS device state.
+        let mut source_heads = Vec::new();
+        for node in &self.nodes {
+            if let Some(fs) = &node.cfg.config.sources
+                && let Some(id) = fs.branch
+            {
+                source_heads.push((id, fs.inputs()?));
+            }
+        }
         let mut first_err: Option<anyhow::Error> = None;
         let mut any_promotion_poisoned = false;
         let mut dispatched: Vec<usize> = Vec::new();
@@ -8708,6 +8719,7 @@ impl Cluster {
         self.checkpoints.insert(
             id,
             ClusterCheckpoint {
+                source_heads,
                 switch_config: self.switch.config().clone(),
                 switch: self.switch.snapshot(),
                 switch_replacements: self.switch.replacements(),
@@ -9157,6 +9169,24 @@ impl Cluster {
                 id
             );
         }
+        if !cp.source_heads.is_empty() {
+            let db = self.nodes.iter().find_map(|n| n.cfg.config.sources.as_ref())
+                .context("missing mounted source database")?.database.clone();
+            let updates = cp.source_heads.clone();
+            return falsim_store::source::Objects::restore_heads(&db, &updates, || {
+                self.rewind_machines(id, branch, obs)
+            });
+        }
+        self.rewind_machines(id, branch, obs)
+    }
+
+    fn rewind_machines(
+        &mut self,
+        id: ClusterCheckpointId,
+        branch: Option<&BranchConfig>,
+        obs: Option<&mut dyn ClusterObserver>,
+    ) -> Result<RewindStats> {
+        let cp = &self.checkpoints[&id];
         let cp_cluster_ns = cp.cluster_ns;
         let cp_cluster_step = cp.cluster_step;
         let cp_switch_config = cp.switch_config.clone();
@@ -12281,6 +12311,15 @@ impl Cluster {
         };
         let step = kf.step;
         let mut cfg = strip_disk_config(&live.cfg.config);
+        // A file read by an inspection clone must not pin an unread input
+        // in the running guest or its next snapshot.
+        if let Some(source) = &mut cfg.sources
+            && source.branch.is_some()
+        {
+            let inputs = source.inputs()?;
+            *source = source.clone().with_inputs(inputs);
+            source.start_branch()?;
+        }
         cfg.schedule = live.active_schedule.clone();
         if live.boot_count > 1 {
             cfg.seed = reboot_seed(live.cfg.base_seed, live.boot_count);
@@ -14032,6 +14071,7 @@ mod tests {
                 disk_image_hash: None,
                 disk_dir: None,
                 disk_attached: false,
+                sources: None,
                 nested_kvm: false,
                 x86_nested_phys_bits: None,
                 coverage: true,

@@ -376,6 +376,9 @@ pub fn explore_via_hotbed(
     mut on_started: impl FnMut(&HotbedStartedEvent),
     mut on_progress: impl FnMut(&HotbedProgressEvent),
 ) -> Result<ExploreReport> {
+    if spec.nodes.iter().any(|n| !n.mounts.is_empty()) {
+        bail!("VirtioFS source mounts require the local backend");
+    }
     let base = base_url.trim_end_matches('/');
     let endpoint = format!("{base}/explore");
     let override_spec = dispatch

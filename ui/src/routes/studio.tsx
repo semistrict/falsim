@@ -1275,6 +1275,11 @@ function SpecsAndOciStudioPage() {
                     {parsedSpec.nodes.map((node, idx) => {
                       const filesOpen = Boolean(expandedFilesNode[idx]);
                       const nodeFiles = node.files ?? [];
+                      const mounts = node.mounts ?? [];
+                      const editMount = (i: number, patch: Partial<(typeof mounts)[number]>) =>
+                        updateNode(idx, {
+                          mounts: mounts.map((m, j) => (j === i ? { ...m, ...patch } : m)),
+                        });
                       return (
                         <Card key={`${node.name}-${idx}`}>
                           <CardHeader className="py-2">
@@ -1470,6 +1475,66 @@ function SpecsAndOciStudioPage() {
                               </div>
                             </div>
 
+                            <div className="border-t border-border/70 pt-2.5 space-y-2">
+                              <div className="flex items-center justify-between">
+                                <FieldLabel>VirtioFS source mounts</FieldLabel>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  onClick={() =>
+                                    updateNode(idx, {
+                                      mounts: [
+                                        ...mounts,
+                                        { source: "", target: "", read_only: true },
+                                      ],
+                                    })
+                                  }
+                                >
+                                  <Plus className="h-3.5 w-3.5" /> Add mount
+                                </Button>
+                              </div>
+                              {mounts.map((m, i) => (
+                                <div className="flex items-center gap-2" key={i}>
+                                  <Input
+                                    aria-label="Host source"
+                                    placeholder="./src"
+                                    value={m.source}
+                                    onChange={(e) => editMount(i, { source: e.target.value })}
+                                  />
+                                  <Input
+                                    aria-label="Guest target"
+                                    placeholder="/app/src"
+                                    value={m.target}
+                                    onChange={(e) => editMount(i, { target: e.target.value })}
+                                  />
+                                  <Select
+                                    aria-label="Mount access"
+                                    value={m.read_only ? "ro" : "rw"}
+                                    onChange={(e) =>
+                                      editMount(i, { read_only: e.target.value === "ro" })
+                                    }
+                                  >
+                                    <option value="ro">Read only</option>
+                                    <option value="rw">Branch writable</option>
+                                  </Select>
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    aria-label="Remove mount"
+                                    onClick={() =>
+                                      updateNode(idx, { mounts: mounts.filter((_, j) => i !== j) })
+                                    }
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </Button>
+                                </div>
+                              ))}
+                              {mounts.length > 0 && (
+                                <p className="text-xs text-muted-foreground">
+                                  A new run picks up source edits. Guest writes stay in that branch.
+                                </p>
+                              )}
+                            </div>
                             {/* Inline Guest Files Editor */}
                             <div className="border-t border-border/70 pt-2.5">
                               <div className="flex items-center justify-between">

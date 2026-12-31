@@ -726,6 +726,23 @@ class SurfaceParityTests(unittest.TestCase):
         self.assertNotIn("trigger_probes", reloaded)
         self.assertNotIn("ebpf", reloaded)
 
+    def test_source_mount_paths_and_access(self) -> None:
+        cluster = Cluster()
+        cluster.add_node("app", ["true"], mounts=[
+            {"source": pathlib.Path("src"), "target": "/app", "read_only": True}
+        ])
+        mount = cluster.to_spec()["nodes"][0]["mounts"][0]
+        self.assertEqual(mount["source"], str(pathlib.Path("src").absolute()))
+        self.assertTrue(mount["read_only"])
+        cluster._apply_spec({"nodes": [{"name": "app", "command": ["true"], "mounts": [
+            {"source": "lib", "target": "/app", "read_only": False}
+        ]}]}, base_dir="/project")
+        self.assertEqual(cluster.to_spec()["nodes"][0]["mounts"], [
+            {"source": "/project/lib", "target": "/app", "read_only": False}
+        ])
+        with self.assertRaises(ClusterError):
+            cluster.add_node("bad", ["true"], mounts=[{"source": "src", "target": "/app", "ro": True}])
+
     def test_apply_spec_rejects_invalid_sched_fuzz_without_mutating_state(self) -> None:
         cluster = Cluster("keep-me", sched_fuzz_ppm=1_000, dedicated=True)
         cluster.add_node("orig", ["/bin/true"])

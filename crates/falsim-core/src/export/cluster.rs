@@ -65,6 +65,23 @@ pub(super) fn write_replay<W: Write>(
         }
     }
     let frames = load_cluster_keyframes(&cluster.dir, &cluster.manifest)?;
+    if cluster
+        .manifest
+        .nodes
+        .iter()
+        .any(|n| n.spec.job.sources.is_some())
+    {
+        let staging = falsim_store::source::Objects::temporary()?;
+        let path = staging.path().join("sources.sqlite");
+        SessionDb::create(&path, "snapshot")?;
+        crate::cluster::visit_sources(
+            &cluster_db_path(&cluster.dir),
+            &cluster.manifest,
+            &frames,
+            Some(&path),
+        )?;
+        tar.append_path_with_name(&path, "inputs/sources.sqlite")?;
+    }
     let mut hashes = Vec::new();
     for (i, frame) in frames.iter().enumerate() {
         collect_keyframe_live_assets(frame, &mut hashes, &mut Vec::new())?;
@@ -119,6 +136,9 @@ pub(super) fn place(
     }
     let replayable = staging.join(INPUTS_DIR).exists();
     let mut frames = Vec::new();
+    let source_db = staging.join("inputs/sources.sqlite");
+    let has_sources = manifest.nodes.iter().any(|n| n.spec.job.sources.is_some());
+    manifest.source_inputs_omitted = has_sources && !replayable;
     let mut hashes = Vec::new();
     let mut inputs = Vec::new();
     if replayable {
@@ -129,6 +149,9 @@ pub(super) fn place(
             frames.push(frame);
         }
         validate_cluster_keyframe_ram(&frames, &manifest)?;
+        if has_sources {
+            crate::cluster::visit_sources(&source_db, &manifest, &frames, None)?;
+        }
         if !hashes.is_empty() {
             let pages = staged_pages.context("recording archive is missing its pages")?;
             verify_pages_present_in_chunks_dir(&hashes, pages.path())?;
@@ -230,6 +253,9 @@ pub(super) fn place(
         if db.get_blob(&key, Some(&store))?.is_none() {
             db.put_blob(&key, &fs::read(staging.join(BOOKMARKS))?, &mut store)?;
         }
+    }
+    if has_sources && replayable {
+        crate::cluster::visit_sources(&source_db, &manifest, &frames, Some(db.path()))?;
     }
     db.write_run_recording(&manifest, None, &encoded, &events, &records, false)?;
     ClusterRun { dir, manifest }.node_run(&name)

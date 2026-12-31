@@ -1857,6 +1857,9 @@ impl crate::Machine {
     /// SDKs stamp the events they log with. A no-op on a machine without a
     /// region.
     pub fn set_coverage_now(&mut self, now_ns: u64) -> anyhow::Result<()> {
+        if let Some(fs) = &mut self.virtio_fs {
+            fs.slice_ns = now_ns;
+        }
         if self.dev.cov_region.is_none() {
             return Ok(());
         }

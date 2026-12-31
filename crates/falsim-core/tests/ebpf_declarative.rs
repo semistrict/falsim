@@ -212,6 +212,7 @@ fn make_spec(name: &str, root: &Path, mode: &str, ebpf: Vec<EbpfSpec>) -> Cluste
             disk_mount: Some("/data".into()),
             nested_kvm: false,
             files: Vec::new(),
+            mounts: Vec::new(),
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
             ebpf,

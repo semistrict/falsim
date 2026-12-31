@@ -211,6 +211,8 @@ export {
   type NodeDiskOptions,
   type NodeDisplayOptions,
   type NodeFileEntry,
+  type SourceMount,
+  type SourceMountSpec,
   type NodeFileSpec,
   type NodeLocalityOptions,
   type NodeOptions,

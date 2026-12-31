@@ -170,7 +170,12 @@ fn run() -> Result<()> {
     dev_links()?;
     let swcount_active = setup_swcount()?;
     share_tun()?;
-    mount_cov_fs()?;
+    let job: Job = serde_json::from_slice(
+        &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
+    )
+    .map_err(|e| format!("parsing {JOB_PATH}: {e}"))?;
+
+    mount_cov_fs(job.sources.is_some())?;
     // Keep the returned handle alive until `run()` exits so HVC's
     // TTY_DRIVER_RESET_TERMIOS never resets raw mode between guest opens.
     let _virtio_console_anchor = setup_virtio_console()?;
@@ -183,11 +188,6 @@ fn run() -> Result<()> {
             let _ = symlink(VIRTIO_DISK_DEVICE, DISK_DEVICE);
         }
     }
-
-    let job: Job = serde_json::from_slice(
-        &fs::read(JOB_PATH).map_err(|e| format!("reading {JOB_PATH}: {e}"))?,
-    )
-    .map_err(|e| format!("parsing {JOB_PATH}: {e}"))?;
 
     set_hostname(&job.hostname)?;
     loopback_up()?;
@@ -295,6 +295,11 @@ fn run() -> Result<()> {
         chown(&path_str, uid, gid)?;
         if let Some(mode) = f.mode {
             chmod(&path_str, mode & 0o7777)?;
+        }
+    }
+    if let Some(tree) = &job.sources {
+        for (index, bind) in tree.mounts.iter().enumerate() {
+            bind_source(root, index, bind)?;
         }
     }
     date_root(root)?;
@@ -2789,13 +2794,56 @@ fn has_virtiofs_device() -> bool {
         .any(|e| e.file_name().to_string_lossy().starts_with("virtio"))
 }
 
-fn mount_cov_fs() -> Result<()> {
+fn bind_source(root: &str, index: usize, bind: &falsim_init::BindMount) -> Result<()> {
+    let src = format!("/dev/.falsim-fs/src{index}");
+    let is_dir = fs::metadata(&src)
+        .map_err(|e| format!("checking {src}: {e}"))?
+        .is_dir();
+    let mut dst = PathBuf::from(root);
+    let mut parts = bind.target.split('/').skip(1).peekable();
+    while let Some(part) = parts.next() {
+        if matches!(part, "" | "." | "..") {
+            return Err(format!("invalid source target {}", bind.target));
+        }
+        dst.push(part);
+        let directory = parts.peek().is_some() || is_dir;
+        match fs::symlink_metadata(&dst) {
+            Ok(meta) if (directory && meta.is_dir()) || (!directory && meta.is_file()) => {}
+            Ok(_) => return Err(format!("wrong type or symlink at {}", dst.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if directory {
+                    fs::create_dir(&dst)
+                } else {
+                    File::create_new(&dst).map(drop)
+                }
+                .map_err(|e| format!("creating {}: {e}", dst.display()))?;
+            }
+            Err(e) => return Err(format!("checking {}: {e}", dst.display())),
+        }
+    }
+    let target = dst.to_string_lossy();
+    mount(&src, &target, "", libc::MS_BIND, "")?;
+    let mut flags = libc::MS_BIND | libc::MS_REMOUNT | libc::MS_NOSUID | libc::MS_NODEV;
+    if bind.read_only {
+        flags |= libc::MS_RDONLY;
+    }
+    mount("", &target, "", flags, "")
+}
+
+fn mount_cov_fs(sources: bool) -> Result<()> {
     if !has_virtiofs_device() {
+        if sources {
+            return Err("missing VirtioFS device for source mounts".into());
+        }
         return Ok(());
     }
     let mnt = "/dev/.falsim-fs";
     mkdir(mnt)?;
-    if let Err(e) = mount("falsum", mnt, "virtiofs", 0, "dax") {
+    let options = if sources { "dax=inode" } else { "dax" };
+    if let Err(e) = mount("falsum", mnt, "virtiofs", 0, options) {
+        if sources {
+            return Err(e);
+        }
         let _ = fs::remove_dir(mnt);
         if fs::read_to_string("/proc/filesystems")
             .is_ok_and(|s| s.contains("virtiofs"))
@@ -2945,6 +2993,7 @@ mod tests {
             hostname: "localhost".into(),
             root: Root::Store,
             files: vec![],
+            sources: None,
             outputs: vec![],
             output: Output::Terminal,
             sandbox: Sandbox::Shared,

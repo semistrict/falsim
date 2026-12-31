@@ -319,6 +319,7 @@ pub(crate) mod tests {
             hostname: "localhost".into(),
             root: Root::Image,
             files: Vec::new(),
+            sources: None,
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox: falsim_init::Sandbox::Shared,

@@ -1680,6 +1680,13 @@ pub(crate) fn validate_cluster_keyframe_virtio(
                 (false, None) => {}
             }
             let v = vkf.virtio_state();
+            if v.fs.as_ref().and_then(|fs| fs.source_root()).is_some()
+                != node_m.spec.job.sources.is_some()
+            {
+                bail!(
+                    "cluster keyframe {kf_idx} node {node_idx} source mounts disagree with manifest"
+                );
+            }
             v.validate_features(node_m.virtio_fast_path)
                 .with_context(|| {
                     format!(
@@ -1745,6 +1752,7 @@ pub(crate) fn validate_v3_cluster_keyframe_ram(
 }
 
 pub(crate) struct ClusterAssets {
+    pub sources: falsim_store::PageSet,
     pub hashes: Vec<[u8; 32]>,
     pub images: Vec<PathBuf>,
     pub run_ids: Vec<String>,
@@ -1770,6 +1778,10 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
             db_path.display()
         )
     })?;
+    let mut sources = falsim_store::PageSet::default();
+    let mut mark = |key| {
+        sources.insert(key);
+    };
     let mut runs_by_id: HashMap<String, ClusterManifest> = HashMap::new();
     let mut images = validate_manifest_and_collect_images(&primary_manifest)
         .with_context(|| format!("validating cluster manifest in {}", db_path.display()))?;
@@ -1779,6 +1791,9 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
             db_path.display()
         )
     })? {
+        if !m.source_inputs_omitted {
+            walk_sources(&db_path, &m, &[], None, &mut mark)?;
+        }
         images.extend(
             validate_manifest_and_collect_images(&m)
                 .with_context(|| format!("validating run {} in {}", m.id, db_path.display()))?,
@@ -1791,6 +1806,13 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
     if db.session_kind()? == "fork_tree" {
         for saved in db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_SAVED)? {
             let snapshot = crate::cluster_session::decode_tree_snapshot(dir, saved.snap_id)?;
+            walk_sources(
+                &db_path,
+                &snapshot.manifest,
+                &snapshot.keyframes,
+                None,
+                &mut mark,
+            )?;
             images.extend(validate_manifest_and_collect_images(&snapshot.manifest)?);
             runs_by_id.insert(
                 crate::session_db::snap_stream_id(saved.snap_id),
@@ -1844,6 +1866,7 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         for kf in decoded {
             match kf {
                 DecodedKeyframeFile::Current(c) => {
+                    walk_sources(&db_path, manifest, std::slice::from_ref(c), None, &mut mark)?;
                     validate_cluster_keyframe_virtio(std::slice::from_ref(c), manifest)
                         .with_context(|| {
                             format!(
@@ -1868,6 +1891,7 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         &crate::session_db::cluster_chunks_dir(dir),
     )?;
     Ok(ClusterAssets {
+        sources,
         hashes: local_hashes,
         images,
         run_ids,
@@ -1892,6 +1916,9 @@ fn validate_manifest_node_root_fields(
 }
 
 fn validate_manifest_node_root(node: &ClusterNodeManifest) -> Result<()> {
+    if node.source_inputs.is_some() != node.spec.job.sources.is_some() {
+        bail!("inconsistent VirtioFS input root for {:?}", node.name);
+    }
     let label = format!("{:?}", node.name);
     validate_manifest_node_root_fields(
         &label,
@@ -2487,6 +2514,101 @@ fn parse_env_list(items: &[String]) -> Result<Vec<(String, String)>> {
         .collect()
 }
 
+fn prepare_sources(
+    home: &Home,
+    n: &falsim_trace::cluster::NodeSpecFile,
+    spec_dir: &Path,
+    uid: u32,
+    gid: u32,
+) -> Result<(
+    Option<falsim_init::SourceTree>,
+    Option<falsim_vmm::source_fs::SourceConfig>,
+)> {
+    if n.mounts.is_empty() {
+        return Ok((None, None));
+    }
+    let mut inputs = Vec::new();
+    let mut targets: Vec<&Path> = Vec::new();
+    if (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() != Some("") {
+        targets.push(Path::new(n.disk_mount.as_deref().unwrap_or("/data")));
+    }
+    for m in &n.mounts {
+        let target = Path::new(&m.target);
+        if m.source.as_os_str().is_empty()
+            || !target.is_absolute()
+            || m.target[1..]
+                .split('/')
+                .any(|p| matches!(p, "" | "." | "..") || p.contains('\0'))
+            || targets
+                .iter()
+                .any(|p| target.starts_with(p) || p.starts_with(target))
+            || n.files
+                .iter()
+                .any(|f| Path::new(&f.path).starts_with(target) || target.starts_with(&f.path))
+            || ["/dev", "/sys", "/proc"]
+                .iter()
+                .any(|p| target.starts_with(p))
+        {
+            bail!(
+                "node {:?}: invalid or overlapping VirtioFS target {:?}",
+                n.name,
+                m.target
+            );
+        }
+        targets.push(target);
+        let path = spec_dir.join(&m.source);
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("stat {}", path.display()))?;
+        anyhow::ensure!(meta.is_file() || meta.is_dir(), "source mount must be a file or directory");
+        inputs.push((path, m.read_only));
+    }
+
+    let dir = crate::cluster_session::recording_dir(home)?;
+    let db = crate::session_db::cluster_db_path(&dir);
+    crate::session_db::SessionDb::create(&db, "fork_tree")?;
+    let config = falsim_vmm::source_fs::SourceConfig::prepare(db, &inputs, uid, gid)?;
+    let tree = falsim_init::SourceTree {
+        root: config.root,
+        mounts: n
+            .mounts
+            .iter()
+            .map(|m| falsim_init::BindMount {
+                target: m.target.clone(),
+                read_only: m.read_only,
+            })
+            .collect(),
+    };
+    Ok((Some(tree), Some(config)))
+}
+
+pub(crate) fn sources_match(
+    home: &Home,
+    spec: &ClusterSpecFile,
+    base: &Path,
+    saved: &ClusterManifest,
+) -> Result<bool> {
+    if spec.nodes.iter().all(|n| n.mounts.is_empty()) {
+        return Ok(saved.nodes.iter().all(|n| n.spec.job.sources.is_none()));
+    }
+    if spec.nodes.len() != saved.nodes.len() {
+        return Ok(false);
+    }
+    for (n, prev) in spec.nodes.iter().zip(&saved.nodes) {
+        let job = &prev.spec.job;
+        if n.name != prev.name {
+            return Ok(false);
+        }
+        let (tree, config) = prepare_sources(home, n, base, job.uid, job.gid)?;
+        match (&job.sources, tree, config, prev.source_inputs) {
+            (None, None, None, None) => {}
+            (Some(saved), Some(current), Some(config), Some(inputs))
+                if current.mounts == saved.mounts && config.matches_snapshot(saved.root, inputs)? => {}
+            _ => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
 /// Resolves a [`ClusterSpecFile`] into a deterministic [`PreparedCluster`].
 pub fn prepare_cluster(
     home: &Home,
@@ -3013,6 +3135,7 @@ pub fn prepare_cluster(
                 path: o.path.clone(),
             })
             .collect();
+        let (sources, source_config) = prepare_sources(home, n, spec_dir, uid, gid)?;
         let job = Job {
             program: None,
             argv,
@@ -3023,6 +3146,7 @@ pub fn prepare_cluster(
             hostname: n.name.clone(),
             root: root_kind,
             files,
+            sources,
             outputs: Vec::new(),
             output: Output::Plain,
             sandbox: Sandbox::Shared,
@@ -3114,6 +3238,7 @@ pub fn prepare_cluster(
         let has_raw_unmounted_disk =
             (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() == Some("");
         node_manifests.push(ClusterNodeManifest {
+            source_inputs: spec.job.sources.as_ref().map(|tree| tree.root),
             oci_digest,
             command: None,
             name: n.name.clone(),
@@ -3148,12 +3273,13 @@ pub fn prepare_cluster(
             root_blk,
             spec,
         });
-        let cfg = node_machine_config(
+        let mut cfg = node_machine_config(
             home,
             node_manifests.last().expect("pushed above"),
             disk_image_hash_bytes,
             effective_sched_fuzz_ppm,
         )?;
+        cfg.sources = source_config;
         node_configs.push(ClusterNodeConfig {
             name: n.name.clone(),
             config: cfg,
@@ -3178,6 +3304,7 @@ pub fn prepare_cluster(
         .as_secs();
 
     let manifest = ClusterManifest {
+        source_inputs_omitted: false,
         version: CLUSTER_MANIFEST_VERSION,
         id: id.clone(),
         name: spec_file.name.clone(),
@@ -3232,6 +3359,12 @@ pub(crate) fn compute_cluster_id(
 ) -> RunId {
     let mut hasher = blake3::Hasher::new();
     for n in nodes {
+        if n.spec.job.sources.is_some() {
+            hasher.update(b"virtiofs-sources-v2");
+            if let Some(root) = n.source_inputs {
+                hasher.update(&root);
+            }
+        }
         if n.command.is_some() {
             hasher.update(b"command-v1");
         }
@@ -3392,8 +3525,92 @@ fn node_machine_config(
     Ok(cfg)
 }
 
+pub(crate) fn visit_sources(
+    db: &Path,
+    manifest: &ClusterManifest,
+    frames: &[ClusterKeyframe],
+    destination: Option<&Path>,
+) -> Result<()> {
+    let out = destination
+        .map(|path| falsim_store::source::Objects::open(path, true))
+        .transpose()?;
+    walk_sources(db, manifest, frames, out.as_ref(), |_| {})
+}
+
+fn walk_sources(
+    db: &Path,
+    manifest: &ClusterManifest,
+    frames: &[ClusterKeyframe],
+    destination: Option<&falsim_store::source::Objects>,
+    mut mark: impl FnMut([u8; 32]),
+) -> Result<()> {
+    for_each_source(db, manifest, frames, |source, roots, ro| {
+        source.visit(roots, ro, destination, &mut mark)
+    })
+}
+
+pub(crate) fn check_source_roots(
+    db: &Path,
+    manifest: &ClusterManifest,
+    frames: &[ClusterKeyframe],
+) -> Result<()> {
+    for_each_source(db, manifest, frames, |source, roots, ro| {
+        source.check_roots(roots, ro)
+    })
+}
+
+fn for_each_source(
+    db: &Path,
+    manifest: &ClusterManifest,
+    frames: &[ClusterKeyframe],
+    mut visit: impl FnMut(
+        falsim_vmm::source_fs::SourceConfig,
+        &std::collections::BTreeSet<falsim_store::Hash>,
+        &[bool],
+    ) -> Result<()>,
+) -> Result<()> {
+    for (i, node) in manifest.nodes.iter().enumerate() {
+        if let Some(tree) = &node.spec.job.sources {
+            let roots = frames
+                .iter()
+                .filter_map(|frame| {
+                    frame
+                        .nodes
+                        .get(i)?
+                        .keyframe
+                        .as_ref()?
+                        .virtio_state()
+                        .fs
+                        .as_ref()?
+                        .source_root()
+                })
+                .collect();
+            let read_only: Vec<_> = tree.mounts.iter().map(|m| m.read_only).collect();
+            let source = falsim_vmm::source_fs::SourceConfig::recorded(db.to_owned(), tree.root)
+                .with_inputs(node.source_inputs.context("missing VirtioFS input root")?);
+            visit(source, &roots, &read_only)?;
+        }
+    }
+    Ok(())
+}
+
 /// Rebuilds a [`ClusterConfig`] from a persisted [`ClusterManifest`].
 pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<ClusterConfig> {
+    config_from_recording(
+        home,
+        manifest,
+        &crate::cluster_session::recording_dir(home)?,
+    )
+}
+
+pub(crate) fn config_from_recording(
+    home: &Home,
+    manifest: &ClusterManifest,
+    dir: &Path,
+) -> Result<ClusterConfig> {
+    if manifest.source_inputs_omitted {
+        bail!("this trace-only import has no mounted inputs for replay");
+    }
     check_cluster_manifest_version(manifest.version)?;
     let network: NetSwitchConfig = serde_json::from_value(manifest.network_json.clone())
         .context("decoding cluster network configuration from manifest")?;
@@ -3407,7 +3624,15 @@ pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<C
     let mut nodes = Vec::with_capacity(manifest.nodes.len());
     for n in &manifest.nodes {
         validate_manifest_node_root(n)?;
-        let cfg = node_machine_config(home, n, None, network.sched_fuzz_ppm)?;
+        let mut cfg = node_machine_config(home, n, None, network.sched_fuzz_ppm)?;
+        if let Some(tree) = &n.spec.job.sources {
+            let source = falsim_vmm::source_fs::SourceConfig::recorded(
+                crate::session_db::cluster_db_path(dir),
+                tree.root,
+            )
+            .with_inputs(n.source_inputs.context("missing VirtioFS input root")?);
+            cfg.sources = Some(source);
+        }
         nodes.push(ClusterNodeConfig {
             name: n.name.clone(),
             config: cfg,
@@ -3421,7 +3646,12 @@ pub fn config_from_manifest(home: &Home, manifest: &ClusterManifest) -> Result<C
         nodes,
         network,
         stop_when,
-        max_virtual_ns: manifest.max_virtual_ns,
+        max_virtual_ns: manifest
+            .outcome
+            .as_ref()
+            .filter(|_| manifest.stop_at_step.is_some())
+            .map(|outcome| outcome.cluster_ns)
+            .or(manifest.max_virtual_ns),
         stop_at_step: manifest.stop_at_step,
         slice_ns: manifest.slice_ns,
         parallel: cluster_parallel_enabled(),
@@ -3721,7 +3951,7 @@ impl ClusterRun {
         from_ns: u64,
         max_fault_ns: Option<u64>,
     ) -> Result<Cluster> {
-        let mut cfg = config_from_manifest(home, &self.manifest)?;
+        let mut cfg = config_from_recording(home, &self.manifest, &self.dir)?;
         if let Some(cutoff) = max_fault_ns {
             cfg.network.faults.retain(|f| f.at_ns <= cutoff);
             cfg.network.nemesis = None;
@@ -4284,7 +4514,7 @@ impl ClusterRun {
             .and_then(|n| n.to_str())
             .unwrap_or(self.manifest.id.as_str());
         let _read_lease = crate::cluster_session::lock_cluster_read(home, dir_lock_name)?;
-        let cfg = config_from_manifest(home, &self.manifest)?;
+        let cfg = config_from_recording(home, &self.manifest, &self.dir)?;
         let node_count = self.manifest.nodes.len();
         let run_id = self.manifest.id.as_str();
 
@@ -4653,7 +4883,7 @@ impl ClusterRun {
             .iter()
             .position(|n| n.name == node_name)
             .with_context(|| format!("cluster {} has no node {node_name:?}", self.manifest.id))?;
-        let cfg = config_from_manifest(home, &self.manifest)?;
+        let cfg = config_from_recording(home, &self.manifest, &self.dir)?;
 
         // Try restoring from the latest cluster keyframe where node_idx <= target_step.
         let keyframes = load_cluster_keyframes(&self.dir, &self.manifest)?;
@@ -4714,32 +4944,42 @@ impl ClusterRun {
         let at_ns = at_ms.saturating_mul(1_000_000);
         let mut net_cfg: NetSwitchConfig = serde_json::from_value(self.manifest.network_json.clone())?;
         let new_seed = seed.unwrap_or(self.manifest.seed);
-        net_cfg.seed = mix64(new_seed ^ schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        net_cfg.fault_window = at_ns..u64::MAX;
-        if schedule != 0 && net_cfg.jitter_ns == 0 {
-            net_cfg.jitter_ns = net_cfg.latency_ns / 4;
-        }
-
         let mut nodes_manifest = self.manifest.nodes.clone();
-        let mut nodes_cfg = Vec::with_capacity(nodes_manifest.len());
-        for (idx, nm) in nodes_manifest.iter_mut().enumerate() {
-            if let Some(s) = seed {
-                nm.spec.seed = mix64(s ^ (idx as u64).wrapping_add(1));
-            }
-            nm.spec.schedule = if schedule == 0 {
-                0
-            } else {
-                mix64(schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
+        let mounted = nodes_manifest.iter().any(|n| n.spec.job.sources.is_some());
+        if mounted {
+            // Run the original schedule up to an exact slice boundary. Applying
+            // the new seed at boot could change which files the prefix reads.
+            let branch = falsim_vmm::net::BranchConfig {
+                seed: new_seed,
+                schedule,
+                fault_window: at_ns..u64::MAX,
+                nemesis: net_cfg.nemesis.clone(),
+                buggify_enabled: net_cfg.buggify_enabled,
+                ..Default::default()
             };
-            let cfg = node_machine_config(home, nm, None, net_cfg.sched_fuzz_ppm)?;
-            nodes_cfg.push(ClusterNodeConfig {
-                name: nm.name.clone(),
-                config: cfg,
-                role: parse_role(Some(&nm.role))?,
-                clock_skew_ns: nm.clock_skew_ns,
-                clock_drift_ppm: nm.clock_drift_ppm,
-                base_seed: nm.spec.seed,
+            net_cfg.faults.push(ScheduledFault {
+                at_ns,
+                at_step: None,
+                kind: FaultKind::ApplyBranch { branch: Box::new(branch) },
             });
+            net_cfg.faults.sort_by_key(|f| (f.at_ns, f.at_step.unwrap_or(0)));
+        } else {
+            net_cfg.seed = mix64(new_seed ^ schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+            net_cfg.fault_window = at_ns..u64::MAX;
+            if schedule != 0 && net_cfg.jitter_ns == 0 {
+                net_cfg.jitter_ns = net_cfg.latency_ns / 4;
+            }
+
+            for (idx, nm) in nodes_manifest.iter_mut().enumerate() {
+                if let Some(s) = seed {
+                    nm.spec.seed = mix64(s ^ (idx as u64).wrapping_add(1));
+                }
+                nm.spec.schedule = if schedule == 0 {
+                    0
+                } else {
+                    mix64(schedule ^ ((idx as u64 + 1).wrapping_mul(0x517c_c1b7_2722_0a95))).max(1)
+                };
+            }
         }
 
         let stop_when = parse_stop_when(Some(&self.manifest.stop_when), false)?;
@@ -4772,18 +5012,16 @@ impl ClusterRun {
             .unwrap_or(Duration::ZERO)
             .as_secs();
 
+        let mut cluster_config = config_from_recording(home, &manifest, &self.dir)?;
+        for node in &mut cluster_config.nodes {
+            if let Some(fs) = &mut node.config.sources {
+                fs.fork_at(at_ns);
+            }
+        }
         let prepared = PreparedCluster {
             id,
             manifest,
-            cluster_config: ClusterConfig {
-                nodes: nodes_cfg,
-                network: net_cfg,
-                stop_when,
-                max_virtual_ns: self.manifest.max_virtual_ns,
-                stop_at_step: None,
-                slice_ns: self.manifest.slice_ns,
-                parallel: cluster_parallel_enabled(),
-            },
+            cluster_config,
         };
         ClusterRun::record(
             &home.for_recording(&self.dir)?,
@@ -5561,6 +5799,21 @@ fn compare_cluster_keyframe(
                         rk.step, ak.step
                     )));
                 }
+                if rk
+                    .virtio_state()
+                    .fs
+                    .as_ref()
+                    .and_then(|fs| fs.source_root())
+                    != ak
+                        .virtio_state()
+                        .fs
+                        .as_ref()
+                        .and_then(|fs| fs.source_root())
+                {
+                    return Ok(Some(format!(
+                        "node {name} VirtioFS roots differ at keyframe ({at})"
+                    )));
+                }
                 let state_diffs = rk.state_differences(ak)?;
                 if !state_diffs.is_empty() {
                     let summary: Vec<String> = state_diffs
@@ -5662,6 +5915,7 @@ pub(crate) fn load_cluster_keyframes(
         out.push(decode_keyframe(&row.payload)?);
     }
     validate_cluster_keyframe_ram(&out, manifest)?;
+    check_source_roots(db.path(), manifest, &out)?;
     Ok(out)
 }
 
@@ -6806,9 +7060,10 @@ impl ClusterRun {
     /// trace/network/manifest disk writes) and computes the exact same pass/fail
     /// verdict as [`ClusterRun::record`].
     pub fn evaluate_in_memory(
-        cfg: ClusterConfig,
+        mut cfg: ClusterConfig,
         wall_timeout: Option<Duration>,
     ) -> Result<ClusterEvalResult> {
+        crate::cluster_session::branch_sources(&mut cfg)?;
         let started = Instant::now();
         let deadline = wall_timeout.map(|d| started + d);
         let stop_when = cfg.stop_when;
@@ -10306,6 +10561,7 @@ mod keyframe_file_tests {
         //    and config_from_manifest reject a manifest with invalid
         //    network.sched_fuzz_ppm.
         let manifest = ClusterManifest {
+            source_inputs_omitted: false,
             version: CLUSTER_MANIFEST_VERSION,
             id: RunId::parse("3000000000000009").unwrap(),
             name: "bad-fuzz".into(),

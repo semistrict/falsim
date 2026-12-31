@@ -212,10 +212,10 @@ describe("falsim/vitest helpers", () => {
     fs.writeFileSync(path.join(dir, "context.txt"), "changed input");
     expect(resolveSnapshotCacheSpec(def, setupChain, inputs, false)).not.toEqual(before);
 
-    // Modifying a bind-mounted guest file invalidates the cache key.
+    // The server validates observed bind inputs after looking up this key.
     fs.writeFileSync(appFile, "console.log('v2');\n");
     const spec3 = resolveSnapshotCacheSpec(def, setupChain, true, false);
-    expect(spec3?.key).not.toBe(spec1?.key);
+    expect(spec3?.key).toBe(spec1?.key);
 
     // Adding an explicit salt invalidates the cache key.
     const spec4 = resolveSnapshotCacheSpec(def, setupChain, { key: "v2" }, false);

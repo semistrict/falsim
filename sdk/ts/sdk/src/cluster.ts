@@ -76,6 +76,8 @@ import {
   type NemesisSpecFile,
   type NetworkSpecFile,
   type NodeOptions,
+  type SourceMount,
+  type SourceMountSpec,
   type NodeSpecFile,
   type PartitionResult,
   type PathInput,
@@ -1268,6 +1270,14 @@ export class Cluster<TNodeName extends string = string> {
     return hostPath(input, this.grpc.isLocalTarget);
   }
 
+  /** @internal */
+  sourceMounts(mounts: readonly SourceMount[]): SourceMountSpec[] {
+    return mounts.map(({ source, target, readOnly }) => {
+      if (!source) throw new ClusterError("mount source must be a non-empty host path");
+      return { source: this.hostPath(source), target, read_only: readOnly ?? false };
+    });
+  }
+
   private resolveCluster(cluster?: string | null): string | undefined {
     if (cluster !== undefined && cluster !== null) {
       return resolveLocalClusterSelector(cluster, this.grpc.isLocalTarget);
@@ -1419,6 +1429,7 @@ export class Cluster<TNodeName extends string = string> {
     if (displayHeight !== undefined) node.display_height = Math.trunc(displayHeight);
     if (diskMib !== undefined) node.disk_mib = Math.trunc(diskMib);
     if (diskImage !== undefined) node.disk_image = this.hostPath(diskImage);
+    if (opts.mounts !== undefined) node.mounts = this.sourceMounts(opts.mounts);
     if (diskMount !== undefined) node.disk_mount = diskMount;
     if (opts.nestedKvm) node.nested_kvm = true;
     if (opts.aliases && opts.aliases.length > 0) node.aliases = [...opts.aliases];
@@ -1528,6 +1539,7 @@ export class Cluster<TNodeName extends string = string> {
     if (!target) {
       throw new ClusterError(`unknown node ${JSON.stringify(name)}`);
     }
+    const mounts = patch.mounts === undefined ? undefined : this.sourceMounts(patch.mounts);
     if (patch.command !== undefined) {
       target.command =
         patch.command === null
@@ -1581,6 +1593,7 @@ export class Cluster<TNodeName extends string = string> {
       typeof patch.disk === "object" ? (patch.disk.mount ?? patch.diskMount) : patch.diskMount;
     if (diskMib !== undefined) target.disk_mib = Math.trunc(diskMib);
     if (diskImage !== undefined) target.disk_image = this.hostPath(diskImage);
+    if (mounts !== undefined) target.mounts = mounts;
     if (diskMount !== undefined) target.disk_mount = diskMount;
     if (patch.nestedKvm !== undefined) target.nested_kvm = Boolean(patch.nestedKvm);
     if (patch.ebpf !== undefined) {
@@ -1849,6 +1862,17 @@ export class Cluster<TNodeName extends string = string> {
         if (typeof node.disk_image === "string") {
           node.disk_image = rebaseRelativePath(node.disk_image, baseDir);
         }
+      }
+      if (Array.isArray(node.mounts)) {
+        node.mounts = node.mounts.map((mount: SourceMountSpec) => {
+          if (!mount.source) throw new ClusterError("mount source must be a non-empty host path");
+          return {
+            ...mount,
+            source: this.hostPath(
+              baseDir ? rebaseRelativePath(mount.source, baseDir) : mount.source,
+            ),
+          };
+        });
       }
       stagedNodes.push(node);
     }

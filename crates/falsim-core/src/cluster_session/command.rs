@@ -25,6 +25,7 @@ impl PreparedCluster {
         };
         let network_json = serde_json::to_value(network)?;
         let node = ClusterNodeManifest {
+            source_inputs: None,
             name: "main".into(),
             command: Some(CommandMetadata {
                 source: input.source,
@@ -71,6 +72,7 @@ impl PreparedCluster {
             DEFAULT_SLICE_NS,
         );
         let manifest = ClusterManifest {
+            source_inputs_omitted: false,
             version: CLUSTER_MANIFEST_VERSION,
             id: id.clone(),
             name: input.name,

@@ -310,6 +310,7 @@ fn make_node(root: String, root_hash: Option<String>, disk_mib: Option<u64>, cmd
         disk_mount: None,
         nested_kvm: false,
         files: Vec::new(),
+        mounts: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
         ebpf: Vec::new(),

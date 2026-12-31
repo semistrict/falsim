@@ -4,7 +4,7 @@ Covers:
 1. Hermetic offline multi-layer gzipped `oci-archive:` image with whiteouts,
    opaque directories, `/etc/passwd` user resolution, `Entrypoint`/`Cmd`/`Env`/
    `WorkingDir` defaults, Compose named volumes -> ext4 disk, relative file bind
-   mounts -> inline `files`, `falsim cluster from-compose`, `falsim cluster pull`,
+   mounts via VirtioFS, `falsim cluster from-compose`, `falsim cluster pull`,
    `falsim cluster run docker-compose.yml`, `falsim cluster explore`,
    `falsim cluster replay --machine every`, and Python SDK parity.
 2. Optional live Docker Hub `alpine:3.21` 2-node Compose run + offline cache hit

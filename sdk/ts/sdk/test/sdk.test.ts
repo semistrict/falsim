@@ -223,6 +223,31 @@ describe("types, HID, and transactional Cluster state", () => {
     assert.throws(() => hid.buttonCode("bogus"), /unknown mouse button/);
   });
 
+  test("VirtioFS mounts rebase sources and preserve guest targets and access", () => {
+    const c = new Cluster();
+    c.addNode("app", ["true"], { mounts: [{ source: "src", target: "/app", readOnly: true }] });
+    assert.deepEqual(c.toSpec().nodes[0]?.mounts, [
+      { source: path.resolve("src"), target: "/app", read_only: true },
+    ]);
+    c.configureNode("app", { mounts: [{ source: "lib", target: "/lib" }] });
+    assert.equal(c.toSpec().nodes[0]?.mounts?.[0]?.read_only, false);
+    c.applySpec(
+      {
+        nodes: [
+          {
+            name: "app",
+            command: ["true"],
+            mounts: [{ source: "src", target: "/work", read_only: true }],
+          },
+        ],
+      },
+      { baseDir: "/project" },
+    );
+    assert.deepEqual(c.toSpec().nodes[0]?.mounts, [
+      { source: "/project/src", target: "/work", read_only: true },
+    ]);
+  });
+
   test("Cluster.applySpec is transactional (rejects invalid spec without mutating prior state)", () => {
     const c = new Cluster({ name: "orig", memMib: 256 });
     c.addNode("n1", ["echo", "hi"], { ip: "10.0.0.1", role: "driver" });

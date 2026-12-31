@@ -158,6 +158,11 @@ fn full_cluster_spec() -> ClusterSpecFile {
                 disk_image: Some(PathBuf::from("/workspace/disks/base.img")),
                 disk_mount: Some("/var/lib/data".to_string()),
                 nested_kvm: true,
+                mounts: vec![falsim_trace::cluster::SourceMount {
+                    source: PathBuf::from("/workspace/src"),
+                    target: "/src".into(),
+                    read_only: true,
+                }],
                 files: vec![NodeFileSpec {
                     path: "/etc/app.conf".to_string(),
                     contents: "mode=deterministic\n".to_string(),
@@ -226,6 +231,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
                 disk_mount: None,
                 nested_kvm: false,
                 files: Vec::new(),
+                mounts: Vec::new(),
                 aliases: Vec::new(),
                 extra_hosts: Vec::new(),
                 ebpf: Vec::new(),

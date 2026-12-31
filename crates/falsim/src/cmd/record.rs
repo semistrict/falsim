@@ -2718,6 +2718,7 @@ fn prepare_image(
         hostname: "localhost".into(),
         root: Root::Image,
         files: Vec::new(),
+        sources: None,
         outputs: Vec::new(),
         output: if args.tty {
             Output::Terminal
@@ -2799,6 +2800,7 @@ fn prepare_oci_workload(
         hostname: "localhost".into(),
         root: Root::Image,
         files: Vec::new(),
+        sources: None,
         outputs: Vec::new(),
         output: if args.tty {
             Output::Terminal
@@ -2966,6 +2968,7 @@ fn prepare_store_command(
         hostname: "localhost".into(),
         root: Root::Store,
         files: Vec::new(),
+        sources: None,
         outputs: Vec::new(),
         output: if args.tty {
             Output::Terminal

@@ -303,7 +303,8 @@ fn verify_applied_migrations(conn: &mut SqliteConnection, path: &Path) -> Result
             path.display()
         );
     }
-    if applied != known {
+    // Read-only recordings made before source mounts have no source objects.
+    if applied != known && !(applied.len() == 4 && known.starts_with(&applied)) {
         bail!(
             "incomplete or unsupported SQLite migrations in {}",
             path.display()
@@ -1603,6 +1604,62 @@ fn hex_hash(h: &Hash) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn source_metadata_is_lazy_and_invalid_objects_fail_closed() {
+        use falsim_store::source::Objects;
+        use falsim_vmm::source_fs::SourceConfig;
+
+        let dir = std::env::temp_dir().join(format!("falsim-source-db-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let db_path = cluster_db_path(&dir);
+        let db = SessionDb::create(&db_path, "fork_tree").unwrap();
+        let input = dir.join("input");
+        let bytes = vec![0x81; 65536];
+        fs::write(&input, &bytes).unwrap();
+        let prepare =
+            || SourceConfig::prepare(db_path.clone(), &[(input.clone(), true)], 1, 2).unwrap();
+        let tree = prepare();
+        let objects = falsim_store::source::Layer::child(&db_path, tree.root, true).unwrap();
+        assert!(objects.get(1).unwrap().is_none());
+        assert_eq!(tree.inputs().unwrap(), tree.root);
+        let cached = prepare();
+        assert_eq!(cached.root, tree.root);
+        fs::write(dir.join("replacement"), vec![0x82; bytes.len() + 1]).unwrap();
+        fs::rename(dir.join("replacement"), &input).unwrap();
+        let changed = prepare();
+        assert_ne!(changed.root, tree.root);
+        fs::remove_file(input).unwrap();
+        assert!(objects.get(1).unwrap().is_none());
+        let hash = tree.root;
+        let branch = tree.branch.unwrap();
+        let failed: Result<()> = Objects::restore_heads(&db_path, &[(branch, changed.root)], || {
+            anyhow::bail!("simulated restore failure")
+        });
+        assert!(failed.is_err());
+        assert_eq!(tree.inputs().unwrap(), hash);
+        drop((tree, cached, changed));
+        let tree = SourceConfig::recorded(db_path.clone(), hash);
+        let visit = |ro| tree.visit(&Default::default(), &[ro], None, |_| {});
+        visit(true).unwrap();
+        assert!(visit(false).is_err());
+        drop(objects);
+        let layer = falsim_store::source::layer_path(&db_path, &hash);
+        let bytes = fs::read(&layer).unwrap();
+        for sql in [
+            "UPDATE source_inodes SET uid = 77 WHERE inode = 3",
+            "DELETE FROM source_inodes WHERE inode = 3",
+        ] {
+            let mut conn = connect_sqlite(&layer, "rw").unwrap();
+            assert_eq!(diesel::sql_query(sql).execute(&mut conn).unwrap(), 1);
+            drop(conn);
+            assert!(visit(true).is_err());
+            fs::write(&layer, &bytes).unwrap();
+        }
+        visit(true).unwrap();
+        drop(db);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn session_db_diesel_migrations_roundtrip_and_newer_version_fail_closed() {

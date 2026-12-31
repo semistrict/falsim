@@ -697,6 +697,9 @@ export class HotbedBackend {
     options: ExploreWireOptions,
     opts: HotbedExploreOptions = {},
   ): Promise<ExploreReport> {
+    if (spec.nodes.some((node) => node.mounts?.length)) {
+      throw new ClusterError("VirtioFS source mounts require backend='local'");
+    }
     const requestPayload: HotbedExploreRequest = {
       spec,
       options: { ...options },
@@ -768,6 +771,9 @@ export class HotbedBackend {
     options: RunWireOptions = {},
     opts: HotbedRunOptions = {},
   ): Promise<ClusterRunResult> {
+    if (spec.nodes.some((node) => node.mounts?.length)) {
+      throw new ClusterError("VirtioFS source mounts require backend='local'");
+    }
     const requestPayload: HotbedRunRequest = {
       spec,
       options: { ...options },

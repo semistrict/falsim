@@ -123,6 +123,7 @@ export interface NodeSpecFile {
   disk_mount?: string | null;
   nested_kvm?: boolean;
   files?: NodeFileSpec[];
+  mounts?: Array<{source: string; target: string; read_only?: boolean}>;
 }
 
 export interface ClusterSpecFile {

@@ -92,6 +92,7 @@ fn node_spec(name: &str, ip: &str, role: &str, cmd: &str, skew_ms: i64, drift_pp
         disk_mount: None,
         nested_kvm: false,
         files: Vec::new(),
+        mounts: Vec::new(),
         aliases: Vec::new(),
         extra_hosts: Vec::new(),
         ebpf: Vec::new(),
@@ -5468,6 +5469,7 @@ fn sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit() {
             disk_mount: None,
             nested_kvm: false,
             files: Vec::new(),
+            mounts: Vec::new(),
             aliases: Vec::new(),
             extra_hosts: Vec::new(),
         ebpf: Vec::new(),
@@ -6090,4 +6092,217 @@ fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
     assert_eq!(cluster.ram_hashes().expect("rewound hashes"), expected_hashes);
     let outcome = cluster.run(&mut obs, None, None).expect("complete after rewind");
     assert_eq!(outcome.stop, ClusterStop::Completed);
+}
+
+#[test]
+fn source_mount_forks_reopen_without_the_checkout() {
+    use falsim_trace::cluster::SourceMount;
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+    let tmp = TempHome::new("source-mount");
+    let source = tmp.dir.join("src");
+    fs::create_dir_all(source.join("sub")).unwrap();
+    fs::write(source.join("sub/input"), "initial").unwrap();
+    fs::File::open(source.join("sub/input"))
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_234_567_890))
+        .unwrap();
+    fs::create_dir_all(source.join("listed")).unwrap();
+    fs::write(source.join("listed/first"), "untouched").unwrap();
+    fs::create_dir_all(source.join("unvisited")).unwrap();
+    std::os::unix::net::UnixListener::bind(source.join("unvisited/socket")).unwrap();
+    fs::write(source.join("unused"), "never demanded").unwrap();
+    fs::write(source.join("discard"), "never needed").unwrap();
+    let untouched = fs::File::open(source.join("unused")).unwrap();
+    untouched
+        .set_times(fs::FileTimes::new().set_accessed(std::time::UNIX_EPOCH))
+        .unwrap();
+    fs::write(source.join("binary"), vec![0xab; 131073]).unwrap();
+    fs::write(tmp.dir.join("fixed"), "fixed").unwrap();
+    fs::write(
+        source.join("test.sh"),
+        include_bytes!("guest/source_mount.sh"),
+    )
+    .unwrap();
+    let mut spec = three_node_tcp_spec(Vec::new(), 0);
+    spec.nodes = vec![node_spec(
+        "app",
+        "10.0.0.1",
+        "driver",
+        "/bin/sh /source/test.sh",
+        0,
+        0,
+    )];
+    spec.nodes[0].mounts = vec![
+        SourceMount {
+            source: "src".into(),
+            target: "/source".into(),
+            read_only: false,
+        },
+        SourceMount {
+            source: "fixed".into(),
+            target: "/fixed".into(),
+            read_only: true,
+        },
+    ];
+    let opts = ClusterRunOptions {
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Take,
+        echo: true,
+        ..Default::default()
+    };
+    let mut session =
+        ClusterSession::start(tmp.home.clone(), &guest, &spec, &tmp.dir, &opts).unwrap();
+    let home = tmp.home.with_entry_point("interactive".as_ref()).unwrap();
+    let db = home.entry_dir().unwrap().join(falsim_store::DATABASE);
+    let captured = |bytes: &[u8]| {
+        fs::read_dir(db.with_extension("sqlite.sources"))
+            .unwrap()
+            .any(|entry| {
+                let path = entry.unwrap().path();
+                let mut conn = falsim_store::connect_sqlite(&path, "ro").unwrap();
+                diesel::select(
+                    diesel::dsl::sql::<diesel::sql_types::Bool>(
+                        "EXISTS (SELECT 1 FROM source_objects WHERE checksum = ",
+                    )
+                    .bind::<diesel::sql_types::Binary, _>(blake3::hash(bytes).as_bytes().as_slice())
+                    .sql(")"),
+                )
+                .get_result::<bool>(&mut conn)
+                .unwrap()
+            })
+    };
+    assert!(!captured(b"initial"));
+    session.advance(Some(200_000_000), None, None).unwrap();
+    assert!(captured(b"initial"));
+    assert!(!captured(b"untouched"));
+    let path = tmp.dir.join("branch.sqlite");
+    session.save_snapshot(Some("fork".into()), &path).unwrap();
+    assert!(!captured(b"untouched"));
+    assert!(!captured(b"never demanded"));
+    fs::write(source.join("missing"), "absent at first lookup").unwrap();
+    fs::write(source.join("listed/second"), "absent at first listing").unwrap();
+    fs::write(source.join("unvisited/new"), "created after snapshot").unwrap();
+    fs::write(source.join("later"), "later").unwrap();
+    let (cp, _, _) = session.checkpoint(None).unwrap();
+    assert_eq!(
+        fs::read_to_string(source.join("sub/input")).unwrap(),
+        "initial"
+    );
+    assert_eq!(fs::read(source.join("binary")).unwrap(), vec![0xab; 131073]);
+    assert!(!source.join("generated").exists());
+    fs::remove_file(source.join("sub/input")).unwrap();
+    fs::remove_file(tmp.dir.join("fixed")).unwrap();
+    let finish = |s: &mut ClusterSession| {
+        let result = s.wait_exit(Some("app"), Some(3_000_000_000), None).unwrap();
+        assert_eq!(result.exit_code, Some(0));
+    };
+    finish(&mut session);
+    assert!(captured(b"later"));
+    fs::write(source.join("later"), "other").unwrap();
+    session.rewind(&cp, None).unwrap();
+    session.restart("app").unwrap();
+    finish(&mut session);
+    assert!(captured(b"other"));
+    fs::write(source.join("later"), "later").unwrap();
+    session.restore("fork").unwrap();
+    finish(&mut session);
+    let complete = tmp.dir.join("complete.sqlite");
+    session.save_snapshot(Some("complete".into()), &complete).unwrap();
+    let run = session.finish(None, None).unwrap();
+    assert!(!captured(b"never demanded"));
+    assert!(!captured(b"never needed"));
+    assert_eq!(untouched.metadata().unwrap().accessed().unwrap(), std::time::UNIX_EPOCH);
+    // sub/input and the negative lookup were observed before 200ms.
+    // The parent first read later after the one-second sleep.
+    fs::write(source.join("sub/input"), "changed").unwrap();
+    fs::write(source.join("later"), "other").unwrap();
+    assert!(node_stdout_text(&run, "app").contains("observed=later"));
+    let check_replay = |run: &ClusterRun, home: &Home| {
+        let result = run.replay(home, CompareMachine::Every).unwrap();
+        assert!(result.identical, "{result:?}");
+        assert!(result.keyframes_compared > 0);
+    };
+    check_replay(&run, &tmp.home);
+    let fork = run
+        .fork(&tmp.home, 200, 17, None, Keyframes::Take, false)
+        .unwrap();
+    // This schedule runs longer than its parent. It must retain the
+    // original virtual time budget and reach the guest exit mark.
+    assert_eq!(
+        fork.manifest.outcome.as_ref().unwrap().nodes[0].status,
+        Some(0)
+    );
+    assert!(node_stdout_text(&fork, "app").contains("observed=other"));
+    fs::remove_dir_all(&source).unwrap();
+    check_replay(&fork, &tmp.home);
+    check_replay(&run, &tmp.home);
+    let archive = tmp.dir.join("mounted.fls");
+    falsim_core::export::export(
+        &tmp.home,
+        &run.node_run("app").unwrap(),
+        falsim_core::export::Contents::Replayable,
+        &archive,
+    )
+    .unwrap();
+    let dest = TempHome::new("source-import");
+    let imported = falsim_core::export::import(&dest.home, &archive).unwrap();
+    check_replay(&ClusterRun::open(&imported.dir).unwrap(), &dest.home);
+    let imported_db = imported.dir.join(falsim_store::DATABASE);
+    let garbage =
+        falsim_store::source::layer_path(&imported_db, blake3::hash(b"discarded").as_bytes());
+    fs::write(&garbage, b"discarded").unwrap();
+    falsim_core::gc::collect(&dest.home, falsim_core::gc::Act::DryRun).unwrap();
+    assert!(garbage.exists());
+    falsim_core::gc::collect(&dest.home, falsim_core::gc::Act::Remove).unwrap();
+    assert!(!garbage.exists());
+    check_replay(&ClusterRun::open(&imported.dir).unwrap(), &dest.home);
+    let view = tmp.dir.join("view.fls");
+    falsim_core::export::export(
+        &tmp.home,
+        &run.node_run("app").unwrap(),
+        falsim_core::export::Contents::View,
+        &view,
+    ).unwrap();
+    let viewer = TempHome::new("source-view");
+    let trace = falsim_core::export::import(&viewer.home, &view).unwrap();
+    falsim_core::gc::collect(&viewer.home, falsim_core::gc::Act::DryRun).unwrap();
+    assert!(ClusterRun::open(&trace.dir).unwrap().replay(&viewer.home, CompareMachine::Every).is_err());
+    drop(session);
+    // The input was unlinked in the guest. Its captured bytes must still be
+    // checked for replay even when the checkout has disappeared.
+    use diesel::RunQueryDsl;
+    let scan = || falsim_core::gc::collect(&tmp.home, falsim_core::gc::Act::DryRun);
+    scan().unwrap();
+    let second = TempHome::new("source-reopen");
+    let reopen = || {
+        ClusterSession::start_from_snapshot(second.home.clone(), &path, None, Keyframes::Take, true)
+    };
+    let replace = |value: &[u8]| {
+        let mut conn = falsim_store::connect_sqlite(&path, "rw").unwrap();
+        let rows = diesel::sql_query("UPDATE source_objects SET data = ? WHERE checksum = ?")
+            .bind::<diesel::sql_types::Binary, _>(value)
+            .bind::<diesel::sql_types::Binary, _>(blake3::hash(b"initial").as_bytes().as_slice())
+            .execute(&mut conn)
+            .unwrap();
+        assert_eq!(rows, 1);
+    };
+    for bad in [b"initia".as_slice(), b"initiax", b"initial!"] {
+        replace(bad);
+        assert!(reopen().is_err());
+        assert!(scan().is_err());
+    }
+    replace(b"initial");
+    scan().unwrap();
+    let mut reopened = reopen().unwrap();
+    // This entry has no local binding for the unread file.
+    let error = reopened.wait_exit(Some("app"), Some(3_000_000_000), None).unwrap_err();
+    assert!(format!("{error:#}").contains("uncaptured VirtioFS input"), "{error:#}");
+    drop(reopened);
+    let mut complete = ClusterSession::start_from_snapshot(
+        second.home.clone(), &complete, None, Keyframes::Take, true,
+    ).unwrap();
+    check_replay(&complete.finish(None, None).unwrap(), &second.home);
 }

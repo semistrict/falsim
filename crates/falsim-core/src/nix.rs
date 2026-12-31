@@ -625,6 +625,7 @@ impl Build {
             // nix-daemon gives a builder a pseudoterminal for its output.
             output: Output::Terminal,
             files: self.files.clone(),
+            sources: None,
             outputs: self
                 .outputs
                 .iter()

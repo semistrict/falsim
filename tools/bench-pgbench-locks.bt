@@ -1,0 +1,64 @@
+// Trace only the benchmark binary passed as argument 1. Use a private
+// copy of the release binary so other simulators cannot affect the sample.
+uprobe:$1:*7Objects6device
+{
+    @worker[pid] = 1;
+}
+
+tracepoint:syscalls:sys_enter_flock
+/@worker[pid] && args.cmd == 2/
+{
+    $file = curtask->files->fdt->fd[args.fd];
+    if (str($file->f_path.dentry->d_name.name) == "falsim.sqlite.source-lock") {
+        @start[tid] = nsecs(monotonic);
+    }
+}
+
+tracepoint:syscalls:sys_exit_flock
+/@start[tid] && !@held[tid]/
+{
+    @held[tid] = nsecs(monotonic);
+}
+
+tracepoint:syscalls:sys_enter_flock
+/@held[tid] && args.cmd == 8/
+{
+    $now = nsecs(monotonic);
+    printf("publish %llu %d %llu %llu\n", $now, pid, @held[tid] - @start[tid], $now - @start[tid]);
+    $unused = delete(@held, tid);
+    $unused = delete(@start, tid);
+}
+
+uprobe:$1:sqliteDefaultBusyCallback
+{
+    @busy[tid] = nsecs(monotonic);
+}
+
+uretprobe:$1:sqliteDefaultBusyCallback
+/@busy[tid]/
+{
+    $now = nsecs(monotonic);
+    printf("busy %llu %d %llu 0\n", $now, pid, $now - @busy[tid]);
+    $unused = delete(@busy, tid);
+}
+
+uprobe:$1:walCheckpoint
+{
+    @wal[tid] = nsecs(monotonic);
+}
+
+uretprobe:$1:walCheckpoint
+/@wal[tid]/
+{
+    $now = nsecs(monotonic);
+    printf("checkpoint %llu %d %llu 0\n", $now, pid, $now - @wal[tid]);
+    $unused = delete(@wal, tid);
+}
+
+tracepoint:sched:sched_process_exit
+/@worker[pid] && pid == tid/
+{
+    $unused = delete(@worker, pid);
+}
+
+BEGIN { printf("ready\n"); }

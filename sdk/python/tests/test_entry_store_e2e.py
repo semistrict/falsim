@@ -14,6 +14,66 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 
 class EntryStoreTest(unittest.TestCase):
+    def test_cached_setup_pins_only_observed_source_files(self) -> None:
+        if not Path("/dev/kvm").exists() or not all(
+            os.environ.get(key) for key in ("FALSIM_BIN", "FALSIM_KERNEL", "FALSIM_INITRD")
+        ):
+            self.skipTest("requires KVM and guest artifacts")
+        from falsim import Cluster
+
+        async def exercise() -> None:
+            entry = Path("suite.py")
+            entry.touch()
+            source = Path("input")
+            source.write_text("first")
+
+            def fresh():
+                cluster = Cluster(entry_point=entry, dedicated=True, clock="exits")
+                cluster.add_node(
+                    "main", ["/falsim/tools/bin/cat", "/input"], role="driver",
+                    mounts=[dict(source=source, target="/input", read_only=True)],
+                )
+                return cluster
+
+            async with fresh() as cold:
+                self.assertFalse((await cold.start(snapshot_cache_key="setup"))["cache_hit"])
+                await cold.advance(ms=1)
+                await cold.snapshot("ready", cache_key="setup", persist=True)
+                await cold.wait_exit()
+                await cold.snapshot("done", cache_key="done", persist=True)
+                first = await cold.finish()
+                self.assertEqual(first["verdict"], "passed")
+
+            async with fresh() as warm:
+                self.assertTrue((await warm.start(snapshot_cache_key="setup"))["cache_hit"])
+                await warm.wait_exit()
+                self.assertEqual((await warm.finish())["trace_hash"], first["trace_hash"])
+
+            replacement = Path("replacement")
+            replacement.write_text("another version")
+            replacement.replace(source)
+            async with fresh() as stale:
+                self.assertFalse((await stale.start(snapshot_cache_key="done"))["cache_hit"])
+
+            async with fresh() as edited:
+                self.assertTrue((await edited.start(snapshot_cache_key="setup"))["cache_hit"])
+                await edited.wait_exit()
+                second = await edited.finish()
+                self.assertEqual(second["verdict"], "passed")
+                self.assertNotEqual(second["id"], first["id"])
+                self.assertNotEqual(second["trace_hash"], first["trace_hash"])
+                source.unlink()
+                self.assertTrue((await edited.replay(first["id"]))["identical"])
+
+        with tempfile.TemporaryDirectory(prefix="falsim-mount-") as tmp:
+            original = os.getcwd()
+            try:
+                os.chdir(tmp)
+                with patch.dict(os.environ, FALSIM_HOME=str(Path(tmp) / "oci")):
+                    asyncio.run(exercise())
+            finally:
+                os.chdir(original)
+
     def test_cache_clear_preserves_recording_and_immutable_fork(self) -> None:
         if not Path("/dev/kvm").exists() or not all(
             os.environ.get(key) for key in ("FALSIM_BIN", "FALSIM_KERNEL", "FALSIM_INITRD")

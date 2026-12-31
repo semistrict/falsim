@@ -196,6 +196,7 @@ const SUPPORTED_SERVICE_OVERRIDE_KEYS = new Set([
   "packages",
   "env",
   "files",
+  "mounts",
   "aliases",
   "extraHosts",
   "ebpf",
@@ -309,6 +310,7 @@ function applyServiceOverrides(
         : Object.entries(patch.env).map(([k, v]) => `${k}=${v}`);
       target.env = [...existing, ...extra];
     }
+    if (patch.mounts !== undefined) target.mounts = cluster.sourceMounts(patch.mounts);
     if (patch.files !== undefined) {
       const existing = Array.isArray(target.files)
         ? (target.files as Array<Record<string, unknown>>)
@@ -423,6 +425,7 @@ export async function configureClusterFromWorkload(
       diskMount: shorthand.diskMount,
       nestedKvm: shorthand.nestedKvm,
       files: shorthand.files,
+      mounts: shorthand.mounts,
       aliases: shorthand.aliases,
       extraHosts: shorthand.extraHosts,
     });

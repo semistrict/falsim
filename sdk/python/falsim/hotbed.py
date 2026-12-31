@@ -533,6 +533,8 @@ class HotbedBackend:
     ) -> Dict[str, Any]:
         """Submits an exploration spec to ``POST /explore``, downloads
         requested local artifacts, and returns the ``ExploreReport`` dict."""
+        if any(n.get("mounts") for n in spec.get("nodes", [])):
+            raise ClusterError("VirtioFS source mounts require backend='local'")
         request_payload: Dict[str, Any] = {
             "spec": spec,
             "options": dict(options),
@@ -615,6 +617,8 @@ class HotbedBackend:
     ) -> Dict[str, Any]:
         """Submits a single-branch cluster run to ``POST /run``."""
         wire_opts = dict(options or {})
+        if any(n.get("mounts") for n in spec.get("nodes", [])):
+            raise ClusterError("VirtioFS source mounts require backend='local'")
         request_payload: Dict[str, Any] = {
             "spec": spec,
             "options": wire_opts,

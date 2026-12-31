@@ -347,7 +347,7 @@ pub(crate) fn forget_packs(conn: &mut SqliteConnection, ids: &[u32]) -> Result<(
 /// Encodes a filesystem path as a SQLite `file:` URI with query parameters so
 /// arbitrary filenames (including spaces, `?`, `#`, and `%`) open safely in
 /// strict read-only (`mode=ro`) or read-write (`mode=rw` / `mode=rwc`) mode.
-fn sqlite_uri(path: &Path, mode: &str) -> Result<String> {
+pub(crate) fn sqlite_uri(path: &Path, mode: &str) -> Result<String> {
     let raw = path
         .to_str()
         .with_context(|| format!("non-UTF-8 sqlite path {}", path.display()))?;

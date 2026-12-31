@@ -483,7 +483,7 @@ impl Machine {
             step: self.dev.step,
             branches: self.branches(),
             virtio: crate::virtio_mmio::VirtioDevicesSnapshot {
-                fs: self.virtio_fs.clone(),
+                fs: self.virtio_fs.as_ref().map(crate::virtio_fs::VirtioFs::snapshot).transpose()?,
                 vsock: self
                     .virtio_vsock
                     .as_ref()
@@ -669,6 +669,16 @@ impl Machine {
         devices
             .virtio
             .validate_features(self.config.virtio_fast_path)?;
+        if devices
+            .virtio
+            .fs
+            .as_ref()
+            .and_then(|fs| fs.source_root())
+            .is_some()
+            != self.config.sources.is_some()
+        {
+            bail!("snapshot source mounts disagree with the machine");
+        }
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
                 saved.validate_against_region(
@@ -778,6 +788,16 @@ impl Machine {
         devices
             .virtio
             .validate_features(self.config.virtio_fast_path)?;
+        if devices
+            .virtio
+            .fs
+            .as_ref()
+            .and_then(|fs| fs.source_root())
+            .is_some()
+            != self.config.sources.is_some()
+        {
+            bail!("snapshot source mounts disagree with the machine");
+        }
         if let Some(saved) = devices.virtio.fs.as_ref() {
             if let Some(cov) = self.dev.cov_region {
                 saved.validate_against_region(
@@ -928,7 +948,7 @@ impl Machine {
         }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
-                *vfs = saved.clone();
+                vfs.restore_from(saved);
             } else {
                 vfs.reset();
             }
