@@ -374,6 +374,70 @@ pub(crate) struct ShellArgs {
     pub(crate) node: Option<String>,
 }
 
+#[derive(clap::Args)]
+pub(crate) struct DiagnoseArgs {
+    #[arg(help = RUN_HELP, long_help = RUN_LONG_HELP)]
+    run: String,
+    /// Recorded node step at which to fork.
+    #[arg(long)]
+    step: u64,
+    /// Live process to resume. Its root, working directory and environment apply.
+    #[arg(long)]
+    pid: u32,
+    /// Required for a multi-node recording.
+    #[arg(long)]
+    node: Option<String>,
+    /// Host wall time for execution in the fork, in milliseconds (default 30000).
+    #[arg(long)]
+    timeout_ms: Option<u64>,
+    /// Add a Nix installable to the diagnostic PATH. Repeat for several.
+    #[arg(long = "with")]
+    packages: Vec<String>,
+    /// Copy a regular guest file to OUTPUT/artifacts after the command. Repeatable.
+    #[arg(long = "export", requires = "output")]
+    artifacts: Vec<String>,
+    /// New directory for stdout, stderr, result.json and requested files.
+    /// Otherwise forward stdout and stderr to the terminal.
+    #[arg(short, long)]
+    output: Option<std::path::PathBuf>,
+    /// Command and arguments after --, run without shell expansion.
+    #[arg(last = true, required = true)]
+    argv: Vec<String>,
+}
+
+pub(crate) fn diagnose(home: &Home, args: DiagnoseArgs) -> Result<ExitCode> {
+    use falsim_core::{cluster::ClusterRun, diagnose};
+    use falsim_core::hotbed_backend::ExecutionBackend;
+    if ExecutionBackend::resolve(None)? == ExecutionBackend::Hotbed {
+        bail!("run diagnose inside the Hotbed workspace holding the recording");
+    }
+    let (run, node) = resolve_cluster_node_selector(args.run, args.node);
+    let (recording, node) = ClusterRun::find_node(home, &run, node.as_deref())?;
+    let request = diagnose::Request {
+        node: node.unwrap_or_default().to_owned(),
+        step: args.step,
+        pid: args.pid,
+        argv: args.argv,
+        packages: args.packages,
+        artifacts: args.artifacts,
+        timeout_ms: args.timeout_ms,
+    };
+    let report = if let Some(output) = args.output {
+        let report = diagnose::run(home, &recording, request, &output)?;
+        println!("{}", serde_json::to_string(&report)?);
+        report
+    } else {
+        let temp = tempfile::tempdir()?;
+        let output = temp.path().join("result");
+        eprintln!("falsim: diagnostic output from a resumed fork at step {}", args.step);
+        let report = diagnose::run(home, &recording, request, &output)?;
+        std::io::copy(&mut std::fs::File::open(output.join("stdout"))?, &mut std::io::stdout())?;
+        std::io::copy(&mut std::fs::File::open(output.join("stderr"))?, &mut std::io::stderr())?;
+        report
+    };
+    Ok(ExitCode::from(report.exit_code))
+}
+
 pub(crate) fn shell(home: &Home, args: ShellArgs) -> Result<ExitCode> {
     let ShellArgs {
         run,

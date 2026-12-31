@@ -2538,6 +2538,36 @@ class Cluster:
         resp = await self._grpc.invoke(lambda s: s.PruneClusters(req))
         return json.loads(resp.json)
 
+    async def diagnose(
+        self,
+        output: Union[str, os.PathLike[str]],
+        *,
+        step: int,
+        pid: int,
+        argv: Sequence[str],
+        cluster: Optional[str] = None,
+        node: str = "",
+        packages: Sequence[str] = (),
+        artifacts: Sequence[str] = (),
+        timeout_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Resume one process in a disposable fork and save diagnostics on the host."""
+        if resolve_backend(self._backend) == "hotbed":
+            raise ClusterError("run diagnose inside the Hotbed workspace holding the recording")
+        if any(isinstance(items, (str, bytes)) for items in (argv, packages, artifacts)):
+            raise TypeError("argv, packages and artifacts must be sequences of strings")
+        req = cluster_pb2.DiagnoseRequest(
+            output=self._host_path(output), node=node, step=step, pid=pid,
+            argv=argv, packages=packages, artifacts=artifacts,
+        )
+        if timeout_ms is not None:
+            req.timeout_ms = timeout_ms
+        resolved = self._resolve_cluster(cluster)
+        if resolved is not None:
+            req.cluster = resolved
+        resp = await self._grpc.invoke(lambda s: s.Diagnose(req))
+        return json.loads(resp.json)
+
     async def trace(
         self,
         output: Union[str, os.PathLike[str]],

@@ -2647,6 +2647,43 @@ export class Cluster<TNodeName extends string = string> {
     return this.grpc.invokeJson("PruneClusters", req);
   }
 
+  /** Resume one process in a disposable fork and save diagnostics on the host. */
+  async diagnose(
+    output: PathInput,
+    opts: {
+      step: number;
+      pid: number;
+      argv: readonly string[];
+      cluster?: string;
+      node?: string;
+      packages?: readonly string[];
+      artifacts?: readonly string[];
+      timeoutMs?: number;
+    },
+  ): Promise<Record<string, unknown>> {
+    if (resolveBackend(this.backend) === "hotbed")
+      throw new ClusterError("run diagnose inside the Hotbed workspace holding the recording");
+    const { step, pid, argv, node, packages, artifacts, timeoutMs } = opts;
+    if (!Number.isSafeInteger(step) || step < 0) throw new RangeError("invalid diagnostic step");
+    if (!Number.isInteger(pid) || pid <= 1 || pid > 0x7fffffff)
+      throw new RangeError("invalid diagnostic pid");
+    if (timeoutMs !== undefined && (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0))
+      throw new RangeError("invalid diagnostic timeout");
+    const req: Record<string, unknown> = {
+      output: this.hostPath(output),
+      step,
+      pid,
+      argv,
+      node,
+      packages,
+      artifacts,
+      timeout_ms: timeoutMs,
+    };
+    const resolved = this.resolveCluster(opts.cluster);
+    if (resolved !== undefined) req.cluster = resolved;
+    return this.grpc.invokeJson("Diagnose", req);
+  }
+
   /** Export JSON Lines after a verified replay. See docs/tracing.md. */
   async trace(
     output: PathInput,
