@@ -68,6 +68,11 @@ def update_rust_manifests(root: pathlib.Path, version: str, *, run_cargo: bool =
         f'version = "{version}"',
     )
     replace_once(
+        root / "sdk" / "rust" / "Cargo.toml",
+        r'^version = "[^"]+"',
+        f'version = "{version}"',
+    )
+    replace_once(
         root / "sdk" / "python" / "pyproject.toml",
         r'^version = "[^"]+"',
         f'version = "{version}"',
@@ -87,6 +92,8 @@ def update_rust_manifests(root: pathlib.Path, version: str, *, run_cargo: bool =
             root,
             root / "crates" / "falsim-init",
             root / "crates" / "falsim-swcount",
+            root / "sdk" / "rust",
+            root / "examples" / "quorum",
             root / "examples" / "control-http-rust",
             root / "examples" / "ebpf-direct-io-rust",
         ):

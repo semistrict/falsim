@@ -398,9 +398,13 @@ Add the test runner to the crate that owns your tests.
 
 ```toml
 [dev-dependencies]
-falsim-test = { git = "https://github.com/semistrict/falsim" }
+falsim-test = "0.9"
 tokio = { version = "1", features = ["macros", "rt", "time"] }
 ```
+
+The runner re-exports `falsim-sdk` as `falsim_test::sdk` and includes the
+attributes and inline eBPF SDK. Only inline eBPF tests need the BPF build
+toolchain. The Falsim executable and guest images are installed separately.
 
 Put a test like this in `tests/bank.rs`. Both runners discover it as one
 ordinary Rust test. Listing, filtering and `#[ignore]` work before any VM

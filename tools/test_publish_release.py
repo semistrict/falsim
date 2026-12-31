@@ -1022,7 +1022,7 @@ class AutoBinaryReuseTests(unittest.TestCase):
             (root / "Cargo.toml").write_text(
                 '[workspace.package]\nversion = "0.3.0"\n', encoding="utf-8"
             )
-            for crate in ("crates/falsim-init/Cargo.toml", "crates/falsim-swcount/Cargo.toml"):
+            for crate in ("crates/falsim-init/Cargo.toml", "crates/falsim-swcount/Cargo.toml", "sdk/rust/Cargo.toml"):
                 p = root / crate
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text('[package]\nversion = "0.3.0"\n', encoding="utf-8")
@@ -1078,6 +1078,7 @@ class AutoBinaryReuseTests(unittest.TestCase):
             self.assertEqual(ok_rust.returncode, 0, ok_rust.stderr)
             self.assertEqual((root / "VERSION").read_text(encoding="utf-8").strip(), "0.4.0")
             self.assertIn('version = "0.4.0"', (root / "Cargo.toml").read_text(encoding="utf-8"))
+            self.assertIn('version = "0.4.0"', (root / "sdk/rust/Cargo.toml").read_text(encoding="utf-8"))
             self.assertEqual(
                 json.loads((root / "npm/falsim/package.json").read_text(encoding="utf-8"))["version"],
                 "0.3.1",

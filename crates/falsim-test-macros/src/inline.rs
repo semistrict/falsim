@@ -9,7 +9,7 @@ use object::{Object, ObjectSection, SectionKind, read::elf::ElfFile64};
 use proc_macro2::{TokenStream, TokenTree};
 use quote::ToTokens;
 
-const SDK: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../sdk/rust-ebpf");
+const SDK: &str = concat!(env!("OUT_DIR"), "/sdk");
 const TARGET: &str = "bpfel-unknown-none";
 const BIN: &str = "falsim-inline";
 
