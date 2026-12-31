@@ -2599,14 +2599,24 @@ pub(crate) fn sources_match(
             return Ok(false);
         }
         let (tree, config) = prepare_sources(home, n, base, job.uid, job.gid)?;
-        match (&job.sources, tree, config, prev.source_inputs) {
-            (None, None, None, None) => {}
-            (Some(saved), Some(current), Some(config), Some(inputs))
-                if current.mounts == saved.mounts && config.matches_snapshot(saved.root, inputs)? => {}
-            _ => return Ok(false),
+        if !node_sources_match(prev, tree.as_ref(), config.as_ref())? {
+            return Ok(false);
         }
     }
     Ok(true)
+}
+
+pub(crate) fn node_sources_match(
+    prev: &ClusterNodeManifest,
+    current: Option<&falsim_init::SourceTree>,
+    config: Option<&falsim_vmm::source_fs::SourceConfig>,
+) -> Result<bool> {
+    match (&prev.spec.job.sources, current, config, prev.source_inputs) {
+        (None, None, None, None) => Ok(true),
+        (Some(saved), Some(current), Some(config), Some(inputs))
+            if current.mounts == saved.mounts => config.matches_snapshot(saved.root, inputs),
+        _ => Ok(false),
+    }
 }
 
 /// Resolves a [`ClusterSpecFile`] into a deterministic [`PreparedCluster`].

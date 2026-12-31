@@ -1,0 +1,342 @@
+//! Intermediate checkpoints for named, source-backed fork roots. A complete
+//! match restores directly. A partial match runs the normal coordinator in a
+//! disposable session and validates every call to each memoized worker.
+use super::*;
+use base64::{Engine, engine::general_purpose::STANDARD};
+use serde::{Deserialize, Serialize};
+
+use falsim_vmm::cluster::{STARTUP_BYTES, StartupMismatch};
+
+pub(super) const MAX_CUTS: usize = 4;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub(crate) struct Prefixes {
+    pub(super) cuts: Vec<Cut>,
+    journal: Option<String>,
+    periodic: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct Cut {
+    snapshot: i64,
+    progress: u64,
+}
+
+#[derive(Default)]
+pub(super) struct Startup {
+    pub(super) prefixes: Prefixes,
+    pub(super) replaying: bool,
+    pub(super) resumed_progress: Option<u64>,
+}
+
+fn pack(snapshot: i64, logs: &[Vec<u8>]) -> Result<String> {
+    let mut bytes = bincode::serialize(&(snapshot, logs))?;
+    bytes.extend_from_slice(blake3::hash(&bytes).as_bytes());
+    Ok(STANDARD.encode(zstd::bulk::compress(&bytes, 1)?))
+}
+
+fn unpack(snapshot: i64, text: &str, nodes: usize) -> Result<Vec<Vec<u8>>> {
+    anyhow::ensure!(text.len() <= STARTUP_BYTES * 2, "oversized startup cache");
+    let bytes = zstd::bulk::decompress(&STANDARD.decode(text)?, STARTUP_BYTES + 48 + nodes * 8)?;
+    let (body, hash) = bytes.split_at(bytes.len().checked_sub(32).context("short startup cache")?);
+    anyhow::ensure!(
+        blake3::hash(body).as_bytes() == hash,
+        "damaged startup cache"
+    );
+    let (id, logs): (i64, Vec<Vec<u8>>) = crate::cluster::bincode_deserialize_exact(body)?;
+    anyhow::ensure!(
+        snapshot == id && logs.len() == nodes,
+        "wrong startup snapshot"
+    );
+    Ok(logs)
+}
+
+impl ClusterSession {
+    pub(crate) fn startup_prefixes(&self) -> Option<Prefixes> {
+        self.startup.as_ref().map(|s| s.prefixes.clone())
+    }
+
+    pub(crate) fn begin_startup(
+        &mut self,
+        key: &str,
+        target: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        let cfg = &self.prepared.cluster_config;
+        if self.cluster.cluster_step() != 0
+            || self.cluster_ns() != 0
+            || self.parent_snap_id.is_some()
+            || !self.snapshots.is_empty()
+            || !self.checkpoints.is_empty()
+            || !self.recorded_faults.is_empty()
+            || !self.keyframes.is_empty()
+            || !cfg.network.faults.is_empty()
+            || cfg.network.nemesis.is_some()
+            || !cfg.nodes.iter().any(|n| n.config.sources.is_some())
+            || self.home.entry_dir().is_none()
+        {
+            return Ok(());
+        }
+        let mut db = SessionDb::open_readonly(&cluster_db_path(&self.tree_dir))?;
+        if let Some((_, Some(request))) = db.cached_snapshot("fork", key)?
+            && let Some(mut prefixes) = crate::guest_control::cached_prefixes(&request)
+            && prefixes.cuts.len() <= MAX_CUTS
+            && prefixes.periodic == (self.keyframes_mode == Keyframes::Take)
+        {
+            // A changed service can invalidate its database before the
+            // driver has seen a single response. Retry without that worker.
+            let mut invalidated = BTreeSet::new();
+            while let Some(cut) = prefixes.cuts.last() {
+                let Some(saved) = decode_cached_tree_snapshot(&mut db, cut.snapshot)? else {
+                    prefixes.cuts.pop();
+                    continue;
+                };
+                let old = &saved.manifest;
+                let new = &self.prepared.manifest;
+                if old.version != new.version
+                    || old.recorded_by != new.recorded_by
+                    || old.nodes.len() != new.nodes.len()
+                    || old.network_json != new.network_json
+                    || old.slice_ns != new.slice_ns
+                    || old.stop_when != new.stop_when
+                    || old.max_virtual_ns != new.max_virtual_ns
+                    || old.epoch != new.epoch
+                    || old.seed != new.seed
+                    || old.schedule != new.schedule
+                    || old.name != new.name
+                    || !saved.recorded_faults.is_empty()
+                    || target
+                        .is_some_and(|t| saved.keyframes.last().is_none_or(|k| k.cluster_ns >= t))
+                {
+                    prefixes.cuts.pop();
+                    continue;
+                }
+                let mut valid = Vec::new();
+                for ((prev, node), config) in old.nodes.iter().zip(&new.nodes).zip(&cfg.nodes) {
+                    // Mount roots include host access times. Compare the
+                    // observations using the same rules as a full fork hit.
+                    let mut boot = prev.clone();
+                    boot.source_inputs = node.source_inputs;
+                    boot.spec.job.sources.clone_from(&node.spec.job.sources);
+                    valid.push(
+                        !invalidated.contains(&valid.len())
+                            && boot == *node
+                            && crate::cluster::node_sources_match(
+                                prev,
+                                node.spec.job.sources.as_ref(),
+                                config.config.sources.as_ref(),
+                            )?,
+                    );
+                }
+                if valid.iter().all(|&v| v) {
+                    let mut resumed = Self::start_from_tree_snapshot(
+                        self.home.clone(),
+                        self.tree_dir.clone(),
+                        Some(cut.snapshot),
+                        &saved,
+                        None,
+                        self.keyframes_mode,
+                        self.recorder.echo,
+                    )?;
+                    resumed.started = self.started;
+                    resumed.suppress_result_file = self.suppress_result_file;
+                    if self.recorder.echo {
+                        eprintln!("reused fork startup at {} ns", resumed.cluster_ns());
+                    }
+                    resumed.startup = Some(Startup {
+                        resumed_progress: Some(cut.progress),
+                        prefixes,
+                        replaying: false,
+                    });
+                    *self = resumed;
+                    return Ok(());
+                }
+                if prefixes.cuts.len() == 1
+                    && valid.contains(&true)
+                    && let Some(log) = &prefixes.journal
+                    && let Ok(logs) = unpack(cut.snapshot, log, valid.len())
+                {
+                    // A divergence leaves the live boot untouched. No guest
+                    // control callbacks or log output escape speculative work.
+                    match self.rebuild_startup(saved, &valid, logs, target, deadline) {
+                        Ok(resumed) => {
+                            *self = resumed;
+                            return Ok(());
+                        }
+                        Err(err) => {
+                            if self.recorder.echo {
+                                eprintln!("fork startup cache miss: {err:#}");
+                            }
+                            if let Some(StartupMismatch(i)) = err.downcast_ref()
+                                && invalidated.len() < 3
+                                && invalidated.insert(*i)
+                                && valid.iter().filter(|&&v| v).count() > 1
+                                && deadline.is_none_or(|d| d > Instant::now())
+                            {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                prefixes.cuts.pop();
+            }
+        }
+        self.startup = Some(Startup::default());
+        self.cluster.record_startup();
+        Ok(())
+    }
+
+    fn rebuild_startup(
+        &self,
+        mut saved: DecodedSavedSnapshot,
+        valid: &[bool],
+        logs: Vec<Vec<u8>>,
+        target: Option<u64>,
+        deadline: Option<Instant>,
+    ) -> Result<Self> {
+        let mut prepared = self.prepared.clone();
+        // Retain the exact boot bytes seen by each cached worker. A fresh
+        // mount of the same directory may have a different host access time.
+        let mut rebind = false;
+        for (i, &hit) in valid.iter().enumerate() {
+            if hit && let Some(tree) = &saved.manifest.nodes[i].spec.job.sources {
+                let node = &mut prepared.manifest.nodes[i];
+                rebind |= node.source_inputs != Some(tree.root);
+                node.spec.job.sources = Some(tree.clone());
+                node.source_inputs = Some(tree.root);
+            }
+        }
+        if rebind {
+            let manifest = &mut prepared.manifest;
+            prepared.id = compute_cluster_id(
+                &manifest.nodes,
+                &manifest.network_json,
+                prepared.cluster_config.stop_when,
+                manifest.max_virtual_ns,
+                manifest.slice_ns,
+            );
+            manifest.id = prepared.id.clone();
+            prepared.cluster_config =
+                crate::cluster::config_from_recording(&self.home, manifest, &self.tree_dir)?;
+        }
+        let mut staged =
+            Self::start_prepared(self.home.clone(), prepared, self.keyframes_mode, false)?;
+        staged.startup = Some(Startup {
+            replaying: true,
+            ..Default::default()
+        });
+        staged.cluster.record_startup();
+        for (i, log) in logs.into_iter().enumerate() {
+            if valid[i] {
+                staged.cluster.replay_startup_node(
+                    i,
+                    log,
+                    std::mem::take(&mut saved.node_records[i]),
+                );
+            }
+        }
+        staged.run_until_exit_or_request(None, target, deadline, true)?;
+        let progress = staged
+            .startup
+            .as_ref()
+            .and_then(|s| s.resumed_progress)
+            .context("startup stopped before checkpoint")?;
+        let logs = staged.cluster.finish_startup()?;
+        anyhow::ensure!(
+            staged.keyframes.len() == saved.keyframes.len(),
+            "startup keyframes changed"
+        );
+        let mut encoders = staged.cluster.node_encoders();
+        for (i, &hit) in valid.iter().enumerate() {
+            if !hit {
+                continue;
+            }
+            // Keep current switch state, queues, clocks and step counters.
+            // Only the backing machine and its trace encoders were skipped.
+            for (new, old) in staged.keyframes.iter_mut().zip(&mut saved.keyframes) {
+                let node = &mut new.nodes[i];
+                let cached = &mut old.nodes[i];
+                anyhow::ensure!(
+                    node.cluster_ns == cached.cluster_ns
+                        && node.idle == cached.idle
+                        && node.net_rx_pending == cached.net_rx_pending
+                        && node.exited == cached.exited,
+                    "startup node boundary changed"
+                );
+                node.keyframe = cached.keyframe.take();
+                node.disk = cached.disk.take();
+            }
+            staged.node_kf_parents[i] = saved.node_kf_parents[i];
+            staged.node_kf_boots[i] = saved.node_kf_boots[i];
+            encoders[i] = saved.node_encoders[i].take();
+            if let Some(root) = saved.manifest.nodes[i].source_inputs {
+                let source = &mut staged.prepared.cluster_config.nodes[i].config.sources;
+                let mut fs = source
+                    .take()
+                    .context("missing startup mount")?
+                    .with_inputs(root);
+                fs.start_branch()?;
+                *source = Some(fs);
+            }
+        }
+        let mut cluster = Cluster::restore(
+            staged.prepared.cluster_config.clone(),
+            &staged.keyframes,
+            &staged.layered_pages(),
+            &staged.recorder.node_records,
+            DirtyLog::On,
+        )?;
+        cluster.set_node_encoders(&encoders);
+        staged.cluster = cluster;
+        staged.started = self.started;
+        staged.suppress_result_file = self.suppress_result_file;
+        staged.recorder.echo = self.recorder.echo;
+        staged.save_startup(progress, logs)?;
+        if staged.recorder.echo {
+            let names: Vec<_> = staged
+                .node_names
+                .iter()
+                .zip(valid)
+                .filter_map(|(name, hit)| hit.then_some(name.as_str()))
+                .collect();
+            eprintln!("reused VM startup: {}", names.join(", "));
+        }
+        Ok(staged)
+    }
+
+    pub(super) fn save_startup(&mut self, progress: u64, logs: Option<Vec<Vec<u8>>>) -> Result<()> {
+        let (snapshot, _) = self.persist_fork(None, None)?;
+        let startup = self.startup.as_mut().context("missing startup state")?;
+        if startup.prefixes.cuts.is_empty() {
+            startup.prefixes.periodic = self.keyframes_mode == Keyframes::Take;
+            startup.prefixes.journal = logs.map(|logs| pack(snapshot, &logs)).transpose()?;
+        }
+        startup.prefixes.cuts.push(Cut { snapshot, progress });
+        startup.replaying = false;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn journal_is_bound_to_its_snapshot_and_node_count() -> Result<()> {
+        let logs = vec![vec![1, 2, 3], vec![4, 5, 6]];
+        let encoded = pack(42, &logs)?;
+        assert_eq!(unpack(42, &encoded, 2)?, logs);
+        assert!(unpack(43, &encoded, 2).is_err());
+        assert!(unpack(42, &encoded, 3).is_err());
+        let mut raw = STANDARD.decode(&encoded)?;
+        raw.pop();
+        assert!(unpack(42, &STANDARD.encode(&raw), 2).is_err());
+        let mut raw = STANDARD.decode(&encoded)?;
+        raw[8] ^= 1;
+        assert!(unpack(42, &STANDARD.encode(&raw), 2).is_err());
+        let mut raw = STANDARD.decode(&encoded)?;
+        raw.push(0);
+        assert!(unpack(42, &STANDARD.encode(&raw), 2).is_err());
+        Ok(())
+    }
+}

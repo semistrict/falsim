@@ -4,6 +4,7 @@
 //! current cluster time and step.
 
 mod command;
+pub(crate) mod startup;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
@@ -486,6 +487,9 @@ struct WaitExitObserver<'a> {
     rec: &'a mut SessionRecorder,
     target_node: Option<usize>,
     deadlock: &'a mut DeadlockTracker,
+    capture_signal: bool,
+    first_contact: Option<&'a [falsim_vmm::control::ControlNodeMeta]>,
+    checkpoint: bool,
     last_ns: u64,
 }
 
@@ -511,7 +515,34 @@ impl ClusterObserver for WaitExitObserver<'_> {
         }
     }
 
+    fn net_tx_frame(&mut self, _: u64, src: usize, frame: &[u8]) {
+        // This is only a checkpoint hint. Every frame, including ARP and
+        // multicast, still passes through the switch and the input journal.
+        if let Some(peers) = self.first_contact
+            && self.deadlock.driver_nodes.contains(&src)
+            && let Some(dst) = match frame.get(12..14) {
+                Some([8, 0]) => frame.get(30..34),
+                Some([8, 6]) => frame.get(38..42),
+                _ => None,
+            }
+            && peers.iter().enumerate().any(|(i, p)| {
+                i != src
+                    && p.ip
+                        .parse::<std::net::Ipv4Addr>()
+                        .is_ok_and(|ip| ip.octets() == dst)
+            })
+        {
+            self.checkpoint = true;
+        }
+    }
+
     fn control_signal(&mut self, signal: &ControlSignal) {
+        if self.capture_signal
+            && !signal.barrier
+            && self.deadlock.driver_nodes.contains(&signal.node)
+        {
+            self.checkpoint = true;
+        }
         self.last_ns = self.last_ns.max(signal.ns);
         self.rec.record_signal(signal);
         self.deadlock.note_progress(signal.ns);
@@ -531,7 +562,8 @@ impl ClusterObserver for WaitExitObserver<'_> {
     }
 
     fn stop(&self) -> bool {
-        !self.rec.pending_guest_control.is_empty()
+        self.checkpoint
+            || !self.rec.pending_guest_control.is_empty()
             || !self.rec.pending_guest_fork.is_empty()
             || self
                 .target_node
@@ -1963,6 +1995,7 @@ pub struct ClusterSession {
     last_stop: ClusterStop,
     finished: bool,
     suppress_result_file: bool,
+    startup: Option<startup::Startup>,
 }
 
 impl std::fmt::Debug for ClusterSession {
@@ -2071,6 +2104,7 @@ impl ClusterSession {
             last_stop: ClusterStop::Paused,
             finished: false,
             suppress_result_file: false,
+            startup: None,
         })
     }
 
@@ -2289,6 +2323,7 @@ impl ClusterSession {
             last_stop: ClusterStop::Paused,
             finished: false,
             suppress_result_file: false,
+            startup: None,
         })
     }
 
@@ -2397,6 +2432,7 @@ impl ClusterSession {
             last_stop: ClusterStop::Paused,
             finished: false,
             suppress_result_file: false,
+            startup: None,
         })
     }
 
@@ -2991,7 +3027,11 @@ impl ClusterSession {
             enabled: detect_deadlock,
             target_nodes: watched_nodes,
             driver_nodes,
-            last_progress_ns: self.cluster.cluster_ns(),
+            last_progress_ns: self
+                .startup
+                .as_mut()
+                .and_then(|s| s.resumed_progress.take())
+                .unwrap_or_else(|| self.cluster.cluster_ns()),
             quiescent_window_ns: DEFAULT_QUIESCENT_DEADLOCK_NS,
             waiting_desc: waiting_desc.clone(),
             detected: None,
@@ -3030,14 +3070,50 @@ impl ClusterSession {
                 (None, Keyframes::Skip | Keyframes::AtExit) => None,
             };
             let start_ns = self.cluster.cluster_ns();
+            let startup = self
+                .startup
+                .as_ref()
+                .filter(|_| self.recorded_faults.is_empty());
             let mut obs = WaitExitObserver {
                 rec: &mut self.recorder,
                 target_node: target_idx,
                 deadlock: &mut tracker,
+                checkpoint: false,
+                capture_signal: startup.is_some_and(|s| s.prefixes.cuts.len() < startup::MAX_CUTS),
+                first_contact: startup.filter(|s| s.prefixes.cuts.is_empty()).map(|_| {
+                    self.prepared
+                        .cluster_config
+                        .network
+                        .control_nodes
+                        .as_slice()
+                }),
                 last_ns: start_ns,
             };
             let out = self.cluster.run(&mut obs, chunk_target, deadline)?;
+            let checkpoint = obs.checkpoint;
             self.last_stop = out.stop;
+            if self.startup.is_some()
+                && (!self.recorder.pending_guest_control.is_empty()
+                    || !self.recorder.pending_guest_fork.is_empty())
+            {
+                anyhow::ensure!(
+                    !self.startup.as_ref().is_some_and(|s| s.replaying),
+                    "unexpected guest control during startup"
+                );
+                self.cluster.finish_startup()?;
+            } else if checkpoint && out.stop == ClusterStop::Paused {
+                self.maybe_capture_periodic_keyframe()?;
+                self.capture_keyframe_now()?;
+                if let Some(startup) = &mut self.startup
+                    && startup.replaying
+                {
+                    startup.resumed_progress = Some(tracker.last_progress_ns);
+                    break false;
+                }
+                let logs = self.cluster.finish_startup()?;
+                self.save_startup(tracker.last_progress_ns, logs)?;
+                continue;
+            }
             let serviced = self.service_pending_guest_control()?;
             if !self.recorder.pending_guest_fork.is_empty() {
                 break false;

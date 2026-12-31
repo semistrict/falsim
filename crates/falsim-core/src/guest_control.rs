@@ -887,6 +887,8 @@ struct GuestForkRequest {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct CachedForkMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    startup: Option<crate::cluster_session::startup::Prefixes>,
     node: String,
     #[serde(default = "default_fork_barrier_name")]
     barrier_name: String,
@@ -895,6 +897,12 @@ struct CachedForkMeta {
     max_workers: Option<usize>,
     #[serde(default)]
     reports: Vec<Value>,
+}
+
+pub(crate) fn cached_prefixes(request: &str) -> Option<crate::cluster_session::startup::Prefixes> {
+    serde_json::from_str::<CachedForkMeta>(request)
+        .ok()?
+        .startup
 }
 
 fn default_fork_barrier_name() -> String {
@@ -1282,6 +1290,9 @@ pub fn run_fork_tree_in_place(
             .timeout_ns
             .map(|d| session.cluster_ns().saturating_add(d));
         let wall_deadline = opts.wall_timeout.map(|d| Instant::now() + d);
+        if let Some(key) = &opts.cache_key {
+            session.begin_startup(key, virtual_deadline, wall_deadline)?;
+        }
         run_until_exit_or_fork(session, virtual_deadline, wall_deadline, opts, &sem, 0)?
     };
 
@@ -1725,6 +1736,7 @@ fn persist_fork_snapshot(
         .to_owned();
     let request = if depth == 0 && opts.cache_key.is_some() {
         Some(serde_json::to_string(&CachedForkMeta {
+            startup: session.startup_prefixes(),
             node: node_name.to_owned(),
             barrier_name: barrier_name.to_owned(),
             name: req.name.clone(),
