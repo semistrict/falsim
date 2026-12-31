@@ -92,3 +92,128 @@ body {
 ::-webkit-scrollbar-thumb:hover {
   background: #39425e;
 }
+
+.workspace-sidebar {
+  position: sticky;
+  top: 0;
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  width: 210px;
+  height: 100dvh;
+  overflow-y: auto;
+  color: #a3aab7;
+  background: #0e1015;
+  border-right: 1px solid #ffffff0d;
+  font-size: 13px;
+  font-weight: 500;
+  user-select: none;
+}
+
+.workspace-sidebar.desktop {
+  -webkit-app-region: drag;
+}
+
+.workspace-sidebar :is(a, button) {
+  -webkit-app-region: no-drag;
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  height: 36px;
+  padding-inline: 19px;
+  cursor: pointer;
+  transition: color 120ms ease;
+}
+
+.workspace-sidebar :is(a, button):hover,
+.workspace-sidebar a[data-current="true"] {
+  color: #fafafa;
+}
+
+.workspace-sidebar svg {
+  width: 16px;
+  height: 16px;
+  stroke-width: 1.65;
+}
+
+.workspace-sidebar a[data-current="true"] svg {
+  color: #ff744a;
+}
+
+.workspace-sidebar a[data-current="true"]::before {
+  content: "";
+  position: absolute;
+  left: 0;
+  height: 18px;
+  width: 2px;
+  background: #ff744a;
+}
+
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding-inline: 19px 10px;
+  min-height: 48px;
+  color: #e6e8ee;
+  font-size: 15px;
+}
+
+.desktop .sidebar-header {
+  justify-content: flex-end;
+}
+
+.sidebar-header button {
+  padding: 9px;
+  color: #858c99;
+}
+
+.sidebar-search {
+  color: #929aa9;
+  margin-block: 6px 16px;
+}
+
+.sidebar-search kbd,
+.sidebar-count {
+  margin-left: auto;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.sidebar-live {
+  margin-left: auto;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: #53d59b;
+}
+
+.sidebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: auto;
+  padding: 16px;
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: -0.025em;
+}
+
+.workspace-sidebar.compact {
+  width: 82px;
+}
+
+.workspace-sidebar.compact :is(.sidebar-brand, .sidebar-header, a, button) {
+  justify-content: center;
+  padding-inline: 0;
+}
+
+.compact.desktop .sidebar-header {
+  margin-top: 42px;
+}
+
+.compact :is(.sidebar-count, .sidebar-live) {
+  position: absolute;
+  right: 10px;
+}

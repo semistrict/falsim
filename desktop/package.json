@@ -1,0 +1,6 @@
+{
+  "name": "falsim-desktop",
+  "type": "module",
+  "main": "main.mjs",
+  "productName": "Falsim"
+}

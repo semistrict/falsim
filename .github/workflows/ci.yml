@@ -890,6 +890,9 @@ jobs:
       - name: Workspace clippy (macOS)
         run: cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings
 
+      - name: Desktop CLI transport
+        run: cargo test --locked -p falsim --test desktop
+
   web-ui:
     name: web-ui${{ matrix.suffix }}
     needs: [changes]

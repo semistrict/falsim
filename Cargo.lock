@@ -630,6 +630,7 @@ dependencies = [
  "falsim-vmm",
  "libc",
  "roxmltree",
+ "rustix",
  "serde",
  "serde_json",
  "tempfile",

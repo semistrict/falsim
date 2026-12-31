@@ -664,7 +664,6 @@ class AutoBinaryReuseTests(unittest.TestCase):
             "Cargo.lock",
             "crates/falsim/Cargo.toml",
             "sdk/ts/sdk/src/cluster.ts",
-            "ui/src/routes/index.tsx",
             "npm/falsim/package.json",
             "docs/releases.md",
         ]
@@ -734,6 +733,8 @@ class AutoBinaryReuseTests(unittest.TestCase):
             "flake.lock",
             "sdk/c/libvoidstar.c",
             "tools/bundle-darwin-release.sh",
+            "desktop/main.mjs",
+            "ui/src/routes/index.tsx",
         ):
             with self.subTest(native_path=native_path):
                 def path_runner(argv: Sequence[str], p: str = native_path) -> pr.CommandResult:

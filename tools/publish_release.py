@@ -56,9 +56,14 @@ NATIVE_PATH_EXACT = frozenset(
         "flake.lock",
         "tools/bundle-darwin-release.sh",
         "tools/darwin-launcher.sh",
+        "assets/icon.png",
+        "pnpm-lock.yaml",
+        "pnpm-workspace.yaml",
     }
 )
 NATIVE_PATH_PREFIXES = (
+    "desktop/",
+    "ui/",
     "crates/",
     "guest/",
     "proto/",
@@ -94,6 +99,7 @@ SNAPSHOT_ASSETS = (
 )
 
 RELEASE_ASSETS = (
+    "Falsim-arm64.zip",
     "falsim-aarch64-darwin.tar.gz",
     "falsim-aarch64-linux.tar.gz",
     "falsim-x86_64-linux.tar.gz",

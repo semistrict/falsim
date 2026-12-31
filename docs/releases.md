@@ -43,7 +43,8 @@ Where `<tag>` is either `v<VERSION>` or `sha-${FALSIM_REV:0:12}`.
 | `SHA256SUMS` | all | GNU `sha256sum` manifest covering every binary and archive asset |
 | `manifest.json` | all | Machine-readable JSON metadata (`schema_version`, `mode`, `tag`, `version`, `commit`, `short_commit`, `assets: { <name>: { sha256, size } }`) |
 
-Stable `v*` releases additionally publish `falsim-aarch64-darwin.tar.gz`,
+Stable `v*` releases with new native builds also publish the Apple Silicon app
+`Falsim-arm64.zip`, the standalone CLI `falsim-aarch64-darwin.tar.gz`,
 `falsim-debug-x86_64-linux.tar.gz`, `falsim-debug-aarch64-linux.tar.gz`, and
 `checksums.json` (used by `npx falsim`).
 
