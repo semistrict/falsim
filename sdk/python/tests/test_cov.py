@@ -285,6 +285,23 @@ class CovTest(unittest.TestCase):
             del slot_word
         self.assertEqual(bad, [], f"observed torn/zero state during overwrite: {bad!r}")
 
+    def test_point_probes_triggers_guest_point_only_when_armed(self) -> None:
+        m = booted_region()
+        self.use(m)
+        from falsim import guest
+
+        with mock.patch.object(guest, "point") as mock_point:
+            cov.probe("alpha")
+            mock_point.assert_not_called()
+
+            struct.pack_into("<I", m, cov.POINT_PROBES_COUNT, 1)
+            struct.pack_into("<Q", m, cov.POINT_PROBES_OFFSET, cov.name_hash("alpha"))
+            cov.probe("beta")
+            mock_point.assert_not_called()
+
+            cov.probe("alpha")
+            mock_point.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

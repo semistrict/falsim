@@ -200,6 +200,9 @@ pub struct FaultSpecFile {
     /// Reapply on each matching guest signal. Both times are offsets from its timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_signal: Option<String>,
+    /// Reapply on each matching named probe crossing. Both times are offsets from its committed slice end.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_probe: Option<String>,
     pub at_ms: u64,
     /// `"partition"`, `"asymmetric_partition"`, `"heal"`, `"crash"`,
     /// `"restart"`, `"replace_node"`, `"stall_disk"`, `"unstall_disk"`,

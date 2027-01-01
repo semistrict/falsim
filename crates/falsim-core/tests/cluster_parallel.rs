@@ -366,6 +366,7 @@ fn partitioned_node_decoupling_and_heal_equivalence() {
     let faults = vec![
         FaultSpecFile {
             after_signal: None,
+            after_probe: None,
             at_ms: 50,
             kind: "partition".into(),
             groups: vec![vec!["s1".into(), "cli".into()], vec!["s2".into()]],
@@ -376,6 +377,7 @@ fn partitioned_node_decoupling_and_heal_equivalence() {
         },
         FaultSpecFile {
             after_signal: None,
+            after_probe: None,
             at_ms: 300,
             kind: "heal".into(),
             groups: Vec::new(),
@@ -3237,6 +3239,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
         faults: vec![
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 150,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -3247,6 +3250,7 @@ fn fast_dirty_off_crash_restart_preserves_determinism_and_lazy_checkpoint_and_ke
             },
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 200,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -3406,6 +3410,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
         faults: vec![
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 250,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -3416,6 +3421,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
             },
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 1_350,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -3426,6 +3432,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
             },
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 1_600,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -3436,6 +3443,7 @@ fn fast_pre_mount_restart_preserves_ext4_clock_rng_net_and_determinism() {
             },
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 2_700,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -4268,6 +4276,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                 // Ordinary crash + restart preserves /data/sentinel (incarnation stays 0).
                 FaultSpecFile {
                     after_signal: None,
+            after_probe: None,
                     at_ms: 250,
                     kind: "crash".into(),
                     groups: Vec::new(),
@@ -4278,6 +4287,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                 },
                 FaultSpecFile {
                     after_signal: None,
+            after_probe: None,
                     at_ms: 450,
                     kind: "restart".into(),
                     groups: Vec::new(),
@@ -4289,6 +4299,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                 // ReplaceNode on running srv wipes /data and bumps incarnation to 1.
                 FaultSpecFile {
                     after_signal: None,
+            after_probe: None,
                     at_ms: 950,
                     kind: "replace_node".into(),
                     groups: Vec::new(),
@@ -4300,6 +4311,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                 // Crash srv then ReplaceNode on crashed srv wipes /data again (incarnation 2).
                 FaultSpecFile {
                     after_signal: None,
+            after_probe: None,
                     at_ms: 1_550,
                     kind: "crash".into(),
                     groups: Vec::new(),
@@ -4310,6 +4322,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
                 },
                 FaultSpecFile {
                     after_signal: None,
+            after_probe: None,
                     at_ms: 1_750,
                     kind: "replace_node".into(),
                     groups: Vec::new(),
@@ -4852,6 +4865,7 @@ fn replace_node_wipes_disk_fast_and_cold_rewinds_and_replays_bit_for_bit() {
         },
         faults: vec![FaultSpecFile {
             after_signal: None,
+            after_probe: None,
             at_ms: 80,
             kind: "partition".into(),
             groups: vec![vec!["n0".into()], vec!["n1".into()]],
@@ -5036,6 +5050,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
         faults: vec![
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 80,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -5046,6 +5061,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
             },
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 140,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -5056,6 +5072,7 @@ fn heterogeneous_mixed_version_rootfs_cluster_restarts_explores_and_replays() {
             },
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 160,
                 kind: "replace_node".into(),
                 groups: Vec::new(),
@@ -5693,6 +5710,7 @@ fn arm_after_mount_protects_boot_and_fast_restart_while_failing_workload_io() {
         faults: vec![
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 400,
                 kind: "crash".into(),
                 groups: Vec::new(),
@@ -5703,6 +5721,7 @@ fn arm_after_mount_protects_boot_and_fast_restart_while_failing_workload_io() {
             },
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 600,
                 kind: "restart".into(),
                 groups: Vec::new(),
@@ -5843,6 +5862,7 @@ fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
         faults: vec![
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 150,
                 kind: "stall_disk".into(),
                 groups: Vec::new(),
@@ -5853,6 +5873,7 @@ fn disk_stall_and_transient_disk_error_heal_and_replay_deterministically() {
             },
             FaultSpecFile {
                 after_signal: None,
+            after_probe: None,
                 at_ms: 550,
                 kind: "set_disk_error".into(),
                 groups: Vec::new(),

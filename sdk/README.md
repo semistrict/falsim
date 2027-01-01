@@ -65,8 +65,11 @@ so unlike the calls above it moves no step and can go in a hot loop.
 `probe(name)` (FoundationDB's `CODE_PROBE`) counts a hit of the probe named
 `name` in its own 64-bit count in the region's site table. `falsim
 explore` reads the counts to tell a run that reached something new from one
-that did not, and keeps the first kind to explore from (see
-`docs/design.md`).
+that did not, tracks directed orderings of nearby probes across nodes and
+within a node, and automatically schedules targeted branches to explore
+alternate orderings (including dynamically arming synchronous `point()` exits
+at selected probes on targeted branches while keeping ordinary runs zero-exit;
+see `docs/internals/probe-ordering.md` and `docs/design.md`).
 
 `buggify(name)` is true only where the exploring host turned BUGGIFY on.
 Then each site is active in a branch or not, a draw of the branch's seed and

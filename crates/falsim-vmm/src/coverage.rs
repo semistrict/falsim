@@ -157,6 +157,20 @@ pub const HDR_STATE_ACTIVE: usize = 128;
 /// Base byte offset of the [`STATE_SLOTS`] little-endian `u64` semantic state
 /// values (`HDR_STATE_SLOTS + slot * 8`, 8-byte aligned at 160..416).
 pub const HDR_STATE_SLOTS: usize = 160;
+/// Maximum number of probe name hashes dynamically armed for synchronous
+/// schedule-point exits (`point()`) on a targeted branch.
+pub const MAX_POINT_PROBES: usize = 16;
+/// Number of active probe hashes in [`HDR_POINT_PROBES`], `u32` (`0` = off,
+/// zero VM exit overhead in ordinary runs).
+pub const HDR_POINT_PROBES_COUNT: usize = 416;
+/// Table of up to [`MAX_POINT_PROBES`] little-endian `u64` probe name hashes
+/// (8-byte aligned at `424..552`) for which guest `probe!()` calls take a
+/// synchronous `point()` VM exit on targeted branches.
+pub const HDR_POINT_PROBES: usize = 424;
+/// Byte length of the contiguous `[count, pad, hashes...]` header block
+/// starting at [`HDR_POINT_PROBES_COUNT`].
+pub const POINT_PROBES_BLOCK_LEN: usize =
+    (HDR_POINT_PROBES - HDR_POINT_PROBES_COUNT) + MAX_POINT_PROBES * 8;
 
 pub const MODULES_OFFSET: usize = 0x800;
 pub const MODULE_SIZE: usize = 32;
@@ -231,7 +245,11 @@ const PPM: u64 = 1_000_000;
 const _: () = assert!(HDR_EVENTS_USED + 4 <= MODULES_OFFSET);
 const _: () = assert!(HDR_STATE_ACTIVE + STATE_SLOTS <= HDR_STATE_SLOTS);
 const _: () = assert!(HDR_STATE_SLOTS.is_multiple_of(8));
-const _: () = assert!(HDR_STATE_SLOTS + STATE_SLOTS * 8 <= MODULES_OFFSET);
+const _: () = assert!(HDR_STATE_SLOTS + STATE_SLOTS * 8 <= HDR_POINT_PROBES_COUNT);
+const _: () = assert!(HDR_POINT_PROBES_COUNT.is_multiple_of(4));
+const _: () = assert!(HDR_POINT_PROBES.is_multiple_of(8));
+const _: () = assert!(HDR_POINT_PROBES_COUNT + 4 <= HDR_POINT_PROBES);
+const _: () = assert!(HDR_POINT_PROBES + MAX_POINT_PROBES * 8 <= MODULES_OFFSET);
 const _: () = assert!(MODULES_OFFSET + MODULES * MODULE_SIZE == SITES_OFFSET);
 const _: () = assert!(SITES_OFFSET + SITES * SITE_SIZE == NAMES_OFFSET);
 const _: () = assert!(NAMES_OFFSET + NAMES_LEN == EVENTS_OFFSET);
@@ -623,6 +641,26 @@ pub struct Event {
     /// When it happened, to within a slice: the node's virtual clock as
     /// the region holds it, cluster time once the cluster has read it.
     pub time_ns: u64,
+}
+
+/// A probe published in a slice, paired with its ring slot when it was claimed
+/// in an earlier slice (`HDR_EVENTS_USED` advanced before `EV_HASH` was stored).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceProbe {
+    pub event: Event,
+    pub from_pending_slot: Option<usize>,
+}
+
+/// Probe publications observed during a slice plus any event-ring slots claimed
+/// whose `EV_HASH` is still zero at slice end.
+///
+/// Each entry in `pending_slots` is `(slot, from_prior)` where `from_prior` is
+/// `true` when the slot came from `prev_pending` and `false` when it was newly
+/// claimed in the current slice.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceProbes {
+    pub published: Vec<SliceProbe>,
+    pub pending_slots: Vec<(usize, bool)>,
 }
 
 /// "FSCV", little-endian, at offset 0 of `struct falsim_syscall_cov`.
@@ -1117,15 +1155,7 @@ impl Coverage {
             }
         }
         let claimed = u32_at(region, HDR_EVENTS_USED) as usize;
-        let events = (0..claimed.min(EVENTS))
-            .map(|i| &region[EVENTS_OFFSET + i * EVENT_SIZE..EVENTS_OFFSET + (i + 1) * EVENT_SIZE])
-            .filter(|e| u64_at(e, EV_HASH) != 0)
-            .map(|e| Event {
-                hash: u64_at(e, EV_HASH),
-                bucket: e[EV_BUCKET],
-                time_ns: u64_at(e, EV_TIME),
-            })
-            .collect();
+        let events = logged_events(region, 0..claimed.min(EVENTS)).collect();
         Some(Coverage {
             edges,
             sites,
@@ -1331,6 +1361,125 @@ impl Coverage {
             .map(|s| (s.label(), s.state == STATE_ACTIVE))
             .collect()
     }
+}
+
+/// Normalizes a list of probe hashes for dynamic synchronous scheduling:
+/// drops zero hashes, sorts and deduplicates, and caps at [`MAX_POINT_PROBES`].
+pub fn normalize_point_probes(hashes: &[u64]) -> Vec<u64> {
+    let mut out: Vec<u64> = hashes.iter().copied().filter(|&h| h != 0).collect();
+    out.sort_unstable();
+    out.dedup();
+    out.truncate(MAX_POINT_PROBES);
+    out
+}
+
+/// Encodes `[count: u32, pad: u32, hashes: [u64; MAX_POINT_PROBES]]` for writing
+/// into [`HDR_POINT_PROBES_COUNT`].
+pub fn encode_point_probes(hashes: &[u64]) -> [u8; POINT_PROBES_BLOCK_LEN] {
+    let norm = normalize_point_probes(hashes);
+    let mut buf = [0u8; POINT_PROBES_BLOCK_LEN];
+    buf[0..4].copy_from_slice(&(norm.len() as u32).to_le_bytes());
+    let base = HDR_POINT_PROBES - HDR_POINT_PROBES_COUNT;
+    for (i, &h) in norm.iter().enumerate() {
+        let off = base + i * 8;
+        buf[off..off + 8].copy_from_slice(&h.to_le_bytes());
+    }
+    buf
+}
+
+/// Reads the active dynamic synchronous probe hashes from a coverage region.
+pub fn point_probes_in(region: &[u8]) -> Vec<u64> {
+    if region.len() < HDR_POINT_PROBES + MAX_POINT_PROBES * 8 {
+        return Vec::new();
+    }
+    let count = (u32_at(region, HDR_POINT_PROBES_COUNT) as usize).min(MAX_POINT_PROBES);
+    (0..count)
+        .map(|i| u64_at(region, HDR_POINT_PROBES + i * 8))
+        .filter(|&h| h != 0)
+        .collect()
+}
+
+fn event_at(region: &[u8], slot: usize) -> Option<Event> {
+    if slot >= EVENTS {
+        return None;
+    }
+    let e = &region[EVENTS_OFFSET + slot * EVENT_SIZE..EVENTS_OFFSET + (slot + 1) * EVENT_SIZE];
+    let hash = u64_at(e, EV_HASH);
+    if hash == 0 {
+        return None;
+    }
+    Some(Event {
+        hash,
+        bucket: e[EV_BUCKET],
+        time_ns: u64_at(e, EV_TIME),
+    })
+}
+
+fn logged_events(
+    region: &[u8],
+    slots: std::ops::Range<usize>,
+) -> impl Iterator<Item = Event> + '_ {
+    slots.filter_map(|i| event_at(region, i))
+}
+
+fn scan_slice_probes_in(region: &[u8], start: usize, prev_pending: &[usize]) -> SliceProbes {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return SliceProbes::default();
+    }
+    let end = (u32_at(region, HDR_EVENTS_USED) as usize).min(EVENTS);
+    let mut published = Vec::new();
+    let mut pending_slots = Vec::new();
+    for &slot in prev_pending {
+        if slot >= end {
+            continue;
+        }
+        match event_at(region, slot) {
+            Some(ev) => {
+                if ev.bucket.is_power_of_two() && probe_hits_in_region_by_hash(region, ev.hash) > 0
+                {
+                    published.push(SliceProbe {
+                        event: ev,
+                        from_pending_slot: Some(slot),
+                    });
+                }
+            }
+            None => pending_slots.push((slot, true)),
+        }
+    }
+    for slot in start..end {
+        match event_at(region, slot) {
+            Some(ev) => {
+                if ev.bucket.is_power_of_two() && probe_hits_in_region_by_hash(region, ev.hash) > 0
+                {
+                    published.push(SliceProbe {
+                        event: ev,
+                        from_pending_slot: None,
+                    });
+                }
+            }
+            None => pending_slots.push((slot, false)),
+        }
+    }
+    SliceProbes {
+        published,
+        pending_slots,
+    }
+}
+
+fn unfinished_probe_slots_in(region: &[u8], end: usize) -> Vec<usize> {
+    if region.len() < CONTROL_LEN
+        || u32_at(region, HDR_MAGIC) != MAGIC
+        || u32_at(region, HDR_VERSION) != VERSION
+    {
+        return Vec::new();
+    }
+    let limit = end.min(EVENTS);
+    (0..limit)
+        .filter(|&slot| event_at(region, slot).is_none())
+        .collect()
 }
 
 /// How many of a region's leading bytes hold anything to read, from its
@@ -1707,21 +1856,46 @@ impl crate::Machine {
         Ok(f(region, syscalls))
     }
 
+    fn coverage_control_slice(&self) -> Option<&[u8]> {
+        let info = self.dev.cov_region?;
+        let offset = info.addr.checked_sub(crate::RAM_BASE)? as usize;
+        let len = (info.size as usize).min(CONTROL_LEN);
+        self.dev.ram.as_slice().get(offset..offset.checked_add(len)?)
+    }
+
+    pub(crate) fn probe_cursor(&self) -> usize {
+        self.coverage_control_slice()
+            .filter(|r| r.len() == CONTROL_LEN)
+            .map_or(0, |r| (u32_at(r, HDR_EVENTS_USED) as usize).min(EVENTS))
+    }
+
+    /// Scans `0..end` for event-ring slots claimed before the current slice
+    /// whose `EV_HASH` is still zero (used once after restore or when probe
+    /// watching starts mid-run).
+    pub(crate) fn unfinished_probe_slots(&self, end: usize) -> Vec<usize> {
+        let Some(region) = self.coverage_control_slice() else {
+            return Vec::new();
+        };
+        unfinished_probe_slots_in(region, end)
+    }
+
+    /// Reads probe events published during this slice, including previously
+    /// claimed `prev_pending` slots that received a non-zero `EV_HASH` during
+    /// this slice, and returns any still-unfinished claims for the next slice.
+    pub(crate) fn slice_probes(&self, start: usize, prev_pending: &[usize]) -> SliceProbes {
+        let Some(region) = self.coverage_control_slice() else {
+            return SliceProbes::default();
+        };
+        scan_slice_probes_in(region, start, prev_pending)
+    }
+
     /// Reads hit counts for probes identified by [`name_hash`] straight from
     /// guest RAM without copying the coverage region or reading syscall tables.
     pub fn probe_hits_by_hash(&self, hashes: &[u64]) -> Vec<u64> {
         if hashes.is_empty() {
             return Vec::new();
         }
-        let Some(info) = self.dev.cov_region else {
-            return vec![0; hashes.len()];
-        };
-        let ram = self.dev.ram.as_slice();
-        let Some(region) = info.addr.checked_sub(crate::RAM_BASE).and_then(|off| {
-            let off = off as usize;
-            let len = (info.size as usize).min(CONTROL_LEN);
-            ram.get(off..off.checked_add(len)?)
-        }) else {
+        let Some(region) = self.coverage_control_slice() else {
             return vec![0; hashes.len()];
         };
         hashes
@@ -2702,5 +2876,79 @@ mod tests {
                 assert!(!chunk64_has_afl_delta(&c, &l));
             }
         }
+    }
+
+    #[test]
+    fn point_probes_normalize_encode_and_read_roundtrip() {
+        let mut raw = vec![0u64, 99, 42, 99];
+        for i in 1..=30u64 {
+            raw.push(i);
+        }
+        let norm = normalize_point_probes(&raw);
+        assert_eq!(norm.len(), MAX_POINT_PROBES);
+        assert!(!norm.contains(&0));
+        assert!(norm.windows(2).all(|w| w[0] < w[1]));
+
+        let mut region = vec![0u8; CONTROL_LEN];
+        let block = encode_point_probes(&[0, 77, 11, 77]);
+        region[HDR_POINT_PROBES_COUNT..HDR_POINT_PROBES_COUNT + block.len()]
+            .copy_from_slice(&block);
+        assert_eq!(point_probes_in(&region), vec![11, 77]);
+
+        // Clearing writes count = 0 and reads empty.
+        let cleared = encode_point_probes(&[]);
+        region[HDR_POINT_PROBES_COUNT..HDR_POINT_PROBES_COUNT + cleared.len()]
+            .copy_from_slice(&cleared);
+        assert!(point_probes_in(&region).is_empty());
+
+        // Short regions fail closed as empty.
+        assert!(point_probes_in(&[0u8; 64]).is_empty());
+    }
+
+    #[test]
+    fn scan_slice_probes_tracks_unfinished_claims_across_slices_and_restore() {
+        let mut region = vec![0u8; CONTROL_LEN];
+        region[HDR_MAGIC..HDR_MAGIC + 4].copy_from_slice(&MAGIC.to_le_bytes());
+        region[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&VERSION.to_le_bytes());
+
+        // Register two probe sites (0xAA and 0xBB) at their open-addressed
+        // site-table slots with nonzero hit counts.
+        for hash in [0xAAu64, 0xBBu64] {
+            let idx = (hash as usize) & (SITES - 1);
+            let off = SITES_OFFSET + idx * SITE_SIZE;
+            region[off + SITE_HASH..off + SITE_HASH + 8].copy_from_slice(&hash.to_le_bytes());
+            region[off + SITE_KIND] = KIND_PROBE;
+            region[off + SITE_HITS..off + SITE_HITS + 8].copy_from_slice(&1u64.to_le_bytes());
+        }
+
+        // Slice 1: guest advances HDR_EVENTS_USED to 1 before storing EV_HASH.
+        region[HDR_EVENTS_USED..HDR_EVENTS_USED + 4].copy_from_slice(&1u32.to_le_bytes());
+        let s1 = scan_slice_probes_in(&region, 0, &[]);
+        assert!(s1.published.is_empty());
+        assert_eq!(s1.pending_slots, vec![(0, false)]);
+
+        // A restore/mid-run resync finds the unfinished claim in 0..cursor.
+        assert_eq!(unfinished_probe_slots_in(&region, 1), vec![0]);
+
+        // Slice 2: slot 0 finishes storing EV_HASH=0xAA, and slot 1 is claimed
+        // and published in the same slice (EV_HASH=0xBB).
+        let e0 = EVENTS_OFFSET;
+        region[e0 + EV_HASH..e0 + EV_HASH + 8].copy_from_slice(&0xAAu64.to_le_bytes());
+        region[e0 + EV_BUCKET] = 1;
+        region[e0 + EV_TIME..e0 + EV_TIME + 8].copy_from_slice(&1_000_000u64.to_le_bytes());
+
+        region[HDR_EVENTS_USED..HDR_EVENTS_USED + 4].copy_from_slice(&2u32.to_le_bytes());
+        let e1 = EVENTS_OFFSET + EVENT_SIZE;
+        region[e1 + EV_HASH..e1 + EV_HASH + 8].copy_from_slice(&0xBBu64.to_le_bytes());
+        region[e1 + EV_BUCKET] = 1;
+        region[e1 + EV_TIME..e1 + EV_TIME + 8].copy_from_slice(&2_000_000u64.to_le_bytes());
+
+        let s2 = scan_slice_probes_in(&region, 1, &[0]);
+        assert!(s2.pending_slots.is_empty());
+        assert_eq!(s2.published.len(), 2);
+        assert_eq!(s2.published[0].event.hash, 0xAA);
+        assert_eq!(s2.published[0].from_pending_slot, Some(0));
+        assert_eq!(s2.published[1].event.hash, 0xBB);
+        assert_eq!(s2.published[1].from_pending_slot, None);
     }
 }

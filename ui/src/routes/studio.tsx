@@ -1663,7 +1663,7 @@ function SpecsAndOciStudioPage() {
                 </CardHeader>
                 <CardContent className="p-3">
                   <p className="mb-2 text-xs text-muted-foreground">
-                    Use after_signal on a fault to time it from a guest signal. Set FALSIM_SYSCALL_FAULTS in a node’s environment to target individual filesystem calls with BUGGIFY.
+                    Use after_signal or after_probe on a fault to time it from a guest signal or named probe. Set FALSIM_SYSCALL_FAULTS in a node’s environment to target individual filesystem calls with BUGGIFY.
                   </p>
                   <Textarea
                     rows={26}

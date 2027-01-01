@@ -21,6 +21,12 @@ Both `at_ms` and disk `until_ms` count from the signal's virtual timestamp.
 Equal offsets run in spec order. A checkpoint includes pending actions. A
 barrier with the same name does not trigger the sequence.
 
+You can also trigger faults from a zero-exit named probe using `"after_probe"`
+instead of `"after_signal"` (mutually exclusive on a fault entry). Both `at_ms`
+and `until_ms` count from the committed slice end where the probe crossed a
+bucket, using the same slice-probe observer as automatic ordering exploration
+(see [docs/internals/probe-ordering.md](internals/probe-ordering.md)).
+
 ## Require verification
 
 Use one absolute `recover` entry after warmup and before `max_virtual_ms`.

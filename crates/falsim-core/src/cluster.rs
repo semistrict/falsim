@@ -2742,6 +2742,176 @@ pub(crate) fn node_sources_match(
     }
 }
 
+type ParsedClusterFaults = (
+    Vec<ScheduledFault>,
+    BTreeMap<String, Vec<(u64, FaultKind)>>,
+    BTreeMap<String, Vec<(u64, FaultKind)>>,
+    Option<u64>,
+);
+
+fn parse_cluster_faults(
+    spec_faults: &[falsim_trace::cluster::FaultSpecFile],
+    name_to_idx: &HashMap<String, usize>,
+    roles: &[NodeRole],
+    max_virtual_ns: Option<u64>,
+) -> Result<ParsedClusterFaults> {
+    let mut faults = Vec::new();
+    let mut signal_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
+    let mut probe_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
+    let mut recovery_at_ns = None;
+    for f in spec_faults {
+        let at_ns = f.at_ms.saturating_mul(1_000_000);
+        if f.after_signal.is_some() && f.after_probe.is_some() {
+            bail!("fault cannot specify both after_signal and after_probe");
+        }
+        let kind = match f.kind.as_str() {
+            "recover" => {
+                if f.after_signal.is_some()
+                    || f.after_probe.is_some()
+                    || recovery_at_ns.is_some()
+                    || at_ns == 0
+                    || max_virtual_ns.is_none_or(|end| at_ns >= end)
+                    || !roles.contains(&NodeRole::Driver)
+                {
+                    bail!("recover requires a driver and a single absolute 0 < at_ms < max_virtual_ms");
+                }
+                recovery_at_ns = Some(at_ns);
+                continue;
+            }
+            "buggify_on" => FaultKind::SetBuggify { enabled: true },
+            "buggify_off" => FaultKind::SetBuggify { enabled: false },
+            "pause" | "resume" => {
+                let target = f.node.as_ref().context("pause/resume requires a node")?;
+                let node = *name_to_idx.get(target).context("unknown pause/resume target")?;
+                if f.kind == "pause" { FaultKind::Pause { node } } else { FaultKind::Resume { node } }
+            }
+            "partition" => {
+                let mut groups = Vec::new();
+                for g in &f.groups {
+                    let mut idxs = Vec::new();
+                    for name in g {
+                        let &i = name_to_idx.get(name).with_context(|| {
+                            format!("partition fault references unknown node {name:?}")
+                        })?;
+                        idxs.push(i);
+                    }
+                    groups.push(idxs);
+                }
+                FaultKind::Partition { groups }
+            }
+            "asymmetric_partition" => {
+                let mut blocked = Vec::new();
+                for (a, b) in &f.blocked {
+                    let &ai = name_to_idx
+                        .get(a)
+                        .with_context(|| format!("fault references unknown node {a:?}"))?;
+                    let &bi = name_to_idx
+                        .get(b)
+                        .with_context(|| format!("fault references unknown node {b:?}"))?;
+                    blocked.push((ai, bi));
+                }
+                FaultKind::AsymmetricPartition { blocked }
+            }
+            "heal" => FaultKind::Heal,
+            "crash" => {
+                let name = f
+                    .node
+                    .as_deref()
+                    .context("crash fault requires `node = \"...\"`")?;
+                let &i = name_to_idx
+                    .get(name)
+                    .with_context(|| format!("crash fault references unknown node {name:?}"))?;
+                FaultKind::Crash { node: i }
+            }
+            "restart" => {
+                let name = f
+                    .node
+                    .as_deref()
+                    .context("restart fault requires `node = \"...\"`")?;
+                let &i = name_to_idx
+                    .get(name)
+                    .with_context(|| format!("restart fault references unknown node {name:?}"))?;
+                FaultKind::Restart { node: i }
+            }
+            "replace_node" => {
+                let name = f
+                    .node
+                    .as_deref()
+                    .context("replace_node fault requires `node = \"...\"`")?;
+                let &i = name_to_idx.get(name).with_context(|| {
+                    format!("replace_node fault references unknown node {name:?}")
+                })?;
+                FaultKind::ReplaceNode { node: i }
+            }
+            "stall_disk" => {
+                let name = f
+                    .node
+                    .as_deref()
+                    .context("stall_disk fault requires `node = \"...\"`")?;
+                let &i = name_to_idx
+                    .get(name)
+                    .with_context(|| format!("stall_disk fault references unknown node {name:?}"))?;
+                let until_ms = f
+                    .until_ms
+                    .context("stall_disk fault requires `until_ms = ...`")?;
+                FaultKind::StallDisk {
+                    node: i,
+                    until_ns: until_ms.saturating_mul(1_000_000),
+                }
+            }
+            "unstall_disk" => {
+                let name = f
+                    .node
+                    .as_deref()
+                    .context("unstall_disk fault requires `node = \"...\"`")?;
+                let &i = name_to_idx.get(name).with_context(|| {
+                    format!("unstall_disk fault references unknown node {name:?}")
+                })?;
+                FaultKind::UnstallDisk { node: i }
+            }
+            "set_disk_error" => {
+                let name = f
+                    .node
+                    .as_deref()
+                    .context("set_disk_error fault requires `node = \"...\"`")?;
+                let &i = name_to_idx.get(name).with_context(|| {
+                    format!("set_disk_error fault references unknown node {name:?}")
+                })?;
+                let io_error_ppm = f.io_error_ppm.unwrap_or(1_000_000);
+                let until_ns = f
+                    .until_ms
+                    .map_or(u64::MAX, |ms| ms.saturating_mul(1_000_000));
+                FaultKind::SetDiskError {
+                    node: i,
+                    io_error_ppm,
+                    until_ns,
+                }
+            }
+            other => bail!("unknown fault kind {other:?}"),
+        };
+        if let Some(name) = &f.after_signal {
+            if name.trim().is_empty() || f.until_ms.is_some_and(|end| end <= f.at_ms) {
+                bail!("after_signal needs a nonempty signal and until_ms greater than at_ms");
+            }
+            signal_faults.entry(name.clone()).or_default().push((at_ns, kind));
+            continue;
+        }
+        if let Some(name) = &f.after_probe {
+            if name.trim().is_empty() || f.until_ms.is_some_and(|end| end <= f.at_ms) {
+                bail!("after_probe needs a nonempty probe name and until_ms greater than at_ms");
+            }
+            probe_faults.entry(name.clone()).or_default().push((at_ns, kind));
+            continue;
+        }
+        faults.push(ScheduledFault {
+            at_ns,
+            at_step: None,
+            kind,
+        });
+    }
+    Ok((faults, signal_faults, probe_faults, recovery_at_ns))
+}
+
 /// Resolves a [`ClusterSpecFile`] into a deterministic [`PreparedCluster`].
 pub fn prepare_cluster(
     home: &Home,
@@ -2891,145 +3061,8 @@ pub fn prepare_cluster(
         }
     }
 
-    let mut faults = Vec::new();
-    let mut signal_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
-    let mut recovery_at_ns = None;
-    for f in &spec_file.faults {
-        let at_ns = f.at_ms.saturating_mul(1_000_000);
-        let kind = match f.kind.as_str() {
-            "recover" => {
-                if f.after_signal.is_some() || recovery_at_ns.is_some() || at_ns == 0
-                    || max_virtual_ns.is_none_or(|end| at_ns >= end)
-                    || !roles.contains(&NodeRole::Driver) {
-                    bail!("recover requires a driver and a single absolute 0 < at_ms < max_virtual_ms");
-                }
-                recovery_at_ns = Some(at_ns);
-                continue;
-            }
-            "buggify_on" => FaultKind::SetBuggify { enabled: true },
-            "buggify_off" => FaultKind::SetBuggify { enabled: false },
-            "pause" | "resume" => {
-                let target = f.node.as_ref().context("pause/resume requires a node")?;
-                let node = *name_to_idx.get(target).context("unknown pause/resume target")?;
-                if f.kind == "pause" { FaultKind::Pause { node } } else { FaultKind::Resume { node } }
-            }
-            "partition" => {
-                let mut groups = Vec::new();
-                for g in &f.groups {
-                    let mut idxs = Vec::new();
-                    for name in g {
-                        let &i = name_to_idx.get(name).with_context(|| {
-                            format!("partition fault references unknown node {name:?}")
-                        })?;
-                        idxs.push(i);
-                    }
-                    groups.push(idxs);
-                }
-                FaultKind::Partition { groups }
-            }
-            "asymmetric_partition" => {
-                let mut blocked = Vec::new();
-                for (a, b) in &f.blocked {
-                    let &ai = name_to_idx
-                        .get(a)
-                        .with_context(|| format!("fault references unknown node {a:?}"))?;
-                    let &bi = name_to_idx
-                        .get(b)
-                        .with_context(|| format!("fault references unknown node {b:?}"))?;
-                    blocked.push((ai, bi));
-                }
-                FaultKind::AsymmetricPartition { blocked }
-            }
-            "heal" => FaultKind::Heal,
-            "crash" => {
-                let name = f
-                    .node
-                    .as_deref()
-                    .context("crash fault requires `node = \"...\"`")?;
-                let &i = name_to_idx
-                    .get(name)
-                    .with_context(|| format!("crash fault references unknown node {name:?}"))?;
-                FaultKind::Crash { node: i }
-            }
-            "restart" => {
-                let name = f
-                    .node
-                    .as_deref()
-                    .context("restart fault requires `node = \"...\"`")?;
-                let &i = name_to_idx
-                    .get(name)
-                    .with_context(|| format!("restart fault references unknown node {name:?}"))?;
-                FaultKind::Restart { node: i }
-            }
-            "replace_node" => {
-                let name = f
-                    .node
-                    .as_deref()
-                    .context("replace_node fault requires `node = \"...\"`")?;
-                let &i = name_to_idx.get(name).with_context(|| {
-                    format!("replace_node fault references unknown node {name:?}")
-                })?;
-                FaultKind::ReplaceNode { node: i }
-            }
-            "stall_disk" => {
-                let name = f
-                    .node
-                    .as_deref()
-                    .context("stall_disk fault requires `node = \"...\"`")?;
-                let &i = name_to_idx
-                    .get(name)
-                    .with_context(|| format!("stall_disk fault references unknown node {name:?}"))?;
-                let until_ms = f
-                    .until_ms
-                    .context("stall_disk fault requires `until_ms = ...`")?;
-                FaultKind::StallDisk {
-                    node: i,
-                    until_ns: until_ms.saturating_mul(1_000_000),
-                }
-            }
-            "unstall_disk" => {
-                let name = f
-                    .node
-                    .as_deref()
-                    .context("unstall_disk fault requires `node = \"...\"`")?;
-                let &i = name_to_idx.get(name).with_context(|| {
-                    format!("unstall_disk fault references unknown node {name:?}")
-                })?;
-                FaultKind::UnstallDisk { node: i }
-            }
-            "set_disk_error" => {
-                let name = f
-                    .node
-                    .as_deref()
-                    .context("set_disk_error fault requires `node = \"...\"`")?;
-                let &i = name_to_idx.get(name).with_context(|| {
-                    format!("set_disk_error fault references unknown node {name:?}")
-                })?;
-                let io_error_ppm = f.io_error_ppm.unwrap_or(1_000_000);
-                let until_ns = f
-                    .until_ms
-                    .map_or(u64::MAX, |ms| ms.saturating_mul(1_000_000));
-                FaultKind::SetDiskError {
-                    node: i,
-                    io_error_ppm,
-                    until_ns,
-                }
-            }
-            other => bail!("unknown fault kind {other:?}"),
-        };
-        if let Some(name) = &f.after_signal {
-            if name.trim().is_empty() || f.until_ms.is_some_and(|end| end <= f.at_ms) {
-                bail!("after_signal needs a nonempty signal and until_ms greater than at_ms");
-            }
-            signal_faults.entry(name.clone()).or_default().push((at_ns, kind));
-            continue;
-        }
-        faults.push(ScheduledFault {
-            at_ns,
-            at_step: None,
-            kind,
-        });
-    }
+    let (faults, signal_faults, probe_faults, recovery_at_ns) =
+        parse_cluster_faults(&spec_file.faults, &name_to_idx, &roles, max_virtual_ns)?;
 
     let eligible_service_nodes: Vec<usize> = roles
         .iter()
@@ -3134,6 +3167,8 @@ pub fn prepare_cluster(
     let net_config = NetSwitchConfig {
         recovery_at_ns,
         signal_faults,
+        probe_faults,
+        point_probes: Vec::new(),
         node_count: spec_file.nodes.len(),
         latency_ns,
         jitter_ns: effective_jitter_ns,
@@ -6966,6 +7001,7 @@ impl SyscallTriggerWatch {
 
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
+    pub(crate) probe_trace: Option<crate::explore::order::Trace>,
     pub(crate) statuses: Vec<Option<i32>>,
     pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
     /// Crash/restart lifecycle boundaries `(ns, node, kind)` so cross-node pair
@@ -7008,6 +7044,7 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
+            probe_trace: None,
             statuses: vec![None; nodes],
             failed_assertions: vec![Vec::new(); nodes],
             lifecycle_resets: Vec::new(),
@@ -7042,6 +7079,7 @@ impl InMemoryJudgeObserver {
             .map(|g| ((g.node, g.id.clone()), g))
             .collect();
         Self {
+            probe_trace: None,
             statuses,
             failed_assertions,
             lifecycle_resets,
@@ -7232,6 +7270,22 @@ impl InMemoryJudgeObserver {
 }
 
 impl ClusterObserver for InMemoryJudgeObserver {
+    fn wants_slice_probes(&self) -> bool {
+        self.probe_trace.as_ref().is_some_and(|t| !t.full())
+    }
+
+    fn slice_probes(
+        &mut self,
+        node: usize,
+        boot: u32,
+        end_ns: u64,
+        probes: &[falsim_vmm::cluster::ObservedSliceProbe],
+    ) {
+        if let Some(trace) = &mut self.probe_trace {
+            trace.record(node, boot, end_ns, probes);
+        }
+    }
+
     fn wants_trace_records(&self) -> bool {
         false
     }
@@ -11649,5 +11703,145 @@ mod keyframe_file_tests {
         assert_eq!(df_back.io_error_ppm, 50_000);
         assert!(!df_back.arm_after_mount);
         assert!(df_back.fail_writes_only);
+    }
+
+    #[test]
+    fn after_probe_validation_and_cluster_id_compatibility() {
+        let base_net = NetSwitchConfig::default();
+        let base_json = serde_json::to_string(&base_net).unwrap();
+        assert!(!base_json.contains("probe_faults"));
+        assert!(!base_json.contains("point_probes"));
+        let base_id = compute_cluster_id(
+            &[],
+            &serde_json::to_value(&base_net).unwrap(),
+            StopWhen::All,
+            None,
+            50_000,
+        );
+
+        let mut with_probe_fault = NetSwitchConfig::default();
+        with_probe_fault.probe_faults.insert(
+            "handoff_accepted".to_string(),
+            vec![(0, FaultKind::Pause { node: 0 })],
+        );
+        let probe_json = serde_json::to_string(&with_probe_fault).unwrap();
+        assert!(probe_json.contains("probe_faults"));
+        let probe_id = compute_cluster_id(
+            &[],
+            &serde_json::to_value(&with_probe_fault).unwrap(),
+            StopWhen::All,
+            None,
+            50_000,
+        );
+        assert_ne!(base_id, probe_id);
+
+        let with_point_probes = NetSwitchConfig {
+            point_probes: vec![42],
+            ..NetSwitchConfig::default()
+        };
+        let pt_json = serde_json::to_string(&with_point_probes).unwrap();
+        assert!(pt_json.contains("point_probes"));
+        let pt_id = compute_cluster_id(
+            &[],
+            &serde_json::to_value(&with_point_probes).unwrap(),
+            StopWhen::All,
+            None,
+            50_000,
+        );
+        assert_ne!(base_id, pt_id);
+
+        // Recovery must not inject SetProbePoints into scripted faults, keeping
+        // legacy recovery cluster IDs unchanged when probes are unused.
+        let mut rec_cfg = ClusterConfig {
+            nodes: Vec::new(),
+            network: NetSwitchConfig {
+                node_count: 1,
+                ..NetSwitchConfig::default()
+            },
+            max_virtual_ns: Some(200_000_000),
+            stop_at_step: None,
+            stop_when: StopWhen::All,
+            slice_ns: 1_000_000,
+            parallel: false,
+        };
+        crate::explore::schedule_recovery(&mut rec_cfg, 100_000_000);
+        assert!(
+            !rec_cfg
+                .network
+                .faults
+                .iter()
+                .any(|f| matches!(f.kind, FaultKind::SetProbePoints { .. })),
+            "schedule_recovery must not add SetProbePoints to scripted faults"
+        );
+
+        // Spec validation rejects ambiguous, empty, or recovery `after_probe` faults
+        // independently of host KVM/CPU availability.
+        let name_to_idx = HashMap::from([("n0".to_string(), 0usize)]);
+        let roles = vec![NodeRole::Driver];
+        let bad_both = [falsim_trace::cluster::FaultSpecFile {
+            after_signal: Some("sig".into()),
+            after_probe: Some("prb".into()),
+            at_ms: 0,
+            kind: "pause".into(),
+            groups: Vec::new(),
+            blocked: Vec::new(),
+            node: Some("n0".into()),
+            until_ms: None,
+            io_error_ppm: None,
+        }];
+        assert!(
+            parse_cluster_faults(&bad_both, &name_to_idx, &roles, Some(1_000_000_000))
+                .unwrap_err()
+                .to_string()
+                .contains("both after_signal and after_probe")
+        );
+        let bad_empty = [falsim_trace::cluster::FaultSpecFile {
+            after_signal: None,
+            after_probe: Some("   ".into()),
+            at_ms: 0,
+            kind: "pause".into(),
+            groups: Vec::new(),
+            blocked: Vec::new(),
+            node: Some("n0".into()),
+            until_ms: None,
+            io_error_ppm: None,
+        }];
+        assert!(
+            parse_cluster_faults(&bad_empty, &name_to_idx, &roles, Some(1_000_000_000))
+                .unwrap_err()
+                .to_string()
+                .contains("after_probe needs a nonempty probe name")
+        );
+        let bad_recover = [falsim_trace::cluster::FaultSpecFile {
+            after_signal: None,
+            after_probe: Some("done".into()),
+            at_ms: 500,
+            kind: "recover".into(),
+            groups: Vec::new(),
+            blocked: Vec::new(),
+            node: None,
+            until_ms: None,
+            io_error_ppm: None,
+        }];
+        assert!(
+            parse_cluster_faults(&bad_recover, &name_to_idx, &roles, Some(1_000_000_000))
+                .unwrap_err()
+                .to_string()
+                .contains("recover requires")
+        );
+        let ok_probe = [falsim_trace::cluster::FaultSpecFile {
+            after_signal: None,
+            after_probe: Some("handoff_accepted".into()),
+            at_ms: 5,
+            kind: "pause".into(),
+            groups: Vec::new(),
+            blocked: Vec::new(),
+            node: Some("n0".into()),
+            until_ms: None,
+            io_error_ppm: None,
+        }];
+        let (_, _, parsed_probes, _) =
+            parse_cluster_faults(&ok_probe, &name_to_idx, &roles, Some(1_000_000_000)).unwrap();
+        assert_eq!(parsed_probes["handoff_accepted"].len(), 1);
     }
 }

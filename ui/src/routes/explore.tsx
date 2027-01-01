@@ -1326,7 +1326,11 @@ function ExploreCampaignsPage() {
                         </div>
 
                         {/* Additional Coverage Dimensions */}
-                        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-4 font-mono text-[11px]">
+                        <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-5 font-mono text-[11px]">
+                          <div className="rounded border border-border bg-[#0b0d13] p-2.5">
+                            <div className="text-[10px] text-muted-foreground">PROBE ORDERS</div>
+                            <div className="text-sm font-bold">{report.probe_orders ?? 0}</div>
+                          </div>
                           <div className="rounded border border-border bg-[#0b0d13] p-2.5">
                             <div className="text-[10px] text-muted-foreground">CROSS-NODE PAIRS</div>
                             <div className="text-sm font-bold">{report.cross_node_pairs ?? 0}</div>

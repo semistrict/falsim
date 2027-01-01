@@ -124,10 +124,11 @@ pub(super) fn compatible(lineage: &[LineageStep], seeds: Option<&Seeds>) -> bool
 
 impl Search<'_> {
     pub(super) fn choose_operations(&mut self, job: &mut Job) {
-        // Each trigger shot spends a finite attempt at a time observed with
-        // this input. A shot at the root replaces even the release step.
-        if matches!(job.target, Some(Target::Trigger(_))) {
-            let parent = job.parent.expect("trigger parent");
+        // Each trigger or probe-order shot spends a finite attempt at a time
+        // observed with this input. A shot at the root replaces even the
+        // release step.
+        if matches!(job.target, Some(Target::Trigger(_) | Target::Order)) {
+            let parent = job.parent.expect("targeted parent");
             job.lineage[0].operations = self.corpus[parent].report.lineage[0].operations.clone();
             return;
         }

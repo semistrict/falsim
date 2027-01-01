@@ -16,6 +16,7 @@
  */
 
 import fs from "node:fs";
+import { point } from "./marks.js";
 
 export const COV_DEVICES = ["/dev/falsim-cov", "/falsim/cov"] as const;
 
@@ -39,6 +40,9 @@ export const HDR_NODE_INCARNATION = 116;
 export const STATE_SLOTS = 32;
 export const HDR_STATE_ACTIVE = 128;
 export const HDR_STATE_SLOTS = 160;
+export const MAX_POINT_PROBES = 16;
+export const HDR_POINT_PROBES_COUNT = 416;
+export const HDR_POINT_PROBES = 424;
 
 export const SITES_OFFSET = 0x1000;
 export const SITE_SIZE = 32;
@@ -353,7 +357,24 @@ export class CoverageRegion {
     this.backing.writeU64(e + EV_HASH, hash);
   }
 
+  private isPointProbe(hash: bigint): boolean {
+    const count = this.backing.readU32(HDR_POINT_PROBES_COUNT);
+    if (count === 0) {
+      return false;
+    }
+    const limit = Math.min(count, MAX_POINT_PROBES);
+    for (let i = 0; i < limit; i++) {
+      if (this.backing.readU64(HDR_POINT_PROBES + i * 8) === hash) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   probe(name: string): void {
+    if (this.isPointProbe(nameHash(name))) {
+      point();
+    }
     const { hash, offset } = this.getOrClaimSite(name, KIND_PROBE);
     if (offset < 0) {
       return;

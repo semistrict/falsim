@@ -628,6 +628,8 @@ mod tests {
             buggify_sites: 0,
             trigger_probes: Vec::new(),
             trigger_forks: 0,
+            probe_orders: 0,
+            order_forks: 0,
             cross_node_pairs: 0,
             state_features: 0,
             cross_node_state_pairs: 0,
