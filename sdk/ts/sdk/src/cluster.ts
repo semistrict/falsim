@@ -3040,7 +3040,10 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.minimizeOut !== undefined) params.minimize_out = this.hostPath(opts.minimizeOut);
     if (opts.reproOut !== undefined) params.repro_out = this.hostPath(opts.reproOut);
     if (opts.reportHtml !== undefined) params.report_html = this.hostPath(opts.reportHtml);
-    if (opts.reportOut !== undefined) params.report_out = this.hostPath(opts.reportOut);
+    if (opts.reportOut !== undefined) {
+      params.report_out = this.hostPath(opts.reportOut);
+      params.report_file_only = this.grpc.isLocalTarget;
+    }
     if (opts.coverageOut !== undefined) params.coverage_out = this.hostPath(opts.coverageOut);
     if (opts.corpusIn !== undefined) params.corpus_in = this.hostPath(opts.corpusIn);
     if (opts.corpusOut !== undefined) params.corpus_out = this.hostPath(opts.corpusOut);
@@ -3065,9 +3068,15 @@ export class Cluster<TNodeName extends string = string> {
       params.sancov_nodes = nodesList;
     }
 
-    return this.grpc.invokeJson<ExploreReport>("Explore", {
+    const report = await this.grpc.invokeJson<ExploreReport | { report_written: true }>("Explore", {
       params_json: JSON.stringify(params),
     });
+    if ("report_written" in report) {
+      return JSON.parse(
+        await fs.promises.readFile(params.report_out as string, "utf8"),
+      ) as ExploreReport;
+    }
+    return report;
   }
 
   async mergeReports(

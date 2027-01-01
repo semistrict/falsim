@@ -178,7 +178,7 @@ struct SessionRecorder {
     pending_guest_control: Vec<ControlSignal>,
     pending_guest_fork: std::collections::VecDeque<ControlSignal>,
     explore_compat: bool,
-    alternatives: std::collections::VecDeque<crate::explore::Choice>,
+    alternatives: Option<std::collections::VecDeque<crate::explore::Choice>>,
     guest_reports: Vec<serde_json::Value>,
     warmup: Option<Warmup>,
     command_output: Option<command::CommandOutput>,
@@ -2613,11 +2613,14 @@ impl ClusterSession {
     }
 
     pub(crate) fn expect_alternatives(&mut self, choices: &[crate::explore::Choice]) {
-        self.recorder.alternatives = choices.iter().cloned().collect();
+        self.recorder.alternatives = Some(choices.iter().cloned().collect());
     }
 
     pub(crate) fn alternatives_consumed(&self) -> bool {
-        self.recorder.alternatives.is_empty()
+        self.recorder
+            .alternatives
+            .as_ref()
+            .is_none_or(|q| q.is_empty())
     }
 
     pub(crate) fn is_explore_compat(&self) -> bool {
@@ -2636,16 +2639,16 @@ impl ClusterSession {
             let pending = std::mem::take(&mut self.recorder.pending_guest_control);
             for sig in pending {
                 serviced = true;
-                let resp =
-                    if self.is_explore_compat() && crate::guest_control::is_alternatives(&sig) {
-                        self.recorder
-                            .alternatives
-                            .front()
-                            .context("unexpected exploration alternative")?
-                            .recorded_reply(&sig, self.cluster_ns())?
-                    } else {
-                        crate::guest_control::dispatch_guest_control(self, &sig)
-                    };
+                let resp = if crate::guest_control::is_alternatives(&sig)
+                    && let Some(queue) = &self.recorder.alternatives
+                {
+                    queue
+                        .front()
+                        .context("unexpected exploration alternative")?
+                        .recorded_reply(&sig, self.cluster_ns())?
+                } else {
+                    crate::guest_control::dispatch_guest_control(self, &sig)
+                };
                 self.reply_to_guest_raw(
                     &sig.name,
                     sig.node,
@@ -2653,8 +2656,10 @@ impl ClusterSession {
                     resp.content_type,
                     resp.body,
                 )?;
-                if self.is_explore_compat() && crate::guest_control::is_alternatives(&sig) {
-                    self.recorder.alternatives.pop_front();
+                if crate::guest_control::is_alternatives(&sig)
+                    && let Some(queue) = &mut self.recorder.alternatives
+                {
+                    queue.pop_front();
                 }
             }
         }

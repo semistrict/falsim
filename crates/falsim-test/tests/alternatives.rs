@@ -39,6 +39,8 @@ fn campaign() -> Suite {
 #[ignore = "requires Falsim guest images and virtualization"]
 fn acknowledged_write() -> Result<()> {
     use Recovery::*;
+    // Setup and failure recording must agree on pre-checkpoint rejection.
+    assert!(sim::explore_alternatives(&[Healthy]).is_err());
     let journal = sim::operations(&[vec![7, 42, 9]])?;
     let mut pending = journal.clone();
     let has_peer = sim::meta()?["nodes"].as_array().unwrap().len() == 2;
@@ -92,6 +94,91 @@ async fn nested_without_novelty() -> Result<()> {
     fs::write("/tmp/parent", [a])?;
     let _ = sim::explore_alternatives_async(&[false, true]).await?;
     assert_eq!(fs::read("/tmp/parent")?, [a]);
+    Ok(())
+}
+
+fn seeded_campaign() -> Suite {
+    let search = match std::env::var_os("ALTERNATIVE_CORPUS") {
+        Some(path) => Explore::new(1).corpus(path),
+        None => Explore::new(2),
+    };
+    Suite::default().explore(search)
+}
+
+#[falsim_test::test(seeded_campaign())]
+#[ignore = "requires Falsim guest images and virtualization"]
+fn seeded_menu() -> Result<()> {
+    sim::explore_alternatives(&[false, true])?;
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Falsim guest images and virtualization"]
+fn imported_seed_still_reports_missing_sibling() -> Result<()> {
+    if std::env::var("FALSIM_BACKEND").as_deref() == Ok("hotbed") {
+        return Ok(());
+    }
+    let temp = tempfile::tempdir()?;
+    let corpus = temp.path().join("corpus.json");
+    for _ in 0..2 {
+        let output = Command::new(std::env::current_exe()?)
+            .args(["--exact", "seeded_menu", "--ignored", "--nocapture"])
+            .env("TMPDIR", temp.path())
+            .env("ALTERNATIVE_CORPUS", &corpus)
+            .output()?;
+        let stderr = String::from_utf8(output.stderr)?;
+        assert!(!output.status.success(), "{stderr}");
+        assert!(corpus.exists(), "{stderr}");
+        let path = stderr
+            .lines()
+            .find_map(|s| s.strip_prefix("Falsim report: "))
+            .unwrap_or_else(|| panic!("{stderr}"));
+        let report: Value = serde_json::from_slice(&fs::read(path)?)?;
+        assert_eq!(report["alternatives"][0]["missing"], json!([1]), "{stderr}");
+        assert_eq!(report["verdict"], "failed");
+    }
+    Ok(())
+}
+
+fn broken_campaign() -> Suite {
+    let broken = std::env::var_os("BROKEN_MENU").is_some();
+    let spec = serde_json::from_value(json!({"name":"broken-menu","nodes":[{
+        "name":"driver","command":[],"env":[format!("BROKEN_MENU={broken}")]
+    }]}))
+    .expect("broken menu workload");
+    Suite::new(spec)
+        .test_node("driver")
+        .explore(Explore::new(2))
+}
+
+#[falsim_test::test(broken_campaign())]
+#[ignore = "requires Falsim guest images and virtualization"]
+fn broken_continuation() -> Result<()> {
+    if sim::explore_alternatives(&[true, false])? && std::env::var("BROKEN_MENU")? == "true" {
+        sim::call("explore-alternatives", json!({"choices":[]}))?;
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires Falsim guest images and virtualization"]
+fn worker_error_preserves_sibling() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let output = Command::new(std::env::current_exe()?)
+        .args(["--exact", "broken_continuation", "--ignored", "--nocapture"])
+        .env("TMPDIR", temp.path())
+        .env("BROKEN_MENU", "1")
+        .output()?;
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success(), "{stderr}");
+    let path = stderr
+        .lines()
+        .find_map(|s| s.strip_prefix("Falsim report: "))
+        .unwrap_or_else(|| panic!("{stderr}"));
+    let report: Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(report["errors"], 1, "{stderr}");
+    assert_eq!(report["alternatives"][0]["missing"], json!([0]));
+    assert_eq!(report["alternatives"][0]["choices"][1]["passed"], 1);
     Ok(())
 }
 
@@ -170,6 +257,16 @@ fn missing_and_minimized() -> Result<()> {
             fs::read(out)?
         } else {
             let bin = std::env::var_os("FALSIM_BIN").unwrap_or_else(|| "falsim".into());
+            let mut altered = data.clone();
+            altered["lineage"][0]["alternatives"][0]["at_ns"] = json!(1);
+            let invalid = repro.with_file_name("wrong-time.json");
+            fs::write(&invalid, serde_json::to_vec(&altered)?)?;
+            let rejected = Command::new(&bin)
+                .args(["minimize", "-j1", "--max-trials", "1"])
+                .arg(invalid)
+                .output()?;
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("before minimization"));
             let output = Command::new(bin)
                 .args(["replay-repro", "--json"])
                 .arg(&repro)

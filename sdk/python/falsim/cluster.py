@@ -3083,6 +3083,7 @@ class Cluster:
             params["report_html"] = self._host_path(report_html)
         if report_out is not None:
             params["report_out"] = self._host_path(report_out)
+            params["report_file_only"] = self._grpc.is_local_target
         if coverage_out is not None:
             params["coverage_out"] = self._host_path(coverage_out)
         if corpus_in is not None:
@@ -3109,7 +3110,13 @@ class Cluster:
                 cluster_pb2.ExploreRequest(params_json=json.dumps(params))
             )
         )
-        return json.loads(resp.json)
+        report = json.loads(resp.json)
+        if report.get("report_written") is True:
+            def read_report():
+                with open(params["report_out"], encoding="utf-8") as source:
+                    return json.load(source)
+            return await asyncio.to_thread(read_report)
+        return report
 
     async def merge_reports(
         self,

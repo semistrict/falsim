@@ -425,7 +425,9 @@ async fn local_search(
         .context("missing workload")?
         .extend(fields);
     spec["repro_out"] = json!(dir.join("repro.json"));
-    spec["report_out"] = json!(dir.join("report.json"));
+    let path = dir.join("report.json");
+    spec["report_out"] = json!(path);
+    spec["report_file_only"] = json!(true);
 
     let driver = spec["nodes"]
         .as_array()
@@ -440,6 +442,11 @@ async fn local_search(
             },
         )
         .await?;
+    let report = if report["report_written"] == true {
+        serde_json::from_slice(&std::fs::read(path)?)?
+    } else {
+        report
+    };
     if let Some(id) = report["recorded_run_id"].as_str() {
         match server.logs(driver, id).await {
             Ok(lines) => eprintln!("{driver} ({id})\n{lines}"),

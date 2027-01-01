@@ -1050,6 +1050,9 @@ struct ExploreParams {
     known_probes: Vec<String>,
     shard_index: Option<usize>,
     shard_count: Option<usize>,
+    /// The caller reads the atomically published report from its own path.
+    #[serde(default)]
+    report_file_only: bool,
     report_out: Option<PathBuf>,
     coverage_out: Option<PathBuf>,
     corpus_in: Option<PathBuf>,
@@ -2463,6 +2466,10 @@ fn handle_worker_op(
                 defaults,
                 params.spec_path.clone().or(params.entry_point.clone()),
             )?;
+            let file_only = params.report_file_only;
+            if file_only && params.report_out.is_none() {
+                bail!("report_file_only requires report_out");
+            }
             let plan = build_explore_plan(params, defaults)?;
             let report = explore_cluster_spec(
                 &home,
@@ -2473,6 +2480,11 @@ fn handle_worker_op(
                 &plan.opts,
                 |_| {},
             )?;
+            if file_only {
+                return Ok(WorkerResp::Json(
+                    serde_json::json!({"report_written":true}).to_string(),
+                ));
+            }
             Ok(WorkerResp::Json(serde_json::to_string(&report)?))
         }
         WorkerOp::ReplayReproducer(p) => {

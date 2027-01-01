@@ -682,7 +682,11 @@ request. Guided runs still reject `/fork`.
 The worker parks the HTTP request and checkpoints the whole cluster,
 including in-flight traffic, the driver's heap and pending assertions.
 It releases the first index immediately and visits siblings in list order
-by rewinding that same checkpoint. Calls can nest to depth 16 and run
+by rewinding that same checkpoint. Imported corpus seeds can start with
+a previously saved index when the menu still matches. Each campaign
+schedules the other indices again, even on a corpus hit. Identical
+checkpoint keys share one report and one owner across workers.
+Calls can nest to depth 16 and run
 depth first. Every completed continuation enters the corpus even with
 zero new features. Follow-up mutations can change the schedule and enabled
 faults after the choice. They preserve prior operations and choices.

@@ -147,7 +147,7 @@ impl Machine {
                 copy
             }
         };
-        let saved_counters = self.snapshot_coverage_counters_if_needed();
+        let saved_counters = self.snapshot_coverage_counters(false);
         let (cpu, irqchips, devices) = self.state()?;
         Ok(Resume {
             state: Checkpoint {
