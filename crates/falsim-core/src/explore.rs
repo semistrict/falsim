@@ -62,6 +62,7 @@ use crate::session_db::{SessionDb, cluster_chunks_dir, cluster_db_path};
 
 mod operations;
 use falsim_trace::cluster::RUST_OPERATIONS_BARRIER;
+pub use operations::Operation;
 pub(crate) use operations::matches_warm_signal;
 
 const FRAME_MAGIC: [u8; 4] = *b"FLE6";
@@ -218,7 +219,7 @@ impl BranchFault {
 pub struct LineageStep {
     /// Exact guest input on the first step. Some([]) still releases the driver.
     #[serde(default, with = "operations")]
-    pub operations: Option<Vec<serde_json::Value>>,
+    pub operations: Option<Vec<Operation>>,
     pub from_ns: u64,
     pub seed: u64,
     pub schedule: u64,
@@ -14566,7 +14567,7 @@ mod tests {
         let mut forced = result(&[(feature(3), 9)], 10);
         forced.coverage.max_values.push((0, 77, 42, 8));
         forced.outcome.lineage = vec![LineageStep {
-            operations: Some(vec![serde_json::json!({"put": [12, "abc"]})]),
+            operations: Some(vec![serde_json::json!({"put": [12, "abc"]}).into()]),
             from_ns: 1,
             seed: 2,
             schedule: 3,
@@ -14862,7 +14863,7 @@ mod tests {
         // nor reserve the fresh schedule (10, 1).
         let mut stale_entry = corpus.entries[0].clone();
         stale_entry.depth += 1;
-        stale_entry.lineage[0].operations = Some(vec![serde_json::json!("Removed")]);
+        stale_entry.lineage[0].operations = Some(vec![serde_json::json!("Removed").into()]);
         corpus.entries.push(stale_entry.clone());
         stale_entry.lineage[0].operations = None;
         corpus.entries.push(stale_entry);
