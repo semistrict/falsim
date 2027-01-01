@@ -2116,7 +2116,9 @@ fn bpf_insn_size_bytes(code: u8) -> Option<u32> {
     }
 }
 
-/// Checks field type compatibility matching libbpf's `bpf_core_fields_are_compat`.
+/// Checks field type compatibility matching libbpf's `bpf_core_fields_are_compat`
+/// (rejecting unrelated named enums, nonzero-offset INTs, and mismatched kinds,
+/// recursively through arrays).
 fn core_fields_compatible(
     local: &Btf<'_>,
     local_id: u32,
@@ -2136,12 +2138,26 @@ fn core_fields_compatible(
     if is_comp(lt.kind) && is_comp(tt.kind) {
         return true;
     }
+    if matches!(lt.kind, BTF_KIND_ENUM | BTF_KIND_ENUM64)
+        && matches!(tt.kind, BTF_KIND_ENUM | BTF_KIND_ENUM64)
+    {
+        let lname = essential_name(local.str_at(lt.name_off));
+        let tname = essential_name(target.str_at(tt.name_off));
+        return lname.is_empty() || tname.is_empty() || lname == tname;
+    }
     if lt.kind != tt.kind {
-        return matches!(lt.kind, BTF_KIND_ENUM | BTF_KIND_ENUM64)
-            && matches!(tt.kind, BTF_KIND_ENUM | BTF_KIND_ENUM64);
+        return false;
     }
     match lt.kind {
-        BTF_KIND_PTR | BTF_KIND_FLOAT | BTF_KIND_INT | BTF_KIND_ENUM | BTF_KIND_ENUM64 => true,
+        BTF_KIND_PTR | BTF_KIND_FLOAT => true,
+        BTF_KIND_INT => {
+            if lt.payload_off + 4 > local.bytes.len() || tt.payload_off + 4 > target.bytes.len() {
+                return false;
+            }
+            let l_off = (read_u32(local.bytes, lt.payload_off) >> 16) & 0xff;
+            let t_off = (read_u32(target.bytes, tt.payload_off) >> 16) & 0xff;
+            l_off == 0 && t_off == 0
+        }
         BTF_KIND_ARRAY => {
             if lt.payload_off + 12 > local.bytes.len() || tt.payload_off + 12 > target.bytes.len() {
                 return false;
@@ -2156,15 +2172,16 @@ fn core_fields_compatible(
 
 /// Resolves the scalar/element type metadata for a CO-RE memory access
 /// (unwrapping fixed/flexible `BTF_KIND_ARRAY` to its element type when the
-/// access path addresses an array field directly).
-fn resolve_core_scalar_leaf(btf: &Btf<'_>, field: BtfFieldInfo) -> (u32, u32, bool) {
+/// access path addresses an array field directly), propagating bitfield
+/// alignment errors cleanly.
+fn resolve_core_scalar_leaf(btf: &Btf<'_>, field: BtfFieldInfo) -> Result<(u32, u32, bool)> {
     if field.bitfield_size > 0 {
         let kind = btf
             .get_type(btf.resolve_modifiers(field.type_id))
             .map(|t| t.kind)
-            .unwrap_or(0);
-        let sz = calc_core_field_access(field).map(|v| v.1).unwrap_or(field.byte_size);
-        return (kind, sz, field.is_signed);
+            .ok_or_else(|| format!("unknown BTF type id {} for CO-RE bitfield", field.type_id))?;
+        let (_, sz, _, _) = calc_core_field_access(field)?;
+        return Ok((kind, sz, field.is_signed));
     }
     let mut cur = btf.resolve_modifiers(field.type_id);
     for _ in 0..16 {
@@ -2175,13 +2192,13 @@ fn resolve_core_scalar_leaf(btf: &Btf<'_>, field: BtfFieldInfo) -> (u32, u32, bo
             cur = btf.resolve_modifiers(read_u32(btf.bytes, t.payload_off));
             continue;
         }
-        return (
+        return Ok((
             t.kind,
             btf.type_size(cur).unwrap_or(0),
             btf.is_signed_type(cur),
-        );
+        ));
     }
-    (0, field.byte_size, field.is_signed)
+    Ok((0, field.byte_size, field.is_signed))
 }
 
 fn apply_core_relo(
@@ -2318,9 +2335,9 @@ fn apply_core_relo(
             match relo.kind {
                 BPF_CORE_FIELD_BYTE_OFFSET => {
                     let (local_kind, local_sz, local_signed) =
-                        resolve_core_scalar_leaf(obj_btf, local_field);
+                        resolve_core_scalar_leaf(obj_btf, local_field)?;
                     let (target_kind, target_sz, target_signed) =
-                        resolve_core_scalar_leaf(vmlinux_btf, tf);
+                        resolve_core_scalar_leaf(vmlinux_btf, tf)?;
                     patch_core_imm_or_off(
                         insns,
                         idx,
@@ -2523,8 +2540,7 @@ fn btf_types_match(
         BTF_KIND_PTR => {
             let l_sub = local.resolve_modifiers(lt.size_or_type);
             let t_sub = target.resolve_modifiers(tt.size_or_type);
-            // `void *` in local declaration matches any target pointer.
-            l_sub == 0 || btf_types_match(local, l_sub, target, t_sub, true, depth + 1)
+            btf_types_match(local, l_sub, target, t_sub, true, depth + 1)
         }
         BTF_KIND_ARRAY => {
             if lt.payload_off + 12 > local.bytes.len() || tt.payload_off + 12 > target.bytes.len() {
@@ -2534,20 +2550,23 @@ fn btf_types_match(
             let l_nelems = read_u32(local.bytes, lt.payload_off + 8);
             let t_elem = read_u32(target.bytes, tt.payload_off);
             let t_nelems = read_u32(target.bytes, tt.payload_off + 8);
-            (l_nelems == 0 || l_nelems == t_nelems)
-                && btf_types_match(local, l_elem, target, t_elem, false, depth + 1)
+            l_nelems == t_nelems
+                && btf_types_match(local, l_elem, target, t_elem, behind_ptr, depth + 1)
         }
         BTF_KIND_ENUM | BTF_KIND_ENUM64 => {
             if lt.size_or_type != tt.size_or_type {
                 return false;
             }
-            if lt.vlen == 0 {
-                let lname = essential_name(local.str_at(lt.name_off));
-                let tname = essential_name(target.str_at(tt.name_off));
-                return !lname.is_empty() && lname == tname;
+            let lname = essential_name(local.str_at(lt.name_off));
+            let tname = essential_name(target.str_at(tt.name_off));
+            if (!lname.is_empty() || !tname.is_empty()) && lname != tname {
+                return false;
             }
-            // Per libbpf, match enum byte size and enumerator symbol membership
-            // directly on `tid` (enumerator integer values may shift across kernels).
+            if lt.vlen == 0 {
+                return !lname.is_empty();
+            }
+            // Per libbpf, match enum byte size, base name, and enumerator symbol
+            // membership directly on `tid` (enumerator values may shift across kernels).
             for i in 0..lt.vlen as usize {
                 let Ok((_, ename)) = local.enum_entry_name(lid, i) else {
                     return false;
@@ -2567,7 +2586,7 @@ fn btf_types_match(
                 lt.size_or_type,
                 target,
                 tt.size_or_type,
-                false,
+                behind_ptr,
                 depth + 1,
             ) {
                 return false;
@@ -2580,19 +2599,20 @@ fn btf_types_match(
                 }
                 let l_param = read_u32(local.bytes, loff + 4);
                 let t_param = read_u32(target.bytes, toff + 4);
-                if !btf_types_match(local, l_param, target, t_param, false, depth + 1) {
+                if !btf_types_match(local, l_param, target, t_param, behind_ptr, depth + 1) {
                     return false;
                 }
             }
             true
         }
         BTF_KIND_STRUCT | BTF_KIND_UNION => {
-            if behind_ptr {
-                let lname = essential_name(local.str_at(lt.name_off));
-                let tname = essential_name(target.str_at(tt.name_off));
-                if !lname.is_empty() || !tname.is_empty() {
-                    return lname == tname;
-                }
+            let lname = essential_name(local.str_at(lt.name_off));
+            let tname = essential_name(target.str_at(tt.name_off));
+            if (!lname.is_empty() || !tname.is_empty()) && lname != tname {
+                return false;
+            }
+            if behind_ptr && !lname.is_empty() {
+                return true;
             }
             btf_composite_members_match(local, lt, target, tid, depth)
         }
@@ -4552,6 +4572,15 @@ mod tests {
         let l_proto = local.add_func_proto(l_u32, &[l_u32]);
         let l_proto_ptr = local.add_ptr(l_proto);
         let l_cb = local.add_struct("cb_wrap", 8, &[("cb", l_proto_ptr, 0)]);
+        let l_proto_foo = local.add_func_proto(l_u32, &[l_foo]);
+        let l_proto_foo_ptr = local.add_ptr(l_proto_foo);
+        let l_cb_foo = local.add_struct("cb_foo", 8, &[("cb", l_proto_foo_ptr, 0)]);
+        let l_void_ptr = local.add_ptr(0);
+        let l_vp_wrap = local.add_struct("vp_wrap", 8, &[("p", l_void_ptr, 0)]);
+        let l_task_state = local.add_enum("task_state", &[("RUNNING", 0)]);
+        let l_state_wrap = local.add_struct("state_wrap", 4, &[("state", l_task_state, 0)]);
+        let l_u8 = local.add_int("u8", 1, false);
+        let l_bad_bf = local.add_bitfield_struct("bad_bf", 10, &[("bits", l_u8, 63, 2)]);
         let s_f0 = local.add_str("0:0");
         let l_bytes = local.finish();
         let l_btf = Btf::parse(&l_bytes).expect("local BTF");
@@ -4571,6 +4600,19 @@ mod tests {
         let t_proto_bad = target.add_func_proto(t_u32, &[t_u64]);
         let t_proto_bad_ptr = target.add_ptr(t_proto_bad);
         let t_cb = target.add_struct("cb_wrap", 8, &[("cb", t_proto_bad_ptr, 0)]);
+        // Same-name `struct foo` with different members inside function-pointer param
+        // matches because `behind_ptr` propagates through `FUNC_PROTO`; `struct bar`
+        // with identical layout does NOT match because names differ.
+        let t_foo_diff = target.add_struct("foo", 8, &[("other", t_u64, 0)]);
+        let t_proto_foo_diff = target.add_func_proto(t_u32, &[t_foo_diff]);
+        let t_proto_foo_diff_ptr = target.add_ptr(t_proto_foo_diff);
+        let t_cb_foo = target.add_struct("cb_foo", 8, &[("cb", t_proto_foo_diff_ptr, 0)]);
+        let t_proto_bar = target.add_func_proto(t_u32, &[t_bar]);
+        let t_vp_wrap = target.add_struct("vp_wrap", 8, &[("p", t_bar_ptr, 0)]);
+        let t_io_state = target.add_enum("io_state", &[("IDLE", 0)]);
+        let _t_state_wrap = target.add_struct("state_wrap", 4, &[("state", t_io_state, 0)]);
+        let t_u8 = target.add_int("u8", 1, false);
+        let _t_bad_bf = target.add_bitfield_struct("bad_bf", 10, &[("bits", t_u8, 0, 2)]);
         let t_bytes = target.finish();
         let t_btf = Btf::parse(&t_bytes).expect("target BTF");
 
@@ -4578,13 +4620,25 @@ mod tests {
         assert!(btf_types_match(&l_btf, l_list, &t_btf, t_list, false, 0));
         // Pointees with different struct names (`foo *` vs `bar *`) must NOT match.
         assert!(!btf_types_match(&l_btf, l_holder, &t_btf, t_holder, false, 0));
-        // Enum matches by symbol membership + byte size even when integer value shifted.
+        // Enum matches by symbol membership + base name + byte size even when value shifted.
         assert!(btf_types_match(&l_btf, l_enum, &t_btf, t_enum, false, 0));
         // FUNC_PROTO parameter type mismatch (`u32` vs `u64`) must NOT match.
         assert!(!btf_types_match(&l_btf, l_cb, &t_btf, t_cb, false, 0));
+        // Pointer context propagates through FUNC_PROTO: same-name `struct foo` matches.
+        assert!(btf_types_match(&l_btf, l_cb_foo, &t_btf, t_cb_foo, false, 0));
+        // Direct by-value FUNC_PROTO rejects `struct foo` vs same-layout `struct bar`.
+        assert!(!btf_types_match(
+            &l_btf,
+            l_proto_foo,
+            &t_btf,
+            t_proto_bar,
+            false,
+            0
+        ));
+        // `void *` must NOT match `struct bar *`.
+        assert!(!btf_types_match(&l_btf, l_vp_wrap, &t_btf, t_vp_wrap, false, 0));
 
-        // Local `u32 val` replaced by target `void *val` must fail `FIELD_EXISTS` (0)
-        // instead of resizing `LDX_W` to `LDX_DW`!
+        // Local `u32 val` replaced by target `void *val` must fail `FIELD_EXISTS` (0).
         let mut exists = vec![BpfInsn {
             code: BPF_ALU64 | BPF_MOV | BPF_K,
             regs: 0,
@@ -4606,6 +4660,54 @@ mod tests {
         )
         .expect("field exists on incompatible kind");
         assert_eq!(exists[0].imm, 0);
+
+        // Unrelated named enum (`enum task_state` vs `enum io_state`) must fail `FIELD_EXISTS` (0).
+        let mut enum_exists = vec![BpfInsn {
+            code: BPF_ALU64 | BPF_MOV | BPF_K,
+            regs: 0,
+            off: 0,
+            imm: 1,
+        }];
+        apply_core_relo(
+            &mut enum_exists,
+            0,
+            1,
+            &CoreRelo {
+                insn_off: 0,
+                type_id: l_state_wrap,
+                access_str_off: s_f0,
+                kind: BPF_CORE_FIELD_EXISTS,
+            },
+            &l_btf,
+            &t_btf,
+        )
+        .expect("field exists on unrelated named enum");
+        assert_eq!(enum_exists[0].imm, 0);
+
+        // Invalid local bitfield span (bits 63..65 in 1B storage) must fail in
+        // `apply_core_relo` even when the target field is aligned at bit 0.
+        let mut bad_bf_ldx = vec![BpfInsn {
+            code: BPF_LDX | BPF_B | BPF_MEM,
+            regs: 1 << 4,
+            off: 0,
+            imm: 0,
+        }];
+        assert!(
+            apply_core_relo(
+                &mut bad_bf_ldx,
+                0,
+                1,
+                &CoreRelo {
+                    insn_off: 0,
+                    type_id: l_bad_bf,
+                    access_str_off: s_f0,
+                    kind: BPF_CORE_FIELD_BYTE_OFFSET,
+                },
+                &l_btf,
+                &t_btf,
+            )
+            .is_err()
+        );
     }
 
     #[test]

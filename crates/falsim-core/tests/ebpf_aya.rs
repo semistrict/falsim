@@ -340,7 +340,9 @@ fn aya_rust_source_compiles_deterministically_and_runs_end_to_end_with_replay() 
     fs::create_dir_all(poisoned_ancestor.join(".cargo")).expect("mkdir poisoned .cargo");
     fs::write(
         poisoned_ancestor.join(".cargo/config.toml"),
-        "[build]\nrustc-wrapper = \"/nonexistent/falsim-poison-wrapper\"\n",
+        "[build]\nrustc-wrapper = \"/nonexistent/falsim-poison-wrapper\"\n\
+         [env]\nFALSIM_INLINE_MODULE = \"/nonexistent/falsim-poison.rs\"\n\
+         CARGO_ENCODED_RUSTFLAGS = \"--bogus-poison-flag\"\n",
     )
     .expect("write poisoned ancestor config");
     let cache_b = poisoned_ancestor.join("cache-b");

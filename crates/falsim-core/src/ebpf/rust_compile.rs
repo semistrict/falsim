@@ -15,7 +15,6 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
@@ -720,25 +719,34 @@ fn compute_cache_key(source: &str, fingerprint: &str, target_arch: &str) -> Stri
 }
 
 fn has_ancestor_cargo_config(dir: &Path) -> bool {
-    for anc in dir.ancestors() {
-        let dot_cargo = anc.join(".cargo");
-        if dot_cargo.join("config.toml").is_file() || dot_cargo.join("config").is_file() {
-            return true;
-        }
+    let check = |p: &Path| {
+        p.ancestors().any(|anc| {
+            let dot_cargo = anc.join(".cargo");
+            dot_cargo.join("config.toml").is_file() || dot_cargo.join("config").is_file()
+        })
+    };
+    if check(dir) {
+        return true;
+    }
+    if let Ok(physical) = fs::canonicalize(dir)
+        && check(&physical)
+    {
+        return true;
     }
     false
 }
 
-/// Private per-build working directory placed outside any ancestor tree
-/// containing `.cargo/config` or `.cargo/config.toml` so Cargo's hierarchical
-/// config discovery cannot inherit ambient host wrappers or `[env]` overrides.
+/// Exclusive per-build working directory placed under a physical temp root
+/// whose ancestor chain contains no `.cargo/config` or `.cargo/config.toml`,
+/// preventing Cargo's hierarchical config discovery from inheriting ambient
+/// host wrappers or `[env]` overrides (even through symlinked `TMPDIR`).
 struct IsolatedWorkDir {
-    path: PathBuf,
+    _dir: tempfile::TempDir,
+    physical_path: PathBuf,
 }
 
 impl IsolatedWorkDir {
     fn create() -> Result<Self> {
-        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let mut candidates = vec![env::temp_dir()];
         #[cfg(unix)]
         {
@@ -747,30 +755,42 @@ impl IsolatedWorkDir {
                 candidates.push(tmp);
             }
         }
+        Self::create_from(candidates)
+    }
+
+    fn create_from(candidates: Vec<PathBuf>) -> Result<Self> {
         let parent = candidates
             .into_iter()
-            .filter_map(|p| resolve_abs_path(p).ok())
+            .filter_map(|p| fs::canonicalize(p).ok())
             .find(|p| p.is_dir() && !has_ancestor_cargo_config(p))
             .ok_or_else(|| {
                 anyhow::anyhow!(
                     "cannot create isolated Cargo build directory: every temp root has an ancestor .cargo/config.toml"
                 )
             })?;
-        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = parent.join(format!("falsim-ebpf-work-{}-{seq}", std::process::id()));
-        fs::create_dir_all(&dir)
-            .with_context(|| format!("creating isolated eBPF work dir {}", dir.display()))?;
-        Ok(Self { path: dir })
+        let dir = tempfile::Builder::new()
+            .prefix("falsim-ebpf-work-")
+            .tempdir_in(&parent)
+            .with_context(|| {
+                format!(
+                    "creating exclusive isolated eBPF work dir in {}",
+                    parent.display()
+                )
+            })?;
+        let physical_path = fs::canonicalize(dir.path()).with_context(|| {
+            format!(
+                "canonicalizing isolated eBPF work dir {}",
+                dir.path().display()
+            )
+        })?;
+        Ok(Self {
+            _dir: dir,
+            physical_path,
+        })
     }
 
     fn path(&self) -> &Path {
-        &self.path
-    }
-}
-
-impl Drop for IsolatedWorkDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        &self.physical_path
     }
 }
 
@@ -1079,17 +1099,39 @@ mod tests {
             !has_ancestor_cargo_config(work.path()),
             "isolated work dir must have no ancestor .cargo/config.toml"
         );
-        // Simulate a poisoned ancestor .cargo/config.toml above cache_dir.
+        // Simulate a poisoned ancestor .cargo/config.toml reached through a
+        // symlinked temp root (e.g. symlinked TMPDIR -> tree with [env]).
         let poisoned_root = tmp.join("fake-home");
         fs::create_dir_all(poisoned_root.join(".cargo")).unwrap();
         fs::write(
             poisoned_root.join(".cargo/config.toml"),
-            "[build]\nrustc-wrapper = \"/nonexistent/wrapper\"\n",
+            "[build]\nrustc-wrapper = \"/nonexistent/wrapper\"\n[env]\nFALSIM_INLINE_MODULE = \"/nonexistent/poison.rs\"\n",
         )
         .unwrap();
         let poisoned_cache = poisoned_root.join(".local/share/falsim/ebpf");
         fs::create_dir_all(&poisoned_cache).unwrap();
         assert!(has_ancestor_cargo_config(&poisoned_cache));
+
+        #[cfg(unix)]
+        {
+            let symlink_parent = tmp.join("clean-symlink-parent");
+            let clean_fallback = tmp.join("clean-fallback");
+            fs::create_dir_all(&symlink_parent).unwrap();
+            fs::create_dir_all(&clean_fallback).unwrap();
+            let symlink_tmp = symlink_parent.join("tmpdir-link");
+            std::os::unix::fs::symlink(&poisoned_cache, &symlink_tmp).unwrap();
+            assert!(
+                has_ancestor_cargo_config(&symlink_tmp),
+                "physical ancestor config behind symlink must be detected"
+            );
+            let picked =
+                IsolatedWorkDir::create_from(vec![symlink_tmp, clean_fallback.clone()]).unwrap();
+            assert!(
+                picked.path().starts_with(fs::canonicalize(&clean_fallback).unwrap()),
+                "must skip symlinked poisoned temp root and pick clean fallback, got {}",
+                picked.path().display()
+            );
+        }
 
         let cmd = build_cargo_command(
             &tc,

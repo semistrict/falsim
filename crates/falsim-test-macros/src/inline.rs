@@ -239,19 +239,82 @@ fn is_standard_fn_attr(name: &str) -> bool {
     )
 }
 
-fn collect_use_tree_aliases(tree: &syn::UseTree, aliases: &mut HashMap<String, String>) {
+#[derive(Clone, Debug)]
+enum UseAlias {
+    /// Re-alias of a name in the same module (`use self::foo as bar;`).
+    Local(String),
+    /// Import from an external path (e.g. `use aya_ebpf::macros::raw_tracepoint as tracepoint;`).
+    External { orig: String, is_aya: bool },
+}
+
+fn collect_use_tree_aliases(
+    tree: &syn::UseTree,
+    prefix: &mut Vec<String>,
+    aliases: &mut HashMap<String, UseAlias>,
+) {
     match tree {
-        syn::UseTree::Path(p) => collect_use_tree_aliases(&p.tree, aliases),
+        syn::UseTree::Path(p) => {
+            prefix.push(p.ident.to_string());
+            collect_use_tree_aliases(&p.tree, prefix, aliases);
+            prefix.pop();
+        }
         syn::UseTree::Group(g) => {
             for item in &g.items {
-                collect_use_tree_aliases(item, aliases);
+                collect_use_tree_aliases(item, prefix, aliases);
             }
         }
         syn::UseTree::Rename(r) => {
-            aliases.insert(r.rename.to_string(), r.ident.to_string());
+            let local_name = r.rename.to_string();
+            let orig = r.ident.to_string();
+            let entry = if prefix.is_empty()
+                || (prefix.len() == 1 && prefix[0] == "self")
+            {
+                UseAlias::Local(orig)
+            } else {
+                UseAlias::External {
+                    orig,
+                    is_aya: prefix.first().map(String::as_str) == Some("aya_ebpf"),
+                }
+            };
+            aliases.insert(local_name, entry);
         }
         syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
     }
+}
+
+enum ResolvedAttr {
+    Known { name: String, allow_reject: bool },
+    Deferred,
+}
+
+fn resolve_attr_alias(raw_name: &str, aliases: &HashMap<String, UseAlias>) -> ResolvedAttr {
+    let mut cur = raw_name;
+    for _ in 0..16 {
+        match aliases.get(cur) {
+            None => {
+                return if cur == raw_name {
+                    ResolvedAttr::Known {
+                        name: raw_name.to_string(),
+                        allow_reject: true,
+                    }
+                } else {
+                    // Local alias target not defined by a `use` item in this
+                    // module; defer to host ELF validation rather than guessing.
+                    ResolvedAttr::Deferred
+                };
+            }
+            Some(UseAlias::Local(next)) => {
+                cur = next.as_str();
+            }
+            Some(UseAlias::External { orig, is_aya }) => {
+                return ResolvedAttr::Known {
+                    name: orig.clone(),
+                    allow_reject: *is_aya,
+                };
+            }
+        }
+    }
+    ResolvedAttr::Deferred
 }
 
 fn check_items_hooks(
@@ -260,9 +323,10 @@ fn check_items_hooks(
     has_deferred_hook: &mut bool,
 ) -> io::Result<()> {
     let mut aliases = HashMap::new();
+    let mut prefix = Vec::new();
     for item in items {
         if let Item::Use(u) = item {
-            collect_use_tree_aliases(&u.tree, &mut aliases);
+            collect_use_tree_aliases(&u.tree, &mut prefix, &mut aliases);
         }
     }
 
@@ -274,10 +338,29 @@ fn check_items_hooks(
                         continue;
                     };
                     let raw_name = seg.ident.to_string();
-                    let attr_name = if attr.path().segments.len() == 1 {
-                        aliases.get(&raw_name).cloned().unwrap_or(raw_name)
+                    let resolved = if attr.path().segments.len() == 1 {
+                        resolve_attr_alias(&raw_name, &aliases)
                     } else {
-                        raw_name
+                        let first = attr
+                            .path()
+                            .segments
+                            .first()
+                            .map(|s| s.ident.to_string());
+                        if first.as_deref() == Some("self") && attr.path().segments.len() == 2 {
+                            resolve_attr_alias(&raw_name, &aliases)
+                        } else {
+                            ResolvedAttr::Known {
+                                name: raw_name,
+                                allow_reject: true,
+                            }
+                        }
+                    };
+                    let (attr_name, allow_reject) = match resolved {
+                        ResolvedAttr::Known { name, allow_reject } => (name, allow_reject),
+                        ResolvedAttr::Deferred => {
+                            *has_deferred_hook = true;
+                            continue;
+                        }
                     };
                     match attr_name.as_str() {
                         "fentry" | "fexit" => {
@@ -309,7 +392,9 @@ fn check_items_hooks(
                         | "perf_event"
                         | "btf_tracepoint"
                         | "freplace"
-                        | "iter" => {
+                        | "iter"
+                            if allow_reject =>
+                        {
                             return Err(Error::other(format!(
                                 "unsupported inline eBPF hook #[{attr_name}]: falsim-init supports #[fentry], #[fexit], and #[raw_tracepoint]"
                             )));
@@ -625,19 +710,34 @@ mod tests {
         let aliased_mod: syn::ItemMod = syn::parse2(quote! {
             mod aliased {
                 use aya_ebpf::macros::{fentry as enter, raw_tracepoint as tracepoint};
+                use self::tracepoint as chained_tp;
                 #[enter(function = "ksys_sync")]
                 pub fn on_sync() -> u32 { 0 }
                 #[tracepoint(tracepoint = "sys_enter")]
                 pub fn on_enter() -> u32 { 0 }
+                #[chained_tp(tracepoint = "sys_exit")]
+                pub fn on_exit() -> u32 { 0 }
             }
         })
         .unwrap();
         check_source_hooks(&aliased_mod).unwrap();
 
+        let cyclic_mod: syn::ItemMod = syn::parse2(quote! {
+            mod cyclic {
+                use self::a as b;
+                use self::b as a;
+                #[a(function = "ksys_sync")]
+                pub fn on_sync() -> u32 { 0 }
+            }
+        })
+        .unwrap();
+        check_source_hooks(&cyclic_mod).unwrap();
+
         for bad in [
             quote!(mod empty { #[inline(never)] fn helper() {} }),
             quote!(mod bad { #[kprobe(function = "ksys_sync")] fn a() -> u32 { 0 } }),
             quote!(mod bad { use aya_ebpf::macros::kprobe as enter; #[enter(function = "ksys_sync")] fn a() -> u32 { 0 } }),
+            quote!(mod bad { use aya_ebpf::macros::kprobe as enter; use self::enter as chained; #[chained(function = "ksys_sync")] fn a() -> u32 { 0 } }),
             quote!(mod bad { #[fentry(function = "ksys_sync", sleepable)] fn a() -> u32 { 0 } }),
             quote!(mod bad { #[fentry(function = "bad/name")] fn a() -> u32 { 0 } }),
             quote!(mod bad { #[fentry] fn a() -> u32 { 0 } }),
