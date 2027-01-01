@@ -7256,7 +7256,7 @@ impl InMemoryJudgeObserver {
     ) -> Result<serde_json::Value> {
         self.last_clock_ns = self.last_clock_ns.max(cluster_ns);
         self.guest_ltl
-            .handle_action(src_node, self.last_clock_ns, body)
+            .handle_action(src_node, self.last_clock_ns, &self.sim_events, body)
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
@@ -7281,13 +7281,23 @@ impl InMemoryJudgeObserver {
         end_ns: u64,
         budget_cutoff: bool,
     ) -> Vec<falsim_trace::ltl::LtlPropertyResult> {
+        let host_fail_fast = self
+            .ltl
+            .as_ref()
+            .is_some_and(falsim_trace::ltl::LtlMonitor::should_stop_fail_fast);
         let mut out = match self.ltl.as_mut() {
             Some(mon) => mon.finalize_with_cutoff(end_ns, budget_cutoff),
             None => Vec::new(),
         };
         out.extend(
             self.guest_ltl
-                .finalize(end_ns, budget_cutoff, &self.sim_events, &self.node_names),
+                .finalize(
+                    end_ns,
+                    budget_cutoff,
+                    host_fail_fast,
+                    &self.sim_events,
+                    &self.node_names,
+                ),
         );
         out
     }

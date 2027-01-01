@@ -7,9 +7,8 @@
 //! - exact pending-residual deduplication with optional fail-loud tree-wide
 //!   capacity caps (`EvalError::ResourceExhausted`, propagated independently of
 //!   logical falsity so capacity failure can never certify a property),
-//! - implication vacuity tracking (`antecedent_hits`, including pending
-//!   antecedents whose consequent is already true and antecedents resolved at
-//!   `stop_default`),
+//! - implication vacuity tracking (`antecedent_hits`), which follows an
+//!   undecided antecedent after the formula no longer needs it,
 //! - outer time-bound expiry that stops spawning new candidates while still
 //!   resolving nested evaluations opened within the window,
 //! - bounded causal fact retention on `Eventually`/`Until` timeout violations,
@@ -337,13 +336,6 @@ pub struct ActiveObligation<Time> {
 pub enum Residual<D: Domain> {
     True(D::State),
     False(Violation<D>),
-    /// Preserves a pending implication antecedent after the consequent already
-    /// evaluated to `True`, purely so vacuity tracking (`antecedent_hits`) still
-    /// records whether the antecedent ever held.
-    TrackAntecedent {
-        left: Box<Residual<D>>,
-        state: D::State,
-    },
     Derived(Derived<D>, Leaning<D>),
     And {
         left: Box<Residual<D>>,
@@ -433,7 +425,6 @@ impl<D: Domain> Residual<D> {
             count = count.saturating_add(1);
             match res {
                 Residual::True(_) | Residual::False(_) | Residual::Derived(_, _) => {}
-                Residual::TrackAntecedent { left, .. } => stack.push(left),
                 Residual::And { left, right }
                 | Residual::Or { left, right }
                 | Residual::Implies { left, right, .. } => {
@@ -466,7 +457,6 @@ impl<D: Domain> Residual<D> {
         while let Some(res) = stack.pop() {
             match res {
                 Residual::True(_) | Residual::False(_) => {}
-                Residual::TrackAntecedent { left, .. } => stack.push(left),
                 Residual::Derived(derived, _) => match derived {
                     Derived::Once { .. } => {}
                     Derived::Always { end, .. }
@@ -529,8 +519,10 @@ impl<D: Domain> Residual<D> {
                         deadline: if pending.iter().any(is_own) { *end } else { None },
                         definitive_on_expiry: !in_disjunction && pending.iter().all(is_own),
                     });
+                    // With the window closed, a sole survivor decides it alone.
+                    let shared = in_disjunction || pending.len() > 1;
                     for child in pending {
-                        stack.push((child, true));
+                        stack.push((child, shared));
                     }
                 }
                 Residual::Implies {
@@ -563,8 +555,7 @@ impl<D: Domain> Residual<D> {
                         stack.push((child, in_disjunction));
                     }
                 }
-                Residual::TrackAntecedent { .. }
-                | Residual::True(_)
+                Residual::True(_)
                 | Residual::False(_)
                 | Residual::Derived(_, _) => {}
             }
@@ -582,6 +573,55 @@ impl<D: Domain> Residual<D> {
         let mut merged = out;
         merged.dedup_by_key(|o| o.hash);
         merged
+    }
+
+    /// Implication antecedents in this tree that are not decided yet.
+    pub fn pending_antecedents(&self) -> Vec<&Residual<D>> {
+        let mut out = Vec::new();
+        let mut stack = vec![self];
+        while let Some(res) = stack.pop() {
+            match res {
+                Residual::True(_) | Residual::False(_) | Residual::Derived(_, _) => {}
+                Residual::And { left, right } | Residual::Or { left, right } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                Residual::Implies { left, right, .. } => {
+                    if !matches!(left.as_ref(), Residual::True(_)) {
+                        out.push(left.as_ref());
+                    }
+                    stack.push(right);
+                }
+                Residual::OrEventually { pending, .. } | Residual::AndAlways { pending, .. } => {
+                    stack.extend(pending);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether a run cut off here leaves something that had to happen and has
+    /// not. Unviolated safety obligations do not count. The end-of-trace
+    /// defaults of [`stop_default`] are no evidence about a run that would have
+    /// gone on, so this looks at what is pending instead.
+    pub fn awaits_outcome(&self) -> bool {
+        match self {
+            Residual::True(_) => false,
+            Residual::False(_) => true,
+            Residual::Derived(derived, _) => match derived {
+                Derived::Once { strong, .. } => *strong,
+                Derived::Always { .. } | Derived::Release { .. } => false,
+                Derived::Eventually { .. } | Derived::Until { .. } => true,
+            },
+            Residual::And { left, right } | Residual::Or { left, right } => {
+                left.awaits_outcome() || right.awaits_outcome()
+            }
+            // The antecedent can only excuse the consequent.
+            Residual::Implies { right, .. } => right.awaits_outcome(),
+            Residual::OrEventually { pending, .. } | Residual::AndAlways { pending, .. } => {
+                pending.iter().any(Residual::awaits_outcome)
+            }
+        }
     }
 
     /// Collect structural hashes of active recovery/liveness obligations.
@@ -609,6 +649,8 @@ pub struct Evaluator<'a, D: Domain, Error> {
     evaluate_thunk: EvaluateThunk<'a, D, Error>,
     antecedent_hits: u64,
     max_pending_residuals: Option<usize>,
+    /// Antecedents the formula stopped needing before they were decided.
+    undecided: Vec<Residual<D>>,
 }
 
 impl<D: Domain, Error> Debug for Evaluator<'_, D, Error> {
@@ -626,7 +668,41 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
             evaluate_thunk,
             antecedent_hits: 0,
             max_pending_residuals: DEFAULT_MAX_PENDING_RESIDUALS,
+            undecided: Vec::new(),
         }
+    }
+
+    /// Steps antecedents left undecided by earlier calls, counting those that
+    /// hold. Call before evaluating the formula at the same `time`.
+    pub fn step_undecided(
+        &mut self,
+        antecedents: Vec<Residual<D>>,
+        time: D::Time,
+    ) -> Result<(), EvalError<Error>> {
+        for antecedent in antecedents {
+            match self.step_inner(&antecedent, time)? {
+                Value::True(_) => self.antecedent_hits = self.antecedent_hits.saturating_add(1),
+                Value::False(_, _) => {}
+                Value::Residual(next) => self.undecided.push(next),
+            }
+        }
+        Ok(())
+    }
+
+    /// Takes the antecedents to hand back to [`Self::step_undecided`].
+    pub fn take_undecided(&mut self) -> Vec<Residual<D>> {
+        std::mem::take(&mut self.undecided)
+    }
+
+    fn keep_antecedents(&mut self, dropped: &Value<D>) {
+        if let Value::Residual(residual) | Value::False(_, Some(residual)) = dropped {
+            self.keep_antecedents_of(residual);
+        }
+    }
+
+    fn keep_antecedents_of(&mut self, dropped: &Residual<D>) {
+        self.undecided
+            .extend(dropped.pending_antecedents().into_iter().cloned());
     }
 
     /// Configures a hard cap on residual tree size. When exceeded, `evaluate` /
@@ -645,11 +721,14 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
 
     fn check_value_budget(&self, value: Value<D>) -> Result<Value<D>, EvalError<Error>> {
         if let Some(limit) = self.max_pending_residuals {
-            let count = match &value {
-                Value::Residual(r) => r.node_count(),
-                Value::False(_, Some(r)) => r.node_count(),
+            let tree = match &value {
+                Value::Residual(r) | Value::False(_, Some(r)) => r.node_count(),
                 Value::True(_) | Value::False(_, None) => 0,
             };
+            let count = self
+                .undecided
+                .iter()
+                .fold(tree, |n, r| n.saturating_add(r.node_count()));
             if count > limit {
                 return Err(EvalError::ResourceExhausted {
                     limit,
@@ -785,17 +864,6 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         Ok(match residual {
             Residual::True(state) => Value::True(state.clone()),
             Residual::False(violation) => Value::False(violation.clone(), None),
-            Residual::TrackAntecedent { left, state } => match self.step_inner(left, time)? {
-                Value::True(l_state) => {
-                    self.antecedent_hits = self.antecedent_hits.saturating_add(1);
-                    Value::True(l_state.merge(state))
-                }
-                Value::False(_, _) => Value::True(state.clone()),
-                Value::Residual(next_left) => Value::Residual(Residual::TrackAntecedent {
-                    left: Box::new(next_left),
-                    state: state.clone(),
-                }),
-            },
             Residual::And { left, right } => {
                 let left = self.step_inner(left, time)?;
                 let right = self.step_inner(right, time)?;
@@ -1008,7 +1076,10 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
             (Value::True(left_state), Value::True(right_state)) => {
                 Value::True(left_state.merge(&right_state))
             }
-            (Value::True(state), _) | (_, Value::True(state)) => Value::True(state),
+            (Value::True(state), other) | (other, Value::True(state)) => {
+                self.keep_antecedents(&other);
+                Value::True(state)
+            }
             (left, Value::False(_, _)) => left,
             (Value::False(_, _), right) => right,
             (Value::Residual(left), Value::Residual(right)) => Value::Residual(Residual::Or {
@@ -1052,13 +1123,10 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                     right: Box::new(right.clone()),
                 })
             }
-            // Keep tracking the pending antecedent for vacuity counting while
-            // never failing the implication at trace end.
+            // True whatever the antecedent does, so only vacuity still needs it.
             (Value::Residual(left), Value::True(state)) => {
-                Value::Residual(Residual::TrackAntecedent {
-                    left: Box::new(left.clone()),
-                    state: state.clone(),
-                })
+                self.undecided.push(left.clone());
+                Value::True(state.clone())
             }
             (Value::Residual(left), Value::False(violation, _)) => {
                 Value::Residual(Residual::Implies {
@@ -1374,6 +1442,9 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         }
 
         if let Some(state) = witness_found {
+            for residual in &pending_updated {
+                self.keep_antecedents_of(residual);
+            }
             return Ok(Value::True(state));
         }
 
@@ -1591,17 +1662,12 @@ pub enum StopDefault<D: Domain> {
     False(Violation<D>),
 }
 
-/// Counts any pending implication antecedents (`Residual::Implies` with
-/// unresolved `left`, or `Residual::TrackAntecedent`) that resolve to `True`
-/// under [`stop_default`] at trace end.
+/// Counts pending implication antecedents that resolve to `True` under
+/// [`stop_default`] at trace end.
 pub fn stop_default_antecedent_hits<D: Domain>(residual: &Residual<D>, time: D::Time) -> u64 {
     use Residual::*;
     match residual {
         True(_) | False(_) | Derived(_, _) => 0,
-        TrackAntecedent { left, .. } => {
-            let own = u64::from(matches!(stop_default(left, time), Some(StopDefault::True(_))));
-            own.saturating_add(stop_default_antecedent_hits(left, time))
-        }
         Implies { left, right, .. } => {
             let own = if matches!(left.as_ref(), True(_)) {
                 0
@@ -1626,7 +1692,6 @@ pub fn stop_default<D: Domain>(residual: &Residual<D>, time: D::Time) -> Option<
     match residual {
         True(state) => Some(StopDefault::True(state.clone())),
         False(violation) => Some(StopDefault::False(violation.clone())),
-        TrackAntecedent { state, .. } => Some(StopDefault::True(state.clone())),
         Derived(_, leaning) => match leaning {
             Leaning::AssumeFalse(violation) => Some(StopDefault::False(violation.clone())),
             Leaning::AssumeTrue => Some(StopDefault::True(D::State::default())),
@@ -1837,7 +1902,6 @@ fn attach_to_residual<D: Domain>(residual: &mut Residual<D>, resolved: &D::State
         match r {
             Residual::True(state) => *state = state.merge(resolved),
             Residual::False(violation) => attach_to_violation(violation, resolved),
-            Residual::TrackAntecedent { state, .. } => *state = state.merge(resolved),
             Residual::Derived(derived, leaning) => {
                 let st = derived.state_mut();
                 *st = st.merge(resolved);

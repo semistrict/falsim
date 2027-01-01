@@ -456,7 +456,11 @@ export interface GuestFeedBatch {
 }
 
 export interface GuestLtlReport extends Record<string, unknown> {
-  action: "register" | "obligation_open" | "obligation_close" | "violation" | "finish";
+  action: "register" | "obligation_open" | "obligation_close" | "violation" | "ack" | "finish";
+  /** For `register`: names the registration, so a retry returns the same id. */
+  registration?: string;
+  /** For `ack`: last feed event whose reports were all sent. */
+  seq?: number;
   /** Id returned by `register`. Optional while the node has one live monitor. */
   monitor?: number;
 }
@@ -1166,8 +1170,9 @@ export class GuestSimClient {
 
   /**
    * Sends one temporal-property report from a monitor in this guest. `register`
-   * returns the `monitor` id that later reports carry. A run fails if a
-   * registered monitor never finishes.
+   * returns the `monitor` id that later reports carry. After reporting on feed
+   * events, `ack` the last one so the host can judge obligations still open when
+   * the run ends. A run fails if a registered monitor never finishes.
    */
   ltl(report: GuestLtlReport): Promise<{ ok: true; cluster_ns: number; monitor?: number }> {
     return this.call("ltl", report);

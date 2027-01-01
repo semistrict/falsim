@@ -4,6 +4,7 @@ import asyncio
 import sys
 
 from falsim.guest import signal, sim
+from falsim.types import ClusterError
 
 WAIT_NS = 5_000_000_000
 
@@ -26,7 +27,21 @@ async def main():
     seen = [e["payload"]["value"] for e in events if e["kind"] == "observe"]
     assert seen == [1, 1, 2, 3, 3], seen
 
-    registered = await sim.ltl({"action": "register", "properties": [{"id": "feed"}]})
+    deep = 0
+    for _ in range(100):
+        deep = [deep]
+    try:
+        await sim.observe("deep", deep)
+    except ClusterError as error:
+        assert "nests deeper" in str(error), error
+    else:
+        raise AssertionError("accepted a value that a snapshot cannot hold")
+
+    register = {"action": "register", "registration": "feed", "properties": [{"id": "feed"}]}
+    registered = await sim.ltl(register)
+    # Repeating a request whose reply was lost finds the same monitor.
+    assert (await sim.ltl(register))["monitor"] == registered["monitor"]
+    await sim.ltl({"action": "ack", "monitor": registered["monitor"], "seq": cursor})
     await signal("parked")
     _, cursor, now = await drain(cursor)
 
@@ -47,9 +62,9 @@ async def main():
             "end_ns": observed["cluster_ns"],
             "violations": [],
         }
-        await sim.ltl(
-            {"action": "finish", "monitor": registered["monitor"], "results": [result]}
-        )
+        finish = {"action": "finish", "monitor": registered["monitor"], "results": [result]}
+        await sim.ltl(finish)
+        await sim.ltl(finish)
 
 
 asyncio.run(main())

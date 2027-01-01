@@ -60,6 +60,9 @@ struct ActiveProperty {
     formula: Formula<RustDomain>,
     has_implication: bool,
     residual: Option<Residual<RustDomain>>,
+    /// Antecedents followed only to learn whether the property was vacuous.
+    /// Dropped at the first hit, and kept after the formula itself is decided.
+    undecided: Vec<Residual<RustDomain>>,
     terminated: bool,
     inconclusive: bool,
     antecedent_hits: u64,
@@ -108,6 +111,7 @@ impl LtlMonitor {
                 formula,
                 has_implication,
                 residual: None,
+                undecided: Vec::new(),
                 terminated: false,
                 inconclusive: false,
                 antecedent_hits: 0,
@@ -164,15 +168,24 @@ impl LtlMonitor {
     pub fn next_deadline_ns(&self) -> Option<u64> {
         self.properties
             .iter()
-            .filter_map(|p| p.residual.as_ref()?.next_deadline().map(|t| t.0))
+            .flat_map(|p| p.residual.iter().chain(&p.undecided))
+            .filter_map(|r| r.next_deadline().map(|t| t.0))
             .min()
     }
 
     /// First instant at which [`Self::advance_time`] can expire an obligation.
     /// Bounds are inclusive, so a monitor woken at the deadline itself would
-    /// find nothing to do and ask for the same instant again.
+    /// find nothing to do and ask for the same instant again. A bound at the
+    /// end of time never expires.
     pub fn next_wake_ns(&self) -> Option<u64> {
-        self.next_deadline_ns().map(|d| d.saturating_add(1))
+        self.next_deadline_ns().and_then(|d| d.checked_add(1))
+    }
+
+    /// Whether any reported obligation is still open.
+    pub fn has_open_obligations(&self) -> bool {
+        self.properties
+            .iter()
+            .any(|p| !p.active_obligations.is_empty())
     }
 
     /// Drain newly opened pending obligations (`OrEventually` / `Until` / active
@@ -362,29 +375,42 @@ impl LtlMonitor {
             self.finalized = true;
             let cutoff = VirtualTime(final_ns);
             for prop in &mut self.properties {
-                if let Some(res) = prop.residual.take() {
-                    prop.antecedent_hits = prop
-                        .antecedent_hits
-                        .saturating_add(stop_default_antecedent_hits(&res, cutoff));
-                    if !(self.stop_on_first_violation && !prop.violations.is_empty())
-                        && let Some(StopDefault::False(violation)) = stop_default(&res, cutoff)
-                    {
-                        if budget_cutoff {
-                            // Anything already decided left the residual when it
-                            // was decided, so what remains is undetermined.
-                            if prop.violations.is_empty() {
-                                prop.inconclusive = true;
-                            }
-                        } else {
-                            prop.violations.push(build_violation(
-                                &prop.id,
-                                prop.description.as_deref(),
-                                prop.scenario.as_deref(),
-                                &violation,
-                                cutoff,
-                            ));
-                        }
-                    }
+                let residual = prop.residual.take();
+                let undecided = std::mem::take(&mut prop.undecided);
+                if !prop.violations.is_empty() && self.stop_on_first_violation {
+                    continue;
+                }
+                if budget_cutoff {
+                    let vacuity_open = prop.require_antecedent
+                        && prop.antecedent_hits == 0
+                        && (!undecided.is_empty()
+                            || residual
+                                .as_ref()
+                                .is_some_and(|r| !r.pending_antecedents().is_empty()));
+                    prop.inconclusive =
+                        vacuity_open || residual.as_ref().is_some_and(Residual::awaits_outcome);
+                    continue;
+                }
+                let held = undecided
+                    .iter()
+                    .filter(|r| matches!(stop_default(r, cutoff), Some(StopDefault::True(_))))
+                    .count() as u64;
+                let nested: u64 = residual
+                    .iter()
+                    .chain(&undecided)
+                    .map(|r| stop_default_antecedent_hits(r, cutoff))
+                    .fold(held, u64::saturating_add);
+                prop.antecedent_hits = prop.antecedent_hits.saturating_add(nested);
+                if let Some(StopDefault::False(violation)) =
+                    residual.as_ref().and_then(|r| stop_default(r, cutoff))
+                {
+                    prop.violations.push(build_violation(
+                        &prop.id,
+                        prop.description.as_deref(),
+                        prop.scenario.as_deref(),
+                        &violation,
+                        cutoff,
+                    ));
                 }
             }
         }
@@ -507,10 +533,9 @@ impl LtlMonitor {
         let stop_on_first = self.stop_on_first_violation;
 
         for prop in &mut self.properties {
-            if prop.terminated {
+            if prop.terminated && prop.undecided.is_empty() {
                 continue;
             }
-            prop.steps_evaluated = prop.steps_evaluated.saturating_add(1);
 
             let mut saw_dynamic_implication = false;
             let mut thunk = |func: &ThunkFn, negated: bool| -> Result<_, Infallible> {
@@ -530,18 +555,30 @@ impl LtlMonitor {
 
             let mut evaluator = Evaluator::new(&mut thunk)
                 .with_max_pending_residuals(prop.max_pending_residuals);
-            let eval_res = match &prop.residual {
-                None => evaluator.evaluate(&prop.formula, time),
-                Some(res) => evaluator.step(res, time),
-            };
+            let undecided = std::mem::take(&mut prop.undecided);
+            let eval_res = evaluator.step_undecided(undecided, time).and_then(|()| {
+                if prop.terminated {
+                    return Ok(None);
+                }
+                match &prop.residual {
+                    None => evaluator.evaluate(&prop.formula, time),
+                    Some(res) => evaluator.step(res, time),
+                }
+                .map(Some)
+            });
             let ant_hits = evaluator.antecedent_hits();
+            let undecided = evaluator.take_undecided();
             if saw_dynamic_implication {
                 prop.has_implication = true;
             }
             prop.antecedent_hits = prop.antecedent_hits.saturating_add(ant_hits);
+            if prop.antecedent_hits == 0 {
+                prop.undecided = undecided;
+            }
 
             let value = match eval_res {
-                Ok(v) => v,
+                Ok(Some(v)) => v,
+                Ok(None) => continue,
                 Err(EvalError::ResourceExhausted { limit, active }) => {
                     let violation = Violation::ResourceExhausted {
                         time,
@@ -557,12 +594,14 @@ impl LtlMonitor {
                     ));
                     close_all_obligations(prop, time);
                     prop.residual = None;
+                    prop.undecided.clear();
                     prop.terminated = true;
                     continue;
                 }
                 Err(EvalError::Thunk(never)) => match never {},
             };
 
+            prop.steps_evaluated = prop.steps_evaluated.saturating_add(1);
             match value {
                 Value::True(_) => {
                     close_all_obligations(prop, time);
@@ -580,6 +619,7 @@ impl LtlMonitor {
                     if stop_on_first || next_residual.is_none() {
                         close_all_obligations(prop, time);
                         prop.residual = None;
+                        prop.undecided.clear();
                         prop.terminated = true;
                     } else if let Some(next_residual) = next_residual {
                         sync_active_obligations(prop, &next_residual, time);
@@ -696,6 +736,40 @@ fn format_formula(f: &Formula<RustDomain>) -> String {
     }
 }
 
+/// Encoded size kept for one violation's proof. A guest reports a violation in
+/// one control request, which the switch limits to 64 KiB.
+const MAX_PROOF_BYTES: usize = 16 * 1024;
+/// Encoded size kept for one observed value inside a proof.
+const MAX_FACT_VALUE_BYTES: usize = 1024;
+const MAX_SUMMARY_BYTES: usize = 4096;
+
+fn shorten(text: &mut String, max: usize) {
+    if text.len() > max {
+        let total = text.len();
+        let cut = (0..=max).rev().find(|i| text.is_char_boundary(*i));
+        text.truncate(cut.unwrap_or(0));
+        text.push_str(&format!("... ({total} bytes)"));
+    }
+}
+
+/// Shortens long values, then drops facts from the middle so the trigger and
+/// the latest evidence both survive.
+fn bound_proof(proof: &mut Vec<LtlFact>) {
+    let size = |fact: &LtlFact| serde_json::to_string(fact).map_or(usize::MAX, |s| s.len());
+    for fact in proof.iter_mut() {
+        let mut text = fact.value.to_string();
+        if text.len() > MAX_FACT_VALUE_BYTES {
+            shorten(&mut text, MAX_FACT_VALUE_BYTES);
+            fact.value = serde_json::Value::String(text);
+        }
+    }
+    let mut total = proof.iter().map(size).fold(0, usize::saturating_add);
+    while total > MAX_PROOF_BYTES && !proof.is_empty() {
+        let dropped = proof.remove(proof.len() / 2);
+        total = total.saturating_sub(size(&dropped));
+    }
+}
+
 fn build_violation(
     property_id: &str,
     description: Option<&str>,
@@ -705,8 +779,10 @@ fn build_violation(
 ) -> LtlViolation {
     let mut proof = Vec::new();
     let mut derived_scenario = None;
-    let (onset, violation_at, summary) =
+    let (onset, violation_at, mut summary) =
         describe_violation(v, confirmed_at, &mut proof, &mut derived_scenario);
+    shorten(&mut summary, MAX_SUMMARY_BYTES);
+    bound_proof(&mut proof);
     let last_fact = proof.last();
     let scenario = explicit_scenario.map(str::to_string).or(derived_scenario);
     LtlViolation {

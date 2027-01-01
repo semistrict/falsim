@@ -1033,8 +1033,12 @@ class GuestSimClient:
         """Send one temporal-property report from a monitor in this guest.
 
         ``action`` is ``register``, ``obligation_open``, ``obligation_close``,
-        ``violation`` or ``finish``. ``register`` returns the ``monitor`` id that
-        later reports carry. A run fails if a registered monitor never finishes.
+        ``violation``, ``ack`` or ``finish``. ``register`` returns the
+        ``monitor`` id that later reports carry. Give it a ``registration``
+        string to make a retry return the same id. After reporting on feed
+        events, ``ack`` the last ``seq`` so the host can judge obligations that
+        are still open when the run ends. A run fails if a registered monitor
+        never finishes.
         """
         return await self.call("ltl", payload)
 

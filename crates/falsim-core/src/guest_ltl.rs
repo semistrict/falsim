@@ -30,6 +30,30 @@ pub(crate) const DEFAULT_MAX_EVENTS_BATCH: usize = 256;
 /// bounded.
 pub(crate) const MAX_EVENTS_BATCH: usize = 2048;
 
+/// Deepest nesting the feed stores in one value. JSON readers stop at 128
+/// levels, and a snapshot, a feed page and a report each wrap values further.
+pub(crate) const MAX_VALUE_DEPTH: usize = 64;
+/// Deepest nesting accepted in a whole `/sim/ltl` request.
+const MAX_REPORT_DEPTH: usize = MAX_VALUE_DEPTH + 16;
+
+/// Whether `value` nests at most `limit` containers.
+pub(crate) fn fits_depth(value: &Value, limit: usize) -> bool {
+    match value {
+        Value::Array(items) => limit > 0 && items.iter().all(|v| fits_depth(v, limit - 1)),
+        Value::Object(map) => limit > 0 && map.values().all(|v| fits_depth(v, limit - 1)),
+        _ => true,
+    }
+}
+
+/// Keeps a value too deep to read back as its JSON text.
+fn storable(value: Value) -> Value {
+    if fits_depth(&value, MAX_VALUE_DEPTH) {
+        value
+    } else {
+        Value::String(value.to_string())
+    }
+}
+
 /// One deterministically ordered cluster infrastructure or guest observation
 /// event delivered to an in-guest driver via `POST http://falsim/sim/feed`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,7 +367,7 @@ impl SimEventLog {
             "signal",
             json!({
                 "name": name,
-                "payload": parsed,
+                "payload": storable(parsed),
             }),
         );
     }
@@ -364,7 +388,7 @@ impl SimEventLog {
             "observe",
             json!({
                 "key": key,
-                "value": value,
+                "value": storable(value),
             }),
         )
     }
@@ -520,7 +544,7 @@ fn required_antecedent() -> bool {
 }
 
 /// One property declared by `action: "register"`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 struct RegisteredProperty {
     id: String,
     #[serde(default)]
@@ -559,11 +583,24 @@ impl RegisteredProperty {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct LiveMonitor {
     node: usize,
+    /// Caller's name for this registration, so a retry finds it again.
+    registration: Option<String>,
     properties: BTreeMap<String, RegisteredProperty>,
+    /// Properties this monitor has reported a violation for.
+    violated: BTreeSet<String>,
     /// Keyed by `(property_id, obligation_hash)`.
     open: Vec<OpenGuestObligation>,
     /// Last feed event whose verdicts this monitor has already reported.
     acked_seq: u64,
+}
+
+/// What an accepted `finish` said, so a caller that lost the reply can repeat
+/// it and a different one is refused.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct FinishedMonitor {
+    node: usize,
+    registration: Option<String>,
+    results: Vec<LtlPropertyResult>,
 }
 
 /// Host-side tracker for guest-owned live LTL properties reported over
@@ -572,6 +609,7 @@ struct LiveMonitor {
 pub(crate) struct GuestLtlTracker {
     last_monitor: u64,
     live: BTreeMap<u64, LiveMonitor>,
+    finished: BTreeMap<u64, FinishedMonitor>,
     seen_obligations: BTreeSet<(u64, u64)>,
     new_obligations: Vec<ObligationFrontier>,
     obligation_triggers: Vec<ObligationTrigger>,
@@ -612,10 +650,21 @@ impl GuestLtlTracker {
     }
 
     /// Rejects restored state that could not have come from a live tracker.
-    pub(crate) fn validate(&self, node_count: usize) -> Result<(), String> {
+    pub(crate) fn validate(&self, node_count: usize, feed: &SimEventLog) -> Result<(), String> {
+        let nodes = self.live.iter().map(|(id, m)| (id, m.node));
+        for (id, node) in nodes.chain(self.finished.iter().map(|(id, m)| (id, m.node))) {
+            if *id > self.last_monitor || node >= node_count {
+                return Err(format!("LTL monitor {id} on node {node} is invalid"));
+            }
+        }
+        for res in self.results.values() {
+            if (res.status == LtlPropertyStatus::Fail) == res.violations.is_empty() {
+                return Err(format!("LTL result {:?} contradicts its violations", res.id));
+            }
+        }
         for (id, monitor) in &self.live {
-            if *id > self.last_monitor || monitor.node >= node_count {
-                return Err(format!("LTL monitor {id} on node {} is invalid", monitor.node));
+            if self.finished.contains_key(id) || monitor.acked_seq > feed.latest_seq() {
+                return Err(format!("LTL monitor {id} has inconsistent progress"));
             }
             if let Some(ob) = monitor
                 .open
@@ -659,8 +708,12 @@ impl GuestLtlTracker {
         &mut self,
         src_node: usize,
         cluster_ns: u64,
+        feed: &SimEventLog,
         body: &Value,
     ) -> Result<Value, String> {
+        if !fits_depth(body, MAX_REPORT_DEPTH) {
+            return Err(format!("sim/ltl body nests deeper than {MAX_REPORT_DEPTH} levels"));
+        }
         let action = body
             .get("action")
             .and_then(Value::as_str)
@@ -677,21 +730,58 @@ impl GuestLtlTracker {
                     return Err(format!("register repeats property {:?}", dup.id));
                 }
             }
+            let registration = body
+                .get("registration")
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            let reply = |id: u64| json!({ "ok": true, "cluster_ns": cluster_ns, "monitor": id });
+            if registration.is_some() {
+                if self
+                    .finished
+                    .values()
+                    .any(|m| m.node == src_node && m.registration == registration)
+                {
+                    return Err("register: this registration already finished".to_string());
+                }
+                if let Some((id, live)) = self
+                    .live
+                    .iter()
+                    .find(|(_, m)| m.node == src_node && m.registration == registration)
+                {
+                    return if live.properties == properties {
+                        Ok(reply(*id))
+                    } else {
+                        Err("register: retry declares different properties".to_string())
+                    };
+                }
+            }
             self.last_monitor += 1;
             self.live.insert(
                 self.last_monitor,
                 LiveMonitor {
                     node: src_node,
+                    registration,
                     properties,
+                    violated: BTreeSet::new(),
                     open: Vec::new(),
                     acked_seq: 0,
                 },
             );
-            return Ok(json!({
-                "ok": true,
-                "cluster_ns": cluster_ns,
-                "monitor": self.last_monitor,
-            }));
+            return Ok(reply(self.last_monitor));
+        }
+
+        if action == "finish"
+            && let Some(done) = body
+                .get("monitor")
+                .and_then(Value::as_u64)
+                .and_then(|id| self.finished.get(&id))
+                .filter(|m| m.node == src_node)
+        {
+            return if finish_results(body)? == done.results {
+                Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
+            } else {
+                Err("finish: monitor already reported different results".to_string())
+            };
         }
 
         let id = self.monitor_id(src_node, action, body)?;
@@ -699,6 +789,12 @@ impl GuestLtlTracker {
         match action {
             "ack" => {
                 let seq = required_u64(body, action, "seq")?;
+                if seq > feed.latest_seq() {
+                    return Err(format!(
+                        "ack: seq {seq} is past the last event {}",
+                        feed.latest_seq()
+                    ));
+                }
                 monitor.acked_seq = monitor.acked_seq.max(seq);
             }
             "obligation_open" => {
@@ -768,6 +864,7 @@ impl GuestLtlTracker {
                     .ok_or_else(|| {
                         format!("{action}: unregistered property {:?}", violation.property_id)
                     })?;
+                monitor.violated.insert(violation.property_id.clone());
                 let end_ns = violation.violation_ns.max(cluster_ns);
                 let result = prop.result(LtlPropertyStatus::Fail, end_ns, vec![violation]);
                 self.merge_result(result);
@@ -780,11 +877,7 @@ impl GuestLtlTracker {
                 }
             }
             "finish" => {
-                let results = body
-                    .get("results")
-                    .ok_or_else(|| "finish requires \"results\" array".to_string())?;
-                let results: Vec<LtlPropertyResult> = serde_json::from_value(results.clone())
-                    .map_err(|e| format!("invalid LtlPropertyResult array: {e}"))?;
+                let results = finish_results(body)?;
                 let reported: BTreeSet<&String> = results.iter().map(|r| &r.id).collect();
                 if reported.len() != results.len()
                     || !reported.iter().copied().eq(monitor.properties.keys())
@@ -795,7 +888,27 @@ impl GuestLtlTracker {
                         results.iter().map(|r| &r.id).collect::<Vec<_>>(),
                     ));
                 }
+                // Runs fail on recorded violations, so a verdict without one, or
+                // one that denies it, would be lost.
+                for res in &results {
+                    let violated =
+                        !res.violations.is_empty() || monitor.violated.contains(&res.id);
+                    if violated != (res.status == LtlPropertyStatus::Fail)
+                        || res.violations.iter().any(|v| v.property_id != res.id)
+                    {
+                        return Err(format!(
+                            "finish: status {:?} of {:?} contradicts its violations",
+                            res.status, res.id
+                        ));
+                    }
+                }
+                let done = FinishedMonitor {
+                    node: src_node,
+                    registration: monitor.registration.clone(),
+                    results: results.clone(),
+                };
                 self.live.remove(&id);
+                self.finished.insert(id, done);
                 for res in results {
                     self.merge_result(res);
                 }
@@ -838,11 +951,13 @@ impl GuestLtlTracker {
     /// obligation is overdue once the monitor has acknowledged every event up
     /// to the deadline and still holds it open. Otherwise a budget cutoff
     /// leaves its properties inconclusive, and any other stop means the driver
-    /// died or stalled.
+    /// died or stalled, unless a fail-fast violation stopped the run first.
+    /// `host_fail_fast` says an in-process property did that.
     pub(crate) fn finalize(
         &mut self,
         end_ns: u64,
         budget_cutoff: bool,
+        host_fail_fast: bool,
         feed: &SimEventLog,
         node_names: &[String],
     ) -> Vec<LtlPropertyResult> {
@@ -857,6 +972,7 @@ impl GuestLtlTracker {
             for ob in &monitor.open {
                 let Some(deadline) = ob.deadline_ns.filter(|d| {
                     ob.definitive_on_expiry
+                        && !monitor.violated.contains(&ob.property_id)
                         && end_ns > *d
                         && feed.consumed_through(monitor.acked_seq, *d)
                 }) else {
@@ -901,13 +1017,7 @@ impl GuestLtlTracker {
             }
         }
 
-        // A confirmed failure can stop the run before its driver finishes, so
-        // only an otherwise clean stop proves the driver itself went missing.
-        let has_failure = self
-            .results
-            .values()
-            .any(|r| r.status == LtlPropertyStatus::Fail);
-        if !budget_cutoff && !has_failure {
+        if !budget_cutoff && !host_fail_fast && !self.fail_fast_triggered {
             let nodes: BTreeSet<usize> = unfinished.values().map(|m| m.node).collect();
             for node in nodes.into_iter().map(node_name) {
                 let description = "registered LTL driver must finalize before stop";
@@ -947,6 +1057,14 @@ impl GuestLtlTracker {
 
         self.results.values().cloned().collect()
     }
+}
+
+fn finish_results(body: &Value) -> Result<Vec<LtlPropertyResult>, String> {
+    let results = body
+        .get("results")
+        .ok_or_else(|| "finish requires \"results\" array".to_string())?;
+    serde_json::from_value(results.clone())
+        .map_err(|e| format!("invalid LtlPropertyResult array: {e}"))
 }
 
 fn hash_str(s: &str) -> u64 {
@@ -1012,16 +1130,31 @@ mod tests {
         vec!["driver".to_string(), "store".to_string()]
     }
 
+    /// Sends one report against a feed holding a single event.
+    fn send(t: &mut GuestLtlTracker, node: usize, ns: u64, body: &Value) -> Result<Value, String> {
+        let mut feed = SimEventLog::default();
+        feed.push_observation(1, "store".into(), None, "k".into(), json!(1));
+        t.handle_action(node, ns, &feed, body)
+    }
+
     fn register(t: &mut GuestLtlTracker, node: usize, ids: &[&str]) -> u64 {
         let props: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
-        t.handle_action(node, 10, &json!({ "action": "register", "properties": props }))
-            .unwrap()["monitor"]
+        let body = json!({ "action": "register", "properties": props });
+        send(t, node, 10, &body).unwrap()["monitor"]
             .as_u64()
             .unwrap()
     }
 
+    fn violation(id: &str) -> Value {
+        json!({
+            "property_id": id, "onset_ns": 100, "violation_ns": 400,
+            "summary": "lost", "proof": [],
+        })
+    }
+
     fn open(t: &mut GuestLtlTracker, id: &str, hash: u64, deadline: u64, definitive: bool) {
-        t.handle_action(
+        send(
+            t,
             0,
             100,
             &json!({
@@ -1053,15 +1186,15 @@ mod tests {
         let feed = SimEventLog::default();
         let mut dead = GuestLtlTracker::default();
         register(&mut dead, 0, &["recovery"]);
-        let res = dead.finalize(100, false, &feed, &nodes());
+        let res = dead.finalize(100, false, false, &feed, &nodes());
         assert_eq!(res.len(), 1);
         assert_eq!(status(&res, "driver_liveness"), LtlPropertyStatus::Fail);
 
         let mut cutoff = GuestLtlTracker::default();
         register(&mut cutoff, 0, &["recovery", "safety"]);
         open(&mut cutoff, "recovery", 42, 800, true);
-        cutoff
-            .handle_action(
+        send(
+            &mut cutoff,
                 0,
                 400,
                 &json!({
@@ -1077,7 +1210,7 @@ mod tests {
                 }),
             )
             .unwrap();
-        let res = cutoff.finalize(400, true, &feed, &nodes());
+        let res = cutoff.finalize(400, true, false, &feed, &nodes());
         assert_eq!(status(&res, "recovery"), LtlPropertyStatus::Inconclusive);
         assert_eq!(status(&res, "safety"), LtlPropertyStatus::Fail);
     }
@@ -1095,12 +1228,12 @@ mod tests {
             json!({ "action": "finish", "results": [passed("a"), passed("other")] }),
         ] {
             let before = serde_json::to_value(&t).unwrap();
-            assert!(t.handle_action(0, 20, &body).is_err(), "{body}");
+            assert!(send(&mut t, 0, 20, &body).is_err(), "{body}");
             assert_eq!(serde_json::to_value(&t).unwrap(), before, "{body}");
         }
         let finish = json!({ "action": "finish", "results": [passed("a"), passed("b")] });
-        t.handle_action(0, 30, &finish).unwrap();
-        let res = t.finalize(100, false, &SimEventLog::default(), &nodes());
+        send(&mut t, 0, 30, &finish).unwrap();
+        let res = t.finalize(100, false, false, &SimEventLog::default(), &nodes());
         assert!(res.iter().all(|r| r.status == LtlPropertyStatus::Pass));
     }
 
@@ -1114,16 +1247,17 @@ mod tests {
         };
         // With two live monitors the sender has to say which one it means.
         let unnamed = json!({ "action": "finish", "results": [passed("a")] });
-        assert!(t.handle_action(0, 20, &unnamed).is_err());
+        assert!(send(&mut t, 0, 20, &unnamed).is_err());
         // Another node cannot finish this one's monitor.
-        assert!(t.handle_action(1, 20, &finish(first, "a")).is_err());
-        t.handle_action(0, 20, &finish(first, "a")).unwrap();
-        assert!(t.handle_action(0, 20, &finish(first, "a")).is_err());
+        assert!(send(&mut t, 1, 20, &finish(first, "a")).is_err());
+        send(&mut t, 0, 20, &finish(first, "a")).unwrap();
+        let late = json!({ "action": "ack", "monitor": first, "seq": 1 });
+        assert!(send(&mut t, 0, 20, &late).is_err());
 
-        let res = t.clone().finalize(100, false, &SimEventLog::default(), &nodes());
+        let res = t.clone().finalize(100, false, false, &SimEventLog::default(), &nodes());
         assert_eq!(status(&res, "driver_liveness"), LtlPropertyStatus::Fail);
-        t.handle_action(0, 20, &finish(second, "b")).unwrap();
-        let res = t.finalize(100, false, &SimEventLog::default(), &nodes());
+        send(&mut t, 0, 20, &finish(second, "b")).unwrap();
+        let res = t.finalize(100, false, false, &SimEventLog::default(), &nodes());
         assert!(res.iter().all(|r| r.status == LtlPropertyStatus::Pass));
     }
 
@@ -1136,9 +1270,9 @@ mod tests {
             let mut t = GuestLtlTracker::default();
             register(&mut t, 0, &["recovery"]);
             open(&mut t, "recovery", 1, 500, definitive);
-            t.handle_action(0, 0, &json!({ "action": "ack", "seq": acked }))
+            send(&mut t, 0, 0, &json!({ "action": "ack", "seq": acked }))
                 .unwrap();
-            status(&t.finalize(1_000, true, &feed, &nodes()), "recovery")
+            status(&t.finalize(1_000, true, false, &feed, &nodes()), "recovery")
         };
         // The driver never read the event at 400 that might satisfy it.
         assert_eq!(run(true, 0), LtlPropertyStatus::Inconclusive);
@@ -1157,7 +1291,7 @@ mod tests {
         assert_eq!(t.drain_obligation_triggers().len(), 1);
         open(&mut t, "both", 7, 2_000, true);
         assert!(t.drain_obligation_triggers().is_empty());
-        let res = t.finalize(1_000, true, &feed, &nodes());
+        let res = t.finalize(1_000, true, false, &feed, &nodes());
         assert_eq!(status(&res, "both"), LtlPropertyStatus::Inconclusive);
     }
 
@@ -1184,7 +1318,113 @@ mod tests {
 
         let mut t = GuestLtlTracker::default();
         register(&mut t, 1, &["a"]);
-        assert!(t.validate(1).is_err());
-        assert!(t.validate(2).is_ok());
+        assert!(t.validate(1, &log).is_err());
+        assert!(t.validate(2, &log).is_ok());
+    }
+
+    #[test]
+    fn a_verdict_must_agree_with_its_violations() {
+        let fail = |violations: Value| {
+            let mut res = passed("p");
+            res["status"] = json!("fail");
+            res["violations"] = violations;
+            json!({ "action": "finish", "results": [res] })
+        };
+        let mut t = GuestLtlTracker::default();
+        register(&mut t, 0, &["p"]);
+        assert!(send(&mut t, 0, 20, &fail(json!([]))).is_err());
+        assert!(send(&mut t, 0, 20, &fail(json!([violation("other")]))).is_err());
+        let mut inline = t.clone();
+        send(&mut inline, 0, 20, &fail(json!([violation("p")]))).unwrap();
+
+        // A violation sent earlier backs the verdict, and cannot be retracted.
+        let report = json!({ "action": "violation", "violation": violation("p") });
+        send(&mut t, 0, 20, &report).unwrap();
+        let pass = json!({ "action": "finish", "results": [passed("p")] });
+        assert!(send(&mut t, 0, 20, &pass).is_err());
+        send(&mut t, 0, 20, &fail(json!([]))).unwrap();
+        for mut t in [inline, t] {
+            let res = t.finalize(100, false, false, &SimEventLog::default(), &nodes());
+            assert_eq!(res.len(), 1);
+            assert_eq!(res[0].violations.len(), 1);
+        }
+    }
+
+    #[test]
+    fn repeating_a_request_whose_reply_was_lost_changes_nothing() {
+        let mut t = GuestLtlTracker::default();
+        let named = |name: &str, id: &str| {
+            json!({ "action": "register", "registration": name, "properties": [{ "id": id }] })
+        };
+        let first = send(&mut t, 0, 10, &named("a", "p")).unwrap()["monitor"].clone();
+        assert_eq!(send(&mut t, 0, 11, &named("a", "p")).unwrap()["monitor"], first);
+        assert!(send(&mut t, 0, 11, &named("a", "q")).is_err());
+        // The name is per node, and another name is another monitor.
+        let peer = send(&mut t, 1, 11, &named("a", "p")).unwrap()["monitor"].clone();
+        assert_ne!(peer, first);
+
+        let finish = |id: &Value, status: &str| {
+            let mut res = passed("p");
+            res["status"] = json!(status);
+            json!({ "action": "finish", "monitor": id, "results": [res] })
+        };
+        send(&mut t, 0, 20, &finish(&first, "pass")).unwrap();
+        send(&mut t, 0, 21, &finish(&first, "pass")).unwrap();
+        assert!(send(&mut t, 0, 21, &finish(&first, "unmet")).is_err());
+        assert!(send(&mut t, 1, 21, &finish(&first, "pass")).is_err());
+        assert!(send(&mut t, 0, 21, &named("a", "p")).is_err());
+        send(&mut t, 1, 22, &finish(&peer, "pass")).unwrap();
+        let res = t.finalize(100, false, false, &SimEventLog::default(), &nodes());
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].status, LtlPropertyStatus::Pass);
+    }
+
+    #[test]
+    fn only_a_violation_that_stopped_the_run_excuses_a_missing_driver() {
+        let run = |fail_fast: bool, host_fail_fast: bool| {
+            let mut t = GuestLtlTracker::default();
+            register(&mut t, 0, &["p"]);
+            let report = json!({
+                "action": "violation", "violation": violation("p"), "fail_fast": fail_fast,
+            });
+            send(&mut t, 0, 20, &report).unwrap();
+            t.finalize(900, false, host_fail_fast, &SimEventLog::default(), &nodes())
+                .iter()
+                .any(|r| r.id == "driver_liveness")
+        };
+        assert!(run(false, false));
+        assert!(!run(true, false));
+        assert!(!run(false, true));
+    }
+
+    #[test]
+    fn an_acknowledgement_cannot_outrun_the_feed() {
+        let mut t = GuestLtlTracker::default();
+        register(&mut t, 0, &["p"]);
+        send(&mut t, 0, 20, &json!({ "action": "ack", "seq": 1 })).unwrap();
+        assert!(send(&mut t, 0, 20, &json!({ "action": "ack", "seq": 2 })).is_err());
+        let mut feed = SimEventLog::default();
+        assert!(t.validate(1, &feed).is_err());
+        feed.push_observation(1, "n".into(), None, "k".into(), json!(1));
+        assert!(t.validate(1, &feed).is_ok());
+    }
+
+    #[test]
+    fn deeply_nested_values_still_read_back() {
+        let nest = |depth: usize| (0..depth).fold(json!(0), |v, _| json!([v]));
+        assert!(fits_depth(&nest(MAX_VALUE_DEPTH), MAX_VALUE_DEPTH));
+        assert!(!fits_depth(&nest(MAX_VALUE_DEPTH + 1), MAX_VALUE_DEPTH));
+        let mut log = SimEventLog::default();
+        for depth in [MAX_VALUE_DEPTH, 125] {
+            log.push_observation(1, "n".into(), None, "k".into(), nest(depth));
+            log.push_signal(1, "n".into(), None, "s", &nest(depth).to_string());
+        }
+        let saved = serde_json::to_string(&log).unwrap();
+        let restored: SimEventLog = serde_json::from_str(&saved).unwrap();
+        assert_eq!(restored.events, log.events);
+
+        let mut t = GuestLtlTracker::default();
+        let deep = json!({ "action": "register", "properties": [], "extra": nest(120) });
+        assert!(send(&mut t, 0, 1, &deep).is_err());
     }
 }

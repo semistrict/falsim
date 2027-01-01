@@ -875,14 +875,6 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
             .and_then(Value::as_u64)
             .map(|n| n as usize)
             .unwrap_or(crate::guest_ltl::DEFAULT_MAX_EVENTS_BATCH);
-        // A monitor's cursor tells the host which events its verdicts cover.
-        if let Some(monitor) = body.get("monitor").filter(|m| !m.is_null()) {
-            let ack = json!({ "action": "ack", "monitor": monitor, "seq": since_seq });
-            if let Err(e) = session.sim_ltl(sig.node, &ack) {
-                let (status, val) = err_resp(e);
-                return Some(GuestControlResponse::json(status, val));
-            }
-        }
         return session
             .sim_feed_poll(sig, since_seq, wait_until_ns, max_events)
             .map(|val| GuestControlResponse::json(200, val));
@@ -895,6 +887,14 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
             Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
         };
         let value = body.get("value").cloned().unwrap_or(Value::Null);
+        let limit = crate::guest_ltl::MAX_VALUE_DEPTH;
+        if !crate::guest_ltl::fits_depth(&value, limit) {
+            let error = format!("field \"value\" nests deeper than {limit} levels");
+            return Some(GuestControlResponse::json(
+                400,
+                json!({ "ok": false, "error": error }),
+            ));
+        }
         return Some(match session.sim_observe(sig.node, node, key, value) {
             Ok(val) => GuestControlResponse::json(200, val),
             Err(e) => {

@@ -787,4 +787,86 @@ mod tests {
         assert_eq!(statuses(true), [Inconclusive, Inconclusive, Fail]);
         assert_eq!(statuses(false), [Fail, Fail, Fail]);
     }
+
+    #[test]
+    fn a_consequent_that_is_already_true_does_not_hide_a_failure() {
+        let inner = next(holds("p")).implies(pure(true));
+        let mut mon = monitor(vec![LtlProperty::new("outer", inner.implies(pure(false)))]);
+        tick(&mut mon, "k", 1);
+        assert!(mon.has_any_violation());
+        let res = mon.finalize_with_cutoff(1_000_000, true);
+        assert_eq!(res[0].status, LtlPropertyStatus::Fail);
+    }
+
+    #[test]
+    fn a_dropped_antecedent_still_counts_once_it_holds() {
+        let pending = || next(holds("p")).implies(pure(true));
+        let props = || {
+            vec![
+                LtlProperty::new("alone", pending()),
+                LtlProperty::new("or_true", pending().or(pure(true))),
+                LtlProperty::new("true_or", pure(true).or(pending())),
+                LtlProperty::new(
+                    "both_open",
+                    next(holds("p")).implies(next(pure(true))).or(pure(true)),
+                ),
+            ]
+        };
+        for (key, want) in [
+            ("p", LtlPropertyStatus::Pass),
+            ("other", LtlPropertyStatus::Unmet),
+        ] {
+            let mut mon = monitor(props());
+            tick(&mut mon, "k", 1);
+            tick(&mut mon, key, 2);
+            for res in mon.finalize(2_000_000) {
+                assert_eq!(res.status, want, "{} after {key}", res.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_cutoff_is_no_evidence_about_what_had_not_happened_yet() {
+        let ms = Duration::from_millis;
+        let mut mon = monitor(vec![
+            LtlProperty::new("weak_antecedent", next(pure(false)).implies(pure(true))),
+            LtlProperty::new("weak_witness", eventually_within(ms(50), next(pure(false)))),
+            LtlProperty::new("safety", always(next(pure(true)))),
+            LtlProperty::new("vacuous", always(holds("never").implies(pure(true)))),
+        ]);
+        tick(&mut mon, "k", 1);
+        let res = mon.finalize_with_cutoff(1_000_000, true);
+        let got: Vec<_> = res.iter().map(|r| (r.status, r.antecedent_hits)).collect();
+        use LtlPropertyStatus::{Inconclusive, Pass, Unmet};
+        assert_eq!(
+            got,
+            [(Inconclusive, 0), (Inconclusive, 0), (Pass, 0), (Unmet, 0)]
+        );
+    }
+
+    #[test]
+    fn the_last_candidate_of_a_closed_window_decides_the_property() {
+        let ms = Duration::from_millis;
+        let nested = eventually_within(ms(5), eventually_within(ms(50), holds("p")));
+        let mut mon = monitor(vec![LtlProperty::new("nested", nested)]);
+        tick(&mut mon, "start", 0);
+        mon.drain_obligation_events();
+        mon.advance_time(mon.next_wake_ns().unwrap());
+        let updates = mon.drain_obligation_events();
+        assert!(
+            updates
+                .iter()
+                .any(|e| e.opened && e.definitive_on_expiry && e.deadline_ns == Some(50_000_000)),
+            "{updates:?}"
+        );
+    }
+
+    #[test]
+    fn a_bound_at_the_end_of_time_never_wakes() {
+        let forever = eventually_within(Duration::MAX, pure(false));
+        let mut mon = monitor(vec![LtlProperty::new("forever", forever)]);
+        tick(&mut mon, "k", 1);
+        assert_eq!(mon.next_deadline_ns(), Some(u64::MAX));
+        assert_eq!(mon.next_wake_ns(), None);
+    }
 }

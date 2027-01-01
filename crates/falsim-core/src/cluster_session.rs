@@ -1134,7 +1134,11 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
     raw.guest_feed
         .sim_events
         .validate(node_count)
-        .and_then(|()| raw.guest_feed.guest_ltl.validate(node_count))
+        .and_then(|()| {
+            raw.guest_feed
+                .guest_ltl
+                .validate(node_count, &raw.guest_feed.sim_events)
+        })
         .map_err(|e| anyhow::anyhow!("saved cluster snapshot guest feed: {e}"))?;
 
     Ok(ValidatedSavedSnapshot {
@@ -2941,7 +2945,12 @@ impl ClusterSession {
         self.recorder.last_clock_ns = self.recorder.last_clock_ns.max(now_ns);
         self.recorder
             .guest_ltl
-            .handle_action(src_node, self.recorder.last_clock_ns, body)
+            .handle_action(
+                src_node,
+                self.recorder.last_clock_ns,
+                &self.recorder.sim_events,
+                body,
+            )
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
@@ -5075,6 +5084,11 @@ impl ClusterSession {
             outcome.stop,
             ClusterStop::MaxVirtualTime | ClusterStop::TimedOut
         );
+        let host_fail_fast = self
+            .recorder
+            .ltl
+            .as_ref()
+            .is_some_and(falsim_trace::ltl::LtlMonitor::should_stop_fail_fast);
         let mut ltl_results = self
             .recorder
             .ltl
@@ -5084,6 +5098,7 @@ impl ClusterSession {
         ltl_results.extend(self.recorder.guest_ltl.finalize(
             final_ns,
             budget_cutoff,
+            host_fail_fast,
             &self.recorder.sim_events,
             &self.node_names,
         ));
@@ -7587,7 +7602,9 @@ mod saved_snapshot_tests {
         });
         let mut guest_ltl = crate::guest_ltl::GuestLtlTracker::default();
         let register = serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] });
-        guest_ltl.handle_action(0, 2, &register).unwrap();
+        guest_ltl
+            .handle_action(0, 2, &sim_events, &register)
+            .unwrap();
 
         let bytes = encode_session_state(&state, &sim_events, &guest_ltl).unwrap();
         let (_, mut feed) = decode_session_state(&bytes).expect("state with feed");
@@ -7595,7 +7612,7 @@ mod saved_snapshot_tests {
         assert_eq!(feed.sim_events.next_wake_ns(), Some(500));
         let results = feed
             .guest_ltl
-            .finalize(900, false, &feed.sim_events, &["n0".into()]);
+            .finalize(900, false, false, &feed.sim_events, &["n0".into()]);
         assert_eq!(results[0].id, "driver_liveness");
 
         // A build without the feed refuses it instead of dropping it.
@@ -7624,8 +7641,10 @@ mod saved_snapshot_tests {
             let mut guest_ltl = crate::guest_ltl::GuestLtlTracker::default();
             let register =
                 serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] });
-            guest_ltl.handle_action(node, 2, &register).unwrap();
             let mut sim_events = crate::guest_ltl::SimEventLog::default();
+            guest_ltl
+                .handle_action(node, 2, &sim_events, &register)
+                .unwrap();
             sim_events.push_observation(1, "n0".into(), None, "k".into(), 1.into());
             let payload = encode_session_state(&state, &sim_events, &guest_ltl)?;
             db.snapshot_transaction(|writer| {
@@ -7651,7 +7670,7 @@ mod saved_snapshot_tests {
         let results =
             restored
                 .guest_ltl
-                .finalize(900, false, &restored.sim_events, &["n0".into()]);
+                .finalize(900, false, false, &restored.sim_events, &["n0".into()]);
         assert_eq!(results[0].id, "driver_liveness");
         crate::cluster::scan_cluster_dir_assets(dir)?;
 
