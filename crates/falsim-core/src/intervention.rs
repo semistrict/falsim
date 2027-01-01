@@ -30,6 +30,7 @@ pub struct Intervention {
     pub filter: Operation,
     pub armed_at_ns: u64,
     pub hit: Option<Hit>,
+    #[serde(deserialize_with = "optional_decision")]
     pub decision: Option<ResponseAction>,
     pub decided_at_ns: Option<u64>,
 }
@@ -132,12 +133,25 @@ fn decision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ResponseAction, D:
         Unit(String),
         Delay { delay_ms: u64 },
     }
-    match Wire::deserialize(d)? {
+    match Wire::deserialize(d).map_err(|_| serde::de::Error::custom("invalid response decision"))? {
         Wire::Unit(s) if s == "deliver" => Ok(ResponseAction::Deliver),
         Wire::Unit(s) if s == "suppress" => Ok(ResponseAction::Suppress),
-        Wire::Delay { delay_ms } => Ok(ResponseAction::DelayMs(delay_ms)),
+        Wire::Delay { delay_ms } if (1..=60_000).contains(&delay_ms) => {
+            Ok(ResponseAction::DelayMs(delay_ms))
+        }
         _ => Err(serde::de::Error::custom("invalid response decision")),
     }
+}
+
+fn optional_decision<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<ResponseAction>, D::Error> {
+    if !d.is_human_readable() {
+        return Option::<ResponseAction>::deserialize(d);
+    }
+    #[derive(Deserialize)]
+    struct Strict(#[serde(deserialize_with = "decision")] ResponseAction);
+    Ok(Option::<Strict>::deserialize(d)?.map(|s| s.0))
 }
 
 fn live(cluster: &Cluster, node: usize, boot: u32) -> bool {
@@ -326,9 +340,6 @@ impl Controller {
                 ))
             }
             Request::Resolve { id, decision } => {
-                if let ResponseAction::DelayMs(ms) = decision {
-                    ensure!((1..=60_000).contains(&ms), "delay_ms must be 1 to 60000");
-                }
                 let gate = self.owned(id, sig.node, boot)?;
                 let hit = gate
                     .record
@@ -414,6 +425,20 @@ mod tests {
             decision: Some(ResponseAction::Suppress),
             decided_at_ns: Some(9),
         };
+        let raw = serde_json::to_value(&gate).unwrap();
+        assert_eq!(
+            serde_json::from_value::<Intervention>(raw.clone()).unwrap(),
+            gate
+        );
+        for bad in [
+            json!({"suppress":null}),
+            json!({"delay_ms":0}),
+            json!({"delay_ms":60001}),
+        ] {
+            let mut invalid = raw.clone();
+            invalid["decision"] = bad;
+            assert!(serde_json::from_value::<Intervention>(invalid).is_err());
+        }
         let identity = gate.identity();
         gate.armed_at_ns = 2;
         gate.hit.as_mut().unwrap().seq = 1;

@@ -136,8 +136,8 @@ fn campaign() -> Suite {
     let spec = serde_json::from_value(json!({
         "name":"handoff",
         "nodes":[
-            {"name":"head","env":["MOCK_HEAD=1"],"command":[
-                "/app/.falsim-test","--exact","mock_head","--ignored","--nocapture","--test-threads=1"
+            {"name":"head","env":["MOCK_HEAD=1"],"entrypoint":["/app/.falsim-test"],"command":[
+                "--exact","mock_head","--ignored","--nocapture","--test-threads=1"
             ]},
             {"name":"writer","command":[],"env":[format!("HANDOFF_CASE={mode}")]}
         ]
@@ -372,6 +372,15 @@ fn verify_handoff() -> Result<()> {
             assert_eq!(
                 serde_json::from_slice::<Value>(&result.stdout)?["reproduced"],
                 true
+            );
+            let malformed = repro.with_file_name("invalid-decision.json");
+            let mut wrong = data.clone();
+            wrong["interventions"][0]["decision"] = json!({"suppress":null});
+            fs::write(&malformed, serde_json::to_vec(&wrong)?)?;
+            let rejected = replay(&malformed)?;
+            assert!(!rejected.status.success());
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr).contains("invalid response decision")
             );
             data["interventions"][0]["hit"]["context"]["attempt"] = json!(2);
             let altered = repro.with_file_name("wrong-attempt.json");
