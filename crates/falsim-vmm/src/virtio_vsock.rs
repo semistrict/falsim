@@ -537,6 +537,17 @@ impl VirtioVsock {
         Ok(())
     }
 
+    // A port may be replaced before the scheduler drains this slice.
+    // Never dispatch a queued request after its recipient has gone.
+    fn disconnect(&mut self, port: u32) {
+        if let Some(conn) = self.conns.remove(&port) {
+            self.conn_ports.remove(&conn.conn_id);
+            self.pending_http_requests
+                .retain(|&(_, cid, _)| cid != conn.conn_id);
+            self.closed_conns.push(conn.conn_id);
+        }
+    }
+
     fn handle_tx_packet(&mut self, now_ns: u64, raw: &[u8]) {
         let Some(hdr) = VsockHdr::parse(raw) else {
             return;
@@ -560,10 +571,7 @@ impl VirtioVsock {
                 }
                 self.next_conn_id = self.next_conn_id.wrapping_add(1);
                 let conn_id = self.next_conn_id;
-                if let Some(old) = self.conns.remove(&hdr.src_port) {
-                    self.conn_ports.remove(&old.conn_id);
-                    self.closed_conns.push(old.conn_id);
-                }
+                self.disconnect(hdr.src_port);
                 self.conn_ports.insert(conn_id, hdr.src_port);
                 self.conns.insert(
                     hdr.src_port,
@@ -661,14 +669,7 @@ impl VirtioVsock {
                     self.conn_ports.remove(&conn.conn_id);
                 }
             }
-            VSOCK_OP_RST => {
-                if let Some(conn) = self.conns.remove(&hdr.src_port) {
-                    self.conn_ports.remove(&conn.conn_id);
-                    self.pending_http_requests
-                        .retain(|&(_, cid, _)| cid != conn.conn_id);
-                    self.closed_conns.push(conn.conn_id);
-                }
-            }
+            VSOCK_OP_RST => self.disconnect(hdr.src_port),
             _ => {}
         }
     }
@@ -936,9 +937,16 @@ mod tests {
         let mut pkt = rw_hdr.encode().to_vec();
         pkt.extend_from_slice(body);
         dev.handle_tx_packet(200, &pkt);
+        // Reuse the guest port before the scheduler dispatches HTTP requests.
+        let first_id = dev.pending_http_requests[0].1;
+        dev.handle_tx_packet(201, &req_hdr.encode());
+        assert_eq!(dev.take_closed_conns(), vec![first_id]);
+        assert_eq!(dev.rx_queue.pop_front().unwrap().op, VSOCK_OP_RESPONSE);
+        dev.handle_tx_packet(202, &pkt);
         let reqs = dev.take_http_requests();
+        assert_ne!(reqs[0].1, first_id);
         assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].0, 200);
+        assert_eq!(reqs[0].0, 202);
         assert_eq!(reqs[0].2, body);
 
         let snap = dev.snapshot();

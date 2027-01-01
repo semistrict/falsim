@@ -72,7 +72,7 @@ struct Call {
 // Each resource is an independent register, initially absent. Enumerate
 // legal serial orders inside overlapping groups only. A timed-out update
 // may still take effect until the workload declares the resource settled.
-fn check_register(key: &str, calls: &mut [Call], expected: Option<&str>) -> Result<()> {
+fn check_register(key: &str, calls: &mut [Call], expected: Option<Option<&str>>) -> Result<()> {
     calls.sort_by_key(|c| c.start);
     let mut values = BTreeSet::from([None]);
     let mut rest = calls;
@@ -127,7 +127,7 @@ fn check_register(key: &str, calls: &mut [Call], expected: Option<&str>) -> Resu
         rest = tail;
     }
     ensure!(
-        values.contains(&expected),
+        expected.is_none_or(|v| values.contains(&v)),
         "{key}: recovered state violates acknowledged history"
     );
     Ok(())
@@ -295,11 +295,22 @@ fn verify(
         }
     }
     if !complete {
-        // Pending calls and absent readbacks are legal at a campaign cutoff.
-        // Check the histories already closed by a final observation.
+        // Reads that already returned must be feasible. A pending update
+        // could have taken effect at any point since its invocation.
+        for (_, (start, _, req)) in starts {
+            if req.op != Op::Read {
+                logs.entry(req.key).or_default().push(Call {
+                    start: start.ns,
+                    end: u64::MAX,
+                    op: req.op,
+                    value: req.value,
+                    optional: true,
+                });
+            }
+        }
         for (key, calls) in &mut logs {
-            if let Some(value) = observed.get(key) {
-                check_register(key, calls, value.as_deref())?;
+            if observed.contains_key(key) || calls.iter().any(|c| c.op == Op::Read) {
+                check_register(key, calls, observed.get(key).map(Option::as_deref))?;
             }
         }
         return Ok(());
@@ -320,7 +331,7 @@ fn verify(
         let final_value = observed
             .get(key)
             .with_context(|| format!("{key}: missing final observation"))?;
-        check_register(key, calls, final_value.as_deref())?;
+        check_register(key, calls, Some(final_value.as_deref()))?;
     }
     Ok(())
 }
@@ -421,6 +432,31 @@ mod tests {
     }
 
     #[test]
+    fn cutoff_checks_completed_reads_and_allows_overlapping_writes() {
+        let mut events = history("ok", Some("a"))[..2].to_vec();
+        events.push(event(4, "invoke", json!({"key":"k","op":"read"})));
+        events.push(event(
+            5,
+            "return",
+            json!({"id":4,"status":"ok","value":"b"}),
+        ));
+        assert!(
+            judge_prefix(&events, false)
+                .unwrap_err()
+                .to_string()
+                .contains("no linearizable")
+        );
+        events.push(event(
+            3,
+            "invoke",
+            json!({"key":"k","op":"write","value":"b"}),
+        ));
+        judge_prefix(&events, false).unwrap();
+        events.last_mut().unwrap().ns = 6_000_000;
+        assert!(judge_prefix(&events, false).is_err());
+    }
+
+    #[test]
     fn interrupted_recovery_checks_only_observed_evidence() {
         let events = history("ok", Some("wrong"));
         assert!(judge_prefix(&events[..1], false).is_ok());
@@ -499,9 +535,9 @@ mod tests {
                 optional: false,
             },
         ];
-        check_register("k", &mut calls, Some("new")).unwrap();
+        check_register("k", &mut calls, Some(Some("new"))).unwrap();
         calls[0].end = 1;
-        assert!(check_register("k", &mut calls, Some("new")).is_err());
+        assert!(check_register("k", &mut calls, Some(Some("new"))).is_err());
         let mut flood: Vec<_> = (0..64)
             .map(|_| Call {
                 start: 1,

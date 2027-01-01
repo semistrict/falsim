@@ -160,10 +160,10 @@ pub(super) async fn install(
     };
     if !mounts.is_empty() {
         // A service may run a second libtest case from the shared runtime.
-        for vm in nodes
-            .iter_mut()
-            .filter(|n| n["name"] == node || (shared_runtime && n["command"][0] == PROGRAM))
-        {
+        for vm in nodes.iter_mut().filter(|n| {
+            let program = n["entrypoint"].get(0).unwrap_or(&n["command"][0]);
+            n["name"] == node || (shared_runtime && program == PROGRAM)
+        }) {
             vm.as_object_mut()
                 .context("missing test node")?
                 .entry("mounts")
@@ -270,13 +270,17 @@ mod tests {
         for shared in [false, true] {
             let mut spec = json!({"nodes":[
                 {"name":"mock", "command":[PROGRAM, "--exact", "head"]},
-                {"name":"other", "command":["/bin/other"]}
+                {"name":"other", "entrypoint":["/bin/other"], "command":[PROGRAM]},
+                {"name":"entry", "entrypoint":[PROGRAM], "command":["--exact", "head"]},
+                {"name":"empty", "entrypoint":[], "command":[PROGRAM]}
             ]});
             install(&mut spec, "case::driver", true, None, shared).await?;
             let nodes = &spec["nodes"];
             assert!(nodes[1]["mounts"].is_null());
+            assert_eq!(nodes[0]["mounts"], nodes[2]["mounts"]);
+            assert_eq!(nodes[0]["mounts"], nodes[3]["mounts"]);
             if shared {
-                assert_eq!(nodes[0]["mounts"], nodes[2]["mounts"]);
+                assert_eq!(nodes[0]["mounts"], nodes[4]["mounts"]);
             } else {
                 assert!(nodes[0]["mounts"].is_null());
             }
