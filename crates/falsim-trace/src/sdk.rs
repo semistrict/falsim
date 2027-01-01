@@ -346,6 +346,9 @@ pub enum PropertyKind {
     Sometimes,
     Reachable,
     Unreachable,
+    /// Declarative temporal LTL property (tracks violations and implication
+    /// antecedent vacuity).
+    Ltl,
 }
 
 impl PropertyKind {
@@ -356,6 +359,7 @@ impl PropertyKind {
             PropertyKind::Sometimes => "sometimes",
             PropertyKind::Reachable => "reachable",
             PropertyKind::Unreachable => "unreachable",
+            PropertyKind::Ltl => "ltl",
         }
     }
 }
@@ -484,7 +488,7 @@ pub fn parse_antithesis_signal(text: &str) -> Option<(String, String)> {
     }
     if map.len() == 1 {
         let (key, val) = map.iter().next()?;
-        if key.starts_with("antithesis_") {
+        if key.starts_with("antithesis_") || key.starts_with("falsim_") {
             return None;
         }
         let name = sanitize_antithesis_id(key, "");

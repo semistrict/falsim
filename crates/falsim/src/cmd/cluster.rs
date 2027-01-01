@@ -3272,6 +3272,25 @@ pub(super) fn print_cluster_summary(home: &Home, run: &ClusterRun) {
                 nr.boot_count,
             );
         }
+        if !o.ltl_results.is_empty() {
+            println!("  ltl:");
+            for res in &o.ltl_results {
+                let tag = match res.status {
+                    falsim_trace::ltl::LtlPropertyStatus::Pass => "PASS",
+                    falsim_trace::ltl::LtlPropertyStatus::Fail => "FAIL",
+                    falsim_trace::ltl::LtlPropertyStatus::Unmet => "UNMET",
+                    falsim_trace::ltl::LtlPropertyStatus::Inconclusive => "INCON",
+                };
+                if let Some(desc) = &res.description {
+                    println!("    [{tag:<5}] {} ({desc})", res.id);
+                } else {
+                    println!("    [{tag:<5}] {}", res.id);
+                }
+                for v in &res.violations {
+                    println!("            {v}");
+                }
+            }
+        }
     }
     if let ClusterVerdict::Failed { reasons } = &m.verdict {
         println!("  failures:");

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::Trace;
 use crate::ending::ExitStatus;
+use crate::ltl::LtlViolation;
 use crate::stop::Stop;
 
 /// A run's verdict, as its manifest records it.
@@ -50,6 +51,9 @@ pub enum Reason {
     /// The job broke what it asserted with the Falsim SDK: an `always`
     /// that failed, or an `unreachable` it reached, in step order.
     FailedAssertions { assertions: Vec<FailedAssertion> },
+    /// A temporal LTL property was violated, carrying onset/violation timestamps
+    /// and minimal causal proof facts.
+    FailedLtl { violations: Vec<LtlViolation> },
 }
 
 /// One thing the job asserted with the Falsim SDK and broke.
@@ -162,6 +166,17 @@ impl Verdict {
             .iter()
             .find_map(|r| match r {
                 Reason::FailedAssertions { assertions } => Some(assertions.as_slice()),
+                _ => None,
+            })
+            .unwrap_or(&[])
+    }
+
+    /// Temporal LTL violations recorded against this run.
+    pub fn failed_ltl(&self) -> &[LtlViolation] {
+        self.reasons()
+            .iter()
+            .find_map(|r| match r {
+                Reason::FailedLtl { violations } => Some(violations.as_slice()),
                 _ => None,
             })
             .unwrap_or(&[])

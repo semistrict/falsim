@@ -362,6 +362,13 @@ pub enum Point {
         value: u64,
         peer_value: u64,
     },
+    /// Presence-only newly opened temporal LTL obligation (`Eventually`, `Until`,
+    /// or active `Implies` antecedent) so guided exploration prioritizes active
+    /// recovery windows (`bucket` is always `1`).
+    LtlObligation {
+        property_hash: u64,
+        obligation_hash: u64,
+    },
 }
 
 impl Point {
@@ -382,7 +389,8 @@ impl Point {
             Point::Probe(_)
             | Point::Edge { .. }
             | Point::State { .. }
-            | Point::CrossNodeState { .. } => None,
+            | Point::CrossNodeState { .. }
+            | Point::LtlObligation { .. } => None,
         }
     }
 }

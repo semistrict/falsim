@@ -193,7 +193,7 @@ Fallback API:
   zero-dependency ELF shared library built from [`c/libvoidstar.c`](c/libvoidstar.c)
   at `/usr/lib/libvoidstar.so` (unless the guest image ships its own). It
   implements the Antithesis `libvoidstar` C ABI (`fuzz_json_data`,
-  `fuzz_flush`, `fuzz_get_random`, `init_coverage_module`, `notify_coverage`,
+  `fuzz_flush`, `fuzz_get_random`, `fuzz_getchar`, `init_coverage_module`, `notify_coverage`,
   `instrumentation_request_abi_version`, `coverage_lease_generation_addr`,
   `notify_coverage_v2`, and `__sanitizer_cov_trace_pc_guard*`), routing
   assertions and lifecycle events directly into `/dev/falsim`, randomness into

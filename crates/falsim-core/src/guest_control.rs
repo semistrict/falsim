@@ -302,6 +302,34 @@ pub(crate) trait GuestControlTarget {
     }
     fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>>;
     fn signals_json(&self, since_seq: u64) -> Value;
+    fn sim_feed_poll(
+        &mut self,
+        _sig: &ControlSignal,
+        _since_seq: u64,
+        _wait_until_ns: Option<u64>,
+        _max_events: usize,
+    ) -> Option<Value> {
+        Some(json!({
+            "ok": true,
+            "cluster_ns": 0,
+            "next_seq": _since_seq,
+            "latest_seq": _since_seq,
+            "woke_reason": "deadline",
+            "events": [],
+        }))
+    }
+    fn sim_observe(
+        &mut self,
+        _src_node: usize,
+        _node: Option<&str>,
+        _key: String,
+        _value: Value,
+    ) -> Result<Value> {
+        bail!("observe is not supported on this target")
+    }
+    fn sim_ltl(&mut self, _src_node: usize, _body: &Value) -> Result<Value> {
+        bail!("ltl reporting is not supported on this target")
+    }
     fn record_guest_report(&mut self, _payload: Value) -> Result<()> {
         bail!("report is not collected during warm exploration")
     }
@@ -558,6 +586,30 @@ impl GuestControlTarget for ClusterSession {
         format_signals_json(self.raw_signals(), self.node_names(), since_seq)
     }
 
+    fn sim_feed_poll(
+        &mut self,
+        sig: &ControlSignal,
+        since_seq: u64,
+        wait_until_ns: Option<u64>,
+        max_events: usize,
+    ) -> Option<Value> {
+        ClusterSession::sim_feed_poll(self, sig, since_seq, wait_until_ns, max_events)
+    }
+
+    fn sim_observe(
+        &mut self,
+        src_node: usize,
+        node: Option<&str>,
+        key: String,
+        value: Value,
+    ) -> Result<Value> {
+        ClusterSession::sim_observe(self, src_node, node, key, value)
+    }
+
+    fn sim_ltl(&mut self, src_node: usize, body: &Value) -> Result<Value> {
+        ClusterSession::sim_ltl(self, src_node, body)
+    }
+
     fn record_guest_report(&mut self, payload: Value) -> Result<()> {
         if self.is_explore_compat() {
             bail!("report is not collected during warm exploration");
@@ -793,11 +845,13 @@ fn err_resp(err: anyhow::Error) -> (u16, Value) {
 }
 
 /// Dispatches one `http://falsim/sim/<op>` guest control request
-/// against `session`, returning an HTTP response (JSON or raw bytes for `cat`).
+/// against `session`, returning `Some(response)` when ready immediately or
+/// `None` when the request was parked (for example a `POST /sim/feed` waiter
+/// waiting for new events or a virtual-time deadline).
 pub(crate) fn dispatch_guest_control(
     session: &mut ClusterSession,
     sig: &ControlSignal,
-) -> GuestControlResponse {
+) -> Option<GuestControlResponse> {
     dispatch_guest_control_on(session, sig)
 }
 
@@ -806,27 +860,66 @@ pub(crate) fn dispatch_guest_control(
 pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
     session: &mut T,
     sig: &ControlSignal,
-) -> GuestControlResponse {
+) -> Option<GuestControlResponse> {
     let op = extract_guest_control_op(&sig.name);
     let body = match parse_body_object(&sig.payload) {
         Ok(v) => v,
-        Err((status, val)) => return GuestControlResponse::json(status, val),
+        Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
     };
+
+    if op == "feed" {
+        let since_seq = body.get("since_seq").and_then(Value::as_u64).unwrap_or(0);
+        let wait_until_ns = body.get("wait_until_ns").and_then(Value::as_u64);
+        let max_events = body
+            .get("max_events")
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+            .unwrap_or(crate::guest_ltl::DEFAULT_MAX_EVENTS_BATCH);
+        return session
+            .sim_feed_poll(sig, since_seq, wait_until_ns, max_events)
+            .map(|val| GuestControlResponse::json(200, val));
+    }
+
+    if op == "observe" {
+        let node = body.get("node").and_then(Value::as_str);
+        let key = match required_string(&body, "key") {
+            Ok(v) => v,
+            Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
+        };
+        let value = body.get("value").cloned().unwrap_or(Value::Null);
+        return Some(match session.sim_observe(sig.node, node, key, value) {
+            Ok(val) => GuestControlResponse::json(200, val),
+            Err(e) => {
+                let (status, val) = err_resp(e);
+                GuestControlResponse::json(status, val)
+            }
+        });
+    }
+
+    if op == "ltl" {
+        return Some(match session.sim_ltl(sig.node, &body) {
+            Ok(val) => GuestControlResponse::json(200, val),
+            Err(e) => {
+                let (status, val) = err_resp(e);
+                GuestControlResponse::json(status, val)
+            }
+        });
+    }
 
     if op == "cat" {
         let node = match required_string(&body, "node") {
             Ok(v) => v,
-            Err((status, val)) => return GuestControlResponse::json(status, val),
+            Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
         };
         let path = match required_string(&body, "path") {
             Ok(v) => v,
-            Err((status, val)) => return GuestControlResponse::json(status, val),
+            Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
         };
         let pid = match optional_pid(&body) {
             Ok(p) => p,
-            Err((status, val)) => return GuestControlResponse::json(status, val),
+            Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
         };
-        return match session.cat_file(&node, &path, pid) {
+        return Some(match session.cat_file(&node, &path, pid) {
             Ok(Inspection::Contents(bytes)) => GuestControlResponse::bytes(200, bytes),
             Ok(Inspection::NotFound(msg)) => {
                 GuestControlResponse::json(404, json!({ "ok": false, "error": msg }))
@@ -838,11 +931,11 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
                 let (status, val) = err_resp(e);
                 GuestControlResponse::json(status, val)
             }
-        };
+        });
     }
 
     let (status, val) = dispatch_guest_control_json(session, op, body);
-    GuestControlResponse::json(status, val)
+    Some(GuestControlResponse::json(status, val))
 }
 
 fn dispatch_guest_control_json<T: GuestControlTarget>(
@@ -3259,14 +3352,16 @@ mod tests {
         let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("stall-disk", json!({ "node": "n1", "duration_ms": 25 })),
-        );
+        )
+        .expect("immediate response");
         assert_eq!(resp.status, 200);
         assert_eq!(parse_json(&resp)["until_ns"], json!(25_001_000));
 
         let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("unstall-disk", json!({ "node": "n1" })),
-        );
+        )
+        .expect("immediate response");
         assert_eq!(resp.status, 200);
 
         let resp = dispatch_guest_control_on(
@@ -3275,7 +3370,8 @@ mod tests {
                 "set-disk-error",
                 json!({ "node": "n1", "io_error_ppm": 500_000, "duration_ms": 10 }),
             ),
-        );
+        )
+        .expect("immediate response");
         assert_eq!(resp.status, 200);
         assert_eq!(parse_json(&resp)["io_error_ppm"], json!(500_000));
 
@@ -3286,19 +3382,22 @@ mod tests {
                 "set-disk-error",
                 json!({ "node": "n1", "io_error_ppm": 2_000_000, "duration_ms": 10 }),
             ),
-        );
+        )
+        .expect("immediate response");
         assert_eq!(resp.status, 400);
         let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("set-disk-error", json!({ "node": "n1", "io_error_ppm": 100 })),
-        );
+        )
+        .expect("immediate response");
         assert_eq!(resp.status, 400);
 
         // cat returns raw file bytes directly without JSON or base64 wrapping.
         let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("cat", json!({ "node": "n1", "path": "/bin/data" })),
-        );
+        )
+        .expect("immediate response");
         assert_eq!(resp.status, 200);
         assert_eq!(resp.content_type, "application/octet-stream");
         assert_eq!(resp.body, b"hello\x00world");
@@ -3308,13 +3407,15 @@ mod tests {
         let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("cat", json!({ "node": "n1", "path": "/missing" })),
-        );
+        )
+        .expect("immediate response");
         assert_eq!(resp.status, 404);
 
         let resp = dispatch_guest_control_on(
             &mut target,
             &ctl_sig("files", json!({ "node": "n1", "path": "/etc" })),
-        );
+        )
+        .expect("immediate response");
         assert_eq!(resp.status, 200);
         assert_eq!(parse_json(&resp)["found"], json!(true));
 
@@ -3324,7 +3425,8 @@ mod tests {
                 let resp = dispatch_guest_control_on(
                     &mut target,
                     &ctl_sig(op, json!({ "node": "n1", "path": "/etc", "pid": bad_pid })),
-                );
+                )
+                .expect("immediate response");
                 assert_eq!(resp.status, 400, "op={op} pid={bad_pid}");
             }
         }

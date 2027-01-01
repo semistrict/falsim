@@ -25,6 +25,7 @@ pub mod frame_strip;
 pub mod gc;
 pub use falsim_vmm::gdb_regs;
 pub mod guest_control;
+pub(crate) mod guest_ltl;
 pub mod guest_path;
 pub mod home;
 pub mod host_instructions;

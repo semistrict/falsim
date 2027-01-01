@@ -1,0 +1,4 @@
+{
+  "name": "ltl-recovery",
+  "nodes": [{ "name": "peer", "command": ["/falsim/tools/bin/sleep", "30"] }]
+}

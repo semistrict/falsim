@@ -161,6 +161,64 @@ pub async fn report_async(data: impl Serialize) -> Result<()> {
     Ok(())
 }
 
+/// Poll or long-poll `POST /sim/feed` for deterministically ordered cluster
+/// infrastructure events, signals, and observations after `since_seq`.
+pub fn feed(since_seq: u64, wait_until_ns: Option<u64>, max_events: Option<usize>) -> Result<Value> {
+    let mut body = json!({ "since_seq": since_seq });
+    if let Some(until) = wait_until_ns {
+        body["wait_until_ns"] = json!(until);
+    }
+    if let Some(max) = max_events {
+        body["max_events"] = json!(max);
+    }
+    call("feed", body)
+}
+
+/// Async version of [`feed`].
+pub async fn feed_async(
+    since_seq: u64,
+    wait_until_ns: Option<u64>,
+    max_events: Option<usize>,
+) -> Result<Value> {
+    let mut body = json!({ "since_seq": since_seq });
+    if let Some(until) = wait_until_ns {
+        body["wait_until_ns"] = json!(until);
+    }
+    if let Some(max) = max_events {
+        body["max_events"] = json!(max);
+    }
+    call_async("feed", body).await
+}
+
+/// Emit one structured observation `(node, step, cluster_ns, key, value)` into
+/// the cluster's ordered `/sim/feed` stream.
+pub fn observe(node: Option<&str>, key: &str, value: impl Serialize) -> Result<Value> {
+    let mut body = json!({ "key": key, "value": serde_json::to_value(value)? });
+    if let Some(n) = node {
+        body["node"] = json!(n);
+    }
+    call("observe", body)
+}
+
+/// Async version of [`observe`].
+pub async fn observe_async(node: Option<&str>, key: &str, value: impl Serialize) -> Result<Value> {
+    let mut body = json!({ "key": key, "value": serde_json::to_value(value)? });
+    if let Some(n) = node {
+        body["node"] = json!(n);
+    }
+    call_async("observe", body).await
+}
+
+/// Send one structured guest-LTL reporting payload to `POST /sim/ltl`.
+pub fn ltl(payload: Value) -> Result<Value> {
+    call("ltl", payload)
+}
+
+/// Async version of [`ltl`].
+pub async fn ltl_async(payload: Value) -> Result<Value> {
+    call_async("ltl", payload).await
+}
+
 fn operation_request<T: Serialize>(seeds: &[Vec<T>]) -> Result<(String, Value)> {
     ensure!(
         std::env::var_os("FALSIM_RUST_OPERATIONS").is_some(),

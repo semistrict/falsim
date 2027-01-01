@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ebpf::EbpfSpec;
+use crate::ltl::LtlPropertyResult;
 use crate::machine::{ClockSource, CpuModel};
 use crate::manifest::{RunId, Spec};
 use crate::verdict::Verdict;
@@ -632,6 +633,9 @@ pub struct ClusterRunOutcome {
     pub restarts: u64,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub replacements: u64,
+    /// Structured per-property LTL evaluation outcomes from the live monitor.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ltl_results: Vec<LtlPropertyResult>,
 }
 
 /// Per-node final outcome inside [`ClusterRunOutcome`].
