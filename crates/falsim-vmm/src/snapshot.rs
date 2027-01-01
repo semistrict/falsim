@@ -828,11 +828,48 @@ impl Machine {
         // sees a CR4 transition and unconditionally runs both
         // `kvm_mmu_reset_context` and `KVM_REQ_TLB_FLUSH_GUEST`.
         const X86_CR4_PGE: u64 = 1 << 7;
+        // On AMD SVM, `KVM_SET_NESTED_STATE` without `KVM_STATE_NESTED_GUEST_MODE`
+        // calls `svm_leave_nested()`, which does NOT reset `svm->nested.last_vmcb12_gpa`
+        // or free `vmcb02`. If a later branch ran L2 with the same `vmcb12` GPA
+        // (for instance, tearing down L2 via `reboot=t` which zeroes `IDTR`), an
+        // in-place rewind leaves `last_vmcb12_gpa == vmcb12_gpa` and stale `vmcb02`
+        // state; on the next `VMRUN`, KVM honors `vmcb12->control.clean`
+        // (`VMCB_SEG`, `VMCB_DT`, `VMCB_DR`, `VMCB_CET`) and skips reloading those
+        // fields from the rewound `vmcb12`, stamping stale `GDTR`/`IDTR`/`SS` back
+        // into `vmcb12` on exit and immediately triple-faulting L2. Clearing
+        // `EFER.SVME` in the reset pass triggers `svm_set_efer()` ->
+        // `svm_free_nested()`, resetting `last_vmcb12_gpa = INVALID_GPA` and
+        // reallocating a clean `vmcb02` when the target `sregs` restores `EFER.SVME`.
+        const X86_EFER_SVME: u64 = 1 << 12;
         let mut reset_sregs = sregs;
         reset_sregs.cr4 ^= X86_CR4_PGE;
+        if self.config.nested_kvm {
+            reset_sregs.efer &= !X86_EFER_SVME;
+        }
         reset_sregs.interrupt_bitmap = [0; 4];
         v.set_sregs(&reset_sregs)?;
         v.set_sregs(&sregs)?;
+        // Linux KVM's `__set_sregs_common` ignores `svm_set_efer()`'s return
+        // code: if `svm_allocate_nested()` fails under memory pressure while
+        // re-enabling `EFER.SVME`, KVM restores the prior `EFER` (`SVME=0`)
+        // while `KVM_SET_SREGS` still returns 0, and `KVM_SET_NESTED_STATE`
+        // accepts a header-only `GIF_SET` blob with `SVME=0`. Read back `sregs`
+        // so we fail closed instead of resuming L1 with virtualization disabled.
+        if self.config.nested_kvm && (sregs.efer & X86_EFER_SVME) != 0 {
+            let actual_efer = v.get_sregs()?.efer;
+            #[cfg(test)]
+            let actual_efer = if take_inject_svme_re_enable_failure() {
+                actual_efer & !X86_EFER_SVME
+            } else {
+                actual_efer
+            };
+            if (actual_efer & X86_EFER_SVME) == 0 {
+                bail!(
+                    "KVM did not re-enable EFER.SVME after nested state reset \
+                     (actual efer={actual_efer:#x})"
+                );
+            }
+        }
         // SAFETY: a kvm_xsave read back from this CPU model's KVM.
         unsafe { v.set_xsave(&unpod::<kvm_xsave>(&c.xsave)?)? };
         v.set_xcrs(&unpod::<kvm_xcrs>(&c.xcrs)?)?;
@@ -1553,5 +1590,41 @@ pub(crate) mod tests {
 
         injected.interrupt.nr = (vec as u8).wrapping_sub(1);
         assert!(!lapic_callback_in_flight(&blank_lapic, &injected));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECT_SVME_RE_ENABLE_FAIL_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_inject_svme_re_enable_failure() -> bool {
+    INJECT_SVME_RE_ENABLE_FAIL_MASK.with(|cell| {
+        let mask = cell.get();
+        cell.set(mask >> 1);
+        (mask & 1) != 0
+    })
+}
+
+/// Fault-injection guard for testing `EFER.SVME` re-enable failures in
+/// `apply_state_with_shared`. Each bit in `mask` (LSB first) fails the
+/// corresponding SVME readback check on the current thread; the guard clears
+/// any remaining bits on drop.
+#[cfg(test)]
+pub(crate) struct SvmeReEnableFailGuard;
+
+#[cfg(test)]
+impl SvmeReEnableFailGuard {
+    pub(crate) fn arm(mask: u8) -> Self {
+        INJECT_SVME_RE_ENABLE_FAIL_MASK.with(|cell| cell.set(mask));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SvmeReEnableFailGuard {
+    fn drop(&mut self) {
+        INJECT_SVME_RE_ENABLE_FAIL_MASK.with(|cell| cell.set(0));
     }
 }

@@ -7311,6 +7311,468 @@ mod machine_tests {
         Ok(())
     }
 
+    #[test]
+    fn nested_svm_rewind_in_guest_mode_restores_npt_vmcb_msrpm_and_l2_dirty_writes() {
+        const NPT: u64 = 0x22000;
+        const NPT_PDPT: u64 = 0x23000;
+        const NPT_PD: u64 = 0x24000;
+        const NPT_PT: u64 = 0x25000;
+        const MSRPM: u64 = 0x26000; // 2 pages (8 KiB)
+        const BEFORE: u64 = 0x40000;
+        const AFTER: u64 = 0x41000;
+        const L2_WRITE_PAGE: u64 = 0x42000; // mapped at L2 GPA 0x201000
+        const TABLE: u64 = 0x7;
+        const LARGE: u64 = 0x80;
+        const INTERCEPT_MSR_PROT: u32 = 1 << 28;
+        const SVM_EXIT_MSR: u64 = 0x7c;
+
+        // L2 code:
+        //   mov byte [0x201000], 0x77
+        //   out 0xe9, 0x01
+        //   mov al, [0x200000]
+        //   out 0xe9, al
+        //   mov ecx, 0xc0000081 (MSR_STAR, passed through by L0 KVM)
+        //   rdmsr                       <-- MUST VMEXIT (SVM_EXIT_MSR) to L1 via MSRPM!
+        //   mov al, 0xaa; out 0xe9, al  <-- only reached if merged MSRPM02 was stale (0x00)!
+        //   vmmcall
+        let l2_code: [u8; 35] = [
+            0xc6, 0x04, 0x25, 0x00, 0x10, 0x20, 0x00, 0x77, // mov byte [0x201000], 0x77
+            0xb0, 0x01, 0xe6, 0xe9,                         // out 0xe9, 0x01
+            0x8a, 0x04, 0x25, 0x00, 0x00, 0x20, 0x00,       // mov al, [0x200000]
+            0xe6, 0xe9,                                     // out 0xe9, al
+            0xb9, 0x81, 0x00, 0x00, 0xc0,                   // mov ecx, 0xc0000081 (MSR_STAR)
+            0x0f, 0x32,                                     // rdmsr
+            0xb0, 0xaa, 0xe6, 0xe9,                         // out 0xe9, 0xaa (BUG if reached!)
+            0x0f, 0x01, 0xd9,                               // vmmcall
+        ];
+        let Some(mut m) = svm_machine(&l2_code).unwrap() else {
+            return;
+        };
+        let write_u64 = |m: &mut Machine, at: u64, value: u64| {
+            m.dev.ram_write(at, &value.to_le_bytes()).unwrap();
+        };
+        let write_u32 = |m: &mut Machine, at: u64, value: u32| {
+            m.dev.ram_write(at, &value.to_le_bytes()).unwrap();
+        };
+        let read_u64 = |m: &Machine, at: u64| -> u64 {
+            let mut raw = [0u8; 8];
+            m.dev.ram_read(at, &mut raw).unwrap();
+            u64::from_le_bytes(raw)
+        };
+        write_u64(&mut m, NPT, NPT_PDPT | TABLE);
+        write_u64(&mut m, NPT_PDPT, NPT_PD | TABLE);
+        for i in 0..512 {
+            write_u64(&mut m, NPT_PD + i * 8, (i << 21) | LARGE | TABLE);
+        }
+        write_u64(&mut m, NPT_PD + 8, NPT_PT | TABLE);
+        write_u64(&mut m, NPT_PT, BEFORE | TABLE);
+        write_u64(&mut m, NPT_PT + 8, L2_WRITE_PAGE | TABLE);
+        m.dev.ram_write(BEFORE, &[0x42]).unwrap();
+        m.dev.ram_write(AFTER, &[0x43]).unwrap();
+        m.dev.ram_write(MSRPM, &[0xff; 8192]).unwrap();
+        write_u32(&mut m, SVM_VMCB12_GPA + 0x00c, INTERCEPT_MSR_PROT);
+        write_u32(&mut m, SVM_VMCB12_GPA + 0x010, 0b11); // INTERCEPT_VMRUN | INTERCEPT_VMMCALL
+        write_u64(&mut m, SVM_VMCB12_GPA + 0x048, MSRPM); // msrpm_base_pa
+        write_u64(&mut m, SVM_VMCB12_GPA + 0x090, 1); // NP_ENABLE
+        write_u64(&mut m, SVM_VMCB12_GPA + 0x0b0, NPT); // N_CR3
+
+        // Capture root checkpoint, run a no-op rewind to clear/write-protect cold pages.
+        let cp_root = m.checkpoint().unwrap();
+        m.checkpoints.guest_ran_since_sync = true;
+        m.rewind_local(cp_root).unwrap();
+
+        // Enter L2: L2 writes 0x77 to L2_WRITE_PAGE (through NPT) and exits on out 0xe9, 0x01.
+        m.checkpoints.guest_ran_since_sync = true;
+        let exit1 = m.vcpu.run().unwrap();
+        assert!(matches!(exit1, VcpuExit::IoOut(0xe9, data) if data == [0x01]));
+        let mut b = [0u8; 1];
+        m.dev.ram_read(L2_WRITE_PAGE, &mut b).unwrap();
+        assert_eq!(b[0], 0x77, "L2 write reached L2_WRITE_PAGE");
+
+        // Capture checkpoint WHILE LIVE IN GUEST_MODE, along with exact VMCB12 bytes.
+        let mut expected_vmcb12 = vec![0u8; 4096];
+        m.dev.ram_read(SVM_VMCB12_GPA, &mut expected_vmcb12).unwrap();
+        let cp_l2 = m.checkpoint().unwrap();
+
+        // Continue L2 to completion: rdmsr of L0-passthrough MSR_STAR must VMEXIT
+        // to L1 (0xee) with SVM_EXIT_MSR because L1's MSRPM has all bits set.
+        m.checkpoints.guest_ran_since_sync = true;
+        let exit2 = m.vcpu.run().unwrap();
+        assert!(matches!(exit2, VcpuExit::IoOut(0xe9, data) if data == [0x42]));
+        let exit3 = m.vcpu.run().unwrap();
+        assert!(
+            matches!(exit3, VcpuExit::IoOut(0xe9, data) if data == [0xee]),
+            "baseline rdmsr MSR_STAR should VMEXIT to L1 (0xee), got {exit3:?}"
+        );
+        assert_eq!(
+            read_u64(&m, SVM_VMCB12_GPA + 0x70),
+            SVM_EXIT_MSR,
+            "baseline VMEXIT reason should be SVM_EXIT_MSR"
+        );
+
+        // Simulate L1 freeing/zeroing/reusing NPT_PT, VMCB12, MSRPM, BEFORE, and
+        // overwriting L2_WRITE_PAGE so rewinding to cp_l2 must restore 0x77 from
+        // the checkpoint itself.
+        m.dev.ram_write(NPT_PT, &[0u8; 4096]).unwrap();
+        m.dev.ram_write(SVM_VMCB12_GPA, &[0u8; 4096]).unwrap();
+        m.dev.ram_write(MSRPM, &[0u8; 8192]).unwrap();
+        m.dev.ram_write(BEFORE, &[0x43]).unwrap();
+        m.dev.ram_write(L2_WRITE_PAGE, &[0x99]).unwrap();
+
+        // Now rewind in-place from non-nested post-exit state back to LIVE GUEST_MODE `cp_l2`!
+        m.checkpoints.guest_ran_since_sync = true;
+        m.rewind_local(cp_l2).unwrap();
+
+        // Verify both L2_WRITE_PAGE (0x99 -> 0x77) and the full VMCB12 page were
+        // restored before the next VMEXIT can touch VMCB12.
+        m.dev.ram_read(L2_WRITE_PAGE, &mut b).unwrap();
+        assert_eq!(
+            b[0], 0x77,
+            "L2_WRITE_PAGE must be restored from 0x99 back to 0x77 at cp_l2"
+        );
+        let mut restored_vmcb12 = vec![0u8; 4096];
+        m.dev.ram_read(SVM_VMCB12_GPA, &mut restored_vmcb12).unwrap();
+        assert_eq!(
+            restored_vmcb12, expected_vmcb12,
+            "VMCB12 page must match cp_l2 snapshot immediately after rewind"
+        );
+
+        // Run L2 from cp_l2: must read 0x42 via NPT, AND rdmsr MSR_STAR must
+        // VMEXIT to L1 (0xee with SVM_EXIT_MSR, NOT 0xaa from a stale zero MSRPM02)!
+        m.checkpoints.guest_ran_since_sync = true;
+        let r2 = m.vcpu.run().unwrap();
+        assert!(
+            matches!(r2, VcpuExit::IoOut(0xe9, data) if data == [0x42]),
+            "expected L2 to read 0x42 via restored NPT after live GUEST_MODE rewind, got {r2:?}"
+        );
+        let r3 = m.vcpu.run().unwrap();
+        assert!(
+            matches!(r3, VcpuExit::IoOut(0xe9, data) if data == [0xee]),
+            "BUG: rdmsr MSR_STAR did NOT VMEXIT to L1 (stale merged MSRPM02!), got {r3:?}"
+        );
+        assert_eq!(
+            read_u64(&m, SVM_VMCB12_GPA + 0x70),
+            SVM_EXIT_MSR,
+            "post-rewind VMEXIT reason should be SVM_EXIT_MSR"
+        );
+
+        // Rewind to cp_root (0x00), then revisit cp_l2 from cp_root to prove
+        // cp_l2 itself saved the L2 NPT write.
+        m.checkpoints.guest_ran_since_sync = true;
+        m.rewind_local(cp_root).unwrap();
+        m.dev.ram_read(L2_WRITE_PAGE, &mut b).unwrap();
+        assert_eq!(b[0], 0x00, "L2_WRITE_PAGE must revert to 0x00 at cp_root");
+
+        m.checkpoints.guest_ran_since_sync = true;
+        m.rewind_local(cp_l2).unwrap();
+        m.dev.ram_read(L2_WRITE_PAGE, &mut b).unwrap();
+        assert_eq!(
+            b[0], 0x77,
+            "L2_WRITE_PAGE must restore to 0x77 when revisiting cp_l2 from cp_root"
+        );
+    }
+
+    /// Rewinding or restoring an AMD SVM VM in place back to a checkpoint where
+    /// `vmcb12->control.clean` has `VMCB_DT`/`VMCB_SEG`/`VMCB_DR` set must
+    /// invalidate KVM's `svm->nested.last_vmcb12_gpa` and `vmcb02` cache.
+    /// Otherwise, if a later branch executed `VMRUN` on the same `vmcb12` GPA
+    /// with different `IDTR`/`GDTR`/`SS`/`DR7` (such as Linux `reboot=t`
+    /// zeroing `IDTR`), the first `VMRUN` after rewind skips reloading those
+    /// clean-marked fields from `vmcb12`, runs L2 with stale `vmcb02` state,
+    /// and stamps the corrupted fields back into `vmcb12` on exit.
+    #[test]
+    fn nested_svm_rewind_invalidates_vmcb02_clean_cache() {
+        const OUT_GPA: u64 = 0x45000;
+        const VMCB_CLEAN_DT: u32 = 1 << 7;
+        const VMCB_CLEAN_SEG: u32 = 1 << 8;
+        const VMCB_CLEAN_DR: u32 = 1 << 6;
+        const CLEAN_MASK: u32 = VMCB_CLEAN_DT | VMCB_CLEAN_SEG | VMCB_CLEAN_DR;
+
+        const CKPT_GDT_LIMIT: u16 = 0x7f;
+        const CKPT_GDT_BASE: u64 = 0x0001_5000;
+        const CKPT_IDT_LIMIT: u16 = 0x1ff;
+        const CKPT_IDT_BASE: u64 = 0x0001_6000;
+        const CKPT_SS_SEL: u16 = 0x10;
+        const CKPT_DR7: u64 = 0x0400;
+
+        const LATER_GDT_LIMIT: u16 = 0x3f;
+        const LATER_GDT_BASE: u64 = 0x0002_5000;
+        const LATER_IDT_LIMIT: u16 = 0;
+        const LATER_IDT_BASE: u64 = 0;
+        const LATER_SS_SEL: u16 = 0;
+        const LATER_DR7: u64 = 0x0402;
+
+        // L2 reads its live IDTR, GDTR, SS, and DR7 into OUT_GPA and exits via VMMCALL.
+        let l2_code: [u8; 29] = [
+            0xbf, 0x00, 0x50, 0x04, 0x00, // mov edi, 0x45000
+            0x0f, 0x01, 0x0f, // sidt [rdi]
+            0x0f, 0x01, 0x47, 0x10, // sgdt [rdi + 0x10]
+            0x66, 0x8c, 0xd0, // mov ax, ss
+            0x66, 0x89, 0x47, 0x20, // mov [rdi + 0x20], ax
+            0x0f, 0x21, 0xf8, // mov rax, dr7
+            0x48, 0x89, 0x47, 0x28, // mov [rdi + 0x28], rax
+            0x0f, 0x01, 0xd9, // vmmcall
+        ];
+        let Some(mut m) = svm_machine(&l2_code).unwrap() else {
+            return;
+        };
+
+        let write_vmcb_fields = |m: &mut Machine,
+                                 clean: u32,
+                                 gdt_lim: u16,
+                                 gdt_base: u64,
+                                 idt_lim: u16,
+                                 idt_base: u64,
+                                 ss_sel: u16,
+                                 ss_attrib: u16,
+                                 ss_limit: u32,
+                                 dr7: u64| {
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x010, &0b11u32.to_le_bytes())
+                .unwrap(); // INTERCEPT_VMRUN | INTERCEPT_VMMCALL
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x0c0, &clean.to_le_bytes())
+                .unwrap();
+            // SS (0x420)
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x420, &ss_sel.to_le_bytes())
+                .unwrap();
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x422, &ss_attrib.to_le_bytes())
+                .unwrap();
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x424, &ss_limit.to_le_bytes())
+                .unwrap();
+            // GDTR (0x460)
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x464, &u32::from(gdt_lim).to_le_bytes())
+                .unwrap();
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x468, &gdt_base.to_le_bytes())
+                .unwrap();
+            // IDTR (0x480)
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x484, &u32::from(idt_lim).to_le_bytes())
+                .unwrap();
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x488, &idt_base.to_le_bytes())
+                .unwrap();
+            // DR7 (0x560) and RIP (0x578)
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x560, &dr7.to_le_bytes())
+                .unwrap();
+            m.dev
+                .ram_write(SVM_VMCB12_GPA + 0x578, &SVM_L2_CODE_GPA.to_le_bytes())
+                .unwrap();
+        };
+
+        let read_observed = |m: &Machine| -> (u16, u64, u16, u64, u16, u64) {
+            let mut buf = [0u8; 48];
+            m.dev.ram_read(OUT_GPA, &mut buf).unwrap();
+            let idt_lim = u16::from_le_bytes(buf[0..2].try_into().unwrap());
+            let idt_base = u64::from_le_bytes(buf[2..10].try_into().unwrap());
+            let gdt_lim = u16::from_le_bytes(buf[16..18].try_into().unwrap());
+            let gdt_base = u64::from_le_bytes(buf[18..26].try_into().unwrap());
+            let ss_sel = u16::from_le_bytes(buf[32..34].try_into().unwrap());
+            let dr7 = u64::from_le_bytes(buf[40..48].try_into().unwrap());
+            (idt_lim, idt_base, gdt_lim, gdt_base, ss_sel, dr7)
+        };
+
+        // Prime vmcb12 with checkpointed L2 state and clean bits set (just like
+        // Linux KVM running L2 after initial VMRUN). Capture a full keyframe so
+        // we can test both `rewind()` and `restore_in_place()`.
+        write_vmcb_fields(
+            &mut m,
+            CLEAN_MASK,
+            CKPT_GDT_LIMIT,
+            CKPT_GDT_BASE,
+            CKPT_IDT_LIMIT,
+            CKPT_IDT_BASE,
+            CKPT_SS_SEL,
+            0x0c93,
+            0xffff_ffff,
+            CKPT_DR7,
+        );
+        let cfg = m.config().clone();
+        let mut pages = PagesInMemory::default();
+        let kf = m.keyframe(&mut pages, None).unwrap();
+        drop(m);
+
+        let mut m =
+            Machine::restore(&cfg, std::slice::from_ref(&kf), &pages, &[], DirtyLog::On).unwrap();
+        let cp = m.checkpoint().unwrap();
+
+        let poison_vmcb02 = |m: &mut Machine| {
+            // Simulate a later branch running L2 on the SAME `SVM_VMCB12_GPA`
+            // with `clean = 0` and zeroed IDTR (`reboot=t`) + mutated GDTR/SS/DR7.
+            write_vmcb_fields(
+                m,
+                0,
+                LATER_GDT_LIMIT,
+                LATER_GDT_BASE,
+                LATER_IDT_LIMIT,
+                LATER_IDT_BASE,
+                LATER_SS_SEL,
+                0,
+                0,
+                LATER_DR7,
+            );
+            m.dev.ram_write(OUT_GPA, &[0u8; 48]).unwrap();
+            let exit = m.vcpu.run().unwrap();
+            assert!(
+                matches!(exit, VcpuExit::IoOut(0xe9, data) if data == [0xee]),
+                "poison branch should VMMCALL back to L1 (0xee), got {exit:?}"
+            );
+            assert_eq!(
+                read_observed(m),
+                (
+                    LATER_IDT_LIMIT,
+                    LATER_IDT_BASE,
+                    LATER_GDT_LIMIT,
+                    LATER_GDT_BASE,
+                    LATER_SS_SEL,
+                    LATER_DR7,
+                )
+            );
+        };
+
+        let assert_restored_state = |m: &mut Machine, mode: &str| {
+            m.dev.ram_write(OUT_GPA, &[0u8; 48]).unwrap();
+            let exit = m.vcpu.run().unwrap();
+            assert!(
+                matches!(exit, VcpuExit::IoOut(0xe9, data) if data == [0xee]),
+                "{mode}: L2 should VMMCALL back to L1 (0xee), got {exit:?}"
+            );
+            assert_eq!(
+                read_observed(m),
+                (
+                    CKPT_IDT_LIMIT,
+                    CKPT_IDT_BASE,
+                    CKPT_GDT_LIMIT,
+                    CKPT_GDT_BASE,
+                    CKPT_SS_SEL,
+                    CKPT_DR7,
+                ),
+                "{mode}: L2 observed stale vmcb02 state from prior branch"
+            );
+            // Also confirm VMEXIT did not stamp stale IDTR back into vmcb12.
+            let mut idtr_raw = [0u8; 12];
+            m.dev.ram_read(SVM_VMCB12_GPA + 0x484, &mut idtr_raw).unwrap();
+            assert_eq!(
+                u32::from_le_bytes(idtr_raw[0..4].try_into().unwrap()),
+                u32::from(CKPT_IDT_LIMIT),
+                "{mode}: vmcb12 IDTR.limit was overwritten on VMEXIT"
+            );
+            assert_eq!(
+                u64::from_le_bytes(idtr_raw[4..12].try_into().unwrap()),
+                CKPT_IDT_BASE,
+                "{mode}: vmcb12 IDTR.base was overwritten on VMEXIT"
+            );
+        };
+
+        // 1. In-place checkpoint rewind must invalidate `last_vmcb12_gpa` / `vmcb02`.
+        poison_vmcb02(&mut m);
+        m.rewind(cp, &pages).unwrap();
+        assert_restored_state(&mut m, "rewind");
+
+        // 2. In-place keyframe restore must also invalidate `last_vmcb12_gpa` / `vmcb02`.
+        m.rewind(cp, &pages).unwrap();
+        poison_vmcb02(&mut m);
+        m.restore_in_place(&[&kf], &pages, &[]).unwrap();
+        assert_restored_state(&mut m, "restore_in_place");
+    }
+
+    /// Fault-injection test for Finding #2: if KVM silently leaves `EFER.SVME`
+    /// cleared after the reset pass (e.g., `svm_allocate_nested()` allocation
+    /// failure inside `svm_set_efer()`, whose return code `__set_sregs_common`
+    /// ignores), `apply_state_with_shared` must fail closed instead of resuming
+    /// L1 with virtualization disabled. On recoverable failure, rollback leaves
+    /// the machine usable; on double failure (rollback also fails), both
+    /// `rewind` and `restore_in_place` must poison the machine fail-closed.
+    #[test]
+    fn nested_svm_svme_re_enable_failure_rolls_back_and_poisons_on_double_failure() {
+        // out 0xe9, 0x42; vmmcall
+        let l2_code: [u8; 7] = [0xb0, 0x42, 0xe6, 0xe9, 0x0f, 0x01, 0xd9];
+        let Some(mut m) = svm_machine(&l2_code).unwrap() else {
+            return;
+        };
+        let cfg = m.config().clone();
+        let mut pages = PagesInMemory::default();
+        let kf = m.keyframe(&mut pages, None).unwrap();
+        drop(m);
+
+        // 1. Recoverable single failure on `rewind` and `restore_in_place`:
+        //    returns an EFER.SVME error, rolls back cleanly, and keeps the VM usable.
+        let mut m =
+            Machine::restore(&cfg, std::slice::from_ref(&kf), &pages, &[], DirtyLog::On).unwrap();
+        let cp = m.checkpoint().unwrap();
+
+        {
+            let _guard = snapshot::SvmeReEnableFailGuard::arm(0b01);
+            let err = m.rewind(cp, &pages).unwrap_err();
+            assert!(
+                err.to_string().contains("EFER.SVME"),
+                "expected EFER.SVME error on rewind, got: {err:#}"
+            );
+        }
+        assert!(
+            m.check_not_poisoned().is_ok(),
+            "recoverable rewind rollback must not poison machine"
+        );
+
+        {
+            let _guard = snapshot::SvmeReEnableFailGuard::arm(0b01);
+            let err = m.restore_in_place(&[&kf], &pages, &[]).unwrap_err();
+            assert!(
+                err.to_string().contains("EFER.SVME"),
+                "expected EFER.SVME error on restore_in_place, got: {err:#}"
+            );
+        }
+        assert!(
+            m.check_not_poisoned().is_ok(),
+            "recoverable restore_in_place rollback must not poison machine"
+        );
+        // Confirm the live VM still enters L2 cleanly after both rejected restores.
+        let exit = m.vcpu.run().unwrap();
+        assert!(matches!(exit, VcpuExit::IoOut(0xe9, data) if data == [0x42]));
+
+        // 2. Unrecoverable double failure on `restore_in_place`: target AND rollback
+        //    both fail SVME re-enable -> must poison fail-closed.
+        {
+            let _guard = snapshot::SvmeReEnableFailGuard::arm(0b11);
+            let err = m.restore_in_place(&[&kf], &pages, &[]).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(checkpoint::REWIND_ROLLBACK_FAILED_MARKER),
+                "double failure in restore_in_place must mark rollback failed: {err:#}"
+            );
+        }
+        let poisoned_err = m.restore_in_place(&[&kf], &pages, &[]).unwrap_err();
+        assert!(
+            poisoned_err.to_string().contains("poisoned"),
+            "poisoned machine must refuse subsequent restore_in_place: {poisoned_err:#}"
+        );
+        drop(m);
+
+        // 3. Unrecoverable double failure on `rewind`: target AND rollback both
+        //    fail SVME re-enable -> must poison fail-closed.
+        let mut m =
+            Machine::restore(&cfg, std::slice::from_ref(&kf), &pages, &[], DirtyLog::On).unwrap();
+        let cp = m.checkpoint().unwrap();
+        {
+            let _guard = snapshot::SvmeReEnableFailGuard::arm(0b11);
+            let err = m.rewind(cp, &pages).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(checkpoint::REWIND_ROLLBACK_FAILED_MARKER),
+                "double failure in rewind must mark rollback failed: {err:#}"
+            );
+        }
+        let poisoned_err = m.rewind(cp, &pages).unwrap_err();
+        assert!(
+            poisoned_err.to_string().contains("poisoned"),
+            "poisoned machine must refuse subsequent rewind: {poisoned_err:#}"
+        );
+    }
+
     /// An inner guest that exits at each `PAUSE` does so also where the host
     /// takes the CPU from it: another thread here wants the same one.
     #[test]
