@@ -16,10 +16,10 @@ let
   isDarwin = pkgs.stdenv.hostPlatform.isDarwin;
   bootImage = kernel.bootImage or "vmlinux";
 
-  # The workspace's dependencies, compiled once per Cargo.lock and set of
-  # manifests (nix/crane.nix). The tests' dev-dependencies are among them.
+  # The workspace's dependencies, compiled once per third-party Cargo.lock
+  # graph (nix/crane.nix). The tests' dev-dependencies are among them.
   cargoArtifacts = rust.craneLib.buildDepsOnly (
-    rust.engine
+    rust.engineDeps
     // {
       pname = "falsim";
       cargoTestExtraArgs = "--no-run --workspace";

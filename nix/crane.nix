@@ -17,6 +17,80 @@ let
 
   # VERSION, the one place a release's version is written.
   version = lib.fileContents ../VERSION;
+  cleanVersion = lib.trim version;
+
+  # Normalize workspace crate versions to "0.0.0" for buildDepsOnly so pure
+  # release version bumps (tools/set-version) keep the exact same dependency
+  # derivation hash and reuse Cachix instead of recompiling every third-party
+  # crate. Third-party crates never depend on workspace crates, so buildPackage
+  # still reuses 100% of their compiled artifacts.
+  crateDirs = builtins.filter (d: builtins.pathExists (../crates + "/${d}/Cargo.toml")) (
+    builtins.attrNames (lib.filterAttrs (_: t: t == "directory") (builtins.readDir ../crates))
+  );
+  workspaceCrates = map (d: (lib.importTOML (../crates + "/${d}/Cargo.toml")).package.name) crateDirs
+    ++ [ (lib.importTOML ../sdk/rust/Cargo.toml).package.name ];
+
+  scrubPackageVersion = builtins.replaceStrings [ "\nversion = \"${cleanVersion}\"\n" ] [ "\nversion = \"0.0.0\"\n" ];
+  scrubWorkspaceDeps = builtins.replaceStrings (map (n: "${n} = { version = \"${cleanVersion}\"") workspaceCrates) (
+    map (n: "${n} = { version = \"0.0.0\"") workspaceCrates
+  );
+  scrubCargoToml = path: scrubWorkspaceDeps (scrubPackageVersion (builtins.readFile path));
+  scrubCargoLock = builtins.replaceStrings (
+    map (n: "name = \"${n}\"\nversion = \"${cleanVersion}\"") workspaceCrates
+  ) (map (n: "name = \"${n}\"\nversion = \"0.0.0\"") workspaceCrates);
+
+  stubLibRs = pkgs.writeText "dummy-lib.rs" "";
+  stubMainRs = pkgs.writeText "dummy-main.rs" "fn main() {}\n";
+  crateStubs =
+    prefix: dir:
+    lib.optional (builtins.pathExists (dir + "/src/lib.rs")) {
+      name = "${prefix}/src/lib.rs";
+      path = stubLibRs;
+    }
+    ++ lib.optional (builtins.pathExists (dir + "/src/main.rs")) {
+      name = "${prefix}/src/main.rs";
+      path = stubMainRs;
+    }
+    ++ lib.optional (builtins.pathExists (dir + "/build.rs")) {
+      name = "${prefix}/build.rs";
+      path = stubMainRs;
+    };
+
+  depsManifestFarm = pkgs.linkFarm "falsim-deps-manifests-farm" (
+    [
+      {
+        name = "Cargo.toml";
+        path = pkgs.writeText "Cargo.toml" (scrubCargoToml ../Cargo.toml);
+      }
+      {
+        name = "Cargo.lock";
+        path = pkgs.writeText "Cargo.lock" (scrubCargoLock (builtins.readFile ../Cargo.lock));
+      }
+      {
+        name = "sdk/rust/Cargo.toml";
+        path = pkgs.writeText "sdk-rust-Cargo.toml" (scrubCargoToml ../sdk/rust/Cargo.toml);
+      }
+    ]
+    ++ crateStubs "sdk/rust" ../sdk/rust
+    ++ lib.concatMap (
+      d:
+      let
+        dir = ../crates + "/${d}";
+      in
+      [
+        {
+          name = "crates/${d}/Cargo.toml";
+          path = pkgs.writeText "${d}-Cargo.toml" (scrubCargoToml (dir + "/Cargo.toml"));
+        }
+      ]
+      ++ crateStubs "crates/${d}" dir
+    ) crateDirs
+  );
+  # Materialize regular files (not linkFarm symlinks) directly as dummySrc so
+  # buildDepsOnly has zero IFD and stays invariant across pure version bumps.
+  depsDummySrc = pkgs.runCommand "falsim-deps-dummy" { } ''
+    cp -rL ${depsManifestFarm} $out
+  '';
 
   # buildDepsOnly runs cargo check before cargo build, for crane's clippy
   # and check derivations, which nothing here uses. Skipping it saves a
@@ -43,11 +117,23 @@ rec {
     CARGO_BUILD_WARNINGS = "deny";
   };
 
+  # Shared arguments for buildDepsOnly: uses the version-normalized dummy
+  # workspace so Cachix hits across pure version bumps without IFD.
+  # vendorCargoDeps ignores local workspace entries without a remote source.
+  engineDeps = skipCheck // {
+    version = "0.0.0";
+    strictDeps = true;
+    dummySrc = depsDummySrc;
+    cargoVendorDir = craneLib.vendorCargoDeps { cargoLock = ../Cargo.lock; };
+    cargoBuildExtraArgs = "-p falsim";
+  };
+
   # The engine's workspace without build directories. Only the falsim command
   # is built; it depends on every crate in the workspace.
   engine = skipCheck // {
     inherit version;
     strictDeps = true;
+    cargoVendorDir = engineDeps.cargoVendorDir;
     src = fs.toSource {
       root = ../.;
       fileset = fs.unions [

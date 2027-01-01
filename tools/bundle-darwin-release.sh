@@ -6,13 +6,14 @@
 # signs with Developer ID + hardened runtime and notarizes with Apple.
 #
 # Usage:
-#   tools/bundle-darwin-release.sh --bin PATH --guest-dir DIR --out PATH
+#   tools/bundle-darwin-release.sh --bin PATH --guest-dir DIR --out PATH [--skip-notarize]
 set -euo pipefail
 
 repo_root=$(cd "$(dirname "$0")/.." && pwd)
 bin_path=""
 guest_dir=""
 out_path=""
+skip_notarize=0
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -28,8 +29,12 @@ while [[ $# -gt 0 ]]; do
       out_path=${2:?--out requires a path}
       shift 2
       ;;
+    --skip-notarize)
+      skip_notarize=1
+      shift
+      ;;
     *)
-      echo "usage: tools/bundle-darwin-release.sh --bin PATH --guest-dir DIR --out PATH" >&2
+      echo "usage: tools/bundle-darwin-release.sh --bin PATH --guest-dir DIR --out PATH [--skip-notarize]" >&2
       exit 2
       ;;
   esac
@@ -210,7 +215,12 @@ fi
 "$stage/libexec/falsim" generate completions fish > "$stage/share/fish/vendor_completions.d/falsim.fish"
 
 # Notarize all signed Mach-O binaries in libexec/ when credentials are present.
-if [[ "$sign_identity" != "-" ]]; then
+# Callers that immediately bundle libexec/ unmodified into Falsim.app and
+# notarize the app (desktop/build.sh) can pass --skip-notarize so Apple
+# notarizes every Mach-O CDHash in a single submission.
+if [[ "$skip_notarize" -eq 1 ]]; then
+  echo "Skipping standalone CLI notarization (--skip-notarize; covered by outer app notarization)"
+elif [[ "$sign_identity" != "-" ]]; then
   if [[ -n "${APPLE_API_KEY:-}" && -n "${APPLE_API_KEY_ID:-}" && -n "${APPLE_API_ISSUER:-}" ]]; then
     notarize_zip="$work/falsim-libexec-notarize.zip"
     ditto -c -k --keepParent "$stage/libexec" "$notarize_zip"

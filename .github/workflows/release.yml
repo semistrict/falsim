@@ -57,6 +57,7 @@ jobs:
       release_version: ${{ steps.meta.outputs.release_version }}
       binary_release_tag: ${{ steps.meta.outputs.binary_release_tag }}
       reused_binaries: ${{ steps.meta.outputs.reused_binaries }}
+      reuse_snapshot_tag: ${{ steps.meta.outputs.reuse_snapshot_tag }}
       commit: ${{ steps.meta.outputs.commit }}
       short_commit: ${{ steps.meta.outputs.short_commit }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -96,6 +97,167 @@ jobs:
             --input-force-native-build "${INPUT_FORCE_NATIVE_BUILD:-}" \
             --github-output "$GITHUB_OUTPUT"
 
+  guest-aarch64:
+    name: Build guest images (aarch64)
+    needs: [check-version]
+    if: needs.check-version.outputs.build_macos == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reuse ARM64 guest images from verified commit snapshot
+        if: needs.check-version.outputs.reuse_snapshot_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
+          COMMIT: ${{ needs.check-version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 tools/publish_release.py fetch-snapshot-assets \
+            --repo "$GH_REPO" \
+            --snapshot-tag "$SNAPSHOT_TAG" \
+            --commit "$COMMIT" \
+            --out-dir guest-raw \
+            --asset Image-linux-arm64 \
+            --asset initrd-linux-arm64
+          mkdir -p guest
+          mv guest-raw/Image-linux-arm64 guest/Image
+          mv guest-raw/initrd-linux-arm64 guest/initrd
+
+      - uses: cachix/install-nix-action@v31
+        if: needs.check-version.outputs.reuse_snapshot_tag == ''
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+
+      - uses: cachix/cachix-action@v18
+        if: needs.check-version.outputs.reuse_snapshot_tag == ''
+        with:
+          name: falsim
+          authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
+          skipPush: ${{ github.event_name == 'workflow_dispatch' && inputs.publish != true }}
+
+      - name: Build ARM64 guest Image and initrd
+        if: needs.check-version.outputs.reuse_snapshot_tag == ''
+        run: |
+          set -euo pipefail
+          nix build -L .#kernel -o kernel
+          nix build -L .#initrd -o initrd
+          mkdir -p guest
+          cp -L kernel/Image guest/Image
+          cp -L initrd/initrd guest/initrd
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: guest-aarch64
+          path: guest/*
+          retention-days: 7
+          if-no-files-found: error
+
+  bpf-toolchain-x86_64:
+    name: Build BPF toolchain (x86_64)
+    needs: [check-version]
+    if: needs.check-version.outputs.build_native == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reuse x86_64 BPF toolchain from verified commit snapshot
+        if: needs.check-version.outputs.reuse_snapshot_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
+          COMMIT: ${{ needs.check-version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 tools/publish_release.py fetch-snapshot-assets \
+            --repo "$GH_REPO" \
+            --snapshot-tag "$SNAPSHOT_TAG" \
+            --commit "$COMMIT" \
+            --out-dir dist \
+            --asset falsim-bpf-toolchain-linux-amd64.tar.gz
+
+      - id: bpf-cache
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' && needs.check-version.outputs.force_native_build != 'true'
+        uses: actions/cache@v4
+        with:
+          path: dist/falsim-bpf-toolchain-linux-amd64.tar.gz
+          key: bpf-toolchain-v1-amd64-${{ hashFiles('tools/build-bpf-toolchain-bundle.sh', 'crates/falsim-core/bpf/**', 'crates/falsim-ebpf/src/**', 'crates/falsim-core/tests/guest/aya_full_detector.rs') }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' && steps.bpf-cache.outputs.cache-hit != 'true'
+
+      - name: Build and verify relocatable BPF toolchain (x86_64)
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' && steps.bpf-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          bash tools/build-bpf-toolchain-bundle.sh \
+            --out-tar dist/falsim-bpf-toolchain-linux-amd64.tar.gz \
+            --verify
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bpf-x86_64-linux
+          path: dist/falsim-bpf-toolchain-linux-amd64.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
+  bpf-toolchain-aarch64:
+    name: Build BPF toolchain (aarch64)
+    needs: [check-version]
+    if: needs.check-version.outputs.build_native == 'true'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Reuse aarch64 BPF toolchain from verified commit snapshot
+        if: needs.check-version.outputs.reuse_snapshot_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
+          COMMIT: ${{ needs.check-version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 tools/publish_release.py fetch-snapshot-assets \
+            --repo "$GH_REPO" \
+            --snapshot-tag "$SNAPSHOT_TAG" \
+            --commit "$COMMIT" \
+            --out-dir dist \
+            --asset falsim-bpf-toolchain-linux-arm64.tar.gz
+
+      - id: bpf-cache
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' && needs.check-version.outputs.force_native_build != 'true'
+        uses: actions/cache@v4
+        with:
+          path: dist/falsim-bpf-toolchain-linux-arm64.tar.gz
+          key: bpf-toolchain-v1-arm64-${{ hashFiles('tools/build-bpf-toolchain-bundle.sh', 'crates/falsim-core/bpf/**', 'crates/falsim-ebpf/src/**', 'crates/falsim-core/tests/guest/aya_full_detector.rs') }}
+
+      - uses: dtolnay/rust-toolchain@stable
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' && steps.bpf-cache.outputs.cache-hit != 'true'
+
+      - name: Build and verify relocatable BPF toolchain (aarch64)
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' && steps.bpf-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          bash tools/build-bpf-toolchain-bundle.sh \
+            --out-tar dist/falsim-bpf-toolchain-linux-arm64.tar.gz \
+            --verify
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-bpf-aarch64-linux
+          path: dist/falsim-bpf-toolchain-linux-arm64.tar.gz
+          retention-days: 7
+          if-no-files-found: error
+
   linux-x86_64:
     name: Build Linux (x86_64)
     needs: [check-version]
@@ -105,42 +267,73 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space
+      - name: Free disk space when low
+        if: needs.check-version.outputs.reuse_snapshot_tag == ''
         run: |
           set -euo pipefail
-          pids=()
-          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift; do
-            sudo rm -rf "$dir" &
-            pids+=("$!")
-          done
-          for pid in "${pids[@]}"; do
-            wait "$pid"
-          done
-          df -h /
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "Available disk space on /: ${avail_gb} GiB"
+          if (( avail_gb < 40 )); then
+            pids=()
+            for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+              /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift; do
+              sudo rm -rf "$dir" &
+              pids+=("$!")
+            done
+            for pid in "${pids[@]}"; do
+              wait "$pid"
+            done
+            df -h /
+          fi
+
+      - name: Reuse Linux x86_64 release assets from verified commit snapshot
+        if: needs.check-version.outputs.reuse_snapshot_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
+          COMMIT: ${{ needs.check-version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 tools/publish_release.py fetch-snapshot-assets \
+            --repo "$GH_REPO" \
+            --snapshot-tag "$SNAPSHOT_TAG" \
+            --commit "$COMMIT" \
+            --out-dir dist \
+            --asset falsim-x86_64-linux.tar.gz \
+            --asset falsim-linux-amd64 \
+            --asset vmlinux-linux-amd64 \
+            --asset initrd-linux-amd64
 
       - uses: cachix/install-nix-action@v31
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' || needs.check-version.outputs.build_debug == 'true'
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
       - uses: cachix/cachix-action@v18
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' || needs.check-version.outputs.build_debug == 'true'
         with:
           name: falsim
           authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
           skipPush: ${{ github.event_name == 'workflow_dispatch' && inputs.publish != true }}
 
       - name: Build Linux x86_64 release assets
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' || needs.check-version.outputs.build_debug == 'true'
         env:
           BUILD_DEBUG: ${{ needs.check-version.outputs.build_debug }}
+          REUSE_SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
         run: |
           set -euo pipefail
-          nix build -L .#release -o cli
+          if [[ -z "$REUSE_SNAPSHOT_TAG" ]]; then
+            nix build -L .#release -o cli
+          fi
           if [[ "$BUILD_DEBUG" == "true" ]]; then
             nix build -L .#release-debug -o debug
           fi
 
       - name: Smoke-test Linux x86_64 release archive
+        if: needs.check-version.outputs.reuse_snapshot_tag == ''
         env:
           SHORT_COMMIT: ${{ needs.check-version.outputs.short_commit }}
         run: |
@@ -186,27 +379,21 @@ jobs:
       - name: Stage Linux x86_64 release artifacts
         env:
           BUILD_DEBUG: ${{ needs.check-version.outputs.build_debug }}
+          REUSE_SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp -L cli/falsim-x86_64-linux.tar.gz dist/
+          if [[ -z "$REUSE_SNAPSHOT_TAG" ]]; then
+            cp -L cli/falsim-x86_64-linux.tar.gz dist/
+            smoke="$RUNNER_TEMP/smoke-x86_64-linux/falsim-x86_64-linux"
+            cp -L "$smoke/libexec/falsim" dist/falsim-linux-amd64
+            cp -L "$smoke/share/falsim/vmlinux" dist/vmlinux-linux-amd64
+            cp -L "$smoke/share/falsim/initrd" dist/initrd-linux-amd64
+            chmod 0755 dist/falsim-linux-amd64
+          fi
           if [[ "$BUILD_DEBUG" == "true" ]]; then
             cp -L debug/falsim-debug-x86_64-linux.tar.gz dist/
           fi
-          smoke="$RUNNER_TEMP/smoke-x86_64-linux/falsim-x86_64-linux"
-          cp -L "$smoke/libexec/falsim" dist/falsim-linux-amd64
-          cp -L "$smoke/share/falsim/vmlinux" dist/vmlinux-linux-amd64
-          cp -L "$smoke/share/falsim/initrd" dist/initrd-linux-amd64
-          chmod 0755 dist/falsim-linux-amd64
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Build and verify relocatable BPF toolchain (x86_64)
-        run: |
-          set -euo pipefail
-          bash tools/build-bpf-toolchain-bundle.sh \
-            --out-tar dist/falsim-bpf-toolchain-linux-amd64.tar.gz \
-            --verify
 
       - uses: actions/upload-artifact@v4
         with:
@@ -224,42 +411,73 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Free disk space
+      - name: Free disk space when low
+        if: needs.check-version.outputs.reuse_snapshot_tag == ''
         run: |
           set -euo pipefail
-          pids=()
-          for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc \
-            /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift; do
-            sudo rm -rf "$dir" &
-            pids+=("$!")
-          done
-          for pid in "${pids[@]}"; do
-            wait "$pid"
-          done
-          df -h /
+          avail_gb=$(df -BG --output=avail / | tail -1 | tr -dc '0-9')
+          echo "Available disk space on /: ${avail_gb} GiB"
+          if (( avail_gb < 40 )); then
+            pids=()
+            for dir in /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+              /opt/hostedtoolcache /usr/local/share/boost /usr/share/swift; do
+              sudo rm -rf "$dir" &
+              pids+=("$!")
+            done
+            for pid in "${pids[@]}"; do
+              wait "$pid"
+            done
+            df -h /
+          fi
+
+      - name: Reuse Linux aarch64 release assets from verified commit snapshot
+        if: needs.check-version.outputs.reuse_snapshot_tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
+          COMMIT: ${{ needs.check-version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          python3 tools/publish_release.py fetch-snapshot-assets \
+            --repo "$GH_REPO" \
+            --snapshot-tag "$SNAPSHOT_TAG" \
+            --commit "$COMMIT" \
+            --out-dir dist \
+            --asset falsim-aarch64-linux.tar.gz \
+            --asset falsim-linux-arm64 \
+            --asset Image-linux-arm64 \
+            --asset initrd-linux-arm64
 
       - uses: cachix/install-nix-action@v31
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' || needs.check-version.outputs.build_debug == 'true'
         with:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
       - uses: cachix/cachix-action@v18
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' || needs.check-version.outputs.build_debug == 'true'
         with:
           name: falsim
           authToken: ${{ secrets.CACHIX_FALSIM_AUTH_TOKEN }}
           skipPush: ${{ github.event_name == 'workflow_dispatch' && inputs.publish != true }}
 
       - name: Build Linux aarch64 release assets
+        if: needs.check-version.outputs.reuse_snapshot_tag == '' || needs.check-version.outputs.build_debug == 'true'
         env:
           BUILD_DEBUG: ${{ needs.check-version.outputs.build_debug }}
+          REUSE_SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
         run: |
           set -euo pipefail
-          nix build -L .#release -o cli
+          if [[ -z "$REUSE_SNAPSHOT_TAG" ]]; then
+            nix build -L .#release -o cli
+          fi
           if [[ "$BUILD_DEBUG" == "true" ]]; then
             nix build -L .#release-debug -o debug
           fi
 
       - name: Smoke-test Linux aarch64 release archive
+        if: needs.check-version.outputs.reuse_snapshot_tag == ''
         env:
           SHORT_COMMIT: ${{ needs.check-version.outputs.short_commit }}
         run: |
@@ -305,27 +523,21 @@ jobs:
       - name: Stage Linux aarch64 release artifacts
         env:
           BUILD_DEBUG: ${{ needs.check-version.outputs.build_debug }}
+          REUSE_SNAPSHOT_TAG: ${{ needs.check-version.outputs.reuse_snapshot_tag }}
         run: |
           set -euo pipefail
           mkdir -p dist
-          cp -L cli/falsim-aarch64-linux.tar.gz dist/
+          if [[ -z "$REUSE_SNAPSHOT_TAG" ]]; then
+            cp -L cli/falsim-aarch64-linux.tar.gz dist/
+            smoke="$RUNNER_TEMP/smoke-aarch64-linux/falsim-aarch64-linux"
+            cp -L "$smoke/libexec/falsim" dist/falsim-linux-arm64
+            cp -L "$smoke/share/falsim/Image" dist/Image-linux-arm64
+            cp -L "$smoke/share/falsim/initrd" dist/initrd-linux-arm64
+            chmod 0755 dist/falsim-linux-arm64
+          fi
           if [[ "$BUILD_DEBUG" == "true" ]]; then
             cp -L debug/falsim-debug-aarch64-linux.tar.gz dist/
           fi
-          smoke="$RUNNER_TEMP/smoke-aarch64-linux/falsim-aarch64-linux"
-          cp -L "$smoke/libexec/falsim" dist/falsim-linux-arm64
-          cp -L "$smoke/share/falsim/Image" dist/Image-linux-arm64
-          cp -L "$smoke/share/falsim/initrd" dist/initrd-linux-arm64
-          chmod 0755 dist/falsim-linux-arm64
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Build and verify relocatable BPF toolchain (aarch64)
-        run: |
-          set -euo pipefail
-          bash tools/build-bpf-toolchain-bundle.sh \
-            --out-tar dist/falsim-bpf-toolchain-linux-arm64.tar.gz \
-            --verify
 
       - uses: actions/upload-artifact@v4
         with:
@@ -336,31 +548,37 @@ jobs:
 
   macos-aarch64:
     name: Build macOS (aarch64)
-    needs: [check-version, linux-aarch64]
+    needs: [check-version, guest-aarch64]
     if: needs.check-version.outputs.build_macos == 'true'
     runs-on: macos-15
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
-      - name: Download ARM64 Linux release for bundled guest kernel and initrd
+      - name: Download ARM64 guest Image and initrd
         uses: actions/download-artifact@v4
         with:
-          name: release-aarch64-linux
-          path: arm64-linux-release
+          name: guest-aarch64
+          path: ${{ runner.temp }}/arm64-guest
 
-      - name: Extract ARM64 guest Image and initrd
+      - name: Verify ARM64 guest Image and initrd
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/arm64-guest"
-          tar -xzf arm64-linux-release/falsim-aarch64-linux.tar.gz -C "$RUNNER_TEMP/arm64-guest"
-          test -f "$RUNNER_TEMP/arm64-guest/falsim-aarch64-linux/share/falsim/Image"
-          test -f "$RUNNER_TEMP/arm64-guest/falsim-aarch64-linux/share/falsim/initrd"
+          test -s "$RUNNER_TEMP/arm64-guest/Image"
+          test -s "$RUNNER_TEMP/arm64-guest/initrd"
 
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: macos-release
+
+      - name: Cache Electron runtime archive
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/falsim-electron/electron-v44.13.3-darwin-arm64.zip
+          key: electron-darwin-arm64-v44.13.3-ec1389a42e47
 
       - name: Install erofs-utils
         run: brew install erofs-utils
@@ -440,11 +658,17 @@ jobs:
             export APPLE_API_KEY="$key_path"
           fi
           mkdir -p dist
+          # Skip separate CLI notarization because desktop/build.sh copies the
+          # signed libexec/ binaries verbatim into Falsim.app and notarizes the
+          # whole app in a single Apple notary submission (covering every
+          # Mach-O CDHash in both archives).
           bash tools/bundle-darwin-release.sh \
             --bin target/release/falsim \
-            --guest-dir "$RUNNER_TEMP/arm64-guest/falsim-aarch64-linux/share/falsim" \
-            --out dist/falsim-aarch64-darwin.tar.gz
-          desktop/build.sh dist/falsim-aarch64-darwin.tar.gz "$RUNNER_TEMP/studio" dist
+            --guest-dir "$RUNNER_TEMP/arm64-guest" \
+            --out dist/falsim-aarch64-darwin.tar.gz \
+            --skip-notarize
+          ELECTRON_ZIP="${HOME}/.cache/falsim-electron/electron-v44.13.3-darwin-arm64.zip" \
+            desktop/build.sh dist/falsim-aarch64-darwin.tar.gz "$RUNNER_TEMP/studio" dist
 
       - name: Remove temporary signing keychain
         if: always()
@@ -463,9 +687,38 @@ jobs:
           retention-days: 7
           if-no-files-found: error
 
+  verify-cargo:
+    name: Verify Rust crates
+    needs: [check-version]
+    if: needs.check-version.outputs.publish_cargo == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    env:
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: lint-and-test
+          save-if: false
+          workspaces: |
+            . -> target
+            crates/falsim-init -> crates/falsim-init/target
+            sdk/rust -> sdk/rust/target
+      - name: Verify all workspaces before uploading
+        run: |
+          cargo publish --locked --dry-run --manifest-path crates/falsim-init/Cargo.toml
+          cargo publish --locked --dry-run --manifest-path sdk/rust/Cargo.toml
+          cargo publish --locked --dry-run --workspace \
+            --config 'patch.crates-io.falsim-init.path="crates/falsim-init"' \
+            --config 'patch.crates-io.falsim-sdk.path="sdk/rust"'
+
   publish:
     name: Publish GitHub release
-    needs: [check-version, linux-x86_64, linux-aarch64, macos-aarch64]
+    needs: [check-version, linux-x86_64, linux-aarch64, bpf-toolchain-x86_64, bpf-toolchain-aarch64, macos-aarch64]
     if: |
       !cancelled() &&
       needs.check-version.result == 'success' &&
@@ -475,6 +728,8 @@ jobs:
         (
           needs.linux-x86_64.result == 'success' &&
           needs.linux-aarch64.result == 'success' &&
+          needs.bpf-toolchain-x86_64.result == 'success' &&
+          needs.bpf-toolchain-aarch64.result == 'success' &&
           (needs.check-version.outputs.build_macos != 'true' || needs.macos-aarch64.result == 'success')
         )
       )
@@ -572,13 +827,14 @@ jobs:
 
   publish-cargo:
     name: Publish Rust crates
-    needs: [check-version, publish]
+    needs: [check-version, publish, verify-cargo]
     if: |
       !cancelled() &&
       needs.publish.result == 'success' &&
+      needs.verify-cargo.result == 'success' &&
       needs.check-version.outputs.publish_cargo == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     permissions:
       contents: read
       id-token: write
@@ -587,22 +843,17 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Verify all workspaces before uploading
-        run: |
-          cargo publish --locked --dry-run --manifest-path crates/falsim-init/Cargo.toml
-          cargo publish --locked --dry-run --manifest-path sdk/rust/Cargo.toml
-          cargo publish --locked --dry-run --workspace \
-            --config 'patch.crates-io.falsim-init.path="crates/falsim-init"' \
-            --config 'patch.crates-io.falsim-sdk.path="sdk/rust"'
       - uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
         id: auth
       - name: Publish guest init and Rust SDK before their dependents
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
         run: |
-          cargo publish --locked --manifest-path crates/falsim-init/Cargo.toml
-          cargo publish --locked --manifest-path sdk/rust/Cargo.toml
-          cargo publish --locked --workspace
+          # Packaging and build verification already passed in verify-cargo
+          # for this exact commit, so skip redundant verification builds here.
+          cargo publish --locked --no-verify --manifest-path crates/falsim-init/Cargo.toml
+          cargo publish --locked --no-verify --manifest-path sdk/rust/Cargo.toml
+          cargo publish --locked --no-verify --workspace
 
   publish-npm:
     name: Publish npm package

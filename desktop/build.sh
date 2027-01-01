@@ -10,9 +10,14 @@ work=$(mktemp -d "$out/.desktop.XXXXXX")
 trap 'rm -rf "$work"' EXIT
 zip=${ELECTRON_ZIP:-$work/electron.zip}
 if [[ ! -f "$zip" ]]; then
-  curl -fLsS --retry 3 https://github.com/electron/electron/releases/download/v44.13.3/electron-v44.13.3-darwin-arm64.zip -o "$zip"
+  mkdir -p "$(dirname "$zip")"
+  tmp_zip="$work/electron.zip.download"
+  curl -fLsS --retry 3 https://github.com/electron/electron/releases/download/v44.13.3/electron-v44.13.3-darwin-arm64.zip -o "$tmp_zip"
+  echo "ec1389a42e478861756d7d5d3ff57c32ae91ba925d364d6e3df1719fdef56ca6  $tmp_zip" | shasum -a 256 -c -
+  mv "$tmp_zip" "$zip"
+else
+  echo "ec1389a42e478861756d7d5d3ff57c32ae91ba925d364d6e3df1719fdef56ca6  $zip" | shasum -a 256 -c -
 fi
-echo "ec1389a42e478861756d7d5d3ff57c32ae91ba925d364d6e3df1719fdef56ca6  $zip" | shasum -a 256 -c -
 ditto -xk "$zip" "$work"
 app="$work/Falsim.app"
 mv "$work/Electron.app" "$app"
@@ -51,15 +56,29 @@ identity=${FALSIM_MAC_SIGN_IDENTITY:--}
 sign=(codesign --force --sign "$identity")
 if [[ "$identity" != "-" ]]; then sign+=(--options runtime --timestamp); fi
 frameworks="$contents/Frameworks"
+sign_pids=()
 while IFS= read -r -d '' file; do
   if file -b "$file" | grep 'Mach-O' >/dev/null; then
-    "${sign[@]}" "$file"
+    "${sign[@]}" "$file" &
+    sign_pids+=("$!")
+    if [[ ${#sign_pids[@]} -ge 8 ]]; then
+      wait "${sign_pids[0]}"
+      sign_pids=("${sign_pids[@]:1}")
+    fi
   fi
 done < <(find "$frameworks" "$resources/app" -type f \( -perm -111 -o -name '*.dylib' -o -name '*.node' \) -print0)
+for pid in "${sign_pids[@]}"; do
+  wait "$pid"
+done
 for framework in "$frameworks/"*.framework; do "${sign[@]}" "$framework"; done
+helper_pids=()
 for helper in "$frameworks/"*.app; do
   mkdir -p "$helper/Contents/Resources"
-  "${sign[@]}" --entitlements desktop/jit.plist "$helper"
+  "${sign[@]}" --entitlements desktop/jit.plist "$helper" &
+  helper_pids+=("$!")
+done
+for pid in "${helper_pids[@]}"; do
+  wait "$pid"
 done
 cp desktop/jit.plist "$work/app.plist"
 plutil -insert 'com\.apple\.security\.hypervisor' -bool YES "$work/app.plist"

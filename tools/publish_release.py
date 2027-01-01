@@ -15,11 +15,13 @@ Supports two modes sharing one asset layout and SHA-256 verification format:
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import datetime as dt
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -268,6 +270,7 @@ def compute_plan(
         "release_version": release_version,
         "binary_release_tag": tag,
         "reused_binaries": "false",
+        "reuse_snapshot_tag": "",
         "commit": commit,
         "short_commit": short_commit,
         "tag": tag,
@@ -553,6 +556,39 @@ def list_repo_releases(repo: str, runner: Runner) -> list[dict]:
     return flatten_paginated_json(res.stdout)
 
 
+def _upload_assets_parallel(
+    *,
+    repo: str,
+    tag: str,
+    upload_paths: Sequence[Path],
+    runner: Runner,
+    max_workers: int = 6,
+) -> None:
+    if not upload_paths:
+        return
+    workers = min(max_workers, len(upload_paths))
+
+    def upload_one(path: Path) -> None:
+        _run_checked(
+            runner,
+            [
+                "gh",
+                "release",
+                "upload",
+                tag,
+                "--repo",
+                repo,
+                "--clobber",
+                str(path),
+            ],
+        )
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(upload_one, path) for path in upload_paths]
+        for fut in futures:
+            fut.result()
+
+
 def publish_release(
     *,
     mode: str,
@@ -604,18 +640,11 @@ def publish_release(
             print(f"Snapshot release {tag} already exists; preserving immutable assets.")
         else:
             action = "updated_existing"
-            _run_checked(
-                runner,
-                [
-                    "gh",
-                    "release",
-                    "upload",
-                    tag,
-                    "--repo",
-                    repo,
-                    "--clobber",
-                    *[str(p) for p in upload_paths],
-                ],
+            _upload_assets_parallel(
+                repo=repo,
+                tag=tag,
+                upload_paths=upload_paths,
+                runner=runner,
             )
     else:
         # 2. Delete any stale draft release for this tag before creating a fresh one.
@@ -631,7 +660,8 @@ def publish_release(
                         f"failed to delete stale draft {rel_id}: {del_res.stderr.strip()}"
                     )
 
-        # 3. Stage all assets into a draft release, then publish atomically.
+        # 3. Create an invisible draft release, upload all assets in parallel,
+        #    then flip --draft=false atomically only after every upload succeeds.
         create_cmd = [
             "gh",
             "release",
@@ -663,8 +693,13 @@ def publish_release(
                     "--generate-notes",
                 ]
             )
-        create_cmd.extend(str(p) for p in upload_paths)
         _run_checked(runner, create_cmd)
+        _upload_assets_parallel(
+            repo=repo,
+            tag=tag,
+            upload_paths=upload_paths,
+            runner=runner,
+        )
 
         edit_cmd = ["gh", "release", "edit", tag, "--repo", repo, "--draft=false"]
         if mode == "snapshot":
@@ -1198,6 +1233,196 @@ def fetch_npm_checksums(
     return staged
 
 
+def resolve_snapshot_reuse(
+    plan: dict[str, str],
+    *,
+    repo: str,
+    runner: Runner = default_runner,
+) -> tuple[dict[str, str], str]:
+    """Check whether an immutable sha-<short12> snapshot already published all Linux assets."""
+    if plan.get("mode") != "release" or plan.get("build_native") != "true":
+        return dict(plan), "not a full native release"
+    if plan.get("force_native_build") == "true":
+        return dict(plan), "force_native_build=true; skipping snapshot reuse"
+
+    short_commit = plan.get("short_commit", "").strip().lower()
+    if len(short_commit) != 12:
+        return dict(plan), "missing short commit; building Linux assets"
+    snap_tag = f"sha-{short_commit}"
+
+    res = runner(["gh", "api", f"repos/{repo}/releases/tags/{snap_tag}"])
+    if res.returncode != 0:
+        if _is_not_found(res):
+            return dict(plan), f"snapshot {snap_tag} is not published yet; building Linux assets"
+        return (
+            dict(plan),
+            f"could not query snapshot {snap_tag} ({res.stderr.strip() or res.stdout.strip()}); building Linux assets",
+        )
+    try:
+        release = json.loads(res.stdout)
+    except json.JSONDecodeError:
+        return dict(plan), f"invalid JSON when querying snapshot {snap_tag}; building Linux assets"
+    if not isinstance(release, dict) or release.get("draft") is not False:
+        return dict(plan), f"snapshot {snap_tag} is a draft or malformed; building Linux assets"
+
+    assets_raw = release.get("assets")
+    if not isinstance(assets_raw, list):
+        return dict(plan), f"snapshot {snap_tag} has no assets list; building Linux assets"
+    asset_sizes = {
+        str(asset.get("name")): int(asset.get("size") or 0)
+        for asset in assets_raw
+        if isinstance(asset, dict) and isinstance(asset.get("name"), str)
+    }
+    required = (*SNAPSHOT_ASSETS, "SHA256SUMS", "manifest.json")
+    missing = [name for name in required if asset_sizes.get(name, 0) <= 0]
+    if missing:
+        return (
+            dict(plan),
+            f"snapshot {snap_tag} is missing assets ({', '.join(missing)}); building Linux assets",
+        )
+
+    updated = dict(plan)
+    updated["reuse_snapshot_tag"] = snap_tag
+    return updated, f"reusing verified Linux snapshot assets from {snap_tag}"
+
+
+def _parse_sha256sums(text: str) -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if len(parts) != 2:
+            raise RuntimeError(f"malformed SHA256SUMS line: {line!r}")
+        digest, name = parts[0].lower(), parts[1].lstrip("*")
+        if not SHA64_RE.fullmatch(digest):
+            raise RuntimeError(f"invalid SHA-256 digest in SHA256SUMS for {name!r}: {digest!r}")
+        digests[name] = digest
+    return digests
+
+
+def fetch_snapshot_assets(
+    *,
+    repo: str,
+    snapshot_tag: str,
+    commit: str,
+    assets: Sequence[str],
+    out_dir: Path,
+    runner: Runner = default_runner,
+    max_workers: int = 4,
+) -> list[Path]:
+    """Download and verify Linux assets from a published sha-<short12> snapshot."""
+    commit = commit.strip().lower()
+    if not SHA40_RE.fullmatch(commit):
+        raise ValueError(f"expected 40-char hex commit SHA, got {commit!r}")
+    expected_tag = f"sha-{commit[:12]}"
+    tag = validate_tag(snapshot_tag, "snapshot")
+    if tag != expected_tag:
+        raise ValueError(f"snapshot tag {tag!r} does not match commit {commit} (expected {expected_tag!r})")
+    if not assets:
+        raise ValueError("at least one asset name must be requested")
+
+    allowed = frozenset(SNAPSHOT_ASSETS)
+    requested: list[str] = []
+    for name in assets:
+        if name not in allowed:
+            raise ValueError(f"unsupported snapshot asset: {name!r}")
+        if name not in requested:
+            requested.append(name)
+
+    with tempfile.TemporaryDirectory(prefix="falsim-snapshot-fetch-") as tmp_dir:
+        stage_dir = Path(tmp_dir)
+        to_download = ["manifest.json", "SHA256SUMS", *requested]
+
+        def download_one(asset_name: str) -> None:
+            _run_checked(
+                runner,
+                [
+                    "gh",
+                    "release",
+                    "download",
+                    tag,
+                    "--repo",
+                    repo,
+                    "--pattern",
+                    asset_name,
+                    "--output",
+                    str(stage_dir / asset_name),
+                ],
+            )
+
+        workers = min(max_workers, len(to_download))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futures = [pool.submit(download_one, name) for name in to_download]
+            for fut in futures:
+                fut.result()
+
+        try:
+            manifest = json.loads((stage_dir / "manifest.json").read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise RuntimeError(f"failed to parse snapshot manifest.json from {tag}: {exc}") from exc
+        if not isinstance(manifest, dict):
+            raise RuntimeError(f"snapshot manifest.json from {tag} must be a JSON object")
+        if str(manifest.get("commit", "")).strip().lower() != commit:
+            raise RuntimeError(
+                f"snapshot {tag} manifest commit mismatch: got {manifest.get('commit')!r}, expected {commit!r}"
+            )
+        if str(manifest.get("tag", "")).strip() != tag:
+            raise RuntimeError(
+                f"snapshot {tag} manifest tag mismatch: got {manifest.get('tag')!r}, expected {tag!r}"
+            )
+        manifest_assets = manifest.get("assets")
+        if not isinstance(manifest_assets, dict):
+            raise RuntimeError(f"snapshot {tag} manifest.json missing assets map")
+
+        sha_map = _parse_sha256sums((stage_dir / "SHA256SUMS").read_text(encoding="utf-8"))
+
+        for name in requested:
+            meta = manifest_assets.get(name)
+            if not isinstance(meta, dict):
+                raise RuntimeError(f"snapshot {tag} manifest.json missing asset {name!r}")
+            expected_sha = str(meta.get("sha256", "")).strip().lower()
+            expected_size = int(meta.get("size") or 0)
+            if not SHA64_RE.fullmatch(expected_sha) or expected_size <= 0:
+                raise RuntimeError(f"snapshot {tag} manifest.json has invalid metadata for {name!r}")
+            sums_sha = sha_map.get(name)
+            if sums_sha != expected_sha:
+                raise RuntimeError(
+                    f"snapshot {tag} SHA256SUMS mismatch for {name!r}: {sums_sha!r} vs {expected_sha!r}"
+                )
+            staged_path = stage_dir / name
+            if not staged_path.is_file():
+                raise RuntimeError(f"snapshot {tag} download missing file {name!r}")
+            actual_size = staged_path.stat().st_size
+            if actual_size != expected_size:
+                raise RuntimeError(
+                    f"snapshot {tag} size mismatch for {name!r}: got {actual_size}, expected {expected_size}"
+                )
+            actual_sha = sha256_file(staged_path)
+            if actual_sha != expected_sha:
+                raise RuntimeError(
+                    f"snapshot {tag} SHA-256 mismatch for {name!r}: got {actual_sha}, expected {expected_sha}"
+                )
+
+        # Stage-then-commit into out_dir only after every asset passes verification.
+        out_dir.mkdir(parents=True, exist_ok=True)
+        committed: list[Path] = []
+        for name in requested:
+            dst = out_dir / name
+            tmp_dst = out_dir / f".{name}.tmp.{os.getpid()}"
+            try:
+                shutil.copyfile(stage_dir / name, tmp_dst)
+                if name in ("falsim-linux-amd64", "falsim-linux-arm64"):
+                    tmp_dst.chmod(0o755)
+                tmp_dst.replace(dst)
+            except Exception:
+                tmp_dst.unlink(missing_ok=True)
+                raise
+            committed.append(dst)
+        return committed
+
+
 def _cmd_plan(args: argparse.Namespace) -> int:
     version = Path(args.version_file).read_text(encoding="utf-8").strip()
     npm_version = ""
@@ -1219,6 +1444,9 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     if plan["mode"] == "release" and args.repo:
         plan, reason = resolve_binary_reuse(plan, repo=args.repo, head_ref=args.head_ref)
         print(f"binary_reuse_reason={reason}", file=sys.stderr)
+        if plan.get("build_native") == "true":
+            plan, snap_reason = resolve_snapshot_reuse(plan, repo=args.repo)
+            print(f"snapshot_reuse_reason={snap_reason}", file=sys.stderr)
     if args.github_output:
         out_path = Path(args.github_output)
         with out_path.open("a", encoding="utf-8", newline="\n") as fh:
@@ -1226,6 +1454,18 @@ def _cmd_plan(args: argparse.Namespace) -> int:
                 fh.write(f"{key}={value}\n")
     for key, value in plan.items():
         print(f"{key}={value}")
+    return 0
+
+
+def _cmd_fetch_snapshot_assets(args: argparse.Namespace) -> int:
+    committed = fetch_snapshot_assets(
+        repo=args.repo,
+        snapshot_tag=args.snapshot_tag,
+        commit=args.commit,
+        assets=args.asset,
+        out_dir=Path(args.out_dir),
+    )
+    print(f"Verified and staged {len(committed)} snapshot asset(s) from {args.snapshot_tag} -> {args.out_dir}")
     return 0
 
 
@@ -1328,6 +1568,17 @@ def build_parser() -> argparse.ArgumentParser:
     p_npm_chk.add_argument("--binary-release-tag", required=True)
     p_npm_chk.add_argument("--output", required=True)
     p_npm_chk.set_defaults(func=_cmd_fetch_npm_checksums)
+
+    p_snap_fetch = sub.add_parser(
+        "fetch-snapshot-assets",
+        help="Fetch and SHA-256 verify Linux assets from an existing sha-<12> snapshot release",
+    )
+    p_snap_fetch.add_argument("--repo", required=True)
+    p_snap_fetch.add_argument("--snapshot-tag", required=True)
+    p_snap_fetch.add_argument("--commit", required=True)
+    p_snap_fetch.add_argument("--out-dir", required=True)
+    p_snap_fetch.add_argument("--asset", action="append", required=True)
+    p_snap_fetch.set_defaults(func=_cmd_fetch_snapshot_assets)
 
     p_prep = sub.add_parser("prepare", help="Verify assets and generate SHA256SUMS/manifest.json")
     p_prep.add_argument("--mode", choices=("snapshot", "release"), required=True)

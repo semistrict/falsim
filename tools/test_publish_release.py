@@ -6,8 +6,10 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import stat
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from typing import Sequence
@@ -420,6 +422,7 @@ class PublishFlowTests(unittest.TestCase):
         now = dt.datetime(2026, 12, 29, 12, 0, 0, tzinfo=dt.timezone.utc)
         tag = f"sha-{SAMPLE_SHORT}"
         calls: list[list[str]] = []
+        calls_lock = threading.Lock()
 
         stale_list = [
             [
@@ -443,7 +446,8 @@ class PublishFlowTests(unittest.TestCase):
 
         def fake_runner(argv: Sequence[str]) -> pr.CommandResult:
             cmd = list(argv)
-            calls.append(cmd)
+            with calls_lock:
+                calls.append(cmd)
             if cmd[:3] == ["gh", "api", f"repos/semistrict/falsim/releases/tags/{tag}"]:
                 return pr.CommandResult(1, "", "gh: Not Found (HTTP 404)")
             if cmd[:4] == ["gh", "api", "--paginate", "--slurp"]:
@@ -489,15 +493,60 @@ class PublishFlowTests(unittest.TestCase):
         self.assertEqual(res["pruned_tags"], ["sha-222222222222"])
 
         create_cmds = [c for c in calls if c[:3] == ["gh", "release", "create"]]
+        upload_cmds = [c for c in calls if c[:3] == ["gh", "release", "upload"]]
         edit_cmds = [c for c in calls if c[:3] == ["gh", "release", "edit"]]
         self.assertEqual(len(create_cmds), 1)
         self.assertIn("--draft", create_cmds[0])
         self.assertIn("--prerelease", create_cmds[0])
         self.assertIn("--latest=false", create_cmds[0])
+        self.assertEqual(len(upload_cmds), len(pr.SNAPSHOT_ASSETS) + 2)
+        for cmd in upload_cmds:
+            self.assertIn("--clobber", cmd)
         self.assertEqual(len(edit_cmds), 1)
         self.assertIn("--draft=false", edit_cmds[0])
         self.assertIn("--prerelease", edit_cmds[0])
         self.assertIn("--latest=false", edit_cmds[0])
+
+    def test_parallel_upload_failure_leaves_draft_unpublished(self) -> None:
+        calls: list[list[str]] = []
+        calls_lock = threading.Lock()
+
+        def fake_runner(argv: Sequence[str]) -> pr.CommandResult:
+            cmd = list(argv)
+            with calls_lock:
+                calls.append(cmd)
+            if cmd[:3] == ["gh", "api", "repos/semistrict/falsim/releases/tags/v0.2.0"]:
+                return pr.CommandResult(1, "", "gh: Not Found (HTTP 404)")
+            if cmd[:4] == ["gh", "api", "--paginate", "--slurp"]:
+                return pr.CommandResult(0, "[]", "")
+            if cmd[:3] == ["gh", "release", "upload"] and cmd[-1].endswith("manifest.json"):
+                return pr.CommandResult(1, "", "upload failed")
+            return pr.CommandResult(0, "", "")
+
+        with tempfile.TemporaryDirectory() as td:
+            assets_dir = Path(td) / "assets"
+            make_assets(assets_dir, "release")
+            pr.prepare_assets(
+                mode="release",
+                assets_dir=assets_dir,
+                tag="v0.2.0",
+                version="0.2.0",
+                commit=SAMPLE_SHA,
+                repo="semistrict/falsim",
+            )
+            with self.assertRaises(RuntimeError):
+                pr.publish_release(
+                    mode="release",
+                    repo="semistrict/falsim",
+                    tag="v0.2.0",
+                    version="0.2.0",
+                    commit=SAMPLE_SHA,
+                    assets_dir=assets_dir,
+                    runner=fake_runner,
+                )
+
+        edit_cmds = [c for c in calls if c[:3] == ["gh", "release", "edit"]]
+        self.assertEqual(edit_cmds, [])
 
     def test_snapshot_publish_is_immutable_when_already_published(self) -> None:
         tag = f"sha-{SAMPLE_SHORT}"
@@ -541,10 +590,12 @@ class PublishFlowTests(unittest.TestCase):
 
     def test_release_publish_clobbers_existing_version_tag(self) -> None:
         calls: list[list[str]] = []
+        calls_lock = threading.Lock()
 
         def fake_runner(argv: Sequence[str]) -> pr.CommandResult:
             cmd = list(argv)
-            calls.append(cmd)
+            with calls_lock:
+                calls.append(cmd)
             if cmd[:3] == ["gh", "api", "repos/semistrict/falsim/releases/tags/v0.2.0"]:
                 return pr.CommandResult(0, json.dumps({"id": 88, "tag_name": "v0.2.0"}), "")
             return pr.CommandResult(0, "", "")
@@ -573,8 +624,14 @@ class PublishFlowTests(unittest.TestCase):
 
         self.assertEqual(res["action"], "updated_existing")
         upload_cmds = [c for c in calls if c[:3] == ["gh", "release", "upload"]]
-        self.assertEqual(len(upload_cmds), 1)
-        self.assertIn("--clobber", upload_cmds[0])
+        self.assertEqual(len(upload_cmds), len(pr.RELEASE_ASSETS) + 3)
+        uploaded_names = {Path(cmd[-1]).name for cmd in upload_cmds}
+        self.assertEqual(
+            uploaded_names,
+            {*pr.RELEASE_ASSETS, "SHA256SUMS", "manifest.json", "checksums.json"},
+        )
+        for cmd in upload_cmds:
+            self.assertIn("--clobber", cmd)
 
 
 class AutoBinaryReuseTests(unittest.TestCase):
@@ -1096,6 +1153,173 @@ class AutoBinaryReuseTests(unittest.TestCase):
                 check=False,
             )
             self.assertNotEqual(both.returncode, 0)
+
+
+class SnapshotReuseTests(unittest.TestCase):
+    def _full_snapshot_release(self, tag: str) -> dict:
+        return {
+            "id": 99,
+            "tag_name": tag,
+            "draft": False,
+            "prerelease": True,
+            "assets": [
+                {"name": name, "size": 1024}
+                for name in (*pr.SNAPSHOT_ASSETS, "SHA256SUMS", "manifest.json")
+            ],
+        }
+
+    def test_resolve_snapshot_reuse_matches_complete_snapshot(self) -> None:
+        plan = pr.compute_plan(
+            event_name="push",
+            ref_type="tag",
+            ref_name="v0.11.1",
+            sha=SAMPLE_SHA,
+            version="0.11.1",
+            npm_version="0.11.1",
+        )
+        snap_tag = f"sha-{SAMPLE_SHORT}"
+
+        def ok_runner(argv: Sequence[str]) -> pr.CommandResult:
+            self.assertEqual(list(argv), ["gh", "api", f"repos/semistrict/falsim/releases/tags/{snap_tag}"])
+            return pr.CommandResult(0, json.dumps(self._full_snapshot_release(snap_tag)), "")
+
+        updated, reason = pr.resolve_snapshot_reuse(plan, repo="semistrict/falsim", runner=ok_runner)
+        self.assertEqual(updated["reuse_snapshot_tag"], snap_tag)
+        self.assertIn(snap_tag, reason)
+
+    def test_resolve_snapshot_reuse_skips_when_forced_missing_draft_or_incomplete(self) -> None:
+        base_plan = pr.compute_plan(
+            event_name="push",
+            ref_type="tag",
+            ref_name="v0.11.1",
+            sha=SAMPLE_SHA,
+            version="0.11.1",
+            npm_version="0.11.1",
+        )
+        snap_tag = f"sha-{SAMPLE_SHORT}"
+
+        forced = dict(base_plan, force_native_build="true")
+        res, _ = pr.resolve_snapshot_reuse(
+            forced,
+            repo="semistrict/falsim",
+            runner=lambda _: self.fail("should not query GitHub when force_native_build=true"),
+        )
+        self.assertEqual(res["reuse_snapshot_tag"], "")
+
+        # 404 (not published yet)
+        res, _ = pr.resolve_snapshot_reuse(
+            base_plan,
+            repo="semistrict/falsim",
+            runner=lambda _: pr.CommandResult(1, "", "gh: Not Found (HTTP 404)"),
+        )
+        self.assertEqual(res["reuse_snapshot_tag"], "")
+
+        # Draft release
+        draft_rel = self._full_snapshot_release(snap_tag)
+        draft_rel["draft"] = True
+        res, _ = pr.resolve_snapshot_reuse(
+            base_plan,
+            repo="semistrict/falsim",
+            runner=lambda _: pr.CommandResult(0, json.dumps(draft_rel), ""),
+        )
+        self.assertEqual(res["reuse_snapshot_tag"], "")
+
+        # Incomplete assets (missing BPF toolchain)
+        incomplete = self._full_snapshot_release(snap_tag)
+        incomplete["assets"] = [
+            a for a in incomplete["assets"] if a["name"] != "falsim-bpf-toolchain-linux-amd64.tar.gz"
+        ]
+        res, _ = pr.resolve_snapshot_reuse(
+            base_plan,
+            repo="semistrict/falsim",
+            runner=lambda _: pr.CommandResult(0, json.dumps(incomplete), ""),
+        )
+        self.assertEqual(res["reuse_snapshot_tag"], "")
+
+    def test_fetch_snapshot_assets_verifies_commit_and_checksums_fail_closed(self) -> None:
+        snap_tag = f"sha-{SAMPLE_SHORT}"
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "remote"
+            make_assets(src_dir, "snapshot")
+            pr.prepare_assets(
+                mode="snapshot",
+                assets_dir=src_dir,
+                tag=snap_tag,
+                version="0.11.1",
+                commit=SAMPLE_SHA,
+                repo="semistrict/falsim",
+                notes_out=Path(td) / "notes.md",
+            )
+
+            def copy_runner(argv: Sequence[str], *, override: dict[str, bytes] | None = None) -> pr.CommandResult:
+                cmd = list(argv)
+                pattern = cmd[cmd.index("--pattern") + 1]
+                output = Path(cmd[cmd.index("--output") + 1])
+                if override and pattern in override:
+                    output.write_bytes(override[pattern])
+                else:
+                    output.write_bytes((src_dir / pattern).read_bytes())
+                return pr.CommandResult(0, "", "")
+
+            out_ok = Path(td) / "out_ok"
+            committed = pr.fetch_snapshot_assets(
+                repo="semistrict/falsim",
+                snapshot_tag=snap_tag,
+                commit=SAMPLE_SHA,
+                assets=["falsim-linux-amd64", "vmlinux-linux-amd64"],
+                out_dir=out_ok,
+                runner=copy_runner,
+            )
+            self.assertEqual([p.name for p in committed], ["falsim-linux-amd64", "vmlinux-linux-amd64"])
+            mode = (out_ok / "falsim-linux-amd64").stat().st_mode
+            self.assertTrue(bool(mode & stat.S_IXUSR))
+
+            # Tampered asset bytes must fail closed and leave out_dir untouched.
+            out_bad_sha = Path(td) / "out_bad_sha"
+            with self.assertRaises(RuntimeError):
+                pr.fetch_snapshot_assets(
+                    repo="semistrict/falsim",
+                    snapshot_tag=snap_tag,
+                    commit=SAMPLE_SHA,
+                    assets=["falsim-linux-amd64"],
+                    out_dir=out_bad_sha,
+                    runner=lambda argv: copy_runner(argv, override={"falsim-linux-amd64": b"corrupted"}),
+                )
+            self.assertFalse((out_bad_sha / "falsim-linux-amd64").exists())
+
+            # Mismatched full 40-char commit in manifest.json must fail closed.
+            bad_manifest = json.loads((src_dir / "manifest.json").read_text(encoding="utf-8"))
+            bad_manifest["commit"] = "0" * 40
+            out_bad_commit = Path(td) / "out_bad_commit"
+            with self.assertRaises(RuntimeError):
+                pr.fetch_snapshot_assets(
+                    repo="semistrict/falsim",
+                    snapshot_tag=snap_tag,
+                    commit=SAMPLE_SHA,
+                    assets=["vmlinux-linux-amd64"],
+                    out_dir=out_bad_commit,
+                    runner=lambda argv: copy_runner(
+                        argv,
+                        override={"manifest.json": json.dumps(bad_manifest).encode("utf-8")},
+                    ),
+                )
+            self.assertFalse((out_bad_commit / "vmlinux-linux-amd64").exists())
+
+            # Mismatched SHA256SUMS entry must fail closed.
+            out_bad_sums = Path(td) / "out_bad_sums"
+            with self.assertRaises(RuntimeError):
+                pr.fetch_snapshot_assets(
+                    repo="semistrict/falsim",
+                    snapshot_tag=snap_tag,
+                    commit=SAMPLE_SHA,
+                    assets=["vmlinux-linux-amd64"],
+                    out_dir=out_bad_sums,
+                    runner=lambda argv: copy_runner(
+                        argv,
+                        override={"SHA256SUMS": f"{'a' * 64}  vmlinux-linux-amd64\n".encode("utf-8")},
+                    ),
+                )
+            self.assertFalse((out_bad_sums / "vmlinux-linux-amd64").exists())
 
 
 if __name__ == "__main__":
