@@ -10,6 +10,8 @@ import {
   defineEbpf,
   ebpfObject,
   ebpfObjectFile,
+  ebpfRustFile,
+  ebpfRustSource,
   eq,
   fail,
   fentry,
@@ -232,6 +234,50 @@ describe("Drizzle-style eBPF DSL & defineWorkload integration", () => {
       assert.equal(nodes[0].ebpf, undefined);
     } finally {
       await cluster.close();
+    }
+  });
+
+  test("ebpfRustSource, ebpfRustFile, and ebpfObject preserve track_procs", () => {
+    const srcSpec = ebpfRustSource("mod guard {}", {
+      name: "aya-guard",
+      trackProc: "cladefsd",
+    });
+    assert.deepEqual(srcSpec, {
+      kind: "rust_source",
+      name: "aya-guard",
+      track_procs: ["cladefsd"],
+      source: "mod guard {}",
+    });
+
+    const objSpec = ebpfObject(new Uint8Array([0x7f, 0x45, 0x4c, 0x46]), {
+      name: "raw-obj",
+      trackProcs: ["cladefsd", "worker"],
+    });
+    assert.deepEqual(objSpec, {
+      kind: "object",
+      name: "raw-obj",
+      track_procs: ["cladefsd", "worker"],
+      bytes: "f0VMRg==",
+    });
+
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-ebpf-rs-"));
+    try {
+      const rsPath = path.join(dir, "detector.rs");
+      fs.writeFileSync(rsPath, "mod detector {}\n", "utf8");
+      const fromFile = ebpfRustFile(rsPath, { trackProc: "cladefsd" });
+      assert.deepEqual(fromFile, {
+        kind: "rust_source",
+        name: "detector.rs",
+        track_procs: ["cladefsd"],
+        source: "mod detector {}\n",
+      });
+      assert.deepEqual(normalizeEbpfSpecs([srcSpec, objSpec, fromFile]), [
+        srcSpec,
+        objSpec,
+        fromFile,
+      ]);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
   });
 });

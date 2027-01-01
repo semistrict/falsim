@@ -748,10 +748,12 @@ fn declarative_ebpf_end_to_end() {
                 vec![
                     EbpfSpec::Object {
                         name: Some("clang-ebpf-cov.bpf.o".into()),
+                        track_procs: Vec::new(),
                         bytes: obj_bytes,
                     },
                     EbpfSpec::Object {
                         name: Some("raw-sync.bpf.o".into()),
+                        track_procs: Vec::new(),
                         bytes: compiled_obj,
                     },
                 ],

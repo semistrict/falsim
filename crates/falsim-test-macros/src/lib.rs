@@ -61,25 +61,50 @@ pub fn test(args: TokenStream, input: TokenStream) -> TokenStream {
 
 mod inline;
 
-/// Compile a self-contained inline module for the guest kernel. The host sees
-/// a function of the same name returning an `EbpfSpec` for `Suite::node_ebpf`.
+/// Define a self-contained inline Aya eBPF module for the guest kernel. The
+/// host sees a function of the same name returning an `EbpfSpec` for
+/// `Suite::node_ebpf`.
+///
+/// By default (hermetic mode, suitable for Bazel, Nix, offline CI, and macOS),
+/// this macro validates the module and emits `EbpfSpec::RustSource` so Falsim
+/// (or Hotbed L0) compiles and caches the BPF object on demand. Pass `eager`
+/// (`#[falsim_test::ebpf(eager)]`) or set `FALSIM_EBPF_COMPILE=eager` to compile
+/// during macro expansion and emit `EbpfSpec::Object`.
+///
+/// Optional tracked process basenames can be configured with
+/// `#[falsim_test::ebpf(track_procs = ["cladefsd"])]`.
 #[proc_macro_attribute]
 pub fn ebpf(args: TokenStream, input: TokenStream) -> TokenStream {
-    parse_macro_input!(args as syn::parse::Nothing);
+    let opts = parse_macro_input!(args as inline::EbpfArgs);
     let module = parse_macro_input!(input as syn::ItemMod);
     let vis = &module.vis;
     let name = &module.ident;
-    let bytes = match inline::compile(&module) {
-        Ok(bytes) => syn::LitByteStr::new(&bytes, name.span()),
-        Err(e) => return syn::Error::new(name.span(), e).into_compile_error().into(),
-    };
-    quote! {
-        #vis fn #name() -> ::falsim_test::ebpf::EbpfSpec {
-            ::falsim_test::ebpf::EbpfSpec::Object {
-                name: Some(stringify!(#name).into()),
-                bytes: #bytes.to_vec(),
+    let track_procs = &opts.track_procs;
+
+    match inline::prepare(&module, &opts) {
+        Ok(inline::PreparedEbpf::RustSource(source)) => quote! {
+            #vis fn #name() -> ::falsim_test::ebpf::EbpfSpec {
+                ::falsim_test::ebpf::EbpfSpec::RustSource {
+                    name: Some(stringify!(#name).into()),
+                    track_procs: vec![#(#track_procs.into()),*],
+                    source: #source.into(),
+                }
             }
         }
+        .into(),
+        Ok(inline::PreparedEbpf::Object(bytes)) => {
+            let lit = syn::LitByteStr::new(&bytes, name.span());
+            quote! {
+                #vis fn #name() -> ::falsim_test::ebpf::EbpfSpec {
+                    ::falsim_test::ebpf::EbpfSpec::Object {
+                        name: Some(stringify!(#name).into()),
+                        track_procs: vec![#(#track_procs.into()),*],
+                        bytes: #lit.to_vec(),
+                    }
+                }
+            }
+            .into()
+        }
+        Err(e) => syn::Error::new(name.span(), e).into_compile_error().into(),
     }
-    .into()
 }

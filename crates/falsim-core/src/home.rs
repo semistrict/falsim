@@ -227,6 +227,15 @@ impl Home {
         self.oci.clone()
     }
 
+    /// Global content-hashed Rust-to-eBPF compilation cache (honors
+    /// `FALSIM_EBPF_CACHE_DIR` when set, otherwise `<oci_cache>/ebpf`).
+    pub fn ebpf_cache(&self) -> PathBuf {
+        if let Some(dir) = std::env::var_os("FALSIM_EBPF_CACHE_DIR").filter(|v| !v.is_empty()) {
+            return PathBuf::from(dir);
+        }
+        self.oci.join("ebpf")
+    }
+
     /// The kernel, initramfs and image of each imported replayable run,
     /// by run id.
     pub fn inputs(&self) -> PathBuf {

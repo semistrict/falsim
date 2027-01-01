@@ -5,6 +5,7 @@ resolver = "3"
 members = [
     "crates/falsim",
     "crates/falsim-core",
+    "crates/falsim-ebpf",
     "crates/falsim-store",
     "crates/falsim-test",
     "crates/falsim-test-macros",

@@ -1,1 +1,1 @@
-../../../../sdk/rust-ebpf/src/inline.rs
+../../../falsim-core/bpf/src/inline.rs

@@ -1,8 +1,10 @@
 //! Declarative eBPF tracing & invariant detection IR and wire types.
 //!
 //! Users attach [`EbpfSpec`] entries to a [`ClusterSpecFile`](crate::cluster::ClusterSpecFile)
-//! or [`NodeSpecFile`](crate::cluster::NodeSpecFile) as either:
-//! - [`EbpfSpec::Program`]: a typed declarative IR compiled in pure Rust on the host, or
+//! or [`NodeSpecFile`](crate::cluster::NodeSpecFile) as one of:
+//! - [`EbpfSpec::Program`]: a typed declarative IR compiled in pure Rust on the host,
+//! - [`EbpfSpec::RustSource`]: self-contained `aya-ebpf` Rust source compiled on the
+//!   Falsim host (or Hotbed L0 server) with content-hash caching, or
 //! - [`EbpfSpec::Object`]: raw precompiled ELF64 `.bpf.o` bytes (base64-encoded in JSON/YAML/TOML).
 //!
 //! Host compilation produces deterministic [`CompiledEbpfObject`] entries persisted on
@@ -10,7 +12,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Declarative or precompiled eBPF program specification attached to a cluster or node.
+/// Declarative, Rust Aya source, or precompiled eBPF program specification
+/// attached to a cluster or node.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EbpfSpec {
@@ -20,8 +23,25 @@ pub enum EbpfSpec {
     Object {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         name: Option<String>,
+        /// Optional process basenames (`comm`, <= 15 bytes) automatically tracked
+        /// by TGID across `exec`/`fork` for `falsim_ebpf::is_tracked_proc()`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        track_procs: Vec<String>,
         #[serde(with = "base64_bytes")]
         bytes: Vec<u8>,
+    },
+    /// Self-contained `no_std` Aya Rust module source compiled by Falsim on the
+    /// host or Hotbed L0 server with content-hash caching into a deterministic
+    /// ELF64 object persisted on [`Spec`](crate::manifest::Spec).
+    RustSource {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        /// Optional process basenames (`comm`, <= 15 bytes) automatically tracked
+        /// by TGID across `exec`/`fork` for `falsim_ebpf::is_tracked_proc()`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        track_procs: Vec<String>,
+        /// Self-contained `no_std` Rust module source using `aya_ebpf` and `falsim_ebpf`.
+        source: String,
     },
 }
 
@@ -198,13 +218,17 @@ pub enum EbpfStmt {
 
 /// Deterministic compiled ELF64 object persisted in [`Spec`](crate::manifest::Spec)
 /// so recorded runs and replays carry exact initramfs eBPF payloads without
-/// requiring the original source spec.
+/// requiring the original source spec or invoking a compiler on replay.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CompiledEbpfObject {
     pub name: String,
     pub path: String,
     #[serde(with = "base64_bytes")]
     pub elf: Vec<u8>,
+    /// Optional process basenames tracked by TGID inside `falsim-init`. Omitted
+    /// when empty so legacy manifests and run IDs stay byte-for-byte identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_procs: Vec<String>,
 }
 
 /// Strict RFC 4648 standard base64 serde helper with zero external dependencies.
@@ -370,11 +394,41 @@ mod tests {
             }),
             EbpfSpec::Object {
                 name: Some("raw".into()),
+                track_procs: vec!["cladefsd".into()],
                 bytes: b"\x7fELF\x02\x01\x01\x00".to_vec(),
+            },
+            EbpfSpec::RustSource {
+                name: Some("aya".into()),
+                track_procs: vec!["cladefsd".into()],
+                source: "mod guard {}".into(),
             },
         ];
         let json = serde_json::to_string(&specs).expect("serialize");
         let parsed: Vec<EbpfSpec> = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, specs);
+
+        // Legacy Object JSON without track_procs must still deserialize cleanly.
+        let legacy: EbpfSpec =
+            serde_json::from_str(r#"{"kind":"object","bytes":"f0VMRg=="}"#).expect("legacy object");
+        assert_eq!(
+            legacy,
+            EbpfSpec::Object {
+                name: None,
+                track_procs: Vec::new(),
+                bytes: b"\x7fELF".to_vec(),
+            }
+        );
+
+        // CompiledEbpfObject omits empty track_procs to preserve legacy run IDs.
+        let legacy_obj = CompiledEbpfObject {
+            name: "n".into(),
+            path: "/falsim/ebpf/0.bpf.o".into(),
+            elf: b"\x7fELF".to_vec(),
+            track_procs: Vec::new(),
+        };
+        let obj_json = serde_json::to_string(&legacy_obj).expect("serialize compiled");
+        assert!(!obj_json.contains("track_procs"), "{obj_json}");
+        let round: CompiledEbpfObject = serde_json::from_str(&obj_json).expect("deserialize");
+        assert_eq!(round, legacy_obj);
     }
 }

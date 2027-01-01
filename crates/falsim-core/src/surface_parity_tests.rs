@@ -212,7 +212,13 @@ fn full_cluster_spec() -> ClusterSpecFile {
                     }),
                     EbpfSpec::Object {
                         name: Some("raw-obj".to_string()),
+                        track_procs: vec!["app".to_string()],
                         bytes: b"\x7fELF\x02\x01\x01\x00".to_vec(),
+                    },
+                    EbpfSpec::RustSource {
+                        name: Some("aya-src".to_string()),
+                        track_procs: vec!["app".to_string()],
+                        source: "mod guard {}".to_string(),
                     },
                 ],
             },

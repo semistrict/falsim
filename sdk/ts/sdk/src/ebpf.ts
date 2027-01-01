@@ -114,11 +114,20 @@ export interface EbpfProgramSpec {
 export interface EbpfObjectSpec {
   kind: "object";
   name?: string;
+  track_procs?: string[];
   /** Standard RFC 4648 base64-encoded ELF64 `.bpf.o` bytes. */
   bytes: string;
 }
 
-export type EbpfSpec = EbpfProgramSpec | EbpfObjectSpec;
+export interface EbpfRustSourceSpec {
+  kind: "rust_source";
+  name?: string;
+  track_procs?: string[];
+  /** Self-contained `no_std` Aya Rust module source compiled by Falsim. */
+  source: string;
+}
+
+export type EbpfSpec = EbpfProgramSpec | EbpfObjectSpec | EbpfRustSourceSpec;
 
 /** Single eBPF spec, hook, or list accepted by Cluster/Node/Workload APIs. */
 export type EbpfSpecItem = EbpfSpec | EbpfHook;
@@ -972,25 +981,64 @@ export function defineEbpf<TCounters extends EbpfCounterSchema, TSlots extends E
   return spec;
 }
 
+export interface EbpfTrackProcOptions {
+  name?: string;
+  trackProc?: string | readonly string[];
+  trackProcs?: readonly string[];
+}
+
 /** Escape hatch: wraps precompiled `.bpf.o` ELF64 bytes (`Uint8Array` / `Buffer` / base64). */
 export function ebpfObject(
   bytes: Uint8Array | Buffer | string,
-  opts: { name?: string } = {},
+  opts: EbpfTrackProcOptions = {},
 ): EbpfObjectSpec {
   const encoded =
     typeof bytes === "string"
       ? bytes
       : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString("base64");
+  const procs = normalizeTrackProcs(opts.trackProc, opts.trackProcs);
   const spec: EbpfObjectSpec = { kind: "object", bytes: encoded };
   if (opts.name !== undefined) spec.name = opts.name;
+  if (procs.length > 0) spec.track_procs = procs;
   return spec;
 }
 
 /** Escape hatch: reads a precompiled `.bpf.o` ELF64 object file from disk. */
-export function ebpfObjectFile(filePath: PathInput, opts: { name?: string } = {}): EbpfObjectSpec {
+export function ebpfObjectFile(
+  filePath: PathInput,
+  opts: EbpfTrackProcOptions = {},
+): EbpfObjectSpec {
   const resolved = hostPath(filePath, true);
   const bytes = fs.readFileSync(resolved);
-  return ebpfObject(bytes, { name: opts.name ?? path.basename(resolved) });
+  return ebpfObject(bytes, {
+    ...opts,
+    name: opts.name ?? path.basename(resolved),
+  });
+}
+
+/** Declares a self-contained Aya Rust eBPF module compiled by Falsim on the host or Hotbed L0. */
+export function ebpfRustSource(
+  source: string,
+  opts: EbpfTrackProcOptions = {},
+): EbpfRustSourceSpec {
+  const procs = normalizeTrackProcs(opts.trackProc, opts.trackProcs);
+  const spec: EbpfRustSourceSpec = { kind: "rust_source", source };
+  if (opts.name !== undefined) spec.name = opts.name;
+  if (procs.length > 0) spec.track_procs = procs;
+  return spec;
+}
+
+/** Reads a self-contained Aya Rust eBPF source file from disk. */
+export function ebpfRustFile(
+  filePath: PathInput,
+  opts: EbpfTrackProcOptions = {},
+): EbpfRustSourceSpec {
+  const resolved = hostPath(filePath, true);
+  const source = fs.readFileSync(resolved, "utf8");
+  return ebpfRustSource(source, {
+    ...opts,
+    name: opts.name ?? path.basename(resolved),
+  });
 }
 
 function isEbpfHook(item: unknown): item is EbpfHook {
@@ -1035,7 +1083,19 @@ export function normalizeEbpfSpecs(input: EbpfInput | undefined): EbpfSpec[] {
         out.push({
           kind: "object",
           ...(rec.name !== undefined ? { name: rec.name } : {}),
+          ...(rec.track_procs && rec.track_procs.length > 0
+            ? { track_procs: [...rec.track_procs] }
+            : {}),
           bytes: String(rec.bytes),
+        });
+      } else if (rec.kind === "rust_source") {
+        out.push({
+          kind: "rust_source",
+          ...(rec.name !== undefined ? { name: rec.name } : {}),
+          ...(rec.track_procs && rec.track_procs.length > 0
+            ? { track_procs: [...rec.track_procs] }
+            : {}),
+          source: String(rec.source),
         });
       } else {
         throw new RangeError(`unsupported eBPF spec kind: ${JSON.stringify(item)}`);
@@ -1054,6 +1114,8 @@ export const ebpf = {
   program: defineEbpf,
   object: ebpfObject,
   objectFile: ebpfObjectFile,
+  rustSource: ebpfRustSource,
+  rustFile: ebpfRustFile,
   counter,
   stateSlot,
   fentry,

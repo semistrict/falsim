@@ -1118,10 +1118,25 @@ fn load_cli_ebpf_file(path: &std::path::Path) -> Result<falsim_trace::ebpf::Ebpf
         .and_then(|s| s.to_str())
         .map(ToString::to_string);
     if bytes.starts_with(b"\x7fELF") {
-        return Ok(falsim_trace::ebpf::EbpfSpec::Object { name, bytes });
+        return Ok(falsim_trace::ebpf::EbpfSpec::Object {
+            name,
+            track_procs: Vec::new(),
+            bytes,
+        });
     }
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("--ebpf file {} is neither ELF64 nor UTF-8 JSON", path.display()))?;
+    let text = String::from_utf8(bytes).with_context(|| {
+        format!(
+            "--ebpf file {} is neither ELF64 nor UTF-8 text",
+            path.display()
+        )
+    })?;
+    if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        return Ok(falsim_trace::ebpf::EbpfSpec::RustSource {
+            name,
+            track_procs: Vec::new(),
+            source: text,
+        });
+    }
     if let Ok(spec) = serde_json::from_str::<falsim_trace::ebpf::EbpfSpec>(&text) {
         return Ok(spec);
     }

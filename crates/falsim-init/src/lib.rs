@@ -488,6 +488,11 @@ pub struct JobEbpf {
     pub name: String,
     /// Absolute path inside the initramfs (e.g. `"/falsim/ebpf/0.bpf.o"`).
     pub path: String,
+    /// Optional executable basenames (`comm`, <= 15 bytes) tracked by TGID
+    /// across `exec` and `fork` for `falsim_ebpf::is_tracked_proc()`. Omitted
+    /// when empty so legacy `job.json` payloads stay byte-for-byte identical.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub track_procs: Vec<String>,
 }
 
 fn is_false(b: &bool) -> bool {

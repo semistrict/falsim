@@ -1,8 +1,8 @@
-"""Declarative eBPF tracing & invariant detection builders for the Python SDK.
+"""Declarative, Rust Aya source, and precompiled eBPF builders for the Python SDK.
 
-Produces wire-compatible ``EbpfSpec`` dicts (``program`` and raw base64
-``object``) compiled on the host in pure Rust and attached automatically by
-``falsim-init`` before the guest workload starts.
+Produces wire-compatible ``EbpfSpec`` dicts (``program``, ``rust_source``, and
+raw base64 ``object``) compiled on the host (or Hotbed L0 server) and attached
+automatically by ``falsim-init`` before the guest workload starts.
 """
 
 from __future__ import annotations
@@ -35,14 +35,10 @@ def _counter_name(name: str) -> str:
     return cleaned
 
 
-def program(
-    hooks: Sequence[Dict[str, Any]],
-    *,
-    name: Optional[str] = None,
+def _collect_track_procs(
     track_proc: Optional[Union[str, Sequence[str]]] = None,
     track_procs: Optional[Sequence[str]] = None,
-) -> Dict[str, Any]:
-    """Declares a structured eBPF program IR compiled purely on the host."""
+) -> List[str]:
     procs: List[str] = []
     if isinstance(track_proc, str):
         procs.append(track_proc)
@@ -53,6 +49,18 @@ def program(
             s = str(p)
             if s not in procs:
                 procs.append(s)
+    return procs
+
+
+def program(
+    hooks: Sequence[Dict[str, Any]],
+    *,
+    name: Optional[str] = None,
+    track_proc: Optional[Union[str, Sequence[str]]] = None,
+    track_procs: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Declares a structured eBPF program IR compiled purely on the host."""
+    procs = _collect_track_procs(track_proc=track_proc, track_procs=track_procs)
     out: Dict[str, Any] = {"kind": "program", "hooks": [dict(h) for h in hooks]}
     if name is not None:
         out["name"] = str(name)
@@ -62,7 +70,11 @@ def program(
 
 
 def ebpf_object(
-    raw: Union[bytes, bytearray, memoryview, str], *, name: Optional[str] = None
+    raw: Union[bytes, bytearray, memoryview, str],
+    *,
+    name: Optional[str] = None,
+    track_proc: Optional[Union[str, Sequence[str]]] = None,
+    track_procs: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Wraps precompiled ``.bpf.o`` ELF64 bytes (or base64 string) as an escape hatch."""
     if isinstance(raw, str):
@@ -72,17 +84,65 @@ def ebpf_object(
     out: Dict[str, Any] = {"kind": "object", "bytes": encoded}
     if name is not None:
         out["name"] = str(name)
+    procs = _collect_track_procs(track_proc=track_proc, track_procs=track_procs)
+    if procs:
+        out["track_procs"] = procs
     return out
 
 
 def object_file(
-    path: Union[str, os.PathLike[str]], *, name: Optional[str] = None
+    path: Union[str, os.PathLike[str]],
+    *,
+    name: Optional[str] = None,
+    track_proc: Optional[Union[str, Sequence[str]]] = None,
+    track_procs: Optional[Sequence[str]] = None,
 ) -> Dict[str, Any]:
     """Reads a precompiled ``.bpf.o`` ELF64 object file from disk."""
     resolved = _host_path(path)
     with open(resolved, "rb") as fh:
         data = fh.read()
-    return ebpf_object(data, name=name or os.path.basename(resolved))
+    return ebpf_object(
+        data,
+        name=name or os.path.basename(resolved),
+        track_proc=track_proc,
+        track_procs=track_procs,
+    )
+
+
+def rust_source(
+    source: str,
+    *,
+    name: Optional[str] = None,
+    track_proc: Optional[Union[str, Sequence[str]]] = None,
+    track_procs: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Declares a self-contained Aya Rust eBPF module compiled on the host or Hotbed L0."""
+    out: Dict[str, Any] = {"kind": "rust_source", "source": str(source)}
+    if name is not None:
+        out["name"] = str(name)
+    procs = _collect_track_procs(track_proc=track_proc, track_procs=track_procs)
+    if procs:
+        out["track_procs"] = procs
+    return out
+
+
+def rust_file(
+    path: Union[str, os.PathLike[str]],
+    *,
+    name: Optional[str] = None,
+    track_proc: Optional[Union[str, Sequence[str]]] = None,
+    track_procs: Optional[Sequence[str]] = None,
+) -> Dict[str, Any]:
+    """Reads a self-contained Aya Rust eBPF source file from disk."""
+    resolved = _host_path(path)
+    with open(resolved, "r", encoding="utf-8") as fh:
+        source = fh.read()
+    return rust_source(
+        source,
+        name=name or os.path.basename(resolved),
+        track_proc=track_proc,
+        track_procs=track_procs,
+    )
 
 
 def fentry(
@@ -314,7 +374,7 @@ def normalize_ebpf_specs(raw: Optional[EbpfInput]) -> List[Dict[str, Any]]:
     items: Sequence[Any] = [raw] if isinstance(raw, dict) else list(raw)
     out: List[Dict[str, Any]] = []
     for item in items:
-        if isinstance(item, dict) and item.get("kind") in ("program", "object"):
+        if isinstance(item, dict) and item.get("kind") in ("program", "object", "rust_source"):
             out.append(dict(item))
         else:
             raise ValueError(f"invalid eBPF spec entry: {item!r}")

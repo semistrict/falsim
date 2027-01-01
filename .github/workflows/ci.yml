@@ -47,7 +47,7 @@ jobs:
               - 'proto/**'
               - 'sdk/c/**'
               - 'sdk/rust/**'
-              - 'sdk/rust-ebpf/**'
+              - 'crates/falsim-ebpf/**'
               - 'sdk/sh/**'
               - 'nix/kernel.nix'
               - 'nix/guest.nix'
@@ -65,7 +65,7 @@ jobs:
               - 'crates/falsim-trace/**'
               - 'crates/falsim-init/**'
               - 'sdk/rust/**'
-              - 'sdk/rust-ebpf/**'
+              - 'crates/falsim-ebpf/**'
               - 'Cargo.toml'
               - 'tools/set-version'
               - '.github/workflows/ci.yml'
@@ -178,6 +178,7 @@ jobs:
         run: |
           cargo test --locked --manifest-path examples/control-http-rust/Cargo.toml -- --list
           cargo test --locked --manifest-path examples/ebpf-direct-io-rust/Cargo.toml -- --list
+          FALSIM_EBPF_COMPILE=eager cargo test --locked --manifest-path examples/ebpf-direct-io-rust/Cargo.toml -- --list
           cargo test --locked --manifest-path examples/structured-operations-rust/Cargo.toml -- --list
 
   # Share the build steps, but keep separate job outputs so each VM job can

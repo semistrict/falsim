@@ -1,4 +1,4 @@
-//! Kernel entry point for a module supplied by #[falsim_test::ebpf].
+//! Kernel entry point for an inline Aya eBPF module compiled by Falsim.
 #![no_std]
 #![no_main]
 

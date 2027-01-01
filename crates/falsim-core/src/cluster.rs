@@ -3323,13 +3323,15 @@ pub fn prepare_cluster(
         }
         let mut merged_ebpf = spec_file.ebpf.clone();
         merged_ebpf.extend(n.ebpf.iter().cloned());
-        let ebpf_objects = crate::ebpf::compile_specs(&merged_ebpf)
+        let ebpf_cache = home.ebpf_cache();
+        let ebpf_objects = crate::ebpf::compile_specs(&merged_ebpf, &ebpf_cache)
             .with_context(|| format!("compiling eBPF programs for node {:?}", n.name))?;
         let job_ebpf: Vec<falsim_init::JobEbpf> = ebpf_objects
             .iter()
             .map(|o| falsim_init::JobEbpf {
                 name: o.name.clone(),
                 path: o.path.clone(),
+                track_procs: o.track_procs.clone(),
             })
             .collect();
         let (sources, source_config) = prepare_sources(home, n, spec_dir, uid, gid)?;

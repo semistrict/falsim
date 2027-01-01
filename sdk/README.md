@@ -770,13 +770,17 @@ async fn writes_are_synced() -> falsim_test::Result<()> {
 
 The [direct-I/O example](../examples/ebpf-direct-io-rust/README.md) covers
 toolchain setup and both passing and failing runs. The host test only
-needs the usual `falsim-test` and Tokio dependencies. The macro builds
-the self-contained module with `core`, `aya_ebpf` and
-[`falsim_ebpf`](rust-ebpf/src/lib.rs) for the guest kernel and embeds the
-result in the host test. Use `FALSIM_BPF_TOOLCHAIN` to select a different
-rustup toolchain with `rust-src` and a compatible `bpf-linker` on `PATH`.
-Tests without the attribute need no BPF tools. If you already have a
-compiled ELF, you can still pass `EbpfSpec::Object` directly.
+needs the usual `falsim-test` and Tokio dependencies. By default,
+`#[falsim_test::ebpf]` validates the self-contained module and emits
+`EbpfSpec::RustSource` without running `rustup` or `bpf-linker` inside the
+host build sandbox (hermetic for Bazel, Nix, offline CI, and macOS). Falsim
+(or Hotbed L0) compiles the module against `core`, `aya_ebpf` and
+[`falsim_ebpf`](../crates/falsim-ebpf/src/lib.rs) with content-hash caching
+and records the compiled ELF64 object for replay. Set
+`FALSIM_EBPF_COMPILE=eager` (or `#[falsim_test::ebpf(eager)]`) to compile
+during macro expansion and emit `EbpfSpec::Object`, or use `FALSIM_BPF_TOOLCHAIN`
+/ `FALSIM_BPF_TOOLCHAIN_DIR` to select a custom BPF toolchain. If you already
+have a compiled ELF, you can still pass `EbpfSpec::Object` directly.
 
 Give every hook an explicit target. The macro checks the linked program
 sections and rejects unsupported hooks, including sleepable probes. Keep
