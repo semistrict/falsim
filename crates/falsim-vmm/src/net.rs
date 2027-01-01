@@ -184,6 +184,10 @@ pub enum FaultKind {
     /// (`ppm` in `0..=1_000_000`; `adaptive` decays pauses on warm/hot loops
     /// while pausing at full `ppm` on rare/cold edges).
     SetEdgePause { ppm: u32, adaptive: bool },
+    /// Dynamically arms (or clears when empty) synchronous `point()` schedule
+    /// exits for up to [`crate::coverage::MAX_POINT_PROBES`] named probe hashes
+    /// on targeted branches.
+    SetProbePoints { hashes: Vec<u64> },
 }
 
 fn default_branch_fault_window() -> std::ops::Range<u64> {
@@ -412,6 +416,12 @@ pub struct NetSwitchConfig {
     /// Relative times, scheduled into the existing checkpointed dynamic queue.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub signal_faults: BTreeMap<String, Vec<(u64, FaultKind)>>,
+    /// Relative times triggered on matching named probe crossings in committed slices.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub probe_faults: BTreeMap<String, Vec<(u64, FaultKind)>>,
+    /// Active probe name hashes armed for synchronous `point()` exits on targeted branches.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub point_probes: Vec<u64>,
     pub node_count: usize,
     pub latency_ns: u64,
     pub jitter_ns: u64,
@@ -473,6 +483,8 @@ impl Default for NetSwitchConfig {
     fn default() -> NetSwitchConfig {
         NetSwitchConfig {
             signal_faults: BTreeMap::new(),
+            probe_faults: BTreeMap::new(),
+            point_probes: Vec::new(),
             recovery_at_ns: None,
             node_count: 0,
             latency_ns: DEFAULT_LATENCY_NS,
@@ -542,6 +554,9 @@ pub enum FaultAction {
     /// Host-controlled edge pausing was updated: every node's coverage region
     /// takes the switch's `edge_pause_ppm` and `edge_pause_adaptive`.
     EdgePause,
+    /// Dynamic synchronous probe points were updated: every node's coverage
+    /// region takes the switch's normalized `point_probes`.
+    ProbePoints,
     /// Deliver an HTTP response over `virtio-vsock` to `(node, conn_id)`.
     VsockResponse(usize, u64, Vec<u8>),
 }
@@ -558,9 +573,10 @@ impl FaultAction {
             | FaultAction::SetClockDrift(n, _)
             | FaultAction::SendInput(n, _)
             | FaultAction::HidEvents(n, _) => Some(n),
-            FaultAction::Buggify | FaultAction::EdgePause | FaultAction::VsockResponse(_, _, _) => {
-                None
-            }
+            FaultAction::Buggify
+            | FaultAction::EdgePause
+            | FaultAction::ProbePoints
+            | FaultAction::VsockResponse(_, _, _) => None,
         }
     }
 }
@@ -1526,6 +1542,7 @@ impl NetSwitch {
         self.next_pinned_fault_idx = self.pinned_faults.len();
         self.dynamic_faults.clear();
         self.config.signal_faults.clear();
+        self.config.probe_faults.clear();
         self.nemesis_enabled = false;
         self.next_nemesis_ns = u64::MAX;
     }
@@ -1683,6 +1700,49 @@ impl NetSwitch {
     pub fn on_vsock_closed(&mut self, src: usize, closed_conns: &[u64]) {
         if src < self.config.node_count && !closed_conns.is_empty() {
             self.control.prune_vsock_conns(src, closed_conns);
+        }
+    }
+
+    /// Schedules dynamic faults triggered by newly published probe events
+    /// observed in a committed slice ending at `slice_ns`.
+    pub fn schedule_probe_faults(
+        &mut self,
+        slice_ns: u64,
+        events: &[crate::coverage::Event],
+    ) {
+        if self.config.probe_faults.is_empty() || events.is_empty() {
+            return;
+        }
+        let end = self
+            .config
+            .recovery_at_ns
+            .unwrap_or(u64::MAX)
+            .min(self.config.fault_window.end);
+        if slice_ns >= end {
+            return;
+        }
+        for ev in events {
+            let Some(actions) = self
+                .config
+                .probe_faults
+                .iter()
+                .find(|(name, _)| crate::coverage::name_hash(name.as_bytes()) == ev.hash)
+                .map(|(_, actions)| actions.clone())
+            else {
+                continue;
+            };
+            for (delay, mut kind) in actions {
+                let at = slice_ns.saturating_add(delay);
+                if at >= end {
+                    continue;
+                }
+                if let FaultKind::StallDisk { until_ns, .. }
+                | FaultKind::SetDiskError { until_ns, .. } = &mut kind
+                {
+                    *until_ns = slice_ns.saturating_add(*until_ns).min(end);
+                }
+                self.schedule_dynamic_fault(at, kind);
+            }
         }
     }
 
@@ -2917,6 +2977,13 @@ impl NetSwitch {
                     actions.push(FaultAction::EdgePause);
                 }
             }
+            FaultKind::SetProbePoints { hashes } => {
+                let norm = crate::coverage::normalize_point_probes(hashes);
+                if self.config.point_probes != norm {
+                    self.config.point_probes = norm;
+                    actions.push(FaultAction::ProbePoints);
+                }
+            }
             FaultKind::SetDiskFaults { node, faults } => {
                 if *node < self.config.node_count {
                     hooks.on_set_disk_faults(*node, *faults)?;
@@ -3510,6 +3577,8 @@ mod tests {
         let cfg = NetSwitchConfig {
             recovery_at_ns: None,
             signal_faults: BTreeMap::new(),
+            probe_faults: BTreeMap::new(),
+            point_probes: Vec::new(),
             node_count: 3,
             latency_ns: 1_000_000,
             jitter_ns: 500_000,
@@ -3702,6 +3771,8 @@ mod tests {
         let cfg = NetSwitchConfig {
             recovery_at_ns: None,
             signal_faults: BTreeMap::new(),
+            probe_faults: BTreeMap::new(),
+            point_probes: Vec::new(),
             node_count: 3,
             latency_ns: 1_000_000,
             jitter_ns: 500_000,
@@ -4607,6 +4678,105 @@ mod tests {
         );
         // Draining clears the buffer.
         assert!(sw.take_recorded_nemesis_faults().is_empty());
+    }
+
+    #[test]
+    fn set_probe_points_and_schedule_probe_faults() {
+        let mut probe_faults = BTreeMap::new();
+        probe_faults.insert(
+            "handoff_accepted".to_string(),
+            vec![
+                (
+                    0,
+                    FaultKind::AsymmetricPartition {
+                        blocked: vec![(1, 0)],
+                    },
+                ),
+                (
+                    5_000_000,
+                    FaultKind::StallDisk {
+                        node: 1,
+                        until_ns: 20_000_000,
+                    },
+                ),
+            ],
+        );
+        let cfg = NetSwitchConfig {
+            node_count: 2,
+            fault_window: 0..100_000_000,
+            probe_faults,
+            faults: vec![
+                ScheduledFault {
+                    at_ns: 10_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetProbePoints {
+                        hashes: vec![0, 99, 7, 99],
+                    },
+                },
+                ScheduledFault {
+                    at_ns: 20_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetProbePoints { hashes: vec![7, 99] },
+                },
+                ScheduledFault {
+                    at_ns: 30_000_000,
+                    at_step: None,
+                    kind: FaultKind::SetProbePoints { hashes: Vec::new() },
+                },
+            ],
+            ..NetSwitchConfig::default()
+        };
+        let mut sw = NetSwitch::new(cfg);
+        let mut ev = Vec::new();
+        let mut actions = Vec::new();
+        let mut noop = NoopFaultHooks;
+
+        sw.fire_due_timed_faults_with(10_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("arm point probes");
+        assert_eq!(actions, vec![(10_000_000, FaultAction::ProbePoints)]);
+        assert_eq!(sw.config().point_probes, vec![7, 99]);
+
+        // Duplicate normalized set emits no redundant action.
+        actions.clear();
+        sw.fire_due_timed_faults_with(20_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("duplicate point probes");
+        assert!(actions.is_empty());
+
+        // Schedule faults on matching probe; ignore unmatched hashes and post-window events.
+        let matching = crate::coverage::Event {
+            hash: crate::coverage::name_hash(b"handoff_accepted"),
+            bucket: 1,
+            time_ns: 25_000_000,
+        };
+        let other = crate::coverage::Event {
+            hash: crate::coverage::name_hash(b"unrelated"),
+            bucket: 1,
+            time_ns: 25_000_000,
+        };
+        sw.schedule_probe_faults(25_000_000, &[other, matching]);
+        sw.schedule_probe_faults(120_000_000, &[matching]);
+        let dyn_faults = sw.dynamic_faults();
+        assert_eq!(dyn_faults.len(), 2);
+        assert_eq!(dyn_faults[0].0, 25_000_000);
+        assert!(matches!(
+            dyn_faults[0].1,
+            FaultKind::AsymmetricPartition { .. }
+        ));
+        assert_eq!(dyn_faults[1].0, 30_000_000);
+        assert!(matches!(
+            dyn_faults[1].1,
+            FaultKind::StallDisk {
+                node: 1,
+                until_ns: 45_000_000
+            }
+        ));
+
+        // Disarming emits action and clears point_probes.
+        actions.clear();
+        sw.fire_due_timed_faults_with(30_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("clear point probes");
+        assert_eq!(actions, vec![(30_000_000, FaultAction::ProbePoints)]);
+        assert!(sw.config().point_probes.is_empty());
     }
 
     #[test]

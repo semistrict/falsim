@@ -59,6 +59,9 @@ NODE_INCARNATION = 116
 STATE_SLOTS = 32
 STATE_ACTIVE_OFFSET = 128
 STATE_SLOTS_OFFSET = 160
+MAX_POINT_PROBES = 16
+POINT_PROBES_COUNT = 416
+POINT_PROBES_OFFSET = 424
 EVENTS_OFFSET = 0x10000
 EVENT_SIZE = 24
 EVENTS = 4096
@@ -298,13 +301,30 @@ def _get() -> Optional[_Region]:
     return _region
 
 
+def _is_point_probe(r: _Region, h: int) -> bool:
+    count = r.u32(POINT_PROBES_COUNT)
+    if count == 0:
+        return False
+    limit = min(count, MAX_POINT_PROBES)
+    for i in range(limit):
+        if r.u64(POINT_PROBES_OFFSET + i * 8) == h:
+            return True
+    return False
+
+
 def probe(name: str) -> None:
     """Counts a hit of the probe named `name` (``CODE_PROBE``) on its site's
-    exact count, and logs an event when the count enters a new bucket. No
-    exit."""
+    exact count, and logs an event when the count enters a new bucket. Takes a
+    synchronous schedule point at entry only when the host armed this probe
+    hash in the coverage header."""
     r = _get()
     if r is None:
         return
+    h = name_hash(name)
+    if _is_point_probe(r, h):
+        from . import guest
+
+        guest.point()
     with r.lock:
         h, e = r.site(name, KIND_PROBE)
         if e < 0:

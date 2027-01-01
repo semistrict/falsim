@@ -36,6 +36,8 @@ import {
   HDR_NAMES_USED,
   HDR_NODE_INCARNATION,
   HDR_NOW_NS,
+  HDR_POINT_PROBES,
+  HDR_POINT_PROBES_COUNT,
   HDR_STATE_ACTIVE,
   HDR_STATE_SLOTS,
   HDR_VERSION,
@@ -270,6 +272,37 @@ describe("in-guest /dev/falsim-cov region", () => {
     assert.equal(view.getBigUint64(EVENTS_OFFSET + EV_TIME, true), 55_000_000n);
     assert.equal(buf[EVENTS_OFFSET + EV_BUCKET], 1);
     assert.equal(buf[EVENTS_OFFSET + 3 * EVENT_SIZE + EV_BUCKET], 8);
+
+    // Dynamic synchronous probe points fire point() only when armed in header.
+    const markPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "falsim-pt-")), "mark");
+    fs.writeFileSync(markPath, "");
+    let pointWrites = 0;
+    const origWriteSync = fs.writeSync;
+    fs.writeSync = ((...args: Parameters<typeof fs.writeSync>) => {
+      if (args[1] instanceof Uint8Array && args[1].length === 0) {
+        pointWrites += 1;
+      }
+      return origWriteSync(...args);
+    }) as typeof fs.writeSync;
+    try {
+      _setMarkFdForTest(fs.openSync(markPath, "a"));
+      probe("recovery-done");
+      assert.equal(pointWrites, 0);
+
+      view.setUint32(HDR_POINT_PROBES_COUNT, 1, true);
+      view.setBigUint64(HDR_POINT_PROBES, h, true);
+      probe("unarmed-probe");
+      assert.equal(pointWrites, 0);
+      probe("recovery-done");
+      assert.equal(pointWrites, 1);
+
+      view.setUint32(HDR_POINT_PROBES_COUNT, 0, true);
+      probe("recovery-done");
+      assert.equal(pointWrites, 1);
+    } finally {
+      fs.writeSync = origWriteSync;
+      _setMarkFdForTest(-1);
+    }
 
     // Continuous progress probes (probeMax & probeMin).
     probeMax("streak", 3);

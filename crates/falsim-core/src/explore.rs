@@ -60,7 +60,7 @@ use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 use crate::session_db::{SessionDb, cluster_chunks_dir, cluster_db_path};
 
-const FRAME_MAGIC: [u8; 4] = *b"FLE5";
+const FRAME_MAGIC: [u8; 4] = *b"FLO1";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -83,6 +83,7 @@ pub enum BranchFault {
     StepClock { node: usize, delta_ns: u64 },
     SetClockDrift { node: usize, drift_ppm: i32 },
     SetEdgePause { ppm: u32, adaptive: bool },
+    SetProbePoints { hashes: Vec<u64> },
     StallDisk { node: usize, until_ns: u64 },
     UnstallDisk { node: usize },
     SetDiskError {
@@ -129,6 +130,9 @@ impl BranchFault {
             BranchFault::SetEdgePause { ppm, adaptive } => FaultKind::SetEdgePause {
                 ppm: *ppm,
                 adaptive: *adaptive,
+            },
+            BranchFault::SetProbePoints { hashes } => FaultKind::SetProbePoints {
+                hashes: hashes.clone(),
             },
             BranchFault::StallDisk { node, until_ns } => FaultKind::StallDisk {
                 node: *node,
@@ -186,6 +190,9 @@ impl BranchFault {
             FaultKind::SetEdgePause { ppm, adaptive } => Some(BranchFault::SetEdgePause {
                 ppm: *ppm,
                 adaptive: *adaptive,
+            }),
+            FaultKind::SetProbePoints { hashes } => Some(BranchFault::SetProbePoints {
+                hashes: hashes.clone(),
             }),
             FaultKind::StallDisk { node, until_ns } => Some(BranchFault::StallDisk {
                 node: *node,
@@ -714,6 +721,7 @@ struct RunCoverage {
     /// ordered by `(lo_node, lo_hash) <= (hi_node, hi_hash)`.
     #[serde(default)]
     cross_node_pairs: Vec<CrossNodePairObs>,
+    probe_pairs: Vec<order::Pair>,
     /// Black-box [`NetSwitch`] exchange/topology signatures: `(sig_hash, first_ns, focus_node)`.
     #[serde(default)]
     switch_sigs: Vec<(u64, u64, u16)>,
@@ -1867,6 +1875,7 @@ impl Sampler {
         trigger_probes: &[String],
         trigger_window: (u64, u64),
         watched_syscall_hits: &[(u16, u64, u8, u64)],
+        probe_trace: Option<&order::Trace>,
     ) -> Result<RunCoverage> {
         let now = cluster.cluster_ns();
         // Final zero-alloc scan captures any edges, probes, syscalls, carries,
@@ -2203,7 +2212,10 @@ impl Sampler {
                                 glob_trigger_patterns.iter().any(|p| glob_match(p, name))
                             });
                     if matched {
-                        trigger_candidates.push((node16, ev.hash, ev.bucket, ev.time_ns));
+                        let at_ns = probe_trace
+                            .and_then(|t| t.committed_end(node16, ev.hash, ev.bucket))
+                            .unwrap_or(ev.time_ns);
+                        trigger_candidates.push((node16, ev.hash, ev.bucket, at_ns));
                     }
                 }
             }
@@ -2241,6 +2253,7 @@ impl Sampler {
             point_first_ns,
             max_values,
             cross_node_pairs,
+            probe_pairs: Vec::new(),
             switch_sigs,
             names: names.into_iter().collect(),
             buggify_sites,
@@ -3232,6 +3245,9 @@ impl WarmCluster {
         .is_some();
         let rewind_us = t_rewind.elapsed().as_micros() as u64;
         self.cluster.set_record_nemesis_faults(false);
+        if trigger_window.is_some() {
+            observer.probe_trace.get_or_insert_default();
+        }
         observer.configure_syscall_trigger_watch(
             &syscall_trigger_patterns,
             eff_trigger_window,
@@ -3452,7 +3468,11 @@ impl WarmCluster {
             trigger_probes,
             eff_trigger_window,
             &watched_syscall_hits,
+            observer.probe_trace.as_ref(),
         )?;
+        if let Some(trace) = observer.probe_trace.take() {
+            coverage.probe_pairs = trace.pairs(&observer.lifecycle_resets);
+        }
         coverage.edge_pauses = coverage.edge_pauses.saturating_sub(self.root_edge_pauses);
         coverage.sched_fuzz_events = coverage
             .sched_fuzz_events
@@ -3510,6 +3530,7 @@ impl WarmCluster {
     }
 }
 
+pub(crate) mod order;
 mod verification;
 pub use verification::{FailureVerification, ShardVerification};
 mod warm_cache;
@@ -4975,6 +4996,8 @@ struct CorpusEntryWire {
     new_features: usize,
     new_probes: Vec<String>,
     #[serde(default)]
+    new_probe_orders: Vec<String>,
+    #[serde(default)]
     new_edges: Vec<(u16, u64, u32)>,
     #[serde(default)]
     new_edge_count: Option<usize>,
@@ -4999,6 +5022,7 @@ impl From<CorpusEntryWire> for CorpusEntry {
             found_ms: raw.found_ms,
             new_features: raw.new_features,
             new_probes: raw.new_probes,
+            new_probe_orders: raw.new_probe_orders,
             new_edges: raw.new_edges,
             new_edge_count,
             new_syscalls: raw.new_syscalls,
@@ -5022,6 +5046,9 @@ pub struct CorpusEntry {
     /// Probes it was the first run to reach, by name (or `#hash`, for a
     /// probe whose name no run's region held).
     pub new_probes: Vec<String>,
+    /// First observed directions of nearby, disjoint cross-node probe slices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub new_probe_orders: Vec<String>,
     /// Sample of edges it was the first run to take, as `(node, module key,
     /// index in the module's counter section, which is its index in the
     /// pc-table)`, capped at [`MAX_CORPUS_REPORT_NEW_EDGES`] to keep
@@ -5133,6 +5160,12 @@ pub struct SearchResult {
     /// Branches dispatched directly from probe-triggered fault fork points.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub trigger_forks: usize,
+    /// Distinct directed probe orders observed across the search.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub probe_orders: usize,
+    /// Branches dispatched to explore alternate probe orderings.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub order_forks: usize,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -5200,6 +5233,9 @@ pub struct ExploreCoverageDigest {
     /// Sorted hashes of reached cross-node concurrent probe pairs.
     #[serde(default)]
     pub cross_node_pair_hashes: Vec<u64>,
+    /// Sorted hashes of reached directed probe orderings.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub probe_order_hashes: Vec<u64>,
     /// Sorted hashes of reached black-box `NetSwitch` topology signatures.
     #[serde(default)]
     pub switch_sig_hashes: Vec<u64>,
@@ -5368,6 +5404,11 @@ fn rebase_and_validate_branch_fault(
         return Some(BranchFault::SetEdgePause {
             ppm: *ppm,
             adaptive: *adaptive,
+        });
+    }
+    if let BranchFault::SetProbePoints { hashes } = fault {
+        return Some(BranchFault::SetProbePoints {
+            hashes: falsim_vmm::coverage::normalize_point_probes(hashes),
         });
     }
     if !step_nemesis {
@@ -5592,7 +5633,9 @@ fn rebase_and_validate_branch_fault(
                 drift_ppm: *drift_ppm,
             })
         }
-        BranchFault::SetEdgePause { .. } => unreachable!("handled above"),
+        BranchFault::SetEdgePause { .. } | BranchFault::SetProbePoints { .. } => {
+            unreachable!("handled above")
+        }
     }
 }
 
@@ -6460,8 +6503,11 @@ struct Search<'a> {
     /// High-priority probe/syscall transition fork points populated when
     /// `cfg.trigger_probes` matches an event in a completed branch.
     trigger_frontier: BTreeMap<TriggerKey, TriggerPoint>,
+    orders: order::Frontier,
     /// Number of branches dispatched directly from `trigger_frontier`.
     trigger_forks: usize,
+    /// Number of branches dispatched directly from `orders`.
+    order_forks: usize,
     /// Total runs that observed each secondary key (tracks uniqueness & rarity).
     secondary_runs: HashMap<SecondaryKey, u64>,
     /// Organic discovery counts per `(node, point)` (excluding runs whose
@@ -6564,7 +6610,9 @@ impl<'a> Search<'a> {
             max_frontier: BTreeMap::new(),
             secondary_frontier: BTreeMap::new(),
             trigger_frontier: BTreeMap::new(),
+            orders: order::Frontier::default(),
             trigger_forks: 0,
+            order_forks: 0,
             secondary_runs: HashMap::new(),
             organic_point_runs: FxHashMap::default(),
             inherited_point_runs: FxHashMap::default(),
@@ -6818,6 +6866,16 @@ impl<'a> Search<'a> {
                     is_seed: true,
                 });
             }
+        }
+        // Leave at least every other slot for the ordinary and explicit
+        // trigger frontiers, even with many possibly causal pairs.
+        if self.cfg.mode == ExploreMode::Guided
+            && self.dispatched >= self.first_wave
+            && (self.dispatched - self.first_wave).is_multiple_of(2)
+            && let Some(job) = self.next_order_job(wid)
+        {
+            self.dispatched += 1;
+            return Some(job);
         }
         if let Some(b) = burst.as_mut() {
             if b.remaining > 0 && b.epoch == self.novel_point_epoch {
@@ -8949,7 +9007,12 @@ impl<'a> Search<'a> {
                 trigger_updates.push((key, at_ns));
             }
         }
-        if !trigger_updates.is_empty() {
+        let new_orders = if executed_lineage.is_empty() {
+            Vec::new()
+        } else {
+            self.orders.observe(&coverage.probe_pairs)
+        };
+        if !trigger_updates.is_empty() || !new_orders.is_empty() {
             self.novel_point_epoch += 1;
         }
         let secondary_win = primary_absent && new_secondary_count > 0;
@@ -8957,6 +9020,7 @@ impl<'a> Search<'a> {
             || rare_earlier_non_edge
             || !max_updates.is_empty()
             || secondary_admits
+            || !new_orders.is_empty()
             || !trigger_updates.is_empty();
         // When high-signal instrumentation (semantic states, explicit probes,
         // or max_probes) is active, prevent incidental single-edge hits and
@@ -8979,7 +9043,8 @@ impl<'a> Search<'a> {
         // `has_high_signal` is true, so MOpt learns which mutation operators
         // discover new states, probes, and syscalls instead of crediting every
         // branch equally for incidental SanCov edge hits.
-        let high_signal_mopt_win = has_non_edge_novel_point || new_max_record || secondary_win;
+        let high_signal_mopt_win =
+            has_non_edge_novel_point || new_max_record || secondary_win || !new_orders.is_empty();
         match job.target {
             Some(Target::Feature(f)) => {
                 let delta = if !has_high_signal {
@@ -9094,11 +9159,11 @@ impl<'a> Search<'a> {
                     Point::Edge { .. } => {}
                 }
             }
-            let mut novel_feature_hashes: Vec<u64> = non_edge_novelty
-                .features
+            let mut novel_feature_hashes: Vec<u64> = new_orders
                 .iter()
+                .map(|p| p.hash())
+                .chain(non_edge_novelty.features.iter().map(|f| hash_feature_u64(*f)))
                 .take(MAX_PERSISTED_ENTRY_FEATURE_HASHES)
-                .map(|f| hash_feature_u64(*f))
                 .collect();
             if novel_feature_hashes.len() < MAX_PERSISTED_ENTRY_FEATURE_HASHES {
                 for &(f, _, is_new_point) in &new_edge_candidates {
@@ -9123,6 +9188,11 @@ impl<'a> Search<'a> {
             novel_feature_hashes.sort_unstable();
             novel_feature_hashes.dedup();
             let id = self.corpus.len();
+            self.orders.enqueue(id, &coverage.probe_pairs);
+            let new_probe_orders = new_orders
+                .iter()
+                .map(|p| p.describe(|h| self.names.get(&h).cloned().unwrap_or_else(|| format!("#{h:016x}"))))
+                .collect();
             outcome.corpus_entry = Some(id);
             if total_new_features > 0 || rare_earlier_non_edge || rare_earlier_edge {
                 for &(f, t) in &earlier_non_edge {
@@ -9232,6 +9302,7 @@ impl<'a> Search<'a> {
                     found_ms: at_ms,
                     new_features: total_new_features,
                     new_probes: new_probes.into_iter().collect(),
+                    new_probe_orders,
                     new_edges: new_edges_sample,
                     new_edge_count: novel_edges,
                     new_syscalls,
@@ -9390,6 +9461,8 @@ impl<'a> Search<'a> {
         state_hashes.dedup();
         cross_node_state_pair_hashes.sort_unstable();
         cross_node_state_pair_hashes.dedup();
+        let probe_order_hashes = self.orders.seen_hashes();
+        let probe_orders = self.orders.seen_count();
         let buggify_site_hashes: Vec<u64> = self.buggify_site_hashes.iter().copied().collect();
         let coverage_digest = Some(ExploreCoverageDigest {
             format_version: COVERAGE_DIGEST_VERSION,
@@ -9398,6 +9471,7 @@ impl<'a> Search<'a> {
             state_hashes,
             cross_node_state_pair_hashes,
             cross_node_pair_hashes,
+            probe_order_hashes,
             switch_sig_hashes,
             buggify_site_hashes: buggify_site_hashes.clone(),
         });
@@ -9452,6 +9526,8 @@ impl<'a> Search<'a> {
             sched_fuzz_events: self.sched_fuzz_events,
             buggify_sites: self.buggify_site_hashes.len(),
             trigger_forks: self.trigger_forks,
+            probe_orders,
+            order_forks: self.order_forks,
             cross_node_pairs,
             state_features,
             cross_node_state_pairs,
@@ -10629,6 +10705,10 @@ pub(crate) fn schedule_recovery(cfg: &mut ClusterConfig, quiesce_at_ns: u64) {
                 ppm: 0,
                 adaptive: false,
             },
+        );
+        push(
+            &mut cfg.network.faults,
+            FaultKind::SetProbePoints { hashes: Vec::new() },
         );
     }
     push(&mut cfg.network.faults, FaultKind::Heal);
@@ -12878,6 +12958,12 @@ pub struct ExploreReport {
     /// Branches dispatched directly from probe-triggered fault fork points.
     #[serde(default, skip_serializing_if = "is_zero_usize")]
     pub trigger_forks: usize,
+    /// Distinct directed probe orders observed across the search.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub probe_orders: usize,
+    /// Branches dispatched to explore alternate probe orderings.
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub order_forks: usize,
     /// Distinct concurrent cross-node probe pairs observed across the search.
     #[serde(default)]
     pub cross_node_pairs: usize,
@@ -13741,6 +13827,8 @@ pub fn explore_cluster_spec(
         buggify_sites: found.buggify_sites,
         trigger_probes,
         trigger_forks: found.trigger_forks,
+        probe_orders: found.probe_orders,
+        order_forks: found.order_forks,
         cross_node_pairs: found.cross_node_pairs,
         state_features: found.state_features,
         cross_node_state_pairs: found.cross_node_state_pairs,
@@ -13952,6 +14040,7 @@ pub fn merge_explore_reports(
     let mut max_points = 0usize;
     let mut max_buggify_sites = 0usize;
     let mut max_cross_node_pairs = 0usize;
+    let mut max_probe_orders = 0usize;
     let mut max_state_features = 0usize;
     let mut max_cross_node_state_pairs = 0usize;
     let mut max_switch_features = 0usize;
@@ -14084,6 +14173,7 @@ pub fn merge_explore_reports(
         max_points = max_points.max(r.points);
         max_buggify_sites = max_buggify_sites.max(r.buggify_sites);
         max_cross_node_pairs = max_cross_node_pairs.max(r.cross_node_pairs);
+        max_probe_orders = max_probe_orders.max(r.probe_orders);
         max_state_features = max_state_features.max(r.state_features);
         max_cross_node_state_pairs = max_cross_node_state_pairs.max(r.cross_node_state_pairs);
         max_switch_features = max_switch_features.max(r.switch_features);
@@ -14102,6 +14192,7 @@ pub fn merge_explore_reports(
         points,
         buggify_sites,
         cross_node_pairs,
+        probe_orders,
         state_features,
         cross_node_state_pairs,
         switch_features,
@@ -14112,6 +14203,7 @@ pub fn merge_explore_reports(
         let mut merged_states: BTreeSet<u64> = BTreeSet::new();
         let mut merged_state_pairs: BTreeSet<u64> = BTreeSet::new();
         let mut merged_pairs: BTreeSet<u64> = BTreeSet::new();
+        let mut merged_probe_orders: BTreeSet<u64> = BTreeSet::new();
         let mut merged_switches: BTreeSet<u64> = BTreeSet::new();
         let mut merged_buggify: BTreeSet<u64> = BTreeSet::new();
         for d in coverage_digests {
@@ -14125,6 +14217,7 @@ pub fn merge_explore_reports(
             merged_states.extend(d.state_hashes.iter().copied());
             merged_state_pairs.extend(d.cross_node_state_pair_hashes.iter().copied());
             merged_pairs.extend(d.cross_node_pair_hashes.iter().copied());
+            merged_probe_orders.extend(d.probe_order_hashes.iter().copied());
             merged_switches.extend(d.switch_sig_hashes.iter().copied());
             merged_buggify.extend(d.buggify_site_hashes.iter().copied());
         }
@@ -14138,6 +14231,7 @@ pub fn merge_explore_reports(
             exact_points.max(max_points),
             merged_buggify.len().max(max_buggify_sites),
             merged_pairs.len().max(max_cross_node_pairs),
+            merged_probe_orders.len().max(max_probe_orders),
             merged_states.len().max(max_state_features),
             merged_state_pairs.len().max(max_cross_node_state_pairs),
             merged_switches.len().max(max_switch_features),
@@ -14149,6 +14243,7 @@ pub fn merge_explore_reports(
             max_points.max(probes_set.len()),
             max_buggify_sites,
             max_cross_node_pairs,
+            max_probe_orders,
             max_state_features,
             max_cross_node_state_pairs,
             max_switch_features,
@@ -14257,6 +14352,8 @@ pub fn merge_explore_reports(
             .into_iter()
             .collect(),
         trigger_forks: reports.iter().map(|r| r.trigger_forks).sum(),
+        probe_orders,
+        order_forks: reports.iter().map(|r| r.order_forks).sum(),
         cross_node_pairs,
         state_features,
         cross_node_state_pairs,
@@ -14792,6 +14889,7 @@ mod tests {
                     BranchFault::StepClock { .. } => panic!("clock_step_prob_ppm is 0"),
                     BranchFault::SetClockDrift { .. } => panic!("clock_drift_prob_ppm is 0"),
                     BranchFault::SetEdgePause { .. } => panic!("edge_pause_adaptive is false"),
+                    BranchFault::SetProbePoints { .. } => {}
                     BranchFault::ReplaceNode { .. } => panic!("replace_prob_ppm is 0"),
                 }
             }
@@ -19341,6 +19439,8 @@ mod tests {
                 unreached_probes: unreached.iter().map(|s| (*s).to_string()).collect(),
                 trigger_probes: Vec::new(),
                 trigger_forks: 0,
+                probe_orders: 1,
+                order_forks: 1,
                 sancov: RegionStats::default(),
                 avg_rewind_ms: 2.0,
                 avg_branch_ms: 10.0,
@@ -19398,6 +19498,7 @@ mod tests {
             state_hashes: vec![40],
             cross_node_state_pair_hashes: vec![50],
             cross_node_pair_hashes: vec![10],
+            probe_order_hashes: vec![70],
             switch_sig_hashes: vec![20],
             buggify_site_hashes: vec![30],
         };
@@ -19408,6 +19509,7 @@ mod tests {
             state_hashes: vec![40, 41],
             cross_node_state_pair_hashes: vec![50, 51],
             cross_node_pair_hashes: vec![10, 11],
+            probe_order_hashes: vec![70, 71],
             switch_sig_hashes: vec![21],
             buggify_site_hashes: vec![30, 31],
         };
@@ -19442,6 +19544,8 @@ mod tests {
         // point 100 -> 0b0101 (2 bits), 200 -> 0b0010 (1 bit), 300 -> 0b0001 (1 bit) -> max(4, 10) = 10
         assert_eq!(merged.syscall_features, 3);
         assert_eq!(merged.cross_node_pairs, 2);
+        assert_eq!(merged.probe_orders, 2);
+        assert_eq!(merged.order_forks, 2);
         assert_eq!(merged.switch_features, 2);
         assert_eq!(merged.buggify_sites, 2);
         assert!(html_path.is_file());
@@ -22053,6 +22157,8 @@ mod tests {
             unreached_probes: Vec::new(),
             trigger_probes: Vec::new(),
             trigger_forks: 0,
+            probe_orders: 0,
+            order_forks: 0,
             sancov: RegionStats::default(),
             avg_rewind_ms: 0.0,
             avg_branch_ms: 1.0,
@@ -22105,5 +22211,141 @@ mod tests {
         assert_eq!(merged.corpus[2].new_edge_count, 100);
         assert_eq!(merged.corpus[3].new_edge_count, 5000);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn order_frontier_policy_and_set_probe_points_normalization() {
+        // 1. Clog-only nemesis uses ClogNode + SetProbePoints (never Pause).
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.template.nemesis = Some(NemesisConfig {
+            clog_prob_ppm: 100_000,
+            pause_prob_ppm: 0,
+            eligible_nodes: vec![0, 1],
+            ..NemesisConfig::default()
+        });
+        let mut s = Search::new(&cfg, 0, 1, 2);
+        let job0 = s.next_job().expect("root job");
+        let mut r0 = result(&[(feature(1), 10_000_000)], 50_000_000);
+        let mut trace = order::Trace::default();
+        trace.record(
+            0,
+            0,
+            10_000_000,
+            12_000_000,
+            &[falsim_vmm::coverage::Event {
+                hash: 101,
+                bucket: 1,
+                time_ns: 12_000_000,
+            }],
+        );
+        trace.record(
+            1,
+            0,
+            15_000_000,
+            17_000_000,
+            &[falsim_vmm::coverage::Event {
+                hash: 202,
+                bucket: 1,
+                time_ns: 17_000_000,
+            }],
+        );
+        r0.coverage.probe_pairs = trace.pairs(&[]);
+        s.take(job0, r0);
+
+        let order_job = s.next_job().expect("order reversal job");
+        let last = order_job.lineage.last().expect("step");
+        assert!(
+            last.faults
+                .iter()
+                .any(|f| matches!(f, BranchFault::SetProbePoints { hashes } if hashes == &[101, 202])),
+            "expected SetProbePoints for both hashes: {:?}",
+            last.faults
+        );
+        assert!(
+            last.faults
+                .iter()
+                .any(|f| matches!(f, BranchFault::ClogNode { node: 0, .. })),
+            "expected ClogNode on earlier node 0 when only clogs are allowed: {:?}",
+            last.faults
+        );
+        assert!(
+            !last
+                .faults
+                .iter()
+                .any(|f| matches!(f, BranchFault::Pause { .. })),
+            "must not emit Pause when pause_prob_ppm == 0"
+        );
+
+        // 2. Same-node pairs never emit Pause even when pause_prob_ppm > 0.
+        let mut cfg_same = config(ExploreMode::Guided);
+        cfg_same.template.nemesis = Some(NemesisConfig {
+            pause_prob_ppm: 100_000,
+            eligible_nodes: vec![0],
+            ..NemesisConfig::default()
+        });
+        let mut s_same = Search::new(&cfg_same, 0, 1, 1);
+        let j0 = s_same.next_job().expect("root");
+        let mut r_same = result(&[(feature(1), 10_000_000)], 50_000_000);
+        let mut t_same = order::Trace::default();
+        t_same.record(
+            0,
+            0,
+            10_000_000,
+            12_000_000,
+            &[
+                falsim_vmm::coverage::Event {
+                    hash: 301,
+                    bucket: 1,
+                    time_ns: 12_000_000,
+                },
+                falsim_vmm::coverage::Event {
+                    hash: 302,
+                    bucket: 1,
+                    time_ns: 12_000_000,
+                },
+            ],
+        );
+        r_same.coverage.probe_pairs = t_same.pairs(&[]);
+        s_same.take(j0, r_same);
+
+        let j1 = s_same.next_job().expect("same-node order job");
+        let step1 = j1.lineage.last().expect("step");
+        assert!(
+            step1
+                .faults
+                .iter()
+                .any(|f| matches!(f, BranchFault::SetProbePoints { hashes } if hashes == &[301, 302])),
+            "expected SetProbePoints for same-node pair: {:?}",
+            step1.faults
+        );
+        assert!(
+            !step1
+                .faults
+                .iter()
+                .any(|f| matches!(f, BranchFault::Pause { .. })),
+            "same-node pair must never pause whole node: {:?}",
+            step1.faults
+        );
+
+        // 3. BranchFault::SetProbePoints normalizes even with nemesis disabled.
+        let norm = rebase_and_validate_branch_fault(
+            &BranchFault::SetProbePoints {
+                hashes: vec![0, 50, 10, 50],
+            },
+            false,
+            10_000_000,
+            10_000_000,
+            u64::MAX,
+            2,
+            &[false, false],
+            None,
+            false,
+        );
+        assert_eq!(
+            norm,
+            Some(BranchFault::SetProbePoints {
+                hashes: vec![10, 50]
+            })
+        );
     }
 }

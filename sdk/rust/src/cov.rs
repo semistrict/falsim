@@ -59,6 +59,9 @@ const NODE_INCARNATION: usize = 116;
 pub const STATE_SLOTS: usize = 32;
 const STATE_ACTIVE_OFFSET: usize = 128;
 const STATE_SLOTS_OFFSET: usize = 160;
+const MAX_POINT_PROBES: usize = 16;
+const POINT_PROBES_COUNT: usize = 416;
+const POINT_PROBES_OFFSET: usize = 424;
 const EVENTS_OFFSET: usize = 0x10000;
 const EVENT_SIZE: usize = 24;
 const EVENTS: u32 = 4096;
@@ -363,11 +366,13 @@ impl Site {
     }
 
     /// Counts a hit of this probe, on its site's exact count, and logs an
-    /// event when the count enters a new bucket.
+    /// event when the count enters a new bucket. Takes a synchronous schedule
+    /// point only when the host armed this probe hash in the coverage header.
     pub fn probe(&self) {
         let Some(r) = region() else {
             return;
         };
+        maybe_probe_point(r, self.hash);
         let Some(e) = self.entry(r) else {
             return;
         };
@@ -444,6 +449,19 @@ impl Site {
         let call = r.u64(e + SITE_CALLS).fetch_add(1, Ordering::Relaxed) + 1;
         let ppm = ppm.unwrap_or_else(|| r.u32(BUGGIFY_FIRE_PPM).load(Ordering::Relaxed));
         draw(seed, self.hash, call) % 1_000_000 < u64::from(ppm)
+    }
+}
+
+fn maybe_probe_point(r: Region, hash: u64) {
+    let count = r.u32(POINT_PROBES_COUNT).load(Ordering::Relaxed) as usize;
+    if count == 0 {
+        return;
+    }
+    for i in 0..count.min(MAX_POINT_PROBES) {
+        if r.u64(POINT_PROBES_OFFSET + i * 8).load(Ordering::Relaxed) == hash {
+            crate::point();
+            return;
+        }
     }
 }
 

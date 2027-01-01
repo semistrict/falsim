@@ -1848,6 +1848,12 @@ fn print_explore_summary(
         if report.sched_fuzz_events > 0 {
             println!("  sched fuzz events: {}", report.sched_fuzz_events);
         }
+        if report.probe_orders > 0 || report.order_forks > 0 {
+            println!(
+                "  probe orders: {} directed orders ({} targeted forks)",
+                report.probe_orders, report.order_forks
+            );
+        }
         if report.cross_node_pairs > 0
             || report.switch_features > 0
             || report.state_features > 0

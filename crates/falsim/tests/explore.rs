@@ -1873,3 +1873,211 @@ fn explore_dispatches_guest_control_and_falsim_test_runs_fork_suite() {
     assert!(junit.contains("name=\"alpha\""));
     assert!(junit.contains("name=\"beta\""));
 }
+
+fn build_probe_thread_race(root: &Path) {
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let sdk = repo().join("sdk/c");
+    let status = Command::new(&cc)
+        .args(["-static", "-O2", "-pthread", "-o"])
+        .arg(root.join("probe_thread_race"))
+        .arg("-I")
+        .arg(&sdk)
+        .arg(repo().join("crates/falsim-core/tests/guest/probe_thread_race.c"))
+        .status()
+        .unwrap_or_else(|e| panic!("running {cc}: {e}"));
+    assert!(
+        status.success(),
+        "{cc} failed to build probe_thread_race: {status}"
+    );
+}
+
+/// The first run publishes before the read. Permit pauses, but give the
+/// random nemesis no ticks and supply no time, victim, or trigger rule.
+#[test]
+fn guided_reverses_probe_order_and_replays_failure() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("order-root");
+    let dir = TempDir::new("order");
+    build_cov_probes(&root.0);
+    let spec_path = dir.0.join("cluster.json");
+    let repro_path = dir.0.join("repro.json");
+    let spec = serde_json::json!({
+        "name": "publish-race", "mem_mib": 128, "max_virtual_ms": 3000,
+        "network": {"subnet": "10.0.0.0/24", "latency_us": 500},
+        "nemesis": {"pause_prob_ppm": 1, "tick_ms": 5000},
+        "nodes": [
+            {"name": "writer", "root": root.0, "ip": "10.0.0.1",
+             "command": ["/cov_probes", "publish-race", "1"]},
+            {"name": "reader", "root": root.0, "ip": "10.0.0.2", "role": "driver",
+             "command": ["/cov_probes", "publish-race", "0"]}
+        ]
+    });
+    fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let out = dir.falsim().args([
+        "explore", "--mode", "guided", "--clock", "exits", "--warm-ms", "20",
+        "--branches", "2", "--jobs", "1", "--seed", "7", "--nemesis", "--no-warm-cache",
+        "--minimize", "--minimize-max-trials", "12", "--repro-out",
+    ]).arg(&repro_path).args(["--record-failure", "--json"]).arg(&spec_path).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}\n{}",
+        String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    let report: ExploreReport = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report.trigger_probes.is_empty());
+    assert!(report.probe_orders >= 2, "{report:?}");
+    assert!(report.order_forks >= 1, "{report:?}");
+    let orders: Vec<_> = report.corpus.iter().flat_map(|e| &e.new_probe_orders).collect();
+    assert_eq!(orders.len(), 2, "{report:?}");
+    assert!(orders[0].contains("publish[") && orders[0].starts_with("n0/"), "{orders:?}");
+    assert!(orders[1].contains("read[") && orders[1].starts_with("n1/"), "{orders:?}");
+    assert_eq!(report.corpus[1].parent, Some(0));
+    let fail = report.first_failure.as_ref().unwrap();
+    assert!(fail.failure_reasons.iter().any(|r| r.contains("read-before-publish")), "{fail:?}");
+    assert!(report.minimized_failure.is_some(), "expected minimized failure: {report:?}");
+    assert!(repro_path.is_file(), "expected exported reproducer JSON");
+    let home = dir.home();
+    let run = ClusterRun::find(&home, report.recorded_run_id.as_deref().unwrap()).unwrap();
+    let replay = run.replay(&home, CompareMachine::Every).unwrap();
+    assert!(replay.identical, "{replay:?}");
+}
+
+/// Two threads on one node use ONLY FALSIM_PROBE() (no falsim_point() and no
+/// nemesis). Guided exploration dynamically arms SetProbePoints for those
+/// probes on targeted branches, reverses worker_a -> worker_b into
+/// worker_b -> worker_a, catches the bug, and replays bit-for-bit.
+#[test]
+fn guided_arms_probe_points_for_same_node_thread_race_and_replays() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("thread-order-root");
+    let dir = TempDir::new("thread-order");
+    build_probe_thread_race(&root.0);
+    let spec_path = dir.0.join("cluster.json");
+    let spec = serde_json::json!({
+        "name": "thread-order-race",
+        "mem_mib": 128,
+        "max_virtual_ms": 3000,
+        "nodes": [
+            {"name": "app", "root": root.0, "ip": "10.0.0.1", "role": "driver",
+             "command": ["/probe_thread_race"]}
+        ]
+    });
+    fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
+    let out = dir.falsim().args([
+        "explore", "--mode", "guided", "--clock", "exits", "--warm-ms", "10",
+        "--branches", "10", "--jobs", "1", "--seed", "11", "--no-warm-cache",
+        "--record-failure", "--json",
+    ]).arg(&spec_path).output().unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}\n{}",
+        String::from_utf8_lossy(&out.stderr), String::from_utf8_lossy(&out.stdout));
+    let report: ExploreReport = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(report.trigger_probes.is_empty());
+    assert!(report.order_forks >= 1, "{report:?}");
+    let orders: Vec<_> = report.corpus.iter().flat_map(|e| &e.new_probe_orders).collect();
+    assert!(
+        orders.iter().any(|o| {
+            o.contains("worker_a[") && o.contains("-> n0/") && o.contains("worker_b[")
+                && o.find("worker_a[") < o.find("worker_b[")
+        }),
+        "expected initial worker_a -> worker_b order: {orders:?}"
+    );
+    assert!(
+        orders.iter().any(|o| {
+            o.contains("worker_b[") && o.contains("-> n0/") && o.contains("worker_a[")
+                && o.find("worker_b[") < o.find("worker_a[")
+        }),
+        "expected reversed worker_b -> worker_a order: {orders:?}"
+    );
+    let fail = report.first_failure.as_ref().unwrap();
+    assert!(
+        fail.lineage.iter().any(|s| s
+            .faults
+            .iter()
+            .any(|f| matches!(f, falsim_core::explore::BranchFault::SetProbePoints { hashes } if !hashes.is_empty()))),
+        "expected failing lineage to arm SetProbePoints: {:?}",
+        fail.lineage
+    );
+    assert!(
+        fail.failure_reasons.iter().any(|r| r.contains("worker-b-before-a")),
+        "{fail:?}"
+    );
+    let home = dir.home();
+    let run = ClusterRun::find(&home, report.recorded_run_id.as_deref().unwrap()).unwrap();
+    let replay = run.replay(&home, CompareMachine::Every).unwrap();
+    assert!(replay.identical, "{replay:?}");
+}
+
+/// Explicit event-triggered fault control (`after_probe`) uses the same
+/// slice-probe observer to drop B's handoff reply immediately after B logs
+/// `handoff_accepted`, and replays deterministically.
+#[test]
+fn after_probe_drops_handoff_reply_and_replays() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let root = TempDir::new("handoff-root");
+    let dir = TempDir::new("handoff");
+    build_cov_probes(&root.0);
+
+    // Baseline without `after_probe` passes.
+    let pass_spec = dir.0.join("pass.json");
+    let base = serde_json::json!({
+        "name": "handoff-pass",
+        "mem_mib": 128,
+        "max_virtual_ms": 3000,
+        "network": {"subnet": "10.0.0.0/24", "latency_us": 2000},
+        "nodes": [
+            {"name": "sender", "root": root.0, "ip": "10.0.0.1", "role": "driver",
+             "command": ["/cov_probes", "handoff-race", "1"]},
+            {"name": "receiver", "root": root.0, "ip": "10.0.0.2",
+             "command": ["/cov_probes", "handoff-race", "0"]}
+        ]
+    });
+    fs::write(&pass_spec, serde_json::to_vec(&base).unwrap()).unwrap();
+    let pass_out = dir.falsim().args(["run", "--clock", "exits"]).arg(&pass_spec).output().unwrap();
+    assert!(
+        pass_out.status.success(),
+        "baseline handoff must pass:\n{}\n{}",
+        String::from_utf8_lossy(&pass_out.stderr),
+        String::from_utf8_lossy(&pass_out.stdout)
+    );
+
+    // Adding `after_probe: "handoff_accepted"` drops B's reply to A cleanly.
+    let fail_spec = dir.0.join("fail.json");
+    let with_fault = serde_json::json!({
+        "name": "handoff-fail",
+        "mem_mib": 128,
+        "max_virtual_ms": 3000,
+        "network": {"subnet": "10.0.0.0/24", "latency_us": 2000},
+        "faults": [
+            {
+                "after_probe": "handoff_accepted",
+                "at_ms": 0,
+                "kind": "asymmetric_partition",
+                "blocked": [["receiver", "sender"]]
+            }
+        ],
+        "nodes": [
+            {"name": "sender", "root": root.0, "ip": "10.0.0.1", "role": "driver",
+             "command": ["/cov_probes", "handoff-race", "1"]},
+            {"name": "receiver", "root": root.0, "ip": "10.0.0.2",
+             "command": ["/cov_probes", "handoff-race", "0"]}
+        ]
+    });
+    fs::write(&fail_spec, serde_json::to_vec(&with_fault).unwrap()).unwrap();
+    let fail_out = dir.falsim().args(["run", "--clock", "exits", "--json"]).arg(&fail_spec).output().unwrap();
+    assert_eq!(
+        fail_out.status.code(),
+        Some(1),
+        "after_probe asymmetric partition must trigger handoff-ack-lost:\n{}\n{}",
+        String::from_utf8_lossy(&fail_out.stderr),
+        String::from_utf8_lossy(&fail_out.stdout)
+    );
+    let summary: serde_json::Value = serde_json::from_slice(&fail_out.stdout).unwrap();
+    let run_id = summary["id"].as_str().expect("recorded cluster run id");
+    let home = dir.home();
+    let run = ClusterRun::find(&home, run_id).unwrap();
+    let replay = run.replay(&home, CompareMachine::Every).unwrap();
+    assert!(replay.identical, "{replay:?}");
+}

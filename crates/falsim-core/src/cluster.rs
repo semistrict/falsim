@@ -2893,14 +2893,22 @@ pub fn prepare_cluster(
 
     let mut faults = Vec::new();
     let mut signal_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
+    let mut probe_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
     let mut recovery_at_ns = None;
     for f in &spec_file.faults {
         let at_ns = f.at_ms.saturating_mul(1_000_000);
+        if f.after_signal.is_some() && f.after_probe.is_some() {
+            bail!("fault cannot specify both after_signal and after_probe");
+        }
         let kind = match f.kind.as_str() {
             "recover" => {
-                if f.after_signal.is_some() || recovery_at_ns.is_some() || at_ns == 0
+                if f.after_signal.is_some()
+                    || f.after_probe.is_some()
+                    || recovery_at_ns.is_some()
+                    || at_ns == 0
                     || max_virtual_ns.is_none_or(|end| at_ns >= end)
-                    || !roles.contains(&NodeRole::Driver) {
+                    || !roles.contains(&NodeRole::Driver)
+                {
                     bail!("recover requires a driver and a single absolute 0 < at_ms < max_virtual_ms");
                 }
                 recovery_at_ns = Some(at_ns);
@@ -3024,6 +3032,13 @@ pub fn prepare_cluster(
             signal_faults.entry(name.clone()).or_default().push((at_ns, kind));
             continue;
         }
+        if let Some(name) = &f.after_probe {
+            if name.trim().is_empty() || f.until_ms.is_some_and(|end| end <= f.at_ms) {
+                bail!("after_probe needs a nonempty probe name and until_ms greater than at_ms");
+            }
+            probe_faults.entry(name.clone()).or_default().push((at_ns, kind));
+            continue;
+        }
         faults.push(ScheduledFault {
             at_ns,
             at_step: None,
@@ -3134,6 +3149,8 @@ pub fn prepare_cluster(
     let net_config = NetSwitchConfig {
         recovery_at_ns,
         signal_faults,
+        probe_faults,
+        point_probes: Vec::new(),
         node_count: spec_file.nodes.len(),
         latency_ns,
         jitter_ns: effective_jitter_ns,
@@ -6966,6 +6983,7 @@ impl SyscallTriggerWatch {
 
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
+    pub(crate) probe_trace: Option<crate::explore::order::Trace>,
     pub(crate) statuses: Vec<Option<i32>>,
     pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
     /// Crash/restart lifecycle boundaries `(ns, node, kind)` so cross-node pair
@@ -7008,6 +7026,7 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn new(nodes: usize) -> Self {
         Self {
+            probe_trace: None,
             statuses: vec![None; nodes],
             failed_assertions: vec![Vec::new(); nodes],
             lifecycle_resets: Vec::new(),
@@ -7042,6 +7061,7 @@ impl InMemoryJudgeObserver {
             .map(|g| ((g.node, g.id.clone()), g))
             .collect();
         Self {
+            probe_trace: None,
             statuses,
             failed_assertions,
             lifecycle_resets,
@@ -7232,6 +7252,23 @@ impl InMemoryJudgeObserver {
 }
 
 impl ClusterObserver for InMemoryJudgeObserver {
+    fn wants_slice_probes(&self) -> bool {
+        self.probe_trace.as_ref().is_some_and(|t| !t.full())
+    }
+
+    fn slice_probes(
+        &mut self,
+        node: usize,
+        boot: u32,
+        start_ns: u64,
+        end_ns: u64,
+        events: &[falsim_vmm::coverage::Event],
+    ) {
+        if let Some(trace) = &mut self.probe_trace {
+            trace.record(node, boot, start_ns, end_ns, events);
+        }
+    }
+
     fn wants_trace_records(&self) -> bool {
         false
     }
@@ -11647,5 +11684,151 @@ mod keyframe_file_tests {
         assert_eq!(df_back.io_error_ppm, 50_000);
         assert!(!df_back.arm_after_mount);
         assert!(df_back.fail_writes_only);
+    }
+
+    #[test]
+    fn after_probe_validation_and_cluster_id_compatibility() {
+        let base_net = NetSwitchConfig::default();
+        let base_json = serde_json::to_string(&base_net).unwrap();
+        assert!(!base_json.contains("probe_faults"));
+        assert!(!base_json.contains("point_probes"));
+        let base_id = compute_cluster_id(
+            &[],
+            &serde_json::to_value(&base_net).unwrap(),
+            StopWhen::All,
+            None,
+            50_000,
+        );
+
+        let mut with_probe_fault = NetSwitchConfig::default();
+        with_probe_fault.probe_faults.insert(
+            "handoff_accepted".to_string(),
+            vec![(0, FaultKind::Pause { node: 0 })],
+        );
+        let probe_json = serde_json::to_string(&with_probe_fault).unwrap();
+        assert!(probe_json.contains("probe_faults"));
+        let probe_id = compute_cluster_id(
+            &[],
+            &serde_json::to_value(&with_probe_fault).unwrap(),
+            StopWhen::All,
+            None,
+            50_000,
+        );
+        assert_ne!(base_id, probe_id);
+
+        let with_point_probes = NetSwitchConfig {
+            point_probes: vec![42],
+            ..NetSwitchConfig::default()
+        };
+        let pt_json = serde_json::to_string(&with_point_probes).unwrap();
+        assert!(pt_json.contains("point_probes"));
+        let pt_id = compute_cluster_id(
+            &[],
+            &serde_json::to_value(&with_point_probes).unwrap(),
+            StopWhen::All,
+            None,
+            50_000,
+        );
+        assert_ne!(base_id, pt_id);
+
+        // Spec validation rejects ambiguous or empty `after_probe` faults.
+        let make_spec = |fault: falsim_trace::cluster::FaultSpecFile| ClusterSpecFile {
+            name: "validate-after-probe".into(),
+            mem_mib: Some(128),
+            cores: Some(1),
+            stop_when: Some("all".into()),
+            max_virtual_ms: Some(1000),
+            slice_us: None,
+            sched_fuzz_ppm: 0,
+            packages: Vec::new(),
+            network: falsim_trace::cluster::NetworkSpecFile::default(),
+            faults: vec![fault],
+            nemesis: None,
+            corpus_in: None,
+            corpus_out: None,
+            trigger_probes: Vec::new(),
+            ebpf: Vec::new(),
+            nodes: vec![falsim_trace::cluster::NodeSpecFile {
+                name: "n0".into(),
+                ip: Some("10.0.0.1".into()),
+                root: Some(PathBuf::from("/nonexistent")),
+                root_hash: None,
+                image: None,
+                build: None,
+                packages: Vec::new(),
+                entrypoint: None,
+                cwd: None,
+                command: vec!["/bin/true".into()],
+                env: Vec::new(),
+                uid: None,
+                gid: None,
+                mem_mib: None,
+                cores: None,
+                clock_skew_ms: 0,
+                clock_drift_ppm: 0,
+                role: Some("driver".into()),
+                zone: None,
+                rack: None,
+                dc: None,
+                display: false,
+                display_width: None,
+                display_height: None,
+                disk_mib: None,
+                disk_image: None,
+                disk_mount: None,
+                nested_kvm: false,
+                files: Vec::new(),
+                mounts: Vec::new(),
+                aliases: Vec::new(),
+                extra_hosts: Vec::new(),
+                ebpf: Vec::new(),
+            }],
+        };
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home::at(tmp.path().to_path_buf()).unwrap();
+        let kernel = tmp.path().join("vmlinux");
+        let initrd = tmp.path().join("initrd");
+        fs::write(&kernel, b"k").unwrap();
+        fs::write(&initrd, b"i").unwrap();
+        let guest = Guest {
+            kernel,
+            initrd,
+            kernel_debug: None,
+        };
+        let opts = ClusterRunOptions::default();
+        let bad_both = make_spec(falsim_trace::cluster::FaultSpecFile {
+            after_signal: Some("sig".into()),
+            after_probe: Some("prb".into()),
+            at_ms: 0,
+            kind: "pause".into(),
+            groups: Vec::new(),
+            blocked: Vec::new(),
+            node: Some("n0".into()),
+            until_ms: None,
+            io_error_ppm: None,
+        });
+        assert!(
+            prepare_cluster(&home, &guest, &bad_both, tmp.path(), "test", &opts)
+                .unwrap_err()
+                .to_string()
+                .contains("both after_signal and after_probe")
+        );
+        let bad_empty = make_spec(falsim_trace::cluster::FaultSpecFile {
+            after_signal: None,
+            after_probe: Some("   ".into()),
+            at_ms: 0,
+            kind: "pause".into(),
+            groups: Vec::new(),
+            blocked: Vec::new(),
+            node: Some("n0".into()),
+            until_ms: None,
+            io_error_ppm: None,
+        });
+        assert!(
+            prepare_cluster(&home, &guest, &bad_empty, tmp.path(), "test", &opts)
+                .unwrap_err()
+                .to_string()
+                .contains("after_probe needs a nonempty probe name")
+        );
     }
 }

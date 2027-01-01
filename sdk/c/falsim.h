@@ -236,6 +236,9 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
 #define FALSIM_COV_STATE_SLOTS 32u
 #define FALSIM_COV_STATE_ACTIVE 128u
 #define FALSIM_COV_STATE_SLOTS_OFFSET 160u
+#define FALSIM_COV_MAX_POINT_PROBES 16u
+#define FALSIM_COV_POINT_PROBES_COUNT 416u
+#define FALSIM_COV_POINT_PROBES_OFFSET 424u
 #define FALSIM_COV_EVENTS_OFFSET 0x10000u
 #define FALSIM_COV_EVENT_SIZE 24u
 #define FALSIM_COV_EVENTS 4096u
@@ -470,9 +473,30 @@ static inline void falsim_cov_event(unsigned char *cov, uint64_t hash, unsigned 
 	__atomic_store_n(falsim_cov_u64(e, FALSIM_EV_HASH), hash, __ATOMIC_RELEASE);
 }
 
+static inline void falsim_maybe_probe_point(unsigned char *cov, uint64_t hash)
+{
+	uint32_t count =
+		__atomic_load_n(falsim_cov_u32(cov, FALSIM_COV_POINT_PROBES_COUNT), __ATOMIC_RELAXED);
+
+	if (count == 0)
+		return;
+	if (count > FALSIM_COV_MAX_POINT_PROBES)
+		count = FALSIM_COV_MAX_POINT_PROBES;
+	for (uint32_t i = 0; i < count; i++) {
+		uint64_t target = __atomic_load_n(
+			falsim_cov_u64(cov, FALSIM_COV_POINT_PROBES_OFFSET + i * 8u),
+			__ATOMIC_RELAXED);
+		if (target == hash) {
+			falsim_point();
+			return;
+		}
+	}
+}
+
 /*
  * A probe hit: one more on its site's exact count, and an event when the
- * count enters a new bucket.
+ * count enters a new bucket. Takes a synchronous schedule point only when
+ * the host armed this probe hash in the coverage header.
  */
 static inline void falsim_probe_at(unsigned char **cached, const char *name, uint64_t hash)
 {
@@ -480,6 +504,7 @@ static inline void falsim_probe_at(unsigned char **cached, const char *name, uin
 
 	if (!cov)
 		return;
+	falsim_maybe_probe_point(cov, hash);
 	unsigned char *e = falsim_site_cached(cov, cached, hash, name, FALSIM_KIND_PROBE);
 
 	if (!e)

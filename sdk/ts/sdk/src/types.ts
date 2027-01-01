@@ -750,6 +750,7 @@ export interface NetworkSpecFile {
 /** Scripted fault entry in a wire spec (`FaultSpecFile`). */
 export interface FaultSpecFile {
   after_signal?: string;
+  after_probe?: string;
   at_ms: number;
   kind: string;
   groups?: string[][];
@@ -1064,6 +1065,7 @@ export interface ExploreCorpusEntry {
   found_ms: number;
   new_features: number;
   new_probes: string[];
+  new_probe_orders?: string[];
   new_edges?: [number, number, number][];
   new_edge_count?: number;
   new_syscalls?: [number, string][];
@@ -1161,6 +1163,8 @@ export interface ExploreReport {
   buggify_sites?: number;
   trigger_probes?: string[];
   trigger_forks?: number;
+  probe_orders?: number;
+  order_forks?: number;
   cross_node_pairs?: number;
   state_features?: number;
   cross_node_state_pairs?: number;

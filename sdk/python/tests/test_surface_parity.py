@@ -595,7 +595,13 @@ class SurfaceParityTests(unittest.TestCase):
                     "node": "n1",
                     "until_ms": 1_500,
                     "io_error_ppm": 50_000,
-                }
+                },
+                {
+                    "at_ms": 0,
+                    "after_probe": "handoff_accepted",
+                    "kind": "asymmetric_partition",
+                    "blocked": [["n2", "n1"]],
+                },
             ],
             "nemesis": Nemesis(replace_prob_ppm=10_000, disk_stall_prob_ppm=5_000).to_dict(),
             "corpus_in": "corpus/in.json",
