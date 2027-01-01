@@ -189,7 +189,7 @@ fn resolve_server_launch_with(
 
     // 2. Matching `falsim` on PATH with guest images available -> use verbatim.
     if let Some(launch) = find_matching_path_binary(
-        set("PATH").as_ref(),
+        var("PATH").as_ref(),
         expected_version,
         platform,
         has_kernel_env,
