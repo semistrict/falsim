@@ -20,7 +20,7 @@ use super::engine::{
     UntilViolation, Value, Violation, stop_default, stop_default_antecedent_hits,
 };
 use super::snapshot::{
-    ClusterSnapshot, SnapshotEvent, VirtualTime, decode_guest_event, decode_net_event,
+    AccessedFacts, ClusterSnapshot, SnapshotEvent, VirtualTime, decode_guest_event, decode_net_event,
 };
 use super::spec::{LtlFact, LtlPropertyResult, LtlPropertyStatus, LtlViolation};
 
@@ -97,8 +97,8 @@ impl LtlMonitor {
         let mut needs_full_trace = false;
         for prop in properties {
             needs_full_trace |= prop.full_trace_records;
-            let has_implication = prop.formula.contains_dynamic_implication;
             let formula = prop.formula.into_nnf();
+            let has_implication = formula.has_implication();
             let property_hash = hash_str(&prop.id);
             active.push(ActiveProperty {
                 id: prop.id,
@@ -375,7 +375,11 @@ impl LtlMonitor {
             self.finalized = true;
             let cutoff = VirtualTime(final_ns);
             for prop in &mut self.properties {
-                let residual = prop.residual.take();
+                let residual = if prop.steps_evaluated == 0 && !prop.terminated {
+                    Some(prop.unstarted(&self.snapshot, cutoff))
+                } else {
+                    prop.residual.take()
+                };
                 let undecided = std::mem::take(&mut prop.undecided);
                 if !prop.violations.is_empty() && self.stop_on_first_violation {
                     continue;
@@ -539,18 +543,9 @@ impl LtlMonitor {
 
             let mut saw_dynamic_implication = false;
             let mut thunk = |func: &ThunkFn, negated: bool| -> Result<_, Infallible> {
-                let view = snapshot.view();
-                let produced = func.eval(&view);
-                if produced.contains_dynamic_implication {
-                    saw_dynamic_implication = true;
-                }
-                let facts = view.into_facts();
-                let syntax = if negated {
-                    Syntax::Not(Box::new(produced.syntax))
-                } else {
-                    produced.syntax
-                };
-                Ok((syntax.nnf(), facts))
+                let (formula, facts) = evaluate_thunk(snapshot, func, negated);
+                saw_dynamic_implication |= formula.has_implication();
+                Ok((formula, facts))
             };
 
             let mut evaluator = Evaluator::new(&mut thunk)
@@ -632,6 +627,51 @@ impl LtlMonitor {
                 }
             }
         }
+    }
+}
+
+fn evaluate_thunk(
+    snapshot: &ClusterSnapshot,
+    func: &ThunkFn,
+    negated: bool,
+) -> (Formula<RustDomain>, AccessedFacts) {
+    let view = snapshot.view();
+    let produced = func.eval(&view).syntax;
+    let facts = view.into_facts();
+    let syntax = if negated {
+        Syntax::Not(Box::new(produced))
+    } else {
+        produced
+    };
+    (syntax.nnf(), facts)
+}
+
+impl ActiveProperty {
+    /// Residual of a property that never saw an event.
+    fn unstarted(
+        &mut self,
+        snapshot: &ClusterSnapshot,
+        time: VirtualTime,
+    ) -> Residual<RustDomain> {
+        let mut has_implication = self.has_implication;
+        let mut thunk = |func: &ThunkFn, negated: bool| -> Result<_, Infallible> {
+            let (formula, facts) = evaluate_thunk(snapshot, func, negated);
+            has_implication |= formula.has_implication();
+            Ok((formula, facts))
+        };
+        let residual = match Evaluator::new(&mut thunk).unstarted(&self.formula, time) {
+            Ok(residual) => residual,
+            Err(EvalError::ResourceExhausted { limit, active }) => {
+                Residual::False(Violation::ResourceExhausted {
+                    time,
+                    limit,
+                    active,
+                })
+            }
+            Err(EvalError::Thunk(never)) => match never {},
+        };
+        self.has_implication = has_implication;
+        residual
     }
 }
 
@@ -742,6 +782,8 @@ const MAX_PROOF_BYTES: usize = 16 * 1024;
 /// Encoded size kept for one observed value inside a proof.
 const MAX_FACT_VALUE_BYTES: usize = 1024;
 const MAX_SUMMARY_BYTES: usize = 4096;
+/// Encoded size kept for a scenario taken from a formula's label.
+const MAX_SCENARIO_BYTES: usize = 512;
 
 fn shorten(text: &mut String, max: usize) {
     if text.len() > max {
@@ -784,6 +826,9 @@ fn build_violation(
     shorten(&mut summary, MAX_SUMMARY_BYTES);
     bound_proof(&mut proof);
     let last_fact = proof.last();
+    if let Some(scenario) = &mut derived_scenario {
+        shorten(scenario, MAX_SCENARIO_BYTES);
+    }
     let scenario = explicit_scenario.map(str::to_string).or(derived_scenario);
     LtlViolation {
         property_id: property_id.to_string(),

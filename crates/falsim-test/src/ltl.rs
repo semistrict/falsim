@@ -55,6 +55,9 @@ pub struct FeedBatch {
     pub events: Vec<FeedEvent>,
 }
 
+/// Verdict bytes put in one report, well under the 64 KiB request limit.
+const MAX_VERDICT_BYTES: usize = 32 * 1024;
+
 /// Guest-side streaming LTL driver wired to `http://falsim/sim/feed`,
 /// `http://falsim/sim/observe`, and `http://falsim/sim/ltl`.
 ///
@@ -72,7 +75,9 @@ pub struct FeedBatch {
 ///   fail-fast stopping, and scorecard/reproducer reporting.
 ///
 /// A failed call can be retried. Reports stay queued until the host
-/// acknowledges them, and the host ignores ones it already has.
+/// acknowledges them, and the host ignores ones it already has. After
+/// [`GuestMonitor::observe`] fails, repeating it with the same arguments
+/// completes that observation and does not add a second one.
 #[derive(Clone, Debug)]
 pub struct GuestMonitor {
     monitor: LtlMonitor,
@@ -87,6 +92,9 @@ pub struct GuestMonitor {
     queued_violations: Vec<usize>,
     /// Reports the host has not acknowledged yet, oldest first.
     outbox: VecDeque<Value>,
+    /// Observation whose `observe` call has not succeeded yet, and its number.
+    unconfirmed: Option<Value>,
+    observations: u64,
     /// Last cursor queued as an acknowledgement.
     acked_seq: u64,
     /// Host-assigned id, present once registered.
@@ -125,6 +133,8 @@ impl GuestMonitor {
             cursor_seq: 0,
             last_ns: 0,
             outbox: VecDeque::new(),
+            unconfirmed: None,
+            observations: 0,
             acked_seq: 0,
             host_id: None,
             verdicts: None,
@@ -132,8 +142,45 @@ impl GuestMonitor {
         }
     }
 
+    /// Names this monitor's registration, which is otherwise unique to the
+    /// object. A monitor rebuilt with the same name and properties takes over
+    /// the registration, so a retry of [`GuestMonitor::start`] should use
+    /// [`GuestMonitor::start_named`]. Names are per node. Call before
+    /// registering.
+    pub fn named(mut self, registration: impl Into<String>) -> Self {
+        self.registration = registration.into();
+        self
+    }
+
+    /// Like [`GuestMonitor::start`], and safe to repeat if it fails or is
+    /// cancelled. See [`GuestMonitor::named`].
+    pub fn start_named(
+        registration: impl Into<String>,
+        properties: Vec<LtlProperty>,
+    ) -> Result<Self> {
+        let meta = crate::sim::meta().context("reading /meta for GuestMonitor")?;
+        let mut mon = Self::new(node_names_from_meta(&meta), properties).named(registration);
+        mon.register()?;
+        Ok(mon)
+    }
+
+    /// Async version of [`GuestMonitor::start_named`].
+    pub async fn start_named_async(
+        registration: impl Into<String>,
+        properties: Vec<LtlProperty>,
+    ) -> Result<Self> {
+        let meta = crate::sim::meta_async()
+            .await
+            .context("reading /meta for GuestMonitor")?;
+        let mut mon = Self::new(node_names_from_meta(&meta), properties).named(registration);
+        mon.register_async().await?;
+        Ok(mon)
+    }
+
     /// Reads cluster node names from `GET /meta`, constructs the monitor, and
     /// registers it with `POST /sim/ltl` so the host enforces driver liveness.
+    /// If this fails after the host registered the monitor, the run fails
+    /// because nothing finishes it. Use [`GuestMonitor::start_named`] to retry.
     pub fn start(properties: Vec<LtlProperty>) -> Result<Self> {
         let meta = crate::sim::meta().context("reading /meta for GuestMonitor")?;
         let mut mon = Self::new(node_names_from_meta(&meta), properties);
@@ -179,7 +226,8 @@ impl GuestMonitor {
         key: &str,
         value: impl Serialize,
     ) -> Result<u64> {
-        let resp = crate::sim::observe(node, key, value)?;
+        let request = self.observation(node, key, serde_json::to_value(value)?);
+        let resp = crate::sim::call("observe", request)?;
         self.poll()?;
         self.ensure_consumed(&resp)
     }
@@ -191,7 +239,8 @@ impl GuestMonitor {
         key: &str,
         value: impl Serialize,
     ) -> Result<u64> {
-        let resp = crate::sim::observe_async(node, key, value).await?;
+        let request = self.observation(node, key, serde_json::to_value(value)?);
+        let resp = crate::sim::call_async("observe", request).await?;
         self.poll_async().await?;
         self.ensure_consumed(&resp)
     }
@@ -242,8 +291,12 @@ impl GuestMonitor {
         }
         let verdicts = self.decide(budget_cutoff);
         if !self.finished {
+            let (parts, last) = self.final_reports(&verdicts);
             self.flush()?;
-            crate::sim::ltl(self.final_report(&verdicts))?;
+            for part in parts {
+                crate::sim::ltl(part)?;
+            }
+            crate::sim::ltl(last)?;
             self.finished = true;
         }
         Ok(verdicts)
@@ -264,8 +317,12 @@ impl GuestMonitor {
         }
         let verdicts = self.decide(budget_cutoff);
         if !self.finished {
+            let (parts, last) = self.final_reports(&verdicts);
             self.flush_async().await?;
-            crate::sim::ltl_async(self.final_report(&verdicts)).await?;
+            for part in parts {
+                crate::sim::ltl_async(part).await?;
+            }
+            crate::sim::ltl_async(last).await?;
             self.finished = true;
         }
         Ok(verdicts)
@@ -304,18 +361,33 @@ impl GuestMonitor {
         })
     }
 
-    /// Verdicts without their violations. Each violation already went out as a
-    /// report of its own, so the evidence never has to fit in one request.
-    fn final_report(&self, verdicts: &[LtlPropertyResult]) -> Value {
+    /// Verdicts as reports that each fit in one request, the last being
+    /// `finish`. Violations already went out on their own and the host has the
+    /// descriptions, so only the outcome is repeated here.
+    fn final_reports(&self, verdicts: &[LtlPropertyResult]) -> (Vec<Value>, Value) {
+        let report = |action: &str, results: &[LtlPropertyResult]| {
+            self.addressed(json!({ "action": action, "results": results }))
+        };
         let results: Vec<LtlPropertyResult> = verdicts
             .iter()
             .cloned()
             .map(|mut r| {
                 r.violations.clear();
+                r.description = None;
                 r
             })
             .collect();
-        self.addressed(json!({ "action": "finish", "results": results }))
+        let mut parts = Vec::new();
+        let (mut start, mut size) = (0, 0);
+        for (idx, result) in results.iter().enumerate() {
+            let len = json!(result).to_string().len() + 1;
+            if idx > start && size + len > MAX_VERDICT_BYTES {
+                parts.push(report("verdicts", &results[start..idx]));
+                (start, size) = (idx, 0);
+            }
+            size += len;
+        }
+        (parts, report("finish", &results[start..]))
     }
 
     fn accept_registration(&mut self, resp: &Value) -> Result<()> {
@@ -336,8 +408,25 @@ impl GuestMonitor {
             .min()
     }
 
-    fn feed_request(&self, wait_until_ns: Option<u64>) -> Value {
-        json!({ "since_seq": self.cursor_seq, "wait_until_ns": wait_until_ns })
+    fn feed_request(&self, wait_until_ns: Option<u64>, drained: Option<&Drained>) -> Value {
+        json!({
+            "since_seq": self.cursor_seq,
+            "wait_until_ns": wait_until_ns,
+            "max_events": drained.map(|d| d.through_seq.saturating_sub(self.cursor_seq)),
+        })
+    }
+
+    /// Numbers an observation. An identical one that has not succeeded yet keeps
+    /// its number, which is how the host recognizes the retry.
+    fn observation(&mut self, node: Option<&str>, key: &str, value: Value) -> Value {
+        let request = json!({ "node": node, "key": key, "value": value });
+        if self.unconfirmed.as_ref() != Some(&request) {
+            self.observations += 1;
+            self.unconfirmed = Some(request.clone());
+        }
+        let mut request = request;
+        request["id"] = json!(format!("{}#{}", self.registration, self.observations));
+        request
     }
 
     /// Reads pages through the newest event at the time of the first response.
@@ -347,7 +436,7 @@ impl GuestMonitor {
         self.flush()?;
         let mut drained: Option<Drained> = None;
         loop {
-            let raw = crate::sim::call("feed", self.feed_request(wait_until_ns.take()))?;
+            let raw = crate::sim::call("feed", self.feed_request(wait_until_ns.take(), drained.as_ref()))?;
             let caught_up = self.ingest(raw, &mut drained)?;
             self.flush()?;
             if caught_up {
@@ -362,7 +451,7 @@ impl GuestMonitor {
         self.flush_async().await?;
         let mut drained: Option<Drained> = None;
         loop {
-            let request = self.feed_request(wait_until_ns.take());
+            let request = self.feed_request(wait_until_ns.take(), drained.as_ref());
             let raw = crate::sim::call_async("feed", request).await?;
             let caught_up = self.ingest(raw, &mut drained)?;
             self.flush_async().await?;
@@ -378,7 +467,8 @@ impl GuestMonitor {
     /// event on a later page may satisfy an obligation that would otherwise
     /// expire.
     fn ingest(&mut self, raw: Value, drained: &mut Option<Drained>) -> Result<bool> {
-        let batch: FeedBatch = serde_json::from_value(raw).context("decoding /sim/feed batch")?;
+        let mut batch: FeedBatch =
+            serde_json::from_value(raw).context("decoding /sim/feed batch")?;
         if let Some(gap) = batch.gap {
             bail!(
                 "LTL event feed delivery gap detected: expected seq {}, oldest available seq {}",
@@ -393,6 +483,9 @@ impl GuestMonitor {
                 batch.latest_seq
             );
         }
+        // A page can run past the end of this drain. The rest is read next time.
+        let through_seq = drained.as_ref().map_or(batch.latest_seq, |d| d.through_seq);
+        batch.events.retain(|ev| ev.seq <= through_seq);
         for ev in &batch.events {
             let expected = self.cursor_seq.saturating_add(1);
             if ev.seq != expected {
@@ -408,13 +501,10 @@ impl GuestMonitor {
                 all.batch.events.extend(batch.events);
                 all
             }
-            None => drained.insert(Drained {
-                through_seq: batch.latest_seq,
-                batch,
-            }),
+            None => drained.insert(Drained { through_seq, batch }),
         };
         all.batch.next_seq = self.cursor_seq;
-        let complete = self.cursor_seq >= all.through_seq;
+        let complete = self.cursor_seq >= through_seq;
         if complete {
             // Every event up to the first response's clock has been applied.
             self.last_ns = self.last_ns.max(all.batch.cluster_ns);
@@ -425,7 +515,7 @@ impl GuestMonitor {
         Ok(complete)
     }
 
-    fn ensure_consumed(&self, observed: &Value) -> Result<u64> {
+    fn ensure_consumed(&mut self, observed: &Value) -> Result<u64> {
         let seq = observed
             .get("seq")
             .and_then(Value::as_u64)
@@ -436,6 +526,7 @@ impl GuestMonitor {
                 self.cursor_seq
             );
         }
+        self.unconfirmed = None;
         Ok(self.last_ns)
     }
 
@@ -853,14 +944,18 @@ mod tests {
         let mut mon = GuestMonitor::new(vec!["n".into()], vec![recovers()]);
         let mut drained = None;
         assert!(!mon.ingest(page(&[(1, 10, "lost")], 2, 50), &mut drained).unwrap());
-        // More events keep arriving, the last one long after the deadline.
-        let busy = page(&[(2, 20, "k"), (3, 60, "k")], 9, 900);
+        // The next page is cut at event 2 even if the host sends more, because
+        // an obligation opened by event 3 might be met by one still unread.
+        let request = mon.feed_request(None, drained.as_ref());
+        assert_eq!(request["max_events"], 1);
+        let busy = page(&[(2, 20, "k"), (3, 60, "lost")], 9, 900);
         assert!(mon.ingest(busy, &mut drained).unwrap());
         let batch = drained.unwrap().batch;
-        assert_eq!((batch.next_seq, batch.latest_seq), (3, 9));
-        // The unread events could still satisfy it, so time stays behind them.
-        assert_eq!(mon.cluster_ns(), 60);
+        assert_eq!((batch.next_seq, batch.latest_seq), (2, 9));
+        assert_eq!(mon.cluster_ns(), 50);
         assert!(!mon.has_violation());
+        mon.ingest(page(&[(3, 60, "lost")], 3, 70), &mut None).unwrap();
+        assert_eq!(mon.cursor_seq, 3);
     }
 
     #[test]
@@ -899,7 +994,8 @@ mod tests {
         let verdicts = mon.decide(false);
         assert_eq!(violations(&mon).len(), 8);
         assert!(verdicts.iter().all(|r| !r.violations[0].proof.is_empty()));
-        for report in mon.outbox.iter().chain([&mon.final_report(&verdicts)]) {
+        let (parts, last) = mon.final_reports(&verdicts);
+        for report in mon.outbox.iter().chain(&parts).chain([&last]) {
             assert!(report.to_string().len() < limit);
         }
     }
@@ -911,10 +1007,55 @@ mod tests {
         mon.ingest(page(&[(1, 10, "k")], 1, 10), &mut None).unwrap();
         let verdicts = mon.decide(false);
         assert_eq!(violations(&mon), [("pending".to_string(), false)]);
-        let report = mon.final_report(&verdicts);
+        let (parts, report) = mon.final_reports(&verdicts);
+        assert!(parts.is_empty());
         assert_eq!(report["results"][0]["status"], "fail");
         assert!(report["results"][0].get("violations").is_none());
         assert_eq!(verdicts[0].violations.len(), 1);
+    }
+
+    #[test]
+    fn verdicts_for_many_properties_are_split_across_requests() {
+        let props = (0..500)
+            .map(|i| LtlProperty::new(format!("p{i}"), always(pure(true))).description("d"))
+            .collect();
+        let mut mon = GuestMonitor::new(vec!["n".into()], props);
+        mon.ingest(page(&[(1, 1_000_000_000, "k")], 1, 1_000_000_000), &mut None)
+            .unwrap();
+        let verdicts = mon.decide(false);
+        let (parts, last) = mon.final_reports(&verdicts);
+        assert!(!parts.is_empty());
+        let mut ids = Vec::new();
+        for (idx, report) in parts.iter().chain([&last]).enumerate() {
+            assert!(report.to_string().len() < 40 * 1024);
+            assert_eq!(report["action"] == "finish", idx == parts.len());
+            let results = report["results"].as_array().unwrap();
+            ids.extend(results.iter().map(|r| r["id"].clone()));
+        }
+        assert!(ids.iter().eq(verdicts.iter().map(|r| &r.id)));
+    }
+
+    #[test]
+    fn a_repeated_observation_keeps_its_id_until_it_succeeds() {
+        let mut mon = GuestMonitor::new(vec!["n".into()], vec![]).named("m");
+        let first = mon.observation(None, "k", json!(1));
+        assert_eq!(first["id"], "m#1");
+        assert_eq!(mon.observation(None, "k", json!(1)), first);
+        assert!(mon.ensure_consumed(&json!({ "seq": 1 })).is_err());
+        assert_eq!(mon.observation(None, "k", json!(1)), first);
+        mon.cursor_seq = 1;
+        mon.ensure_consumed(&json!({ "seq": 1 })).unwrap();
+        // Confirmed, so the same value again is a new observation.
+        assert_eq!(mon.observation(None, "k", json!(1))["id"], "m#2");
+        assert_eq!(mon.observation(None, "k", json!(2))["id"], "m#3");
+    }
+
+    #[test]
+    fn a_quiet_run_does_not_pass_something_that_never_happened() {
+        let prop = eventually_within(Duration::from_secs(1), seen("ready"));
+        let mut mon = GuestMonitor::new(vec!["n".into()], vec![LtlProperty::new("p", prop)]);
+        mon.ingest(page(&[], 0, 2_000_000_000), &mut None).unwrap();
+        assert_eq!(mon.decide(false)[0].status, LtlPropertyStatus::Fail);
     }
 
     #[test]

@@ -75,23 +75,6 @@ pub enum Syntax<D: Domain> {
 }
 
 impl<D: Domain> Syntax<D> {
-    /// Whether this syntactic tree contains at least one implication whose
-    /// antecedent vacuity should be tracked.
-    pub fn has_implication(&self) -> bool {
-        match self {
-            Syntax::Implies(_, _) => true,
-            Syntax::Not(s)
-            | Syntax::Next(s)
-            | Syntax::Always(s, _)
-            | Syntax::Eventually(s, _) => s.has_implication(),
-            Syntax::And(l, r)
-            | Syntax::Or(l, r)
-            | Syntax::Until(l, r, _)
-            | Syntax::Release(l, r, _) => l.has_implication() || r.has_implication(),
-            Syntax::Pure { .. } | Syntax::Thunk(_) => false,
-        }
-    }
-
     /// Convert to negation normal form, pushing negations down to thunks while
     /// preserving `Implies` for clear counterexamples and strong/weak `Next`
     /// duality (`!WeakNext(p) <=> StrongNext(!p)`).
@@ -200,6 +183,23 @@ pub enum Formula<D: Domain> {
     Eventually(Box<Formula<D>>, Option<D::Duration>),
     Until(Box<Formula<D>>, Box<Formula<D>>, Option<D::Duration>),
     Release(Box<Formula<D>>, Box<Formula<D>>, Option<D::Duration>),
+}
+
+impl<D: Domain> Formula<D> {
+    /// Returns true if this formula contains any `Implies` node.
+    pub fn has_implication(&self) -> bool {
+        match self {
+            Formula::Pure { .. } | Formula::Thunk { .. } => false,
+            Formula::Implies(_, _) => true,
+            Formula::Next { subformula: s, .. }
+            | Formula::Always(s, _)
+            | Formula::Eventually(s, _) => s.has_implication(),
+            Formula::And(l, r)
+            | Formula::Or(l, r)
+            | Formula::Until(l, r, _)
+            | Formula::Release(l, r, _) => l.has_implication() || r.has_implication(),
+        }
+    }
 }
 
 /// Why an `Eventually` or `Until` liveness obligation failed.
@@ -686,7 +686,86 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 Value::Residual(next) => self.undecided.push(next),
             }
         }
-        Ok(())
+        self.check_budget(0)
+    }
+
+    /// What `formula` leaves open on a trace with no events: nothing was
+    /// observed to break an `Always`, and nothing happened to satisfy an
+    /// `Eventually`.
+    pub fn unstarted(
+        &mut self,
+        formula: &Formula<D>,
+        time: D::Time,
+    ) -> Result<Residual<D>, EvalError<Error>> {
+        Ok(match formula {
+            Formula::Always(..) | Formula::Release(..) => Residual::True(D::State::default()),
+            Formula::Eventually(subformula, bound) => {
+                let end = bound.map(|duration| time + duration);
+                let (start, state) = (time, D::State::default());
+                Residual::Derived(
+                    Derived::Eventually {
+                        start,
+                        end,
+                        subformula: subformula.clone(),
+                        evidence: state.clone(),
+                    },
+                    Leaning::AssumeFalse(Violation::Eventually {
+                        subformula: subformula.clone(),
+                        start,
+                        end,
+                        reason: EventuallyViolation::TraceEnded,
+                        state,
+                    }),
+                )
+            }
+            Formula::Until(left, right, bound) => {
+                let end = bound.map(|duration| time + duration);
+                let (start, state) = (time, D::State::default());
+                Residual::Derived(
+                    Derived::Until {
+                        start,
+                        end,
+                        left: left.clone(),
+                        right: right.clone(),
+                        evidence: state.clone(),
+                    },
+                    Leaning::AssumeFalse(Violation::Until {
+                        left: left.clone(),
+                        right: right.clone(),
+                        start,
+                        end,
+                        reason: UntilViolation::TraceEnded,
+                        state,
+                    }),
+                )
+            }
+            Formula::And(left, right) => Residual::And {
+                left: Box::new(self.unstarted(left, time)?),
+                right: Box::new(self.unstarted(right, time)?),
+            },
+            Formula::Or(left, right) => Residual::Or {
+                left: Box::new(self.unstarted(left, time)?),
+                right: Box::new(self.unstarted(right, time)?),
+            },
+            Formula::Implies(left_formula, right) => Residual::Implies {
+                left_formula: left_formula.as_ref().clone(),
+                onset: time,
+                left: Box::new(self.unstarted(left_formula, time)?),
+                right: Box::new(self.unstarted(right, time)?),
+            },
+            Formula::Thunk { function, negated } => {
+                let (formula, _) =
+                    (self.evaluate_thunk)(function, *negated).map_err(EvalError::Thunk)?;
+                self.unstarted(&formula, time)?
+            }
+            Formula::Pure { .. } | Formula::Next { .. } => {
+                match self.evaluate_inner(formula, time)? {
+                    Value::True(state) => Residual::True(state),
+                    Value::False(violation, _) => Residual::False(violation),
+                    Value::Residual(residual) => residual,
+                }
+            }
+        })
     }
 
     /// Takes the antecedents to hand back to [`Self::step_undecided`].
@@ -720,23 +799,26 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
     }
 
     fn check_value_budget(&self, value: Value<D>) -> Result<Value<D>, EvalError<Error>> {
-        if let Some(limit) = self.max_pending_residuals {
-            let tree = match &value {
-                Value::Residual(r) | Value::False(_, Some(r)) => r.node_count(),
-                Value::True(_) | Value::False(_, None) => 0,
-            };
-            let count = self
-                .undecided
-                .iter()
-                .fold(tree, |n, r| n.saturating_add(r.node_count()));
-            if count > limit {
-                return Err(EvalError::ResourceExhausted {
-                    limit,
-                    active: count,
-                });
-            }
-        }
+        self.check_budget(match &value {
+            Value::Residual(r) | Value::False(_, Some(r)) => r.node_count(),
+            Value::True(_) | Value::False(_, None) => 0,
+        })?;
         Ok(value)
+    }
+
+    /// Checks `tree` nodes plus the undecided antecedents against the cap.
+    fn check_budget(&self, tree: usize) -> Result<(), EvalError<Error>> {
+        let Some(limit) = self.max_pending_residuals else {
+            return Ok(());
+        };
+        let active = self
+            .undecided
+            .iter()
+            .fold(tree, |n, r| n.saturating_add(r.node_count()));
+        if active > limit {
+            return Err(EvalError::ResourceExhausted { limit, active });
+        }
+        Ok(())
     }
 
     pub fn evaluate(

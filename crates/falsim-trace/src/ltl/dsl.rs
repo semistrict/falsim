@@ -105,30 +105,24 @@ impl Domain for RustDomain {
 #[derive(Clone, Debug, PartialEq)]
 pub struct LtlFormula {
     pub(crate) syntax: Syntax<RustDomain>,
-    pub(crate) contains_dynamic_implication: bool,
 }
 
 impl LtlFormula {
-    /// Whether this formula contains an implication whose antecedent vacuity
-    /// should be tracked.
+    /// Whether an implication remains after normalization, so its antecedent can
+    /// be tracked. Negating one asserts the antecedent, which leaves nothing to
+    /// be vacuous about.
     pub fn has_implication(&self) -> bool {
-        self.contains_dynamic_implication
+        self.syntax.nnf().has_implication()
     }
 
     fn from_syntax(syntax: Syntax<RustDomain>) -> Self {
-        let contains_dynamic_implication = syntax.has_implication();
-        Self {
-            syntax,
-            contains_dynamic_implication,
-        }
+        Self { syntax }
     }
 
     /// Logical conjunction (`self && other`).
     pub fn and(self, other: impl IntoFormula) -> Self {
         let rhs = other.into_formula();
         Self {
-            contains_dynamic_implication: self.contains_dynamic_implication
-                || rhs.contains_dynamic_implication,
             syntax: Syntax::And(Box::new(self.syntax), Box::new(rhs.syntax)),
         }
     }
@@ -137,8 +131,6 @@ impl LtlFormula {
     pub fn or(self, other: impl IntoFormula) -> Self {
         let rhs = other.into_formula();
         Self {
-            contains_dynamic_implication: self.contains_dynamic_implication
-                || rhs.contains_dynamic_implication,
             syntax: Syntax::Or(Box::new(self.syntax), Box::new(rhs.syntax)),
         }
     }
@@ -147,7 +139,6 @@ impl LtlFormula {
     pub fn implies(self, other: impl IntoFormula) -> Self {
         let rhs = other.into_formula();
         Self {
-            contains_dynamic_implication: true,
             syntax: Syntax::Implies(Box::new(self.syntax), Box::new(rhs.syntax)),
         }
     }
@@ -155,7 +146,6 @@ impl LtlFormula {
     /// Logical negation (`!self`).
     pub fn negate(self) -> Self {
         Self {
-            contains_dynamic_implication: self.contains_dynamic_implication,
             syntax: Syntax::Not(Box::new(self.syntax)),
         }
     }
@@ -164,8 +154,6 @@ impl LtlFormula {
     pub fn until(self, other: impl IntoFormula) -> Self {
         let rhs = other.into_formula();
         Self {
-            contains_dynamic_implication: self.contains_dynamic_implication
-                || rhs.contains_dynamic_implication,
             syntax: Syntax::Until(Box::new(self.syntax), Box::new(rhs.syntax), None),
         }
     }
@@ -174,8 +162,6 @@ impl LtlFormula {
     pub fn until_within(self, bound: Duration, other: impl IntoFormula) -> Self {
         let rhs = other.into_formula();
         Self {
-            contains_dynamic_implication: self.contains_dynamic_implication
-                || rhs.contains_dynamic_implication,
             syntax: Syntax::Until(
                 Box::new(self.syntax),
                 Box::new(rhs.syntax),
@@ -197,7 +183,6 @@ impl LtlFormula {
         };
         Self {
             syntax,
-            contains_dynamic_implication: self.contains_dynamic_implication,
         }
     }
 
@@ -275,7 +260,6 @@ pub fn not(x: impl IntoFormula) -> LtlFormula {
 pub fn next(x: impl IntoFormula) -> LtlFormula {
     let inner = x.into_formula();
     LtlFormula {
-        contains_dynamic_implication: inner.contains_dynamic_implication,
         syntax: Syntax::Next(Box::new(inner.syntax)),
     }
 }
@@ -284,7 +268,6 @@ pub fn next(x: impl IntoFormula) -> LtlFormula {
 pub fn always(x: impl IntoFormula) -> LtlFormula {
     let inner = x.into_formula();
     LtlFormula {
-        contains_dynamic_implication: inner.contains_dynamic_implication,
         syntax: Syntax::Always(Box::new(inner.syntax), None),
     }
 }
@@ -293,7 +276,6 @@ pub fn always(x: impl IntoFormula) -> LtlFormula {
 pub fn always_within(bound: Duration, x: impl IntoFormula) -> LtlFormula {
     let inner = x.into_formula();
     LtlFormula {
-        contains_dynamic_implication: inner.contains_dynamic_implication,
         syntax: Syntax::Always(Box::new(inner.syntax), Some(VirtualDuration::from(bound))),
     }
 }
@@ -302,7 +284,6 @@ pub fn always_within(bound: Duration, x: impl IntoFormula) -> LtlFormula {
 pub fn eventually(x: impl IntoFormula) -> LtlFormula {
     let inner = x.into_formula();
     LtlFormula {
-        contains_dynamic_implication: inner.contains_dynamic_implication,
         syntax: Syntax::Eventually(Box::new(inner.syntax), None),
     }
 }
@@ -311,7 +292,6 @@ pub fn eventually(x: impl IntoFormula) -> LtlFormula {
 pub fn eventually_within(bound: Duration, x: impl IntoFormula) -> LtlFormula {
     let inner = x.into_formula();
     LtlFormula {
-        contains_dynamic_implication: inner.contains_dynamic_implication,
         syntax: Syntax::Eventually(Box::new(inner.syntax), Some(VirtualDuration::from(bound))),
     }
 }
@@ -331,8 +311,6 @@ pub fn release(left: impl IntoFormula, right: impl IntoFormula) -> LtlFormula {
     let l = left.into_formula();
     let r = right.into_formula();
     LtlFormula {
-        contains_dynamic_implication: l.contains_dynamic_implication
-            || r.contains_dynamic_implication,
         syntax: Syntax::Release(Box::new(l.syntax), Box::new(r.syntax), None),
     }
 }
@@ -346,8 +324,6 @@ pub fn release_within(
     let l = left.into_formula();
     let r = right.into_formula();
     LtlFormula {
-        contains_dynamic_implication: l.contains_dynamic_implication
-            || r.contains_dynamic_implication,
         syntax: Syntax::Release(
             Box::new(l.syntax),
             Box::new(r.syntax),

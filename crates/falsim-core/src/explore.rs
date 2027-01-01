@@ -2703,26 +2703,22 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
         since_seq: u64,
         wait_until_ns: Option<u64>,
         max_events: usize,
-    ) -> Option<serde_json::Value> {
-        self.observer.sim_feed_poll(
-            sig,
-            since_seq,
-            wait_until_ns,
-            max_events,
-            self.cluster.cluster_ns(),
-        )
+    ) {
+        self.observer
+            .sim_feed_poll(sig, since_seq, wait_until_ns, max_events);
     }
 
     fn sim_observe(
         &mut self,
-        src_node: usize,
+        sig: &falsim_vmm::control::ControlSignal,
         node: Option<&str>,
         key: String,
         value: serde_json::Value,
-    ) -> Result<serde_json::Value> {
+        id: Option<String>,
+    ) -> Result<()> {
         let idx = match node {
             Some(name) => self.resolve_node(name)?,
-            None => src_node,
+            None => sig.node,
         };
         let node_name = self
             .node_names
@@ -2735,13 +2731,17 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
             .nodes
             .get(idx)
             .map(|n| n.steps);
-        Ok(self.observer.sim_observe(
-            self.cluster.cluster_ns(),
-            node_name,
+        self.observer.sim_observe(crate::guest_ltl::Observation {
+            barrier_name: sig.name.clone(),
+            src_node: sig.node,
+            node: node_name,
+            asked_ns: sig.ns,
             step,
             key,
             value,
-        ))
+            id,
+        });
+        Ok(())
     }
 
     fn sim_ltl(
@@ -3548,12 +3548,9 @@ impl WarmCluster {
                     false_hits: 0,
                     inconclusive_hits: 0,
                 });
-            let obs_hits = if res.has_implication {
-                res.antecedent_hits
-            } else {
-                res.steps_evaluated as u64
-            };
-            entry.hits = entry.hits.saturating_add(obs_hits);
+            // Hits always mean antecedent hits. A branch whose formula never
+            // produced the implication must not make up for one that did.
+            entry.hits = entry.hits.saturating_add(res.antecedent_hits);
             if res.status == falsim_trace::ltl::LtlPropertyStatus::Pass {
                 entry.true_hits = entry.true_hits.saturating_add(1);
             } else if res.status == falsim_trace::ltl::LtlPropertyStatus::Inconclusive {

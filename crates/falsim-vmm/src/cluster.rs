@@ -218,14 +218,18 @@ pub trait ClusterObserver {
     fn stop(&self) -> bool {
         false
     }
-    /// Optional earliest cluster virtual time (ns) at which the observer must
-    /// wake up (for example a parked guest `/sim/feed` deadline waiter or
-    /// host LTL bound), even when every node is idle.
+    /// Optional earliest cluster virtual time (ns) the observer waits for, such
+    /// as a parked guest `/sim/feed` deadline. Used only to decide how far an
+    /// idle cluster may jump. It must never shorten a running node's slice:
+    /// replay has no such observer and would schedule the nodes differently.
+    /// With nodes running, the observer hears of the time at the first round
+    /// boundary that reaches it.
     fn next_wake_ns(&self) -> Option<u64> {
         None
     }
-    /// Called after cluster virtual time advances (including quiet-interval
-    /// jumps) so deadline waiters and temporal monitors can fire promptly.
+    /// Called at a round boundary with the time every node has reached. Nothing
+    /// reported later happened before it. Individual slices can already be
+    /// ahead, so their times are not a substitute.
     fn on_clock_advance(&mut self, _cluster_ns: u64) {}
     /// Return true to interrupt an individual node's slice mid-way (used when
     /// running sequentially with an ad-hoc stop condition).
@@ -13238,6 +13242,12 @@ impl Cluster {
                 {
                     continue;
                 }
+                // Same point as above, so replay applies the observer's reply
+                // before anything else that is due now.
+                obs.on_clock_advance(self.cluster_ns);
+                if obs.stop() {
+                    return Ok(self.outcome(ClusterStop::Paused));
+                }
 
                 // Fire timed faults / nemesis ticks due at <= jump_to.
                 match self.fire_due_timed_faults_and_apply(
@@ -13267,7 +13277,6 @@ impl Cluster {
                 // frames due at <= jump_to.
                 self.deliver_due_frames_all(jump_to, &mut net_events)?;
                 self.flush_net_events(&mut net_events, obs);
-                obs.on_clock_advance(self.cluster_ns);
                 continue;
             };
 
@@ -13364,13 +13373,7 @@ impl Cluster {
             //     across partitions within `max_frontier`) until fixed point.
             loop {
                 let (_earliest_tx, incoming_bound) = self.compute_lookahead();
-                let next_fault = self
-                    .switch
-                    .next_timed_fault_ns()
-                    .into_iter()
-                    .chain(obs.next_wake_ns())
-                    .min()
-                    .unwrap_or(u64::MAX);
+                let next_fault = self.switch.next_timed_fault_ns().unwrap_or(u64::MAX);
                 let mut woke_any = false;
 
                 for (idx, &bound) in incoming_bound.iter().enumerate() {
@@ -13415,13 +13418,7 @@ impl Cluster {
 
             // 3d. Compute final safe lookahead horizons for all runnable nodes.
             let (_earliest_tx, incoming_bound) = self.compute_lookahead();
-            let next_fault = self
-                .switch
-                .next_timed_fault_ns()
-                .into_iter()
-                .chain(obs.next_wake_ns())
-                .min()
-                .unwrap_or(u64::MAX);
+            let next_fault = self.switch.next_timed_fault_ns().unwrap_or(u64::MAX);
 
             let mut batch: Vec<(usize, u64, u64, u64, bool)> = Vec::new();
             for (idx, &bound) in incoming_bound.iter().enumerate() {

@@ -616,13 +616,13 @@ describe("in-guest http://falsim control-plane client", () => {
     await client.feed();
     await client.feed({ sinceSeq: 4, waitUntilNs: 90_000_000_000, maxEvents: 2 });
     await client.observe("commit", undefined);
-    await client.observe("commit", 7, { node: "db" });
+    await client.observe("commit", 7, { node: "db", id: "c1" });
     await client.ltl({ action: "register", properties: [{ id: "p" }] });
     assert.deepEqual(calls, [
       ["feed", { since_seq: 0 }, 30_000],
       ["feed", { since_seq: 4, wait_until_ns: 90_000_000_000, max_events: 2 }, null],
       ["observe", { key: "commit", value: null }, undefined],
-      ["observe", { key: "commit", value: 7, node: "db" }, undefined],
+      ["observe", { key: "commit", value: 7, node: "db", id: "c1" }, undefined],
       ["ltl", { action: "register", properties: [{ id: "p" }] }, undefined],
     ]);
   });

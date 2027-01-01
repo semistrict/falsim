@@ -302,31 +302,23 @@ pub(crate) trait GuestControlTarget {
     }
     fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>>;
     fn signals_json(&self, since_seq: u64) -> Value;
+    /// Parks the request. It is answered from the event feed.
     fn sim_feed_poll(
         &mut self,
-        _sig: &ControlSignal,
-        _since_seq: u64,
-        _wait_until_ns: Option<u64>,
-        _max_events: usize,
-    ) -> Option<Value> {
-        Some(json!({
-            "ok": true,
-            "cluster_ns": 0,
-            "next_seq": _since_seq,
-            "latest_seq": _since_seq,
-            "woke_reason": "deadline",
-            "events": [],
-        }))
-    }
+        sig: &ControlSignal,
+        since_seq: u64,
+        wait_until_ns: Option<u64>,
+        max_events: usize,
+    );
+    /// Accepts the observation. It is answered from the event feed.
     fn sim_observe(
         &mut self,
-        _src_node: usize,
-        _node: Option<&str>,
-        _key: String,
-        _value: Value,
-    ) -> Result<Value> {
-        bail!("observe is not supported on this target")
-    }
+        sig: &ControlSignal,
+        node: Option<&str>,
+        key: String,
+        value: Value,
+        id: Option<String>,
+    ) -> Result<()>;
     fn sim_ltl(&mut self, _src_node: usize, _body: &Value) -> Result<Value> {
         bail!("ltl reporting is not supported on this target")
     }
@@ -592,18 +584,19 @@ impl GuestControlTarget for ClusterSession {
         since_seq: u64,
         wait_until_ns: Option<u64>,
         max_events: usize,
-    ) -> Option<Value> {
-        ClusterSession::sim_feed_poll(self, sig, since_seq, wait_until_ns, max_events)
+    ) {
+        ClusterSession::sim_feed_poll(self, sig, since_seq, wait_until_ns, max_events);
     }
 
     fn sim_observe(
         &mut self,
-        src_node: usize,
+        sig: &ControlSignal,
         node: Option<&str>,
         key: String,
         value: Value,
-    ) -> Result<Value> {
-        ClusterSession::sim_observe(self, src_node, node, key, value)
+        id: Option<String>,
+    ) -> Result<()> {
+        ClusterSession::sim_observe(self, sig, node, key, value, id)
     }
 
     fn sim_ltl(&mut self, src_node: usize, body: &Value) -> Result<Value> {
@@ -875,9 +868,8 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
             .and_then(Value::as_u64)
             .map(|n| n as usize)
             .unwrap_or(crate::guest_ltl::DEFAULT_MAX_EVENTS_BATCH);
-        return session
-            .sim_feed_poll(sig, since_seq, wait_until_ns, max_events)
-            .map(|val| GuestControlResponse::json(200, val));
+        session.sim_feed_poll(sig, since_seq, wait_until_ns, max_events);
+        return None;
     }
 
     if op == "observe" {
@@ -895,13 +887,14 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
                 json!({ "ok": false, "error": error }),
             ));
         }
-        return Some(match session.sim_observe(sig.node, node, key, value) {
-            Ok(val) => GuestControlResponse::json(200, val),
-            Err(e) => {
+        let id = body.get("id").and_then(Value::as_str).map(str::to_string);
+        return session
+            .sim_observe(sig, node, key, value, id)
+            .err()
+            .map(|e| {
                 let (status, val) = err_resp(e);
                 GuestControlResponse::json(status, val)
-            }
-        });
+            });
     }
 
     if op == "ltl" {
@@ -3193,6 +3186,25 @@ mod tests {
     }
 
     impl GuestControlTarget for MockTarget {
+        fn sim_feed_poll(&mut self, sig: &ControlSignal, since: u64, until: Option<u64>, _: usize) {
+            let (name, asked) = (&sig.name, sig.ns);
+            self.calls
+                .push(format!("feed {name} {asked} {since} {until:?}"));
+        }
+        fn sim_observe(
+            &mut self,
+            sig: &ControlSignal,
+            node: Option<&str>,
+            key: String,
+            _value: Value,
+            id: Option<String>,
+        ) -> Result<()> {
+            if node == Some("missing") {
+                bail!("unknown node");
+            }
+            self.calls.push(format!("observe {} {key} {id:?}", sig.name));
+            Ok(())
+        }
         fn node_zones(&self) -> Result<Vec<(String, Option<String>)>> {
             Ok(vec![
                 ("n1".into(), Some("z1".into())),

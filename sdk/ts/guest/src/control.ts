@@ -456,12 +456,19 @@ export interface GuestFeedBatch {
 }
 
 export interface GuestLtlReport extends Record<string, unknown> {
-  action: "register" | "obligation_open" | "obligation_close" | "violation" | "ack" | "finish";
+  action:
+    | "register"
+    | "obligation_open"
+    | "obligation_close"
+    | "violation"
+    | "ack"
+    | "verdicts"
+    | "finish";
   /** For `register`: names the registration, so a retry returns the same id. */
   registration?: string;
   /** For `ack`: last feed event whose reports were all sent. */
   seq?: number;
-  /** Id returned by `register`. Optional while the node has one live monitor. */
+  /** Id returned by `register`. Required for every other action. */
   monitor?: number;
 }
 
@@ -1143,7 +1150,8 @@ export class GuestSimClient {
   }
 
   /**
-   * Reads faults, signals and observations after `sinceSeq` in order. With
+   * Reads faults, signals and observations after `sinceSeq` in time order.
+   * Nothing earlier than a page's `cluster_ns` arrives after it. With
    * `waitUntilNs` the call parks until an event arrives or cluster time reaches
    * it. Read again from `next_seq` while it is below `latest_seq`.
    */
@@ -1157,14 +1165,19 @@ export class GuestSimClient {
     });
   }
 
-  /** Adds one observation to the feed, attributed to `node` or this guest. */
+  /**
+   * Adds one observation to the feed, attributed to `node` or this guest. Give
+   * it an `id` unique to this guest to make a retry safe. Repeating a recent
+   * `id` returns the first call's result and adds nothing.
+   */
   observe(
     key: string,
     value: unknown,
-    opts: { node?: string } = {},
+    opts: { node?: string; id?: string } = {},
   ): Promise<{ ok: true; seq: number; cluster_ns: number }> {
     const body: Record<string, unknown> = { key, value: value ?? null };
     if (opts.node !== undefined) body.node = opts.node;
+    if (opts.id !== undefined) body.id = opts.id;
     return this.call("observe", body);
   }
 

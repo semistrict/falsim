@@ -184,10 +184,11 @@ struct SessionRecorder {
     line_echo: Option<Vec<[String; 2]>>,
     pending_echo: Option<Vec<(usize, usize)>>,
     echo: bool,
-    last_clock_ns: u64,
+    /// Cluster time of the trace event about to arrive as a record.
+    event_ns: Option<u64>,
     sim_events: crate::guest_ltl::SimEventLog,
     guest_ltl: crate::guest_ltl::GuestLtlTracker,
-    ltl: Option<falsim_trace::ltl::LtlMonitor>,
+    ltl: Option<falsim_trace::ltl::LiveMonitor>,
 }
 
 impl SessionRecorder {
@@ -213,7 +214,7 @@ impl SessionRecorder {
             line_echo: None,
             pending_echo: None,
             echo,
-            last_clock_ns: 0,
+            event_ns: None,
             sim_events: crate::guest_ltl::SimEventLog::default(),
             guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
             ltl: None,
@@ -225,7 +226,7 @@ impl SessionRecorder {
             || self
                 .ltl
                 .as_ref()
-                .is_some_and(falsim_trace::ltl::LtlMonitor::should_stop_fail_fast)
+                .is_some_and(|m| m.monitor().should_stop_fail_fast())
     }
 
     fn next_wake_ns(&self) -> Option<u64> {
@@ -233,15 +234,14 @@ impl SessionRecorder {
         let ltl_wake = self
             .ltl
             .as_ref()
-            .and_then(falsim_trace::ltl::LtlMonitor::next_wake_ns);
+            .and_then(falsim_trace::ltl::LiveMonitor::next_wake_ns);
         [feed_wake, ltl_wake].into_iter().flatten().min()
     }
 
     fn note_clock(&mut self, cluster_ns: u64) {
-        self.last_clock_ns = self.last_clock_ns.max(cluster_ns);
-        self.sim_events.note_clock(self.last_clock_ns);
+        self.sim_events.note_clock(cluster_ns);
         if let Some(mon) = &mut self.ltl {
-            mon.advance_time(self.last_clock_ns);
+            mon.advance(cluster_ns);
         }
     }
 
@@ -250,21 +250,24 @@ impl SessionRecorder {
             self.ltl = None;
             return;
         }
-        self.ltl = Some(falsim_trace::ltl::LtlMonitor::new(
-            self.node_names.clone(),
-            properties,
-            true,
+        self.ltl = Some(falsim_trace::ltl::LiveMonitor::new(
+            falsim_trace::ltl::LtlMonitor::new(self.node_names.clone(), properties, true),
         ));
     }
 
+    fn observe(&mut self, obs: crate::guest_ltl::Observation) {
+        let (node, key, value) = (obs.node.clone(), obs.key.clone(), obs.value.clone());
+        let (ns, step) = (obs.asked_ns, obs.step);
+        if self.sim_events.observe(obs)
+            && let Some(mon) = &mut self.ltl
+        {
+            mon.observe(node, key, value, ns, step);
+        }
+    }
+
     fn note_slice_time(&mut self, node: usize, cluster_ns: u64) {
-        self.last_clock_ns = self.last_clock_ns.max(cluster_ns);
-        self.sim_events.note_clock(self.last_clock_ns);
         if let Some(slot) = self.node_slice_ns.get_mut(node) {
             *slot = (*slot).max(cluster_ns);
-        }
-        if let Some(mon) = &mut self.ltl {
-            mon.advance_time(cluster_ns);
         }
     }
 
@@ -298,21 +301,18 @@ impl SessionRecorder {
         if let Some(output) = self.command_output.as_mut() {
             output.record(&event);
         }
+        let at_ns = self.event_ns.take().unwrap_or_else(|| {
+            let slice_ns = self.node_slice_ns.get(node).copied();
+            slice_ns.unwrap_or(event.ns).max(event.ns)
+        });
         if let Some(mon) = &mut self.ltl {
-            let at_ns = self.node_slice_ns.get(node).copied().unwrap_or(event.ns);
-            mon.on_guest_event(node, &event, at_ns.max(event.ns));
+            mon.on_guest_event(node, &event, at_ns);
         }
         if let EventKind::Mark { text } = &event.kind
             && let Ok(serde_json::Value::Object(map)) =
                 serde_json::from_str::<serde_json::Value>(text)
             && let Some(serde_json::Value::Object(obs_map)) = map.get("falsim_obs")
         {
-            let at_ns = self
-                .node_slice_ns
-                .get(node)
-                .copied()
-                .unwrap_or(event.ns)
-                .max(event.ns);
             let node_name = self
                 .node_names
                 .get(node)
@@ -385,7 +385,6 @@ impl SessionRecorder {
     }
 
     fn record_net(&mut self, event: &NetEvent) {
-        self.last_clock_ns = self.last_clock_ns.max(event.ns());
         self.sim_events.push_net_event(event, &self.node_names);
         if let Some(mon) = &mut self.ltl {
             mon.on_net_event(event);
@@ -435,6 +434,10 @@ impl SessionRecorder {
 }
 
 impl ClusterObserver for SessionRecorder {
+    fn trace_event(&mut self, _node: usize, _boot: u32, ns: u64, _event: &Event) {
+        self.event_ns = Some(ns);
+    }
+
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
         self.note_slice_time(node, cluster_ns);
     }
@@ -458,7 +461,7 @@ impl ClusterObserver for SessionRecorder {
     fn on_quiescent(&mut self, cluster_ns: u64, _state: &QuiescentState) -> bool {
         if let Some(mon) = &mut self.ltl {
             mon.on_quiescent(cluster_ns);
-            return mon.should_stop_fail_fast();
+            return mon.monitor().should_stop_fail_fast();
         }
         false
     }
@@ -467,7 +470,7 @@ impl ClusterObserver for SessionRecorder {
         !self.pending_guest_control.is_empty()
             || (self.explore_compat && !self.pending_guest_fork.is_empty())
             || self.warmup.as_ref().is_some_and(|w| w.matched)
-            || self.sim_events.has_ready_waiter(self.last_clock_ns)
+            || self.sim_events.has_ready_waiter()
             || self.should_stop_ltl_fail_fast()
             || self.command_output.as_ref().is_some_and(|command| {
                 (command.wait_start && command.start.is_some())
@@ -622,6 +625,10 @@ struct WaitExitObserver<'a> {
 }
 
 impl ClusterObserver for WaitExitObserver<'_> {
+    fn trace_event(&mut self, node: usize, boot: u32, ns: u64, event: &Event) {
+        self.rec.trace_event(node, boot, ns, event);
+    }
+
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
         self.last_ns = self.last_ns.max(cluster_ns);
         self.rec.note_slice_time(node, cluster_ns);
@@ -680,7 +687,7 @@ impl ClusterObserver for WaitExitObserver<'_> {
         self.last_ns = self.last_ns.max(cluster_ns);
         if let Some(mon) = &mut self.rec.ltl {
             mon.on_quiescent(cluster_ns);
-            if mon.should_stop_fail_fast() {
+            if mon.monitor().should_stop_fail_fast() {
                 return true;
             }
         }
@@ -704,7 +711,7 @@ impl ClusterObserver for WaitExitObserver<'_> {
         self.checkpoint
             || !self.rec.pending_guest_control.is_empty()
             || !self.rec.pending_guest_fork.is_empty()
-            || self.rec.sim_events.has_ready_waiter(self.last_ns.max(self.rec.last_clock_ns))
+            || self.rec.sim_events.has_ready_waiter()
             || self.rec.should_stop_ltl_fail_fast()
             || self
                 .target_node
@@ -746,7 +753,7 @@ struct SessionBranchState {
     guest_reports: Vec<serde_json::Value>,
     sim_events: crate::guest_ltl::SimEventLog,
     guest_ltl: crate::guest_ltl::GuestLtlTracker,
-    ltl: Option<falsim_trace::ltl::LtlMonitor>,
+    ltl: Option<falsim_trace::ltl::LiveMonitor>,
     last_stop: ClusterStop,
     cluster_ns: u64,
     cluster_step: u64,
@@ -2579,7 +2586,7 @@ impl ClusterSession {
             line_echo: None,
             pending_echo: None,
             echo,
-            last_clock_ns: cluster.cluster_ns(),
+            event_ns: None,
             sim_events: saved.sim_events,
             guest_ltl: saved.guest_ltl.clone_for_branch(),
             ltl: None,
@@ -2713,7 +2720,7 @@ impl ClusterSession {
             line_echo: None,
             pending_echo: None,
             echo,
-            last_clock_ns: cluster.cluster_ns(),
+            event_ns: None,
             sim_events: saved.sim_events,
             guest_ltl: saved.guest_ltl.clone_for_branch(),
             ltl: None,
@@ -2871,69 +2878,53 @@ impl ClusterSession {
         since_seq: u64,
         wait_until_ns: Option<u64>,
         max_events: usize,
-    ) -> Option<serde_json::Value> {
-        let now_ns = self.cluster.cluster_ns();
-        self.recorder.last_clock_ns = self.recorder.last_clock_ns.max(now_ns);
-        self.recorder.sim_events.note_clock(self.recorder.last_clock_ns);
-        if let Some(resp) = self.recorder.sim_events.try_poll_now(
-            since_seq,
-            wait_until_ns,
-            max_events,
-            self.recorder.last_clock_ns,
-        ) {
-            return Some(resp);
-        }
+    ) {
         self.recorder
             .sim_events
             .park_waiter(crate::guest_ltl::ParkedEventWaiter {
                 barrier_name: sig.name.clone(),
                 node: sig.node,
+                asked_ns: sig.ns,
                 since_seq,
                 wait_until_ns,
                 max_events,
             });
-        None
     }
 
     pub(crate) fn sim_observe(
         &mut self,
-        src_node: usize,
+        sig: &ControlSignal,
         node: Option<&str>,
         key: String,
         value: serde_json::Value,
-    ) -> Result<serde_json::Value> {
+        id: Option<String>,
+    ) -> Result<()> {
         let idx = match node {
             Some(name) => self.node_index(name)?,
-            None => src_node,
+            None => sig.node,
         };
         let node_name = self
             .node_names
             .get(idx)
             .cloned()
             .unwrap_or_else(|| format!("node{idx}"));
-        let now_ns = self.cluster.cluster_ns();
-        self.recorder.last_clock_ns = self.recorder.last_clock_ns.max(now_ns);
         let step = self
             .cluster
             .current_outcome(ClusterStop::Paused)
             .nodes
             .get(idx)
             .map(|n| n.steps);
-        let seq = self.recorder.sim_events.push_observation(
-            self.recorder.last_clock_ns,
-            node_name.clone(),
+        self.recorder.observe(crate::guest_ltl::Observation {
+            barrier_name: sig.name.clone(),
+            src_node: sig.node,
+            node: node_name,
+            asked_ns: sig.ns,
             step,
-            key.clone(),
-            value.clone(),
-        );
-        if let Some(mon) = &mut self.recorder.ltl {
-            mon.observe(node_name, key, value, self.recorder.last_clock_ns, step);
-        }
-        Ok(serde_json::json!({
-            "ok": true,
-            "seq": seq,
-            "cluster_ns": self.recorder.last_clock_ns,
-        }))
+            key,
+            value,
+            id,
+        });
+        Ok(())
     }
 
     pub(crate) fn sim_ltl(
@@ -2941,13 +2932,11 @@ impl ClusterSession {
         src_node: usize,
         body: &serde_json::Value,
     ) -> Result<serde_json::Value> {
-        let now_ns = self.cluster.cluster_ns();
-        self.recorder.last_clock_ns = self.recorder.last_clock_ns.max(now_ns);
         self.recorder
             .guest_ltl
             .handle_action(
                 src_node,
-                self.recorder.last_clock_ns,
+                self.cluster.cluster_ns(),
                 &self.recorder.sim_events,
                 body,
             )
@@ -4358,7 +4347,7 @@ impl ClusterSession {
                 .recorder
                 .ltl
                 .as_ref()
-                .map(falsim_trace::ltl::LtlMonitor::clone_for_branch),
+                .map(falsim_trace::ltl::LiveMonitor::clone_for_branch),
             last_stop: self.last_stop,
             cluster_ns: self.cluster.cluster_ns(),
             cluster_step: self.cluster.cluster_step(),
@@ -4378,7 +4367,6 @@ impl ClusterSession {
         self.recorder.pending_guest_control.clear();
         self.recorder.pending_guest_fork = branch.pending_guest_fork;
         self.recorder.guest_reports = branch.guest_reports;
-        self.recorder.last_clock_ns = branch.cluster_ns;
         self.recorder.sim_events = branch.sim_events;
         self.recorder.guest_ltl = branch.guest_ltl.clone_for_branch();
         self.recorder.ltl = branch.ltl.map(|mon| mon.clone_for_branch());
@@ -5088,12 +5076,12 @@ impl ClusterSession {
             .recorder
             .ltl
             .as_ref()
-            .is_some_and(falsim_trace::ltl::LtlMonitor::should_stop_fail_fast);
+            .is_some_and(|m| m.monitor().should_stop_fail_fast());
         let mut ltl_results = self
             .recorder
             .ltl
             .as_mut()
-            .map(|mon| mon.finalize_with_cutoff(final_ns, budget_cutoff))
+            .map(|mon| mon.finalize(final_ns, budget_cutoff))
             .unwrap_or_default();
         ltl_results.extend(self.recorder.guest_ltl.finalize(
             final_ns,
@@ -7590,12 +7578,14 @@ mod saved_snapshot_tests {
         assert_eq!(feed.sim_events.latest_seq(), 0);
 
         let mut sim_events = crate::guest_ltl::SimEventLog::default();
+        sim_events.note_clock(2);
         for i in 0..3u64 {
             sim_events.push_observation(i, "n0".into(), Some(i), "k".into(), i.into());
         }
         sim_events.park_waiter(crate::guest_ltl::ParkedEventWaiter {
             barrier_name: "feed".into(),
             node: 0,
+            asked_ns: 2,
             since_seq: 3,
             wait_until_ns: Some(500),
             max_events: 10,
@@ -7645,6 +7635,7 @@ mod saved_snapshot_tests {
             guest_ltl
                 .handle_action(node, 2, &sim_events, &register)
                 .unwrap();
+            sim_events.note_clock(1);
             sim_events.push_observation(1, "n0".into(), None, "k".into(), 1.into());
             let payload = encode_session_state(&state, &sim_events, &guest_ltl)?;
             db.snapshot_transaction(|writer| {
@@ -7758,9 +7749,12 @@ mod saved_snapshot_tests {
         let r2 = make_mark(500_000_000, r#"{"falsim_obs":{"term":2}}"#);
         rec.note_slice_time(0, 500_000_000);
         rec.record_event(0, 20, &r2);
+        // Applied once every node has passed it.
+        assert!(!rec.stop());
+        rec.note_clock(500_000_001);
         assert!(rec.stop());
 
-        let online = rec.ltl.as_mut().unwrap().finalize(500_000_000);
+        let online = rec.ltl.as_mut().unwrap().finalize(500_000_000, false);
         assert_eq!(online[0].status, LtlPropertyStatus::Pass);
         assert_eq!(online[1].status, LtlPropertyStatus::Fail);
         assert_eq!(online[1].violations[0].violation_ns, 500_000_000);

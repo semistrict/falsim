@@ -1,4 +1,4 @@
-"""The guest event feed and monitor registration survive a saved snapshot."""
+"""The guest event feed survives a saved snapshot and never disturbs replay."""
 
 import os
 import tempfile
@@ -14,8 +14,37 @@ from falsim import Cluster
     "requires KVM and guest artifacts",
 )
 class EventFeedTest(unittest.IsolatedAsyncioTestCase):
-    async def check(self, mode: str) -> dict:
+    def files(self, script: str) -> dict:
         tests = Path(__file__).resolve().parent
+        sdk = {
+            f"/build/falsim/{name}.py": (tests.parent / "falsim" / f"{name}.py").read_text()
+            for name in ("guest", "cov", "types")
+        }
+        return {"/build/check.py": (tests / "fixtures" / script).read_text(), **sdk}
+
+    async def test_busy_peers_keep_feed_order_and_replay_exact(self) -> None:
+        """A parked feed request must not change how running VMs are scheduled."""
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = Path(tmp) / "test.py"
+            entry.touch()
+            async with Cluster(
+                "event-feed-race", epoch=1_700_000_000, stop_when="driver",
+                entry_point=str(entry), dedicated=True,
+            ) as cluster:
+                for name, role in [("driver", "driver"), ("peer1", "service"), ("peer2", "service")]:
+                    cluster.add_node(
+                        name, ["python3", "/build/check.py", name], role=role,
+                        image="python:3.13-alpine", mem_mib=256,
+                        files=self.files("event_feed_race.py"),
+                    )
+                await cluster.start()
+                await cluster.wait_exit("driver", check=False)
+                result = await cluster.finish()
+                self.assertEqual(result["verdict"], "passed", result)
+                replay = await cluster.replay(result["id"], machine="every")
+                self.assertTrue(replay["identical"], replay)
+
+    async def check(self, mode: str) -> dict:
         with tempfile.TemporaryDirectory() as tmp:
             entry = Path(tmp) / "test.py"
             entry.touch()
@@ -24,15 +53,7 @@ class EventFeedTest(unittest.IsolatedAsyncioTestCase):
                 cluster.add_node(
                     "driver", ["python3", "/build/check.py", mode], role="driver",
                     image="python:3.13-alpine", mem_mib=256,
-                    files={
-                        "/build/check.py": (tests / "fixtures/event_feed.py").read_text(),
-                        **{
-                            f"/build/falsim/{name}.py": (
-                                tests.parent / "falsim" / f"{name}.py"
-                            ).read_text()
-                            for name in ("guest", "cov", "types")
-                        },
-                    },
+                    files=self.files("event_feed.py"),
                 )
                 await cluster.start()
                 while not any(s.name == "parked" for s in await cluster.signals()):

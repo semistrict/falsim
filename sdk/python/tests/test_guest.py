@@ -90,7 +90,7 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
             await sim.feed()
             await sim.feed(since_seq=4, wait_until_ns=90_000_000_000, max_events=2)
             await sim.observe("commit", None)
-            await sim.observe("commit", 7, node="db")
+            await sim.observe("commit", 7, node="db", id="c1")
             await sim.ltl({"action": "register", "properties": [{"id": "p"}]})
 
         self.assertEqual(
@@ -103,7 +103,7 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
                     None,
                 ),
                 ("observe", {"key": "commit", "value": None}, 30.0),
-                ("observe", {"key": "commit", "value": 7, "node": "db"}, 30.0),
+                ("observe", {"key": "commit", "value": 7, "node": "db", "id": "c1"}, 30.0),
                 ("ltl", {"action": "register", "properties": [{"id": "p"}]}, 30.0),
             ],
         )

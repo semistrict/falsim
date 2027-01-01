@@ -79,19 +79,64 @@ pub(crate) struct SimEventGap {
     pub first_available_seq: u64,
 }
 
-/// A parked `POST http://falsim/sim/feed` long-poll waiting for either a new
-/// event (`seq > since_seq`) or canonical virtual time `wait_until_ns`.
+/// A `POST http://falsim/sim/feed` request. It is answered once the feed has
+/// caught up with `asked_ns`, so a guest always sees what it did before asking,
+/// and then as soon as there is an event after `since_seq` or the clock reaches
+/// `wait_until_ns`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ParkedEventWaiter {
     pub(crate) barrier_name: String,
     pub(crate) node: usize,
+    pub(crate) asked_ns: u64,
     pub(crate) since_seq: u64,
     pub(crate) wait_until_ns: Option<u64>,
     pub(crate) max_events: usize,
 }
 
-/// Ready response for a previously parked [`ParkedEventWaiter`].
+/// One `POST http://falsim/sim/observe` request.
 #[derive(Clone, Debug)]
+pub(crate) struct Observation {
+    pub(crate) barrier_name: String,
+    /// Node that sent the request.
+    pub(crate) src_node: usize,
+    /// Node the observation is about.
+    pub(crate) node: String,
+    pub(crate) asked_ns: u64,
+    pub(crate) step: Option<u64>,
+    pub(crate) key: String,
+    pub(crate) value: Value,
+    /// Caller's name for it. Repeating a recent one adds nothing.
+    pub(crate) id: Option<String>,
+}
+
+/// Connection that gets the sequence number of an observation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct Observer {
+    barrier_name: String,
+    node: usize,
+}
+
+/// An event some node may still precede.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct StagedEvent {
+    event: SimEvent,
+    observers: Vec<Observer>,
+    source: Option<(usize, String)>,
+}
+
+/// A named observation already in the feed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct RecentObservation {
+    source: (usize, String),
+    seq: u64,
+    cluster_ns: u64,
+}
+
+/// Named observations remembered for a caller that lost the reply.
+const MAX_RECENT_OBSERVATIONS: usize = 256;
+
+/// Response for a parked feed or observe request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ReadyEventWaiter {
     pub(crate) barrier_name: String,
     pub(crate) node: usize,
@@ -100,6 +145,11 @@ pub(crate) struct ReadyEventWaiter {
 
 /// Sequenced deterministic cluster event feed shared by `SessionRecorder` and
 /// `InMemoryJudgeObserver`.
+///
+/// Nodes run ahead of each other within a round, so events arrive out of time
+/// order. Each waits in `staged` until every node has reached its time. The feed
+/// is therefore sorted by time, and a page's clock promises that no earlier
+/// event is still to come.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SimEventLog {
     next_seq: u64,
@@ -107,7 +157,11 @@ pub(crate) struct SimEventLog {
     max_retained: usize,
     events: VecDeque<SimEvent>,
     waiters: Vec<ParkedEventWaiter>,
-    last_clock_ns: u64,
+    staged: Vec<StagedEvent>,
+    replies: Vec<ReadyEventWaiter>,
+    recent: VecDeque<RecentObservation>,
+    /// Time every node has reached.
+    clock_ns: u64,
 }
 
 impl Default for SimEventLog {
@@ -124,12 +178,102 @@ impl SimEventLog {
             max_retained: max_retained.max(1),
             events: VecDeque::new(),
             waiters: Vec::new(),
-            last_clock_ns: 0,
+            staged: Vec::new(),
+            replies: Vec::new(),
+            recent: VecDeque::new(),
+            clock_ns: 0,
         }
     }
 
+    /// Publishes staged events up to a time that every node has reached.
     pub(crate) fn note_clock(&mut self, cluster_ns: u64) {
-        self.last_clock_ns = self.last_clock_ns.max(cluster_ns);
+        self.clock_ns = self.clock_ns.max(cluster_ns);
+        let due = self
+            .staged
+            .partition_point(|s| s.event.cluster_ns <= self.clock_ns);
+        let due: Vec<StagedEvent> = self.staged.drain(..due).collect();
+        for staged in due {
+            self.publish(staged);
+        }
+    }
+
+    fn publish(&mut self, staged: StagedEvent) {
+        let StagedEvent {
+            mut event,
+            observers,
+            source,
+        } = staged;
+        event.seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        let (seq, cluster_ns) = (event.seq, event.cluster_ns);
+        if self.events.len() >= self.max_retained {
+            self.events.pop_front();
+        }
+        self.events.push_back(event);
+        self.first_available_seq = self.events.front().map_or(seq, |e| e.seq);
+        for observer in observers {
+            self.reply_observed(observer, seq, cluster_ns);
+        }
+        if let Some(source) = source {
+            if self.recent.len() >= MAX_RECENT_OBSERVATIONS {
+                self.recent.pop_front();
+            }
+            self.recent.push_back(RecentObservation {
+                source,
+                seq,
+                cluster_ns,
+            });
+        }
+    }
+
+    fn reply_observed(&mut self, observer: Observer, seq: u64, cluster_ns: u64) {
+        self.replies.push(ReadyEventWaiter {
+            barrier_name: observer.barrier_name,
+            node: observer.node,
+            body: json!({ "ok": true, "seq": seq, "cluster_ns": cluster_ns }),
+        });
+    }
+
+    fn stage(&mut self, staged: StagedEvent) {
+        let ns = staged.event.cluster_ns;
+        let at = self.staged.partition_point(|s| s.event.cluster_ns <= ns);
+        self.staged.insert(at, staged);
+        self.note_clock(self.clock_ns);
+    }
+
+    /// Accepts an observation and returns whether it is new. The reply comes
+    /// from [`Self::drain_ready_waiters`] once it has its place in the feed.
+    pub(crate) fn observe(&mut self, obs: Observation) -> bool {
+        let observer = Observer {
+            barrier_name: obs.barrier_name,
+            node: obs.src_node,
+        };
+        let source = obs.id.map(|id| (obs.src_node, id));
+        if source.is_some() {
+            if let Some(done) = self.recent.iter().find(|r| Some(&r.source) == source.as_ref()) {
+                let (seq, cluster_ns) = (done.seq, done.cluster_ns);
+                self.reply_observed(observer, seq, cluster_ns);
+                return false;
+            }
+            if let Some(staged) = self.staged.iter_mut().find(|s| s.source == source) {
+                staged.observers.push(observer);
+                return false;
+            }
+        }
+        let payload = json!({ "key": obs.key, "value": storable(obs.value) });
+        self.stage(StagedEvent {
+            event: SimEvent {
+                seq: 0,
+                cluster_ns: obs.asked_ns.max(self.clock_ns),
+                node: Some(obs.node),
+                step: obs.step,
+                kind: "observe".to_string(),
+                payload,
+            },
+            observers: vec![observer],
+            source,
+        });
+        true
     }
 
     pub(crate) fn latest_seq(&self) -> u64 {
@@ -148,8 +292,19 @@ impl SimEventLog {
         {
             return Err("event feed sequence numbers are inconsistent".to_string());
         }
-        match self.waiters.iter().find(|w| w.node >= node_count) {
-            Some(w) => Err(format!("event feed waiter references node {}", w.node)),
+        let published = self.events.iter().map(|e| e.cluster_ns);
+        let staged = self.staged.iter().map(|s| s.event.cluster_ns);
+        if !published.clone().chain(staged.clone()).is_sorted()
+            || published.clone().any(|ns| ns > self.clock_ns)
+            || staged.clone().any(|ns| ns <= self.clock_ns)
+        {
+            return Err("event feed times are out of order".to_string());
+        }
+        let waiting = self.waiters.iter().map(|w| w.node);
+        let replying = self.replies.iter().map(|r| r.node);
+        let observing = self.staged.iter().flat_map(|s| &s.observers).map(|o| o.node);
+        match waiting.chain(replying).chain(observing).find(|n| *n >= node_count) {
+            Some(node) => Err(format!("event feed waiter references node {node}")),
             None => Ok(()),
         }
     }
@@ -162,10 +317,14 @@ impl SimEventLog {
                 .events
                 .iter()
                 .all(|e| e.seq <= acked_seq || e.cluster_ns > cluster_ns)
+            && self
+                .staged
+                .first()
+                .is_none_or(|s| s.event.cluster_ns > cluster_ns)
     }
 
-    /// Appends one event, preserving repeated occurrences with unique monotonic
-    /// sequence numbers and updating `first_available_seq` if the cap is hit.
+    /// Adds one event. Repeated ones are all kept. It gets its sequence number
+    /// when it is published.
     pub(crate) fn push(
         &mut self,
         cluster_ns: u64,
@@ -173,27 +332,19 @@ impl SimEventLog {
         step: Option<u64>,
         kind: impl Into<String>,
         payload: Value,
-    ) -> u64 {
-        self.last_clock_ns = self.last_clock_ns.max(cluster_ns);
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        if self.events.len() >= self.max_retained {
-            self.events.pop_front();
-            if let Some(front) = self.events.front() {
-                self.first_available_seq = front.seq;
-            } else {
-                self.first_available_seq = seq;
-            }
-        }
-        self.events.push_back(SimEvent {
-            seq,
-            cluster_ns,
-            node,
-            step,
-            kind: kind.into(),
-            payload,
+    ) {
+        self.stage(StagedEvent {
+            event: SimEvent {
+                seq: 0,
+                cluster_ns: cluster_ns.max(self.clock_ns),
+                node,
+                step,
+                kind: kind.into(),
+                payload,
+            },
+            observers: Vec::new(),
+            source: None,
         });
-        seq
     }
 
     /// Appends infrastructure fault/lifecycle events from a [`NetEvent`].
@@ -343,9 +494,7 @@ impl SimEventLog {
             | NetEvent::Unclog { .. }
             | NetEvent::LinkUpdated { .. }
             | NetEvent::NemesisToggled { .. }
-            | NetEvent::BuggifyToggled { .. } => {
-                self.note_clock(event.ns());
-            }
+            | NetEvent::BuggifyToggled { .. } => {}
         }
     }
 
@@ -380,7 +529,7 @@ impl SimEventLog {
         step: Option<u64>,
         key: String,
         value: Value,
-    ) -> u64 {
+    ) {
         self.push(
             cluster_ns,
             Some(node),
@@ -390,25 +539,33 @@ impl SimEventLog {
                 "key": key,
                 "value": storable(value),
             }),
-        )
+        );
     }
 
-    /// Earliest armed `wait_until_ns` deadline across all parked event waiters.
+    /// Next time an idle cluster has to reach for some request to be answered.
     pub(crate) fn next_wake_ns(&self) -> Option<u64> {
-        self.waiters.iter().filter_map(|w| w.wait_until_ns).min()
+        let waiters = self.waiters.iter().map(|w| {
+            let until = w.wait_until_ns.filter(|_| self.latest_seq() <= w.since_seq);
+            until.unwrap_or(0).max(w.asked_ns)
+        });
+        let staged = self
+            .staged
+            .iter()
+            .filter(|s| !self.waiters.is_empty() || !s.observers.is_empty())
+            .map(|s| s.event.cluster_ns);
+        waiters.chain(staged).min()
     }
 
-    /// True if any parked waiter can now be woken (new events, delivery gap, or
-    /// its `wait_until_ns` deadline has been reached).
-    pub(crate) fn has_ready_waiter(&self, cluster_ns: u64) -> bool {
-        let now = cluster_ns.max(self.last_clock_ns);
-        self.waiters.iter().any(|w| self.waiter_ready(w, now))
+    /// True if any request can now be answered.
+    pub(crate) fn has_ready_waiter(&self) -> bool {
+        !self.replies.is_empty() || self.waiters.iter().any(|w| self.waiter_ready(w))
     }
 
-    fn waiter_ready(&self, w: &ParkedEventWaiter, cluster_ns: u64) -> bool {
-        self.gap_for(w.since_seq).is_some()
-            || self.latest_seq() > w.since_seq
-            || w.wait_until_ns.is_none_or(|dl| cluster_ns >= dl)
+    fn waiter_ready(&self, w: &ParkedEventWaiter) -> bool {
+        self.clock_ns >= w.asked_ns
+            && (self.gap_for(w.since_seq).is_some()
+                || self.latest_seq() > w.since_seq
+                || w.wait_until_ns.is_none_or(|dl| self.clock_ns >= dl))
     }
 
     fn gap_for(&self, since_seq: u64) -> Option<SimEventGap> {
@@ -423,50 +580,26 @@ impl SimEventLog {
         }
     }
 
-    /// Builds a `POST /sim/feed` response immediately if events/gap/deadline
-    /// are already ready; otherwise returns `None` (caller should park the
-    /// waiter).
-    pub(crate) fn try_poll_now(
-        &self,
-        since_seq: u64,
-        wait_until_ns: Option<u64>,
-        max_events: usize,
-        cluster_ns: u64,
-    ) -> Option<Value> {
-        let now = cluster_ns.max(self.last_clock_ns);
-        let gap = self.gap_for(since_seq);
-        let has_events = self.latest_seq() > since_seq;
-        let deadline_hit = wait_until_ns.is_none_or(|dl| now >= dl);
-        if gap.is_none() && !has_events && !deadline_hit {
-            return None;
-        }
-        Some(self.build_response(since_seq, max_events, now, gap, has_events))
-    }
-
     pub(crate) fn park_waiter(&mut self, waiter: ParkedEventWaiter) {
         self.waiters.push(waiter);
     }
 
-    /// Drains all waiters that are ready at `cluster_ns`.
+    /// Advances to a time every node has reached and takes the responses that
+    /// are ready there.
     pub(crate) fn drain_ready_waiters(&mut self, cluster_ns: u64) -> Vec<ReadyEventWaiter> {
-        let now = cluster_ns.max(self.last_clock_ns);
-        let mut ready = Vec::new();
-        let mut still_waiting = Vec::new();
+        self.note_clock(cluster_ns);
+        let mut ready = std::mem::take(&mut self.replies);
         for w in std::mem::take(&mut self.waiters) {
-            if self.waiter_ready(&w, now) {
-                let gap = self.gap_for(w.since_seq);
-                let has_events = self.latest_seq() > w.since_seq;
-                let body = self.build_response(w.since_seq, w.max_events, now, gap, has_events);
+            if self.waiter_ready(&w) {
                 ready.push(ReadyEventWaiter {
+                    body: self.build_response(w.since_seq, w.max_events),
                     barrier_name: w.barrier_name,
                     node: w.node,
-                    body,
                 });
             } else {
-                still_waiting.push(w);
+                self.waiters.push(w);
             }
         }
-        self.waiters = still_waiting;
         ready
     }
 
@@ -474,10 +607,9 @@ impl SimEventLog {
         &self,
         since_seq: u64,
         max_events: usize,
-        cluster_ns: u64,
-        gap: Option<SimEventGap>,
-        has_events: bool,
     ) -> Value {
+        let gap = self.gap_for(since_seq);
+        let has_events = self.latest_seq() > since_seq;
         let cap = max_events.clamp(1, MAX_EVENTS_BATCH);
         let mut batch = Vec::new();
         for ev in &self.events {
@@ -501,7 +633,7 @@ impl SimEventLog {
         };
         let mut out = json!({
             "ok": true,
-            "cluster_ns": cluster_ns,
+            "cluster_ns": self.clock_ns,
             "next_seq": next_seq,
             "latest_seq": self.latest_seq(),
             "woke_reason": woke_reason,
@@ -588,19 +720,41 @@ struct LiveMonitor {
     properties: BTreeMap<String, RegisteredProperty>,
     /// Properties this monitor has reported a violation for.
     violated: BTreeSet<String>,
+    /// Verdicts sent ahead of `finish`.
+    verdicts: BTreeMap<String, LtlPropertyResult>,
     /// Keyed by `(property_id, obligation_hash)`.
     open: Vec<OpenGuestObligation>,
     /// Last feed event whose verdicts this monitor has already reported.
     acked_seq: u64,
 }
 
-/// What an accepted `finish` said, so a caller that lost the reply can repeat
-/// it and a different one is refused.
+impl LiveMonitor {
+    /// Runs fail on recorded violations, so a verdict without one, or one that
+    /// denies it, would be lost.
+    fn check_verdict(&self, res: &LtlPropertyResult) -> Result<(), String> {
+        if !self.properties.contains_key(&res.id) {
+            return Err(format!("verdict for unregistered property {:?}", res.id));
+        }
+        let violated = !res.violations.is_empty() || self.violated.contains(&res.id);
+        if violated != (res.status == LtlPropertyStatus::Fail)
+            || res.violations.iter().any(|v| v.property_id != res.id)
+        {
+            return Err(format!(
+                "status {:?} of {:?} contradicts its violations",
+                res.status, res.id
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// What a finished monitor reported, so a caller that lost the reply can repeat
+/// the request and a different one is refused.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct FinishedMonitor {
     node: usize,
     registration: Option<String>,
-    results: Vec<LtlPropertyResult>,
+    verdicts: BTreeMap<String, LtlPropertyResult>,
 }
 
 /// Host-side tracker for guest-owned live LTL properties reported over
@@ -663,6 +817,9 @@ impl GuestLtlTracker {
             }
         }
         for (id, monitor) in &self.live {
+            for res in monitor.verdicts.values() {
+                monitor.check_verdict(res)?;
+            }
             if self.finished.contains_key(id) || monitor.acked_seq > feed.latest_seq() {
                 return Err(format!("LTL monitor {id} has inconsistent progress"));
             }
@@ -678,28 +835,6 @@ impl GuestLtlTracker {
             }
         }
         Ok(())
-    }
-
-    /// Resolves the live monitor a message belongs to. A caller that runs one
-    /// monitor per node can omit `monitor`.
-    fn monitor_id(&self, src_node: usize, action: &str, body: &Value) -> Result<u64, String> {
-        let on_node = |id: &u64| self.live.get(id).is_some_and(|m| m.node == src_node);
-        if body.get("monitor").is_some_and(|m| !m.is_null()) {
-            let id = required_u64(body, action, "monitor")?;
-            return if on_node(&id) {
-                Ok(id)
-            } else {
-                Err(format!("{action}: monitor {id} is not live on this node"))
-            };
-        }
-        let mut ids = self.live.keys().copied().filter(|id| on_node(id));
-        match (ids.next(), ids.next()) {
-            (Some(id), None) => Ok(id),
-            (None, _) => Err(format!("{action} requires a registered monitor")),
-            (Some(_), Some(_)) => Err(format!(
-                "{action} requires \"monitor\" when a node has several live monitors"
-            )),
-        }
     }
 
     /// Handles one `POST http://falsim/sim/ltl` payload from `src_node`. An
@@ -745,14 +880,17 @@ impl GuestLtlTracker {
                 }
                 if let Some((id, live)) = self
                     .live
-                    .iter()
+                    .iter_mut()
                     .find(|(_, m)| m.node == src_node && m.registration == registration)
                 {
-                    return if live.properties == properties {
-                        Ok(reply(*id))
-                    } else {
-                        Err("register: retry declares different properties".to_string())
-                    };
+                    if live.properties != properties {
+                        return Err("register: retry declares different properties".to_string());
+                    }
+                    // The caller starts over and reads the feed from the top.
+                    live.open.clear();
+                    live.verdicts.clear();
+                    live.acked_seq = 0;
+                    return Ok(reply(*id));
                 }
             }
             self.last_monitor += 1;
@@ -763,6 +901,7 @@ impl GuestLtlTracker {
                     registration,
                     properties,
                     violated: BTreeSet::new(),
+                    verdicts: BTreeMap::new(),
                     open: Vec::new(),
                     acked_seq: 0,
                 },
@@ -770,22 +909,23 @@ impl GuestLtlTracker {
             return Ok(reply(self.last_monitor));
         }
 
-        if action == "finish"
-            && let Some(done) = body
-                .get("monitor")
-                .and_then(Value::as_u64)
-                .and_then(|id| self.finished.get(&id))
-                .filter(|m| m.node == src_node)
+        let id = required_u64(body, action, "monitor")?;
+        if matches!(action, "verdicts" | "finish")
+            && let Some(done) = self.finished.get(&id).filter(|m| m.node == src_node)
         {
-            return if finish_results(body)? == done.results {
+            let repeated = finish_results(body)?;
+            return if repeated.iter().all(|r| done.verdicts.get(&r.id) == Some(r)) {
                 Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
             } else {
                 Err("finish: monitor already reported different results".to_string())
             };
         }
 
-        let id = self.monitor_id(src_node, action, body)?;
-        let monitor = self.live.get_mut(&id).expect("live monitor");
+        let monitor = self
+            .live
+            .get_mut(&id)
+            .filter(|m| m.node == src_node)
+            .ok_or_else(|| format!("{action}: monitor {id} is not live on this node"))?;
         match action {
             "ack" => {
                 let seq = required_u64(body, action, "seq")?;
@@ -876,40 +1016,43 @@ impl GuestLtlTracker {
                     self.fail_fast_triggered = true;
                 }
             }
+            "verdicts" => {
+                let results = finish_results(body)?;
+                for res in &results {
+                    monitor.check_verdict(res)?;
+                }
+                let verdicts = results.into_iter().map(|r| (r.id.clone(), r));
+                monitor.verdicts.extend(verdicts);
+            }
             "finish" => {
                 let results = finish_results(body)?;
-                let reported: BTreeSet<&String> = results.iter().map(|r| &r.id).collect();
-                if reported.len() != results.len()
-                    || !reported.iter().copied().eq(monitor.properties.keys())
-                {
-                    return Err(format!(
-                        "finish must report each registered property once: expected {:?}, got {:?}",
-                        monitor.properties.keys().collect::<Vec<_>>(),
-                        results.iter().map(|r| &r.id).collect::<Vec<_>>(),
-                    ));
-                }
-                // Runs fail on recorded violations, so a verdict without one, or
-                // one that denies it, would be lost.
+                let mut verdicts = monitor.verdicts.clone();
                 for res in &results {
-                    let violated =
-                        !res.violations.is_empty() || monitor.violated.contains(&res.id);
-                    if violated != (res.status == LtlPropertyStatus::Fail)
-                        || res.violations.iter().any(|v| v.property_id != res.id)
-                    {
-                        return Err(format!(
-                            "finish: status {:?} of {:?} contradicts its violations",
-                            res.status, res.id
-                        ));
+                    monitor.check_verdict(res)?;
+                    if verdicts.insert(res.id.clone(), res.clone()).is_some() {
+                        return Err(format!("finish: {:?} has two verdicts", res.id));
                     }
+                }
+                if !verdicts.keys().eq(monitor.properties.keys()) {
+                    return Err(format!(
+                        "finish: missing verdicts, expected {:?}, got {:?}",
+                        monitor.properties.keys().collect::<Vec<_>>(),
+                        verdicts.keys().collect::<Vec<_>>(),
+                    ));
                 }
                 let done = FinishedMonitor {
                     node: src_node,
                     registration: monitor.registration.clone(),
-                    results: results.clone(),
+                    verdicts: verdicts.clone(),
                 };
+                for (id, res) in &mut verdicts {
+                    if res.description.is_none() {
+                        res.description = monitor.properties[id].description.clone();
+                    }
+                }
                 self.live.remove(&id);
                 self.finished.insert(id, done);
-                for res in results {
+                for res in verdicts.into_values() {
                     self.merge_result(res);
                 }
             }
@@ -1077,53 +1220,121 @@ fn hash_str(s: &str) -> u64 {
 mod tests {
     use super::*;
 
-    #[test]
-    fn sim_event_log_preserves_repeated_events_and_detects_gaps() {
-        let mut log = SimEventLog::with_capacity(3);
-        let s1 = log.push_observation(10, "n0".into(), Some(1), "k".into(), json!("same"));
-        let s2 = log.push_observation(20, "n0".into(), Some(2), "k".into(), json!("same"));
-        assert_eq!((s1, s2), (1, 2));
+    fn waiter(name: &str, asked_ns: u64, since_seq: u64, until: Option<u64>) -> ParkedEventWaiter {
+        ParkedEventWaiter {
+            barrier_name: name.into(),
+            node: 0,
+            asked_ns,
+            since_seq,
+            wait_until_ns: until,
+            max_events: 10,
+        }
+    }
 
-        let resp = log
-            .try_poll_now(0, None, 10, 20)
-            .expect("events available");
+    fn observation(name: &str, asked_ns: u64, id: Option<&str>) -> Observation {
+        Observation {
+            barrier_name: name.into(),
+            src_node: 0,
+            node: "n0".into(),
+            asked_ns,
+            step: None,
+            key: "k".into(),
+            value: json!(name),
+            id: id.map(str::to_string),
+        }
+    }
+
+    fn ask(log: &mut SimEventLog, since_seq: u64, now: u64) -> Value {
+        log.park_waiter(waiter("ask", now, since_seq, None));
+        let mut ready = log.drain_ready_waiters(now);
+        assert_eq!(ready.len(), 1);
+        ready.remove(0).body
+    }
+
+    #[test]
+    fn repeated_events_are_kept_and_gaps_are_reported() {
+        let mut log = SimEventLog::with_capacity(3);
+        log.push_observation(10, "n0".into(), Some(1), "k".into(), json!("same"));
+        log.push_observation(20, "n0".into(), Some(2), "k".into(), json!("same"));
+        let resp = ask(&mut log, 0, 20);
         assert_eq!(resp["events"].as_array().unwrap().len(), 2);
         assert_eq!(resp["next_seq"], 2);
         assert!(resp.get("gap").is_none());
 
-        // Overflow ring (capacity 3): pushes seq 3, 4, 5 -> seq 1 and 2 evicted.
-        log.push_observation(30, "n0".into(), Some(3), "k".into(), json!(3));
-        log.push_observation(40, "n0".into(), Some(4), "k".into(), json!(4));
-        log.push_observation(50, "n0".into(), Some(5), "k".into(), json!(5));
-
-        let gap_resp = log
-            .try_poll_now(0, None, 10, 50)
-            .expect("gap reported immediately");
-        assert_eq!(gap_resp["woke_reason"], "gap");
-        assert_eq!(gap_resp["gap"]["expected_seq"], 1);
-        assert_eq!(gap_resp["gap"]["first_available_seq"], 3);
+        // Three more push the first two out of a log that keeps three.
+        for ns in [30, 40, 50] {
+            log.push_observation(ns, "n0".into(), Some(ns), "k".into(), json!(ns));
+        }
+        let resp = ask(&mut log, 0, 50);
+        assert_eq!(resp["woke_reason"], "gap");
+        assert_eq!(resp["gap"]["expected_seq"], 1);
+        assert_eq!(resp["gap"]["first_available_seq"], 3);
     }
 
     #[test]
-    fn sim_event_log_parks_and_wakes_on_deadline_or_event() {
+    fn a_waiter_wakes_at_its_deadline() {
         let mut log = SimEventLog::default();
-        assert!(log.try_poll_now(0, Some(500), 10, 100).is_none());
-        log.park_waiter(ParkedEventWaiter {
-            barrier_name: "ctl:1:events".into(),
-            node: 0,
-            since_seq: 0,
-            wait_until_ns: Some(500),
-            max_events: 10,
-        });
+        log.park_waiter(waiter("w", 100, 0, Some(500)));
         assert_eq!(log.next_wake_ns(), Some(500));
-        assert!(!log.has_ready_waiter(400));
-        assert!(log.has_ready_waiter(500));
-
+        assert!(log.drain_ready_waiters(400).is_empty());
         let woke = log.drain_ready_waiters(500);
         assert_eq!(woke.len(), 1);
         assert_eq!(woke[0].body["woke_reason"], "deadline");
         assert_eq!(woke[0].body["cluster_ns"], 500);
         assert!(woke[0].body["events"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_slow_nodes_event_is_published_before_a_fast_nodes_later_one() {
+        let mut log = SimEventLog::default();
+        log.park_waiter(waiter("w", 0, 0, Some(5_000)));
+        // The fast node is at 5_001. The slow one ended its slice at 4_900 and
+        // signals at 4_950 in the next round.
+        log.push_signal(5_001, "fast".into(), None, "tick", "{}");
+        assert!(log.drain_ready_waiters(4_900).is_empty());
+        log.push_signal(4_950, "slow".into(), None, "recovered", "{}");
+        let woke = log.drain_ready_waiters(4_960);
+        assert_eq!(woke[0].body["cluster_ns"], 4_960);
+        assert_eq!(woke[0].body["events"][0]["node"], "slow");
+        assert_eq!(woke[0].body["latest_seq"], 1);
+        let rest = ask(&mut log, 1, 5_001);
+        assert_eq!(rest["events"][0]["node"], "fast");
+        assert!(log.validate(1).is_ok());
+    }
+
+    #[test]
+    fn a_poll_includes_what_the_guest_did_before_asking() {
+        let mut log = SimEventLog::default();
+        // The guest is ahead of another node when it signals and then polls.
+        log.push_signal(900, "n0".into(), None, "mine", "{}");
+        log.park_waiter(waiter("w", 950, 0, None));
+        assert_eq!(log.next_wake_ns(), Some(900));
+        assert!(log.drain_ready_waiters(900).is_empty());
+        assert_eq!(log.next_wake_ns(), Some(950));
+        let woke = log.drain_ready_waiters(950);
+        assert_eq!(woke[0].body["events"][0]["payload"]["name"], "mine");
+    }
+
+    #[test]
+    fn repeating_a_named_observation_adds_nothing() {
+        let mut log = SimEventLog::default();
+        assert!(log.observe(observation("first", 100, Some("a"))));
+        // Retried before the first one is published, and again after.
+        assert!(!log.observe(observation("retry", 120, Some("a"))));
+        let replies = log.drain_ready_waiters(100);
+        assert_eq!(replies.len(), 2);
+        assert!(!log.observe(observation("late", 300, Some("a"))));
+        let late = log.drain_ready_waiters(300);
+        for reply in replies.iter().chain(&late) {
+            assert_eq!(reply.body["seq"], 1);
+            assert_eq!(reply.body["cluster_ns"], 100);
+        }
+        // Another name, or none, is another observation.
+        assert!(log.observe(observation("b", 310, Some("b"))));
+        assert!(log.observe(observation("c", 320, None)));
+        assert!(log.observe(observation("d", 330, None)));
+        assert_eq!(log.drain_ready_waiters(330).len(), 3);
+        assert_eq!(log.latest_seq(), 4);
     }
 
     fn nodes() -> Vec<String> {
@@ -1133,8 +1344,14 @@ mod tests {
     /// Sends one report against a feed holding a single event.
     fn send(t: &mut GuestLtlTracker, node: usize, ns: u64, body: &Value) -> Result<Value, String> {
         let mut feed = SimEventLog::default();
+        feed.note_clock(1);
         feed.push_observation(1, "store".into(), None, "k".into(), json!(1));
-        t.handle_action(node, ns, &feed, body)
+        let mut body = body.clone();
+        if body["action"] != "register" && body.get("monitor").is_none() {
+            let live = t.live.iter().rfind(|(_, m)| m.node == node).map(|(id, _)| *id);
+            body["monitor"] = json!(live.or(t.finished.keys().last().copied()));
+        }
+        t.handle_action(node, ns, &feed, &body)
     }
 
     fn register(t: &mut GuestLtlTracker, node: usize, ids: &[&str]) -> u64 {
@@ -1245,9 +1462,11 @@ mod tests {
         let finish = |id: u64, prop: &str| {
             json!({ "action": "finish", "monitor": id, "results": [passed(prop)] })
         };
-        // With two live monitors the sender has to say which one it means.
+        // The sender always has to say which monitor it means. Guessing could
+        // finish a newer one.
         let unnamed = json!({ "action": "finish", "results": [passed("a")] });
-        assert!(send(&mut t, 0, 20, &unnamed).is_err());
+        let feed = SimEventLog::default();
+        assert!(t.handle_action(0, 20, &feed, &unnamed).is_err());
         // Another node cannot finish this one's monitor.
         assert!(send(&mut t, 1, 20, &finish(first, "a")).is_err());
         send(&mut t, 0, 20, &finish(first, "a")).unwrap();
@@ -1266,6 +1485,7 @@ mod tests {
         let mut feed = SimEventLog::default();
         feed.push_observation(400, "store".into(), None, "recovered".into(), json!(true));
         feed.push_observation(900, "store".into(), None, "later".into(), json!(true));
+        feed.note_clock(1_000);
         let run = |definitive: bool, acked: u64| {
             let mut t = GuestLtlTracker::default();
             register(&mut t, 0, &["recovery"]);
@@ -1298,20 +1518,22 @@ mod tests {
     #[test]
     fn restored_state_is_validated() {
         let mut log = SimEventLog::with_capacity(2);
+        log.note_clock(2);
         for i in 0..3 {
             log.push_observation(i, "n".into(), None, "k".into(), json!(i));
         }
+        log.push_observation(5, "n".into(), None, "k".into(), json!("staged"));
         assert!(log.validate(1).is_ok());
         assert!(SimEventLog::default().validate(1).is_ok());
         let mut skipped = log.clone();
         skipped.next_seq += 1;
         assert!(skipped.validate(1).is_err());
+        let mut late = log.clone();
+        late.clock_ns = 9;
+        assert!(late.validate(1).is_err());
         log.park_waiter(ParkedEventWaiter {
-            barrier_name: "b".into(),
             node: 1,
-            since_seq: 3,
-            wait_until_ns: Some(9),
-            max_events: 1,
+            ..waiter("b", 2, 3, Some(9))
         });
         assert!(log.validate(1).is_err());
         assert!(log.validate(2).is_ok());
@@ -1405,6 +1627,7 @@ mod tests {
         assert!(send(&mut t, 0, 20, &json!({ "action": "ack", "seq": 2 })).is_err());
         let mut feed = SimEventLog::default();
         assert!(t.validate(1, &feed).is_err());
+        feed.note_clock(1);
         feed.push_observation(1, "n".into(), None, "k".into(), json!(1));
         assert!(t.validate(1, &feed).is_ok());
     }
@@ -1426,5 +1649,41 @@ mod tests {
         let mut t = GuestLtlTracker::default();
         let deep = json!({ "action": "register", "properties": [], "extra": nest(120) });
         assert!(send(&mut t, 0, 1, &deep).is_err());
+    }
+
+    #[test]
+    fn verdicts_can_arrive_in_parts() {
+        let mut t = GuestLtlTracker::default();
+        register(&mut t, 0, &["a", "b"]);
+        let part = json!({ "action": "verdicts", "results": [passed("a")] });
+        let unknown = json!({ "action": "verdicts", "results": [passed("c")] });
+        let finish = json!({ "action": "finish", "results": [passed("b")] });
+        assert!(send(&mut t, 0, 20, &finish).is_err());
+        assert!(send(&mut t, 0, 20, &unknown).is_err());
+        // The whole sequence can be repeated, before and after it is accepted.
+        for body in [&part, &part, &finish, &part, &finish] {
+            send(&mut t, 0, 20, body).unwrap();
+        }
+        let res = t.finalize(100, false, false, &SimEventLog::default(), &nodes());
+        assert_eq!(res.len(), 2);
+        assert!(res.iter().all(|r| r.status == LtlPropertyStatus::Pass));
+    }
+
+    #[test]
+    fn taking_over_a_registration_starts_its_reports_again() {
+        let mut t = GuestLtlTracker::default();
+        let named = json!({
+            "action": "register", "registration": "m", "properties": [{ "id": "p" }],
+        });
+        let id = send(&mut t, 0, 10, &named).unwrap()["monitor"].clone();
+        open(&mut t, "p", 1, 50, true);
+        send(&mut t, 0, 10, &json!({ "action": "ack", "seq": 1 })).unwrap();
+        assert_eq!(send(&mut t, 0, 20, &named).unwrap()["monitor"], id);
+        let mut feed = SimEventLog::default();
+        feed.note_clock(900);
+        // The old obligation is gone, and nothing has finished the monitor yet.
+        let res = t.finalize(900, false, false, &feed, &nodes());
+        assert_eq!(res.len(), 1);
+        assert_eq!(res[0].id, "driver_liveness");
     }
 }

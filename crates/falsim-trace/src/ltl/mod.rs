@@ -4,6 +4,7 @@
 
 pub mod dsl;
 pub mod engine;
+pub mod live;
 pub mod monitor;
 pub mod snapshot;
 pub mod spec;
@@ -13,6 +14,7 @@ pub use self::dsl::{
     eventually_within, named, next, not, now, pure, release, release_within, thunk, until,
     until_within,
 };
+pub use self::live::LiveMonitor;
 pub use self::monitor::{LtlMonitor, ObligationEvent, ObligationFrontier};
 pub use self::snapshot::{
     AccessedFacts, ClusterSnapshot, SnapshotEvent, SnapshotView, VirtualDuration, VirtualTime,
@@ -868,5 +870,128 @@ mod tests {
         tick(&mut mon, "k", 1);
         assert_eq!(mon.next_deadline_ns(), Some(u64::MAX));
         assert_eq!(mon.next_wake_ns(), None);
+    }
+
+    fn recovery() -> LtlProperty {
+        LtlProperty::new(
+            "heals",
+            always(|s: &SnapshotView<'_>| {
+                named("cut", s.net_partition()).implies(eventually_within(
+                    Duration::from_nanos(100),
+                    thunk("heal", |s: &SnapshotView<'_>| s.net_heal()),
+                ))
+            }),
+        )
+    }
+
+    #[test]
+    fn live_events_are_applied_in_time_order() {
+        let mut live = LiveMonitor::new(monitor(vec![recovery()]));
+        let cut = NetEvent::Partition {
+            ns: 10,
+            blocked_pairs: 1,
+            asymmetric: false,
+        };
+        live.on_net_event(&cut);
+        live.advance(50);
+        // A fast node reports 120 before a slow one reports the heal at 105.
+        live.observe("fast".into(), "k".into(), serde_json::json!(1), 120, None);
+        live.advance(100);
+        assert_eq!(live.next_wake_ns(), Some(111));
+        live.on_net_event(&NetEvent::Heal { ns: 105 });
+        live.advance(200);
+        assert!(!live.monitor().has_any_violation());
+        assert_eq!(live.finalize(200, false)[0].status, LtlPropertyStatus::Pass);
+    }
+
+    #[test]
+    fn events_still_waiting_at_the_end_count() {
+        let mut live = LiveMonitor::new(monitor(vec![recovery()]));
+        live.on_net_event(&NetEvent::Partition {
+            ns: 10,
+            blocked_pairs: 1,
+            asymmetric: false,
+        });
+        let mut healed = live.clone_for_branch();
+        healed.on_net_event(&NetEvent::Heal { ns: 60 });
+        assert_eq!(healed.finalize(60, false)[0].status, LtlPropertyStatus::Pass);
+        assert_eq!(live.finalize(60, false)[0].status, LtlPropertyStatus::Fail);
+    }
+
+    #[test]
+    fn a_trace_without_events_satisfies_only_safety() {
+        let ms = Duration::from_millis;
+        let mut mon = monitor(vec![
+            LtlProperty::new("safety", always(holds("p"))),
+            LtlProperty::new("liveness", eventually_within(ms(5), holds("p"))),
+            LtlProperty::new("until", until(holds("p"), holds("q"))),
+            LtlProperty::new("closure", thunk("f", |_: &SnapshotView<'_>| {
+                eventually(pure(true))
+            })),
+            LtlProperty::new("excused", pure(false).implies(eventually(pure(true))))
+                .require_antecedent(false),
+        ]);
+        let mut cut = mon.clone();
+        let statuses = |res: Vec<LtlPropertyResult>| -> Vec<_> {
+            res.into_iter().map(|r| r.status).collect()
+        };
+        use LtlPropertyStatus::{Fail, Inconclusive, Pass};
+        assert_eq!(
+            statuses(mon.finalize(9_000_000)),
+            [Pass, Fail, Fail, Fail, Pass]
+        );
+        assert_eq!(
+            statuses(cut.finalize_with_cutoff(9_000_000, true))[..4],
+            [Pass, Inconclusive, Inconclusive, Inconclusive]
+        );
+    }
+
+    #[test]
+    fn a_negated_implication_has_nothing_to_be_vacuous_about() {
+        let rejected = not(holds("request").implies(holds("accepted")));
+        let nested = not(not(holds("request").implies(pure(true))));
+        assert!(!rejected.has_implication());
+        assert!(nested.has_implication());
+        let inner = rejected.clone();
+        let mut mon = monitor(vec![
+            LtlProperty::new("direct", eventually(rejected)),
+            LtlProperty::new(
+                "closure",
+                eventually(move |_: &SnapshotView<'_>| inner.clone()),
+            ),
+            LtlProperty::new(
+                "negated_closure",
+                eventually(not(|_: &SnapshotView<'_>| holds("request").implies(holds("accepted")))),
+            ),
+        ]);
+        tick(&mut mon, "request", 1);
+        for res in mon.finalize(1_000_000) {
+            assert_eq!(res.status, LtlPropertyStatus::Pass, "{}", res.id);
+        }
+    }
+
+    #[test]
+    fn the_cap_covers_antecedents_that_outlive_their_formula() {
+        let antecedent = until(always(pure(true)), pure(false));
+        let prop = LtlProperty::new("side", antecedent.implies(pure(true)))
+            .max_pending_residuals(Some(8));
+        let mut mon = monitor(vec![prop]);
+        for i in 1..=20 {
+            tick(&mut mon, "k", i);
+        }
+        let res = mon.finalize(20_000_000);
+        assert_eq!(res[0].status, LtlPropertyStatus::Fail);
+        assert!(res[0].violations[0].summary.contains("exhausted"));
+    }
+
+    #[test]
+    fn a_long_label_does_not_become_a_long_scenario() {
+        let label = "x".repeat(62 * 1024);
+        let prop = LtlProperty::new("p", named(label, true).implies(pure(false)));
+        let mut mon = monitor(vec![prop]);
+        tick(&mut mon, "k", 1);
+        let res = mon.finalize(1_000_000);
+        let encoded = serde_json::to_string(&res[0].violations[0]).unwrap();
+        assert!(encoded.len() < 8 * 1024, "{}", encoded.len());
     }
 }
