@@ -2834,6 +2834,11 @@ class Cluster:
         (host paths) built with the C or Rust SDK, whose probes no run reached
         the report lists as ``unreached_probes``.
 
+        Each recorded representative is replayed from boot. Inspect
+        ``failure_groups[i]["verification"]`` for the status and any differences.
+        Older reports without this field are unverified. The workload verdict
+        is independent of replay.
+
         Either pass ``spec_path`` pointing to a JSON cluster spec file, or call on a
         configured ``Cluster`` instance with nodes registered via :meth:`add_node`.
         """

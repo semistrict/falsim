@@ -44,6 +44,7 @@ pub struct Explore {
     nemesis_enabled: bool,
     jitter_us: Option<u64>,
     minimize_max_trials: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     warm_until_signal: Option<String>,
     disk_faults: Option<DiskFaults>,
     sancov: Option<String>,
@@ -88,6 +89,13 @@ impl Explore {
     /// Fork the whole cluster when the guest calls [`crate::sim::checkpoint`].
     pub fn from_checkpoint(self) -> Self {
         self.warm_until_signal(crate::sim::CHECKPOINT)
+    }
+
+    /// Checkpoint at [`crate::sim::operations`] and explore its input together
+    /// with schedules, BUGGIFY decisions and enabled faults.
+    pub fn operations(mut self) -> Self {
+        self.warm_until_signal = Some(crate::spec::RUST_OPERATIONS_BARRIER.into());
+        self
     }
 
     /// Wait for an existing program's setup signal before injecting faults.
@@ -296,6 +304,16 @@ impl Suite {
             spec["corpus_out"] = json!(file);
         }
         let mut options = serde_json::to_value(&search)?;
+        if options["warm_until_signal"] == crate::spec::RUST_OPERATIONS_BARRIER {
+            let driver = spec["nodes"]
+                .as_array_mut()
+                .and_then(|nodes| nodes.iter_mut().find(|n| n["role"] == "driver"))
+                .context("missing Rust driver")?;
+            driver["env"]
+                .as_array_mut()
+                .context("missing driver environment")?
+                .push(json!("FALSIM_RUST_OPERATIONS=1"));
+        }
         let mut probes = Vec::new();
         for probe in spec["trigger_probes"]
             .as_array()

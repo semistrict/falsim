@@ -854,7 +854,26 @@ describe("Hotbed L0 bridge parity & typed wire/report contracts", () => {
             first_failure_ms: null,
             errors: 0,
             first_error: null,
-            recorded_run_id: null,
+            recorded_run_id: "abc",
+            failure_groups: [
+              {
+                signature: "driver failed",
+                count: 1,
+                first_seed: 1,
+                first_schedule: 0,
+                first_depth: 1,
+                first_cluster_ns: 10,
+                failure_reasons: ["driver failed"],
+                recorded_run_id: "abc",
+                verification: {
+                  status: "diverged",
+                  keyframes_compared: 1,
+                  node_diffs: [],
+                  net_diff: null,
+                  machine_diff: "keyframe 0 RAM mismatch",
+                },
+              },
+            ],
             verdict: "failed",
             growth: [],
             corpus: [],
@@ -984,6 +1003,9 @@ describe("Hotbed L0 bridge parity & typed wire/report contracts", () => {
 
       assert.equal(report.total_branches, 20);
       assert.equal(report.failed, 1);
+      const check = report.failure_groups?.[0].verification;
+      assert.equal(check?.status, "diverged");
+      assert.equal(check.machine_diff, "keyframe 0 RAM mismatch");
       assert.equal(startedEvents.length, 1);
       assert.equal(startedEvents[0].run_id, "fsim-ts-1");
       assert.deepEqual(startedEvents[0].shards, [{ shard: 0, node: "ubu1", state: "running" }]);

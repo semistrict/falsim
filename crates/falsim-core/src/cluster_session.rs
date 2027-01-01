@@ -326,8 +326,7 @@ impl SessionRecorder {
             return;
         }
         if let Some(warmup) = &mut self.warmup
-            && !signal.barrier
-            && signal.name == warmup.signal
+            && crate::explore::matches_warm_signal(&warmup.signal, signal)
         {
             warmup.matched = true;
         }

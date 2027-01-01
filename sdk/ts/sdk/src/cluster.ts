@@ -3079,7 +3079,7 @@ export class Cluster<TNodeName extends string = string> {
       reportHtml?: PathInput;
       reproOut?: PathInput;
     } = {},
-  ): Promise<Record<string, unknown>> {
+  ): Promise<ExploreReport & Record<string, unknown>> {
     if (reportPaths.length === 0) {
       throw new RangeError("mergeReports requires at least one report path");
     }
@@ -3091,7 +3091,7 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.outPath !== undefined) req.out_path = this.hostPath(opts.outPath);
     if (opts.reportHtml !== undefined) req.report_html = this.hostPath(opts.reportHtml);
     if (opts.reproOut !== undefined) req.repro_out = this.hostPath(opts.reproOut);
-    return this.grpc.invokeJson("MergeReports", req);
+    return this.grpc.invokeJson<ExploreReport & Record<string, unknown>>("MergeReports", req);
   }
 
   async replayReproducer(

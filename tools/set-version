@@ -96,6 +96,7 @@ def update_rust_manifests(root: pathlib.Path, version: str, *, run_cargo: bool =
             root / "examples" / "quorum",
             root / "examples" / "control-http-rust",
             root / "examples" / "ebpf-direct-io-rust",
+            root / "examples" / "structured-operations-rust",
         ):
             subprocess.run(["cargo", "update", "--workspace", "--quiet"], cwd=workspace, check=True)
 

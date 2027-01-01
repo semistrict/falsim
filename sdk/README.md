@@ -251,6 +251,34 @@ For Go repositories that prefer compile-time substitution without CGO or
 replace github.com/antithesishq/antithesis-sdk-go => /path/to/falsim/sdk/go/antithesis-sdk-go
 ```
 
+## Exploration replay results
+
+Use `--record-failure` in the CLI, `record_failure=True` in Python or
+`recordFailure: true` in TypeScript to record the first failure group.
+To record more groups, set `--record-max-groups`, `record_max_groups` or
+`recordMaxGroups`. Zero selects all groups up to the limit of 16.
+Falsim uses the minimized first failure when available. It replays each
+recorded representative once from boot, including on Hotbed. Passing branches
+and duplicates within a shard add no verification work. The `record_ms`
+timing includes verification.
+
+Check `failure_groups[i].verification.status` separately from the workload
+`verdict`. The original failure reasons, exit status and any published
+`recorded_run_id` survive a replay mismatch or error.
+
+| Status | Meaning |
+| --- | --- |
+| `verified` | Every node trace, network and fault event, and recorded machine keyframe matched. `keyframes_compared` is positive. |
+| `diverged` | Inspect `node_diffs`, `net_diff` and `machine_diff` for the first differences. A mismatch alone cannot identify the cause. |
+| `did_not_reproduce` | Recreating the lineage for recording failed to reproduce the explored failure. Falsim published no recording for this attempt. |
+| `error` | Recording or replay could not finish. See `message`. |
+| `unverified` | Recording was disabled, the group exceeded the limit, or replay compared no machine keyframes. See `reason`. Treat a missing verification in an older report as unverified. |
+
+When shards report the same signature, the merged group keeps the first
+available recording and its verification together. Inspect
+`additional_verifications` for other attempts and their recording IDs.
+Merging reports never runs a VM.
+
 ## OCI images, Dockerfiles, and Docker Compose
 
 Both single-node commands (`falsim run` / `falsim check`) and cluster nodes can
@@ -543,6 +571,81 @@ directory and test executable once as a deterministic archive (keeping safe
 internal relative symlinks and materializing external symlinks such as Bazel
 runfiles trees) and mounts it read-only at `/app`. For additional read-only or
 writable file and directory mounts, use `Suite::mount` or `Suite::mount_on`.
+
+#### Explore typed operations
+
+Use `Explore::operations()` when a test should vary its requests along
+with the schedule, faults and BUGGIFY choices. Try the
+[replicated credit journal](../examples/structured-operations-rust/README.md)
+to find, shrink and replay a recovery bug with Cargo or nextest.
+
+```rust
+use falsim_test::{Explore, Suite, sdk, sim};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+enum Op { Add(u32), Read }
+
+#[falsim_test::test(Suite::default().seed(42)
+    .explore(Explore::new(48).operations().buggify().minimize(32)))]
+fn counter() -> falsim_test::Result<()> {
+    let seeds = [vec![Op::Add(2), Op::Read], vec![Op::Add(7)]];
+    let mut journal = Vec::new();
+    let mut expected = 0;
+    for op in sim::operations(&seeds)? {
+        match op {
+            Op::Add(n) => {
+                journal.push(n);
+                expected += n;
+                sdk::state_tag(0, u64::from(expected));
+            }
+            Op::Read => assert_eq!(journal.iter().sum::<u32>(), expected),
+        }
+    }
+    sdk::always!(journal.iter().sum::<u32>() == expected, "balance");
+    Ok(())
+}
+```
+
+Call `sim::operations` or `sim::operations_async` once after setup. This
+call **is the checkpoint**. The test waits at a guest barrier while
+Falsim snapshots the cluster. Each branch releases the waiting call
+with a concrete `Vec<Op>`. Mutating that vector reruns from the checkpoint.
+A later fork can reuse a saved prefix only with the same input.
+
+Falsim tries the seeds in order within the branch budget. It then uses
+the existing probe, state and coverage feedback to choose parents. It
+can insert, remove, duplicate, swap or replace whole operations and
+splice sequences. Supply alternative argument values in the seeds.
+For example, replacing `Add(2)` with `Add(7)` keeps the type valid.
+The engine does not invent new argument values or enforce protocol
+preconditions. Define the expected response to invalid orders in your
+model. Use a stable `sdk::always!` ID for each invariant so shrinking
+can distinguish failures.
+
+Use JSON-round-trippable Serde types. Each seed must contain 1 to 128
+operations and fit in 16 KiB of compact JSON. The whole seed request
+must also fit the guest control limit. A mutation or minimization can
+return an empty vector. Always run the final recovery checks.
+
+With a matching Falsim build and guest images, run the example from the
+repository root. The first command checks correct recovery. The second
+deliberately fails when two replicas each contribute the same credit.
+
+```sh
+cd examples/structured-operations-rust
+cargo nextest run --locked -E 'test(=recovers_once)'
+cargo test --locked --test credits -- --ignored --exact double_counts --nocapture
+```
+
+The two seeds pass. Exploration finds a failing sequence and shrinks it
+to a credit followed by replication. Follow the printed replay command.
+The report, reproducer and engine corpus store the actual
+sequence in `lineage[0].operations` alongside the schedule and faults.
+Imported corpus entries are eligible only if every operation still
+occurs in the current seeds. Replay uses the exported sequence directly.
+Hotbed requires a worker build with operation support and the same
+immutable guest inputs. Keep the downloaded reproducer for remote replay.
 
 #### Native Hotbed execution
 

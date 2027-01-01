@@ -949,6 +949,7 @@ export type ExploreBranchFault =
 
 /** One step of an exploration branch's lineage (`LineageStep`). */
 export interface ExploreLineageStep {
+  operations?: unknown[] | null;
   from_ns: number;
   seed: number;
   schedule: number;
@@ -982,6 +983,20 @@ export interface ExploreOutcome {
   max_probes: Record<string, number>;
 }
 
+/** From-boot replay of a representative, independent of the workload verdict. */
+export type ExploreFailureVerification =
+  | { status: "verified"; keyframes_compared: number }
+  | {
+      status: "diverged";
+      keyframes_compared: number;
+      node_diffs: string[];
+      net_diff: string | null;
+      machine_diff: string | null;
+    }
+  | { status: "did_not_reproduce" }
+  | { status: "error"; message: string }
+  | { status: "unverified"; reason: string };
+
 /** Summary of one distinct failure signature observed during exploration (`FailureGroup`). */
 export interface ExploreFailureGroup {
   signature: string;
@@ -992,6 +1007,12 @@ export interface ExploreFailureGroup {
   first_cluster_ns: number;
   failure_reasons: string[];
   recorded_run_id?: string | null;
+  /** Absent in older reports. A recording ID alone does not imply verification. */
+  verification?: ExploreFailureVerification;
+  additional_verifications?: Array<{
+    recorded_run_id: string | null;
+    verification: ExploreFailureVerification;
+  }>;
 }
 
 /** Guest coverage region overflow & SanCov mapping counters (`RegionStats`). */

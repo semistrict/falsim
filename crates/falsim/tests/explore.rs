@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use falsim_core::cluster::ClusterRun;
-use falsim_core::explore::ExploreReport;
+use falsim_core::explore::{ExploreReport, FailureVerification};
 use falsim_core::run::CompareMachine;
 use falsim_core::{Guest, Home};
 use falsim_trace::cluster::{ClusterSpecFile, ClusterVerdict, NetworkSpecFile, NodeSpecFile};
@@ -208,6 +208,14 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
         .recorded_run_id
         .as_deref()
         .expect("--record-failure must publish matching recorded_run_id");
+
+    assert_eq!(report.verdict, "failed");
+    let group = &report.failure_groups[0];
+    assert_eq!(group.recorded_run_id.as_deref(), Some(recorded_id));
+    assert!(
+        matches!(group.verification, FailureVerification::Verified { .. }),
+        "expected a verified recording: {group:?}"
+    );
 
     let home = home_dir.home();
     let run = ClusterRun::find(&home, recorded_id).expect("open recorded ClusterRun");
@@ -591,6 +599,7 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
     persisted.base_cluster_id = "stale-binary-id".into();
     persisted.entries.push(falsim_core::explore::PersistedCorpusEntry {
         lineage: vec![falsim_core::explore::LineageStep {
+            operations: None,
             from_ns: persisted.root_ns,
             seed: 999,
             schedule: 999,

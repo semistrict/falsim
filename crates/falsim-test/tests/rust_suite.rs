@@ -2,6 +2,8 @@
 //! matching FALSIM_BIN, FALSIM_KERNEL and FALSIM_INITRD.
 use falsim_test::{ClusterSpecFile, Replay, Result, Suite, sim};
 
+mod operations;
+
 mod nested {
     use super::*;
     use tokio::time::{Duration, sleep, timeout};
