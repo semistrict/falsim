@@ -7169,6 +7169,17 @@ impl InMemoryJudgeObserver {
         Ok(())
     }
 
+    // Keep coverage and syscall baselines, but give the continuation its
+    // own sample of order pairs and first crossings after the last choice.
+    pub(crate) fn begin_continuation(&mut self, at_ns: u64) {
+        if let Some(trace) = &mut self.probe_trace {
+            trace.begin_continuation(at_ns);
+        }
+        if let Some(watch) = &mut self.syscall_trigger_watch {
+            watch.hits.clear();
+        }
+    }
+
     pub(crate) fn syscall_trigger_hits(&self) -> Vec<(u16, u64, u8, u64)> {
         let Some(watch) = self.syscall_trigger_watch.as_ref() else {
             return Vec::new();

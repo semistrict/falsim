@@ -1050,9 +1050,8 @@ struct ExploreParams {
     known_probes: Vec<String>,
     shard_index: Option<usize>,
     shard_count: Option<usize>,
-    /// The caller reads the atomically published report from its own path.
-    #[serde(default)]
-    report_file_only: bool,
+    /// Per-request path on the local client's shared filesystem.
+    report_transfer_path: Option<PathBuf>,
     report_out: Option<PathBuf>,
     coverage_out: Option<PathBuf>,
     corpus_in: Option<PathBuf>,
@@ -1438,6 +1437,24 @@ pub(crate) fn decode_explore_params_spec(
         serde_json::from_str(params_json).context("invalid params_json for Explore")?;
     let plan = build_explore_plan(params, defaults)?;
     Ok((plan.spec_file, plan.opts))
+}
+
+// A public output can be replaced by another campaign before the client
+// opens it. Use an independent, private file for each local RPC.
+fn report_response(
+    report: &crate::explore::ExploreReport,
+    transfer: Option<PathBuf>,
+    output: Option<&Path>,
+) -> Result<WorkerResp> {
+    if let Some(path) = transfer {
+        if Some(path.as_path()) != output {
+            write_explore_report_atomic(&path, report)?;
+        }
+        return Ok(WorkerResp::Json(
+            serde_json::json!({"report_written":true}).to_string(),
+        ));
+    }
+    Ok(WorkerResp::Json(serde_json::to_string(report)?))
 }
 
 fn handle_worker_op(
@@ -2460,16 +2477,16 @@ fn handle_worker_op(
             }))
         }
         WorkerOp::Explore(p) => {
-            let params: ExploreParams =
+            let mut params: ExploreParams =
                 serde_json::from_str(&p.params_json).context("invalid params_json for Explore")?;
             let home = entry_home(
                 defaults,
                 params.spec_path.clone().or(params.entry_point.clone()),
             )?;
-            let file_only = params.report_file_only;
-            if file_only && params.report_out.is_none() {
-                bail!("report_file_only requires report_out");
-            }
+            let transfer = params
+                .report_transfer_path
+                .take()
+                .map(|path| resolve_path(path, defaults));
             let plan = build_explore_plan(params, defaults)?;
             let report = explore_cluster_spec(
                 &home,
@@ -2480,12 +2497,7 @@ fn handle_worker_op(
                 &plan.opts,
                 |_| {},
             )?;
-            if file_only {
-                return Ok(WorkerResp::Json(
-                    serde_json::json!({"report_written":true}).to_string(),
-                ));
-            }
-            Ok(WorkerResp::Json(serde_json::to_string(&report)?))
+            report_response(&report, transfer, plan.opts.report_out.as_deref())
         }
         WorkerOp::ReplayReproducer(p) => {
             if p.path.trim().is_empty() {
@@ -2553,11 +2565,16 @@ fn handle_worker_op(
                 repro_out.as_deref(),
                 &repro_paths,
             )?;
-            if let Some(out) = p.out_path {
-                let out_path = resolve_path(PathBuf::from(out), defaults);
-                write_explore_report_atomic(&out_path, &merged)?;
+            let out = p
+                .out_path
+                .map(|raw| resolve_path(PathBuf::from(raw), defaults));
+            if let Some(path) = &out {
+                write_explore_report_atomic(path, &merged)?;
             }
-            Ok(WorkerResp::Json(serde_json::to_string(&merged)?))
+            let transfer = p
+                .report_transfer_path
+                .map(|raw| resolve_path(PathBuf::from(raw), defaults));
+            report_response(&merged, transfer, out.as_deref())
         }
         WorkerOp::Finish(p) => {
             let verdict_override = match p.verdict.as_deref() {

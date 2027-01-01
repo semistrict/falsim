@@ -547,6 +547,8 @@ message MergeReportsRequest {
   optional string repro_out = 5;
   // Optional host paths to shard reproducer JSON artifacts.
   repeated string repro_paths = 6;
+  // Private host path for the local caller's report. Return a compact acknowledgement.
+  optional string report_transfer_path = 7;
 }
 
 message FinishRequest {
