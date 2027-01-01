@@ -6,6 +6,7 @@
 
 import fs from "node:fs";
 import net from "node:net";
+import os from "node:os";
 
 import path from "node:path";
 
@@ -3042,7 +3043,6 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.reportHtml !== undefined) params.report_html = this.hostPath(opts.reportHtml);
     if (opts.reportOut !== undefined) {
       params.report_out = this.hostPath(opts.reportOut);
-      params.report_file_only = this.grpc.isLocalTarget;
     }
     if (opts.coverageOut !== undefined) params.coverage_out = this.hostPath(opts.coverageOut);
     if (opts.corpusIn !== undefined) params.corpus_in = this.hostPath(opts.corpusIn);
@@ -3068,15 +3068,31 @@ export class Cluster<TNodeName extends string = string> {
       params.sancov_nodes = nodesList;
     }
 
-    const report = await this.grpc.invokeJson<ExploreReport | { report_written: true }>("Explore", {
-      params_json: JSON.stringify(params),
+    return this.reportResponse((transfer) => {
+      if (transfer !== undefined) params.report_transfer_path = transfer;
+      return this.grpc.invokeJson("Explore", { params_json: JSON.stringify(params) });
     });
-    if ("report_written" in report) {
-      return JSON.parse(
-        await fs.promises.readFile(params.report_out as string, "utf8"),
-      ) as ExploreReport;
+  }
+
+  private async reportResponse(
+    send: (
+      transfer?: string,
+    ) => Promise<(ExploreReport & Record<string, unknown>) | { report_written: true }>,
+  ): Promise<ExploreReport & Record<string, unknown>> {
+    const dir = this.grpc.isLocalTarget
+      ? await fs.promises.mkdtemp(path.join(os.tmpdir(), "falsim-report-"))
+      : undefined;
+    try {
+      const file = dir === undefined ? undefined : this.hostPath(path.join(dir, "report.json"));
+      const report = await send(file);
+      if ("report_written" in report && report.report_written === true) {
+        if (!file) throw new ClusterError("Remote server returned a local report");
+        return JSON.parse(await fs.promises.readFile(file, "utf8"));
+      }
+      return report as ExploreReport & Record<string, unknown>;
+    } finally {
+      if (dir) await fs.promises.rm(dir, { recursive: true, force: true });
     }
-    return report;
   }
 
   async mergeReports(
@@ -3100,7 +3116,10 @@ export class Cluster<TNodeName extends string = string> {
     if (opts.outPath !== undefined) req.out_path = this.hostPath(opts.outPath);
     if (opts.reportHtml !== undefined) req.report_html = this.hostPath(opts.reportHtml);
     if (opts.reproOut !== undefined) req.repro_out = this.hostPath(opts.reproOut);
-    return this.grpc.invokeJson<ExploreReport & Record<string, unknown>>("MergeReports", req);
+    return this.reportResponse((transfer) => {
+      if (transfer !== undefined) req.report_transfer_path = transfer;
+      return this.grpc.invokeJson("MergeReports", req);
+    });
   }
 
   async replayReproducer(

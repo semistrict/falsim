@@ -9,6 +9,7 @@ import os
 import re
 import shlex
 import sys
+import tempfile
 from typing import (
     Any,
     Callable,
@@ -3083,7 +3084,6 @@ class Cluster:
             params["report_html"] = self._host_path(report_html)
         if report_out is not None:
             params["report_out"] = self._host_path(report_out)
-            params["report_file_only"] = self._grpc.is_local_target
         if coverage_out is not None:
             params["coverage_out"] = self._host_path(coverage_out)
         if corpus_in is not None:
@@ -3105,18 +3105,28 @@ class Cluster:
             params["shard_count"] = int(shard_count)
         if nodes_list is not None:
             params["sancov_nodes"] = nodes_list
-        resp = await self._grpc.invoke(
-            lambda s: s.Explore(
-                cluster_pb2.ExploreRequest(params_json=json.dumps(params))
-            )
-        )
-        report = json.loads(resp.json)
-        if report.get("report_written") is True:
+        async def send(transfer: Optional[str]):
+            if transfer is not None:
+                params["report_transfer_path"] = transfer
+            req = cluster_pb2.ExploreRequest(params_json=json.dumps(params))
+            return await self._grpc.invoke(lambda s: s.Explore(req))
+
+        return await self._report_response(send)
+
+    async def _report_response(self, send: Callable) -> Dict[str, Any]:
+        if not self._grpc.is_local_target:
+            return json.loads((await send(None)).json)
+        with tempfile.TemporaryDirectory(prefix="falsim-report-") as directory:
+            path = self._host_path(os.path.join(directory, "report.json"))
+            report = json.loads((await send(path)).json)
+            if report.get("report_written") is not True:
+                return report  # Older servers reply inline.
+
             def read_report():
-                with open(params["report_out"], encoding="utf-8") as source:
+                with open(path, encoding="utf-8") as source:
                     return json.load(source)
+
             return await asyncio.to_thread(read_report)
-        return report
 
     async def merge_reports(
         self,
@@ -3144,8 +3154,13 @@ class Cluster:
             req.report_html = self._host_path(report_html)
         if repro_out is not None:
             req.repro_out = self._host_path(repro_out)
-        resp = await self._grpc.invoke(lambda s: s.MergeReports(req))
-        return json.loads(resp.json)
+
+        async def send(transfer: Optional[str]):
+            if transfer is not None:
+                req.report_transfer_path = transfer
+            return await self._grpc.invoke(lambda s: s.MergeReports(req))
+
+        return await self._report_response(send)
 
     async def replay_reproducer(
         self,

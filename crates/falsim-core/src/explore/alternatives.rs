@@ -98,7 +98,7 @@ impl Choice {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
 pub(super) enum Mode {
     #[default]
     Off,
@@ -132,6 +132,18 @@ pub(super) struct Observed {
     // Only newly encountered calls need to transmit the other possible values.
     pub menus: Vec<(usize, Vec<Operation>)>,
     pub mismatch: bool,
+    pub virtual_endpoint: bool,
+}
+
+impl Observed {
+    pub(super) fn reusable_prefix(&self) -> bool {
+        self.choices.is_empty() && !self.mismatch
+    }
+
+    pub(super) fn trigger_window(&self, (start, end): (u64, u64)) -> (u64, u64) {
+        let after = self.choices.last().map_or(0, |c| c.at_ns.saturating_add(1));
+        (start.max(after), end)
+    }
 }
 
 /// The observer still contains the blocked request and any later requests
@@ -362,6 +374,21 @@ impl Frontier {
             resume: true,
         })
     }
+}
+
+#[test]
+fn a_rejected_reply_cannot_seed_a_later_reduction() {
+    let mut observed = Observed::default();
+    assert!(observed.reusable_prefix());
+    let mut trial = Trial {
+        plan: Plan::new(Mode::Reduce, &[]),
+        observed: &mut observed,
+        stack: &mut Vec::new(),
+        steps: &[],
+        applied: 0,
+    };
+    assert_eq!(trial.mismatch().unwrap().status, 409);
+    assert!(!observed.reusable_prefix());
 }
 
 pub(super) fn apply(outcome: &mut BranchOutcome, observed: Observed) {

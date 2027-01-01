@@ -1464,6 +1464,7 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
     };
 
     let repro = MinimizedReproducer {
+        mode: falsim_core::explore::ExploreMode::Guided,
         format_version: MINIMIZED_REPRODUCER_VERSION,
         name: cluster_spec.name.clone(),
         spec: cluster_spec,

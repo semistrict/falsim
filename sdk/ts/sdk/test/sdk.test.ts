@@ -571,6 +571,38 @@ services:
     assert.equal(deadline, null);
   });
 
+  test("local reports stay tied to their request when output paths collide", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "report-test-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const transfers = new Set<string>();
+    t.mock.method(
+      AsyncGrpcClient.prototype,
+      "invokeJson",
+      async (rpc: string, req: Record<string, string>) => {
+        const params = rpc === "Explore" ? JSON.parse(req.params_json) : req;
+        const destination = params.report_out ?? params.out_path;
+        transfers.add(params.report_transfer_path);
+        fs.writeFileSync(params.report_transfer_path, JSON.stringify({ verdict: "failed" }));
+        if (destination) fs.writeFileSync(destination, JSON.stringify({ verdict: "passed" }));
+        return { report_written: true };
+      },
+    );
+    const cluster = new Cluster({ entryPoint: "runner.ts", dedicated: true });
+    for (const output of [undefined, path.join(dir, "shared.json")]) {
+      const report = await cluster.explore({
+        backend: "local",
+        specPath: "spec.json",
+        branches: 1,
+        reportOut: output,
+      });
+      assert.equal(report.verdict, "failed");
+      const merged = await cluster.mergeReports(["input.json"], { outPath: output });
+      assert.equal(merged.verdict, "failed");
+    }
+    assert.equal(transfers.size, 4);
+    for (const transfer of transfers) assert.ok(!fs.existsSync(transfer));
+  });
+
   test("runSpec uses the resolved spec path as the recording entry point", async (t) => {
     const expected = path.join(process.cwd(), "suites", "cluster.json");
     const invoke = t.mock.method(AsyncGrpcClient.prototype, "invokeJson", async () => ({}));

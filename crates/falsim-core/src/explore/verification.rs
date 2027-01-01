@@ -102,6 +102,12 @@ pub(super) fn record_groups(
     mut record: impl FnMut(&BranchOutcome) -> Result<Option<ClusterRun>>,
 ) {
     for (idx, (group, representative)) in groups.iter_mut().enumerate() {
+        if representative.budget_cutoff {
+            group.verification = FailureVerification::Unverified {
+                reason: "campaign cutoff left an incomplete failure witness".into(),
+            };
+            continue;
+        }
         if idx >= limit {
             group.verification = FailureVerification::Unverified {
                 reason: if limit == 0 {
