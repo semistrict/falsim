@@ -493,8 +493,11 @@ When the engine exports a reproducer, run the printed replay command
 in the same environment. Keep local binaries, libraries and guest images
 unchanged. A seed alone cannot describe a guided lineage. Each attempt
 uses a separate temporary directory. Successful attempts clean it up.
-A passing result requires at least one branch and a completion marker
-from the selected guest case in every branch. The driver reserves its
+By default, a passing result requires at least one branch and a completion marker from the selected guest case in every branch.
+For workloads with intentionally bounded virtual time, `Explore::allow_virtual_timeouts()` reports a branch as inconclusive if it started the selected case and its only failure was exhausting virtual time.
+At least one branch must still complete successfully.
+Guest failures, host timeouts, errors and aborted searches still fail the test.
+The original report and reproducer are retained when using `artifacts(dir)`. The driver reserves its
 `__falsim_test/` probe before running the body. Keep application probes
 outside that namespace. If recording fails after export, the runner
 keeps the reproducer and prints the original error.

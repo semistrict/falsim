@@ -56,6 +56,8 @@ pub struct Explore {
     max_failure_groups: Option<usize>,
     minimize_budget_ms: Option<u64>,
     #[serde(skip)]
+    allow_virtual_timeouts: bool,
+    #[serde(skip)]
     check: Option<fn(&Coverage) -> Result<()>>,
     #[serde(skip)]
     artifacts: Option<std::path::PathBuf>,
@@ -91,6 +93,14 @@ impl Explore {
     /// Wait for an existing program's setup signal before injecting faults.
     pub fn warm_until_signal(mut self, name: impl Into<String>) -> Self {
         self.warm_until_signal = Some(name.into());
+        self
+    }
+
+    /// Count an incomplete branch as inconclusive only when the selected guest
+    /// started and its sole failure was exhausting the virtual time limit.
+    /// At least one other branch must pass. The engine report stays unchanged.
+    pub fn allow_virtual_timeouts(mut self) -> Self {
+        self.allow_virtual_timeouts = true;
         self
     }
 
@@ -334,7 +344,7 @@ impl Suite {
             .await
         };
         let result = result.and_then(|report| {
-            check_report(&report, name, seed)?;
+            check_report(&report, name, seed, search.allow_virtual_timeouts)?;
             if let Some(check) = search.check {
                 check(&serde_json::from_value(report)?)?;
             }
@@ -410,7 +420,7 @@ fn finish_search(dir: tempfile::TempDir, remote: bool, result: Result<()>) -> Re
     result
 }
 
-fn check_report(report: &Value, name: &str, seed: u64) -> Result<()> {
+fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: bool) -> Result<()> {
     let total = report["total_branches"]
         .as_u64()
         .context("missing branch count")?;
@@ -420,13 +430,43 @@ fn check_report(report: &Value, name: &str, seed: u64) -> Result<()> {
         .iter()
         .filter(|branch| branch["max_probes"][&marker] == 1)
         .count() as u64;
+    // Match only the engine's sole virtual deadline reason. An assertion can
+    // fail in the same time slice, and must still fail the whole test.
+    let deadline = json!(["cluster reached max_virtual_ms before driver completed"]);
+    let inconclusive = outcomes
+        .iter()
+        .filter(|branch| {
+            allow_virtual_timeouts
+                && branch["stop"] == "max_virtual_time"
+                && branch["passed"] == false
+                && branch["error"].is_null()
+                && branch["budget_cutoff"] == false
+                && branch["max_probes"][&marker] == 0
+                && branch["failure_reasons"] == deadline
+        })
+        .count() as u64;
     eprintln!(
-        "{name}: guided seed={seed} branches={total} completed={completed} features={} corpus={}",
+        "{name}: guided seed={seed} branches={total} completed={completed} inconclusive={inconclusive} features={} corpus={}",
         report["features"], report["corpus_size"]
     );
     ensure!(report["mode"] == "guided", "expected guided exploration");
+    let passed =
+        report["verdict"] == "passed" && report["passed"] == total && report["failed"] == 0;
+    let only_deadlines = inconclusive > 0
+        && report["verdict"] == "failed"
+        && report["failed"] == inconclusive
+        && report["passed"] == completed
+        && report["errors"] == 0
+        && report["first_error"].is_null()
+        && (report["unmet_properties"].is_null() || report["unmet_properties"] == json!([]))
+        && outcomes
+            .iter()
+            .filter(|b| b["max_probes"][&marker] == 1)
+            .all(|b| {
+                b["passed"] == true && b["error"].is_null() && b["failure_reasons"] == json!([])
+            });
     ensure!(
-        report["verdict"] == "passed" && report["passed"] == total && report["failed"] == 0,
+        passed || only_deadlines,
         "guided verdict={} first_failure={} first_error={} unmet_properties={}",
         report["verdict"],
         report["first_failure"],
@@ -440,7 +480,7 @@ fn check_report(report: &Value, name: &str, seed: u64) -> Result<()> {
     );
     ensure!(total > 0, "no branches completed within the search budget");
     ensure!(
-        completed == total && outcomes.len() as u64 == total,
+        completed > 0 && completed + inconclusive == total && outcomes.len() as u64 == total,
         "guest did not complete {name} in every branch. Check the guest binary and filter"
     );
     Ok(())
@@ -453,7 +493,7 @@ mod tests {
     #[test]
     fn require_completion_on_every_branch() {
         let mut report = json!({"mode":"guided", "verdict":"passed", "total_branches":0, "passed":0, "failed":0});
-        let check = |r: &Value| check_report(r, "case", 0);
+        let check = |r: &Value| check_report(r, "case", 0, false);
         assert!(check(&report).is_err());
         report["total_branches"] = json!(2);
         report["passed"] = json!(2);
@@ -466,11 +506,45 @@ mod tests {
         report["outcomes"][0]["max_probes"][&marker] = json!(1);
         report["outcomes"][1] = report["outcomes"][0].clone();
         check(&report).unwrap();
-        assert!(check_report(&report, "other", 0).is_err());
+        assert!(check_report(&report, "other", 0, false).is_err());
         report["verdict"] = json!("error");
         report["first_error"] = json!({"seed":73,"error":"worker stopped"});
         let error = check(&report).unwrap_err().to_string();
         assert!(error.contains("worker stopped") && error.contains("73"));
+    }
+
+    #[test]
+    fn a_deadline_never_hides_another_failure_or_an_empty_search() {
+        let marker = crate::driver::completion_site("case");
+        let complete = json!({"passed":true, "max_probes":{&marker:1}, "failure_reasons":[]});
+        let timeout = json!({"passed":false, "stop":"max_virtual_time", "budget_cutoff":false,
+            "max_probes":{&marker:0}, "failure_reasons":["cluster reached max_virtual_ms before driver completed"]});
+        let mut report = json!({"mode":"guided", "verdict":"failed", "errors":0, "total_branches":2,
+            "passed":1, "failed":1, "outcomes":[complete, timeout]});
+        let check = |r: &Value| check_report(r, "case", 0, true);
+        assert!(check_report(&report, "case", 0, false).is_err());
+        check(&report).unwrap();
+        for (key, bad) in [
+            ("stop", json!("timed_out")),
+            ("max_probes", json!({})),
+            ("budget_cutoff", json!(true)),
+            ("error", json!("worker lost")),
+            (
+                "failure_reasons",
+                json!([
+                    "cluster reached max_virtual_ms before driver completed",
+                    "node assertion failed"
+                ]),
+            ),
+        ] {
+            let mut broken = report.clone();
+            broken["outcomes"][1][key] = bad;
+            assert!(check(&broken).is_err());
+        }
+        report["outcomes"][0] = timeout;
+        report["passed"] = json!(0);
+        report["failed"] = json!(2);
+        assert!(check(&report).is_err());
     }
 
     #[test]
