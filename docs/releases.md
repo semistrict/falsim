@@ -36,10 +36,12 @@ Where `<tag>` is either `v<VERSION>` or `sha-${FALSIM_REV:0:12}`.
 | `vmlinux-linux-amd64` | `x86_64` | Falsim Linux guest kernel |
 | `initrd-linux-amd64` | `x86_64` | Falsim Linux guest initramfs |
 | `falsim-x86_64-linux.tar.gz` | `x86_64` | Self-contained bundle (`bin/falsim`, `libexec/falsim`, static `mkfs.erofs`/`dump.erofs`/`tar`, `share/falsim/{vmlinux,initrd}`, man pages, completions) |
+| `falsim-bpf-toolchain-linux-amd64.tar.gz` | `x86_64` | Relocatable offline Rust BPF toolchain (`falsim-bpf-toolchain/{bin/{cargo,rustc,bpf-linker},lib/...,vendor/...}`) for `EbpfSpec::RustSource` |
 | `falsim-linux-arm64` | `aarch64` | Static musl `falsim` CLI binary (`0755`) |
 | `Image-linux-arm64` | `aarch64` | Falsim ARM64 bootable Linux guest kernel image |
 | `initrd-linux-arm64` | `aarch64` | Falsim ARM64 Linux guest initramfs |
 | `falsim-aarch64-linux.tar.gz` | `aarch64` | Self-contained bundle (`bin/falsim`, `libexec/falsim`, static `mkfs.erofs`/`dump.erofs`/`tar`, `share/falsim/{Image,initrd}`, man pages, completions) |
+| `falsim-bpf-toolchain-linux-arm64.tar.gz` | `aarch64` | Relocatable offline Rust BPF toolchain (`falsim-bpf-toolchain/{bin/{cargo,rustc,bpf-linker},lib/...,vendor/...}`) for `EbpfSpec::RustSource` |
 | `SHA256SUMS` | all | GNU `sha256sum` manifest covering every binary and archive asset |
 | `manifest.json` | all | Machine-readable JSON metadata (`schema_version`, `mode`, `tag`, `version`, `commit`, `short_commit`, `assets: { <name>: { sha256, size } }`) |
 
@@ -88,6 +90,14 @@ On Linux `aarch64`, replace the three flat asset names with
 If your caller also needs bundled `mkfs.erofs` and `dump.erofs`, download and
 verify `falsim-x86_64-linux.tar.gz` (or `falsim-aarch64-linux.tar.gz`) against
 `SHA256SUMS` instead.
+
+To compile `EbpfSpec::RustSource` offline without `rustup`, download and verify
+`falsim-bpf-toolchain-linux-amd64.tar.gz` (or `-arm64.tar.gz`), extract it
+anywhere (even under a read-only mount), and set `FALSIM_BPF_TOOLCHAIN_DIR` to
+the extracted directory (with or without `--strip-components=1`) plus a writable
+`FALSIM_EBPF_CACHE_DIR`. Falsim discovers `bin/cargo`, `bin/rustc`,
+`bin/bpf-linker`, and `vendor/` automatically with no `LD_LIBRARY_PATH`,
+`RUSTUP_HOME`, or `CARGO_HOME` overrides.
 
 ### Structured lookup via `manifest.json` (Hotbed L0 overrides and fleet upgrades)
 
@@ -166,7 +176,7 @@ and a token scoped to publishing that crate. In the crate's settings, add
 a [trusted publisher](https://crates.io/docs/trusted-publishing) for GitHub
 repository `semistrict/falsim`, workflow `release.yml`, with no environment.
 Configure this for `falsim-init`, `falsim-store`, `falsim-trace`, `falsim-vmm`,
-`falsim-core`, `falsim`, `falsim-sdk`, `falsim-test-macros` and `falsim-test`. Later releases use a temporary OIDC token.
+`falsim-core`, `falsim-ebpf`, `falsim`, `falsim-sdk`, `falsim-test-macros` and `falsim-test`. Later releases use a temporary OIDC token.
 
 ## Retention and manual backfill
 

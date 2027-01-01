@@ -98,6 +98,7 @@ jobs:
             release_tools:
               - '.github/workflows/release.yml'
               - '.github/workflows/ci.yml'
+              - 'tools/build-bpf-toolchain-bundle.sh'
               - 'tools/publish_release.py'
               - 'tools/test_publish_release.py'
               - 'tools/set-version'

@@ -267,6 +267,9 @@ class PrepareTests(unittest.TestCase):
             self.assertIn("Add automated main snapshots", notes)
             self.assertIn(f'TAG="sha-{SAMPLE_SHORT}"', notes)
             self.assertIn("sha256sum -c --ignore-missing SHA256SUMS", notes)
+            self.assertIn("falsim-bpf-toolchain-linux-amd64.tar.gz", notes)
+            self.assertIn("falsim-bpf-toolchain-linux-arm64.tar.gz", notes)
+            self.assertIn("FALSIM_BPF_TOOLCHAIN_DIR", notes)
 
     def test_prepare_release_writes_checksums_json(self) -> None:
         with tempfile.TemporaryDirectory() as td:
@@ -732,7 +735,9 @@ class AutoBinaryReuseTests(unittest.TestCase):
             "nix/release.nix",
             "flake.lock",
             "sdk/c/libvoidstar.c",
+            "tools/build-bpf-toolchain-bundle.sh",
             "tools/bundle-darwin-release.sh",
+            "tools/install-bpf-toolchain.sh",
             "desktop/main.mjs",
             "ui/src/routes/index.tsx",
         ):

@@ -393,8 +393,26 @@ fn find_bundled_dir(rel: &str) -> Option<PathBuf> {
     .find(|d| d.is_dir())
 }
 
-fn find_bpf_linker(toolchain_dir: Option<&Path>) -> Result<Option<PathBuf>> {
-    if let Some(p) = env::var_os("FALSIM_BPF_LINKER").filter(|v| !v.is_empty()) {
+fn resolve_toolchain_dir(raw: PathBuf) -> Result<PathBuf> {
+    let dir = resolve_abs_path(raw)?;
+    if dir.join("bin/cargo").is_file() && dir.join("bin/rustc").is_file() {
+        return Ok(dir);
+    }
+    let nested = dir.join("falsim-bpf-toolchain");
+    if nested.join("bin/cargo").is_file() && nested.join("bin/rustc").is_file() {
+        return Ok(nested);
+    }
+    bail!(
+        "FALSIM_BPF_TOOLCHAIN_DIR {} is missing bin/cargo or bin/rustc",
+        dir.display()
+    );
+}
+
+fn find_bpf_linker_from(
+    explicit: Option<std::ffi::OsString>,
+    toolchain_dir: Option<&Path>,
+) -> Result<Option<PathBuf>> {
+    if let Some(p) = explicit.filter(|v| !v.is_empty()) {
         let pb = resolve_abs_path(PathBuf::from(p))?;
         if pb.is_file() {
             return Ok(Some(pb));
@@ -444,6 +462,10 @@ fn find_bpf_linker(toolchain_dir: Option<&Path>) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+fn find_bpf_linker(toolchain_dir: Option<&Path>) -> Result<Option<PathBuf>> {
+    find_bpf_linker_from(env::var_os("FALSIM_BPF_LINKER"), toolchain_dir)
+}
+
 fn find_vendor_dir_from(
     explicit: Option<std::ffi::OsString>,
     toolchain_dir: Option<&Path>,
@@ -475,9 +497,9 @@ fn find_vendor_dir(toolchain_dir: Option<&Path>) -> Result<Option<PathBuf>> {
 
 fn resolve_toolchain() -> Result<ResolvedToolchain> {
     let explicit_dir = match env::var_os("FALSIM_BPF_TOOLCHAIN_DIR").filter(|v| !v.is_empty()) {
-        Some(p) => Some(resolve_abs_path(PathBuf::from(p))?),
+        Some(p) => Some(resolve_toolchain_dir(PathBuf::from(p))?),
         None => find_bundled_dir("bpf-toolchain")
-            .map(resolve_abs_path)
+            .map(resolve_toolchain_dir)
             .transpose()?,
     };
 
@@ -487,15 +509,9 @@ fn resolve_toolchain() -> Result<ResolvedToolchain> {
         .unwrap_or_else(|| DEFAULT_BPF_TOOLCHAIN.to_string());
 
     let mode = if let Some(ref dir) = explicit_dir {
-        let cargo = dir.join("bin/cargo");
-        let rustc = dir.join("bin/rustc");
-        if cargo.is_file() && rustc.is_file() {
-            ToolchainMode::Direct { cargo, rustc }
-        } else {
-            bail!(
-                "FALSIM_BPF_TOOLCHAIN_DIR {} is missing bin/cargo or bin/rustc",
-                dir.display()
-            );
+        ToolchainMode::Direct {
+            cargo: dir.join("bin/cargo"),
+            rustc: dir.join("bin/rustc"),
         }
     } else {
         ToolchainMode::Rustup {
@@ -535,12 +551,24 @@ fn resolve_toolchain() -> Result<ResolvedToolchain> {
 
     let (sysroot_out, rustc_ver_out) = match &mode {
         ToolchainMode::Direct { rustc, .. } => {
-            let sr = Command::new(rustc)
-                .args(["--print", "sysroot"])
+            let bundled_lib = explicit_dir
+                .as_deref()
+                .map(|d| d.join("lib"))
+                .filter(|p| p.is_dir());
+            let mut sr_cmd = Command::new(rustc);
+            sr_cmd.args(["--print", "sysroot"]);
+            if let Some(ref lib) = bundled_lib {
+                apply_lib_path(&mut sr_cmd, lib);
+            }
+            let sr = sr_cmd
                 .output()
                 .with_context(|| format!("running {} --print sysroot", rustc.display()))?;
-            let rv = Command::new(rustc)
-                .args(["--version", "--verbose"])
+            let mut rv_cmd = Command::new(rustc);
+            rv_cmd.args(["--version", "--verbose"]);
+            if let Some(ref lib) = bundled_lib {
+                apply_lib_path(&mut rv_cmd, lib);
+            }
+            let rv = rv_cmd
                 .output()
                 .with_context(|| format!("running {} --version --verbose", rustc.display()))?;
             (sr, rv)
@@ -845,10 +873,15 @@ fn build_cargo_command(
     cmd.env_clear();
     cmd.current_dir(project_dir);
 
-    for var in ["HOME", "USER", "TMPDIR", "RUSTUP_HOME"] {
+    for var in ["HOME", "USER", "TMPDIR"] {
         if let Some(val) = env::var_os(var).filter(|v| !v.is_empty()) {
             cmd.env(var, val);
         }
+    }
+    if matches!(tc.mode, ToolchainMode::Rustup { .. })
+        && let Some(val) = env::var_os("RUSTUP_HOME").filter(|v| !v.is_empty())
+    {
+        cmd.env("RUSTUP_HOME", val);
     }
     if tc.vendor_dir.is_some() {
         // Private empty CARGO_HOME prevents user ~/.cargo/config.toml or
@@ -866,17 +899,39 @@ fn build_cargo_command(
         cmd.env("RUSTC", rustc);
     }
 
-    let linker_flag = format!("-Clinker={}", tc.bpf_linker.display());
-    let remap_cache = format!("--remap-path-prefix={}=/falsim-bpf", cache_dir.display());
-    let remap_work = format!("--remap-path-prefix={}=/falsim-bpf-work", work_dir.display());
-    let remap_sysroot = format!(
+    let mut rustflags = vec![
+        format!("-Clinker={}", tc.bpf_linker.display()),
+        format!("--remap-path-prefix={}=/falsim-bpf", cache_dir.display()),
+        format!("--remap-path-prefix={}=/falsim-bpf-work", work_dir.display()),
+    ];
+    if let Some(ref vdir) = tc.vendor_dir {
+        rustflags.push(format!(
+            "--remap-path-prefix={}=/falsim-bpf-vendor",
+            vdir.display()
+        ));
+        if let Ok(canon) = fs::canonicalize(vdir)
+            && canon != *vdir
+        {
+            rustflags.push(format!(
+                "--remap-path-prefix={}=/falsim-bpf-vendor",
+                canon.display()
+            ));
+        }
+    }
+    let sysroot_root = tc.sysroot_lib.parent().unwrap_or(&tc.sysroot_lib);
+    rustflags.push(format!(
         "--remap-path-prefix={}=/rustc-sysroot",
-        tc.sysroot_lib
-            .parent()
-            .unwrap_or(&tc.sysroot_lib)
-            .display()
-    );
-    let encoded_rustflags = format!("{linker_flag}\x1f{remap_cache}\x1f{remap_work}\x1f{remap_sysroot}");
+        sysroot_root.display()
+    ));
+    if let Ok(canon) = fs::canonicalize(sysroot_root)
+        && canon != sysroot_root
+    {
+        rustflags.push(format!(
+            "--remap-path-prefix={}=/rustc-sysroot",
+            canon.display()
+        ));
+    }
+    let encoded_rustflags = rustflags.join("\x1f");
 
     cmd.env("FALSIM_INLINE_MODULE", src_file)
         .env("AYA_BPF_TARGET_ARCH", &tc.target_arch)
@@ -1090,7 +1145,7 @@ mod tests {
             },
             sysroot_lib: PathBuf::from("/opt/bpf/lib"),
             bpf_linker: PathBuf::from("/opt/custom-linker/my-bpf-linker"),
-            vendor_dir: Some(vendor),
+            vendor_dir: Some(vendor.clone()),
             target_arch: "aarch64".into(),
             fingerprint: "fp".into(),
         };
@@ -1169,9 +1224,84 @@ mod tests {
             "exact linker not pinned in CARGO_ENCODED_RUSTFLAGS: {flags}"
         );
         assert!(
-            !envs.contains_key("RUSTFLAGS") && !envs.contains_key("RUSTC_WRAPPER"),
-            "ambient rustc env must not leak: {envs:?}"
+            !envs.contains_key("RUSTFLAGS")
+                && !envs.contains_key("RUSTC_WRAPPER")
+                && !envs.contains_key("RUSTUP_HOME"),
+            "ambient rustc/rustup env must not leak in Direct mode: {envs:?}"
         );
+        assert!(
+            flags.contains(&format!("--remap-path-prefix={}=/falsim-bpf-vendor", vendor.display())),
+            "vendor dir not remapped in CARGO_ENCODED_RUSTFLAGS: {flags}"
+        );
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn resolve_toolchain_dir_accepts_direct_and_archive_wrapper_and_rejects_incomplete() {
+        let tmp = env::temp_dir().join(format!(
+            "falsim-ebpf-tcdir-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+
+        // 1. Direct unpacked layout: <dir>/bin/{cargo,rustc,bpf-linker}, <dir>/vendor
+        let direct = tmp.join("direct");
+        fs::create_dir_all(direct.join("bin")).unwrap();
+        fs::create_dir_all(direct.join("vendor")).unwrap();
+        fs::write(direct.join("bin/cargo"), "").unwrap();
+        fs::write(direct.join("bin/rustc"), "").unwrap();
+        fs::write(direct.join("bin/bpf-linker"), "").unwrap();
+
+        let resolved = resolve_toolchain_dir(direct.clone()).expect("direct layout");
+        assert_eq!(resolved, resolve_abs_path(direct.clone()).unwrap());
+        assert_eq!(
+            find_bpf_linker_from(None, Some(&resolved)).unwrap(),
+            Some(resolved.join("bin/bpf-linker"))
+        );
+        assert_eq!(
+            find_vendor_dir_from(None, Some(&resolved)).unwrap(),
+            Some(resolved.join("vendor"))
+        );
+
+        // 2. Archive wrapper layout: <dir>/falsim-bpf-toolchain/bin/{cargo,rustc,bpf-linker}, vendor
+        let wrapped = tmp.join("wrapped");
+        let inner = wrapped.join("falsim-bpf-toolchain");
+        fs::create_dir_all(inner.join("bin")).unwrap();
+        fs::create_dir_all(inner.join("vendor")).unwrap();
+        fs::write(inner.join("bin/cargo"), "").unwrap();
+        fs::write(inner.join("bin/rustc"), "").unwrap();
+        fs::write(inner.join("bin/bpf-linker"), "").unwrap();
+
+        let resolved_wrapped = resolve_toolchain_dir(wrapped).expect("wrapped layout");
+        assert_eq!(resolved_wrapped, resolve_abs_path(inner).unwrap());
+        assert_eq!(
+            find_bpf_linker_from(None, Some(&resolved_wrapped)).unwrap(),
+            Some(resolved_wrapped.join("bin/bpf-linker"))
+        );
+        assert_eq!(
+            find_vendor_dir_from(None, Some(&resolved_wrapped)).unwrap(),
+            Some(resolved_wrapped.join("vendor"))
+        );
+
+        // 3. Incomplete dir (missing bin/rustc) must fail closed.
+        let incomplete = tmp.join("incomplete");
+        fs::create_dir_all(incomplete.join("bin")).unwrap();
+        fs::write(incomplete.join("bin/cargo"), "").unwrap();
+        let err = resolve_toolchain_dir(incomplete).expect_err("incomplete dir must fail");
+        assert!(
+            format!("{err:#}").contains("FALSIM_BPF_TOOLCHAIN_DIR"),
+            "unexpected error: {err:#}"
+        );
+
+        // 4. Invalid explicit FALSIM_BPF_LINKER must fail closed even when bundle has one.
+        let bogus_linker = tmp.join("nonexistent-bpf-linker");
+        let err = find_bpf_linker_from(Some(bogus_linker.into_os_string()), Some(&resolved))
+            .expect_err("invalid explicit FALSIM_BPF_LINKER must fail closed");
+        assert!(
+            format!("{err:#}").contains("FALSIM_BPF_LINKER"),
+            "unexpected error: {err:#}"
+        );
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
