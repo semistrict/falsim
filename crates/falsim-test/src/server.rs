@@ -1,9 +1,12 @@
 //! Each selected test owns a server. EOF on its stdin also covers a runner
 //! killing a test process on timeout, including nextest retries.
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
+use falsim_trace::release::{FetchConfig, HostPlatform, ensure_engine_release};
 use prost::Message;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -20,9 +23,176 @@ use super::proto::{
     JsonResponse, LogsRequest, LogsResponse, ReplayRequest, ShutdownRequest, ShutdownResponse,
 };
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ServerLaunch {
+    bin: PathBuf,
+    kernel: Option<PathBuf>,
+    initrd: Option<PathBuf>,
+}
+
+fn parse_falsim_version_output(stdout: &str) -> Option<&str> {
+    let trimmed = stdout.trim();
+    let rest = trimmed.strip_prefix("falsim ").unwrap_or(trimmed);
+    rest.split_whitespace().next().filter(|s| !s.is_empty())
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn kernel_filename_for(platform: HostPlatform) -> &'static str {
+    match platform {
+        HostPlatform::LinuxX86_64 => "vmlinux",
+        HostPlatform::LinuxAarch64 | HostPlatform::DarwinAarch64 => "Image",
+    }
+}
+
+fn has_bundled_guest(bin: &Path, platform: HostPlatform, need_kernel: bool, need_initrd: bool) -> bool {
+    if !need_kernel && !need_initrd {
+        return true;
+    }
+    let kernel_file = kernel_filename_for(platform);
+    let mut roots = vec![bin.to_path_buf()];
+    if let Ok(canon) = std::fs::canonicalize(bin)
+        && canon != bin
+    {
+        roots.push(canon);
+    }
+    for exe in roots {
+        let Some(bin_dir) = exe.parent() else {
+            continue;
+        };
+        for cand in [
+            bin_dir.join("../share/falsim"),
+            bin_dir.join("share/falsim"),
+            bin_dir.join("guest"),
+        ] {
+            let kernel_ok = !need_kernel || cand.join(kernel_file).is_file();
+            let initrd_ok = !need_initrd || cand.join("initrd").is_file();
+            if kernel_ok && initrd_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn find_matching_path_binary(
+    path_var: Option<&OsString>,
+    expected_version: &str,
+    platform: HostPlatform,
+    has_kernel_env: bool,
+    has_initrd_env: bool,
+) -> Option<PathBuf> {
+    let path_var = path_var?;
+    for dir in std::env::split_paths(path_var) {
+        let candidate = dir.join("falsim");
+        if !is_executable_file(&candidate) {
+            continue;
+        }
+        let Ok(out) = std::process::Command::new(&candidate)
+            .arg("--version")
+            .stdin(Stdio::null())
+            .output()
+        else {
+            continue;
+        };
+        if !out.status.success() {
+            continue;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if parse_falsim_version_output(&stdout) != Some(expected_version) {
+            continue;
+        }
+        if has_bundled_guest(&candidate, platform, !has_kernel_env, !has_initrd_env) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn resolve_server_launch_with(
+    expected_version: &str,
+    platform: HostPlatform,
+    var: impl Fn(&str) -> Option<OsString>,
+    fetch_config: Option<FetchConfig>,
+) -> Result<ServerLaunch> {
+    let set = |name: &str| var(name).filter(|v| !v.is_empty());
+
+    // 1. Explicit FALSIM_BIN -> use verbatim and never touch the network.
+    if let Some(raw_bin) = set("FALSIM_BIN") {
+        let bin = PathBuf::from(raw_bin);
+        let bin = if bin.components().count() > 1 {
+            std::path::absolute(bin)?
+        } else {
+            bin
+        };
+        return Ok(ServerLaunch {
+            bin,
+            kernel: None,
+            initrd: None,
+        });
+    }
+
+    let has_kernel_env = set("FALSIM_KERNEL").is_some();
+    let has_initrd_env = set("FALSIM_INITRD").is_some();
+
+    // 2. Matching `falsim` on PATH with guest images available -> use verbatim.
+    if let Some(bin) = find_matching_path_binary(
+        set("PATH").as_ref(),
+        expected_version,
+        platform,
+        has_kernel_env,
+        has_initrd_env,
+    ) {
+        let bin = std::path::absolute(&bin).unwrap_or(bin);
+        return Ok(ServerLaunch {
+            bin,
+            kernel: None,
+            initrd: None,
+        });
+    }
+
+    // 3 & 4. Versioned local cache or SHA-256-verified auto-fetch.
+    let config = match fetch_config {
+        Some(cfg) => cfg,
+        None => FetchConfig::from_lookup(&var)?,
+    };
+    let release = ensure_engine_release(expected_version, platform, &config)?;
+    Ok(ServerLaunch {
+        bin: release.bin,
+        kernel: (!has_kernel_env).then_some(release.kernel),
+        initrd: (!has_initrd_env).then_some(release.initrd),
+    })
+}
+
+fn resolve_server_launch() -> Result<ServerLaunch> {
+    let platform = HostPlatform::current()?;
+    resolve_server_launch_with(
+        env!("CARGO_PKG_VERSION"),
+        platform,
+        |k| std::env::var_os(k),
+        None,
+    )
+}
+
 pub(super) struct Server {
     #[cfg(test)]
-    socket: std::path::PathBuf,
+    socket: PathBuf,
     stdin: ChildStdin,
     shutdown: oneshot::Sender<()>,
     exit: JoinHandle<Result<()>>,
@@ -30,15 +200,11 @@ pub(super) struct Server {
 }
 
 impl Server {
-    pub(super) async fn start(dir: &std::path::Path) -> Result<Self> {
-        let bin = std::env::var_os("FALSIM_BIN").unwrap_or_else(|| "falsim".into());
-        let bin = std::path::PathBuf::from(bin);
-        let bin = if bin.components().count() > 1 {
-            std::path::absolute(bin)?
-        } else {
-            bin
-        };
-        let mut command = Command::new(&bin);
+    pub(super) async fn start(dir: &Path) -> Result<Self> {
+        let launch = tokio::task::spawn_blocking(resolve_server_launch)
+            .await
+            .context("joining Falsim release resolution task")??;
+        let mut command = Command::new(&launch.bin);
         // The server resolves workload paths relative to the spec. Keep
         // caller-supplied host paths relative to the caller's own directory.
         for key in [
@@ -46,10 +212,34 @@ impl Server {
             "FALSIM_KERNEL_DEBUG",
             "FALSIM_INITRD",
             "FALSIM_HOME",
+            "FALSIM_CACHE_DIR",
+            "FALSIM_EBPF_CACHE_DIR",
+            "FALSIM_BPF_TOOLCHAIN_DIR",
+            "FALSIM_BPF_LINKER",
+            "FALSIM_BPF_VENDOR_DIR",
         ] {
             if let Some(value) = std::env::var_os(key).filter(|v| !v.is_empty()) {
                 command.env(key, std::path::absolute(value)?);
             }
+        }
+        if let Some(kernel) = &launch.kernel {
+            command.env("FALSIM_KERNEL", kernel);
+        }
+        if let Some(initrd) = &launch.initrd {
+            command.env("FALSIM_INITRD", initrd);
+        }
+        // Keep engine releases, BPF toolchains, and compiled eBPF objects under
+        // FALSIM_CACHE_DIR when callers set FALSIM_CACHE_DIR without an explicit
+        // FALSIM_EBPF_CACHE_DIR override (including older falsim binaries).
+        if std::env::var_os("FALSIM_EBPF_CACHE_DIR")
+            .filter(|v| !v.is_empty())
+            .is_none()
+            && let Some(cache_dir) = std::env::var_os("FALSIM_CACHE_DIR").filter(|v| !v.is_empty())
+        {
+            command.env(
+                "FALSIM_EBPF_CACHE_DIR",
+                std::path::absolute(cache_dir)?.join("ebpf"),
+            );
         }
         let mut child = command
             .current_dir(dir)
@@ -57,7 +247,7 @@ impl Server {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
-            .with_context(|| format!("starting {bin:?} serve"))?;
+            .with_context(|| format!("starting {:?} serve", launch.bin))?;
         let stdout = child.stdout.take().context("missing server stdout")?;
         // Keep the pipe in the startup future and then Server. Cancellation
         // delivers EOF even if the runtime stops polling the supervisor.
@@ -201,7 +391,7 @@ mod tests {
     async fn cancellation_reaps_the_server_and_removes_its_socket() -> Result<()> {
         let (ready, socket) = oneshot::channel();
         let task = tokio::spawn(async move {
-            let server = Server::start(std::path::Path::new(".")).await.unwrap();
+            let server = Server::start(Path::new(".")).await.unwrap();
             ready.send(server.socket.clone()).unwrap();
             std::future::pending::<()>().await;
             server.close().await.unwrap();
@@ -226,7 +416,7 @@ mod tests {
             .enable_all()
             .build()?;
         let (path, exit) = runtime.block_on(async {
-            let server = Server::start(std::path::Path::new(".")).await?;
+            let server = Server::start(Path::new(".")).await?;
             assert!(server.socket.exists());
             Ok::<_, anyhow::Error>((server.socket, server.exit))
         })?;
@@ -249,5 +439,221 @@ mod tests {
         verify_replay("id", Replay::Every, &response).unwrap();
         response["identical"] = json!(false);
         assert!(verify_replay("id", Replay::Every, &response).is_err());
+    }
+
+    #[test]
+    fn version_parser_handles_plain_and_commit_suffixed_output() {
+        assert_eq!(parse_falsim_version_output("falsim 0.11.2\n"), Some("0.11.2"));
+        assert_eq!(
+            parse_falsim_version_output("falsim 0.11.2 (daa108c35724)\n"),
+            Some("0.11.2")
+        );
+        assert_eq!(parse_falsim_version_output("0.11.2"), Some("0.11.2"));
+        assert_eq!(parse_falsim_version_output(""), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn server_launch_resolution_respects_override_path_and_autofetch() {
+        use std::collections::BTreeMap;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        use sha2::{Digest, Sha256};
+
+        fn hex(bytes: &[u8]) -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        let commit = "cccccccccccccccccccccccccccccccccccccccc";
+        let bin_bytes = b"downloaded-falsim-bin".to_vec();
+        let kern_bytes = b"downloaded-vmlinux".to_vec();
+        let initrd_bytes = b"downloaded-initrd".to_vec();
+        let sums = format!(
+            "{}  falsim-linux-amd64\n{}  vmlinux-linux-amd64\n{}  initrd-linux-amd64\n",
+            hex(&bin_bytes),
+            hex(&kern_bytes),
+            hex(&initrd_bytes),
+        );
+        let manifest = json!({
+            "schema_version": 1,
+            "mode": "release",
+            "tag": "v0.11.2",
+            "version": "0.11.2",
+            "commit": commit,
+            "short_commit": &commit[..12],
+            "assets": {
+                "falsim-linux-amd64": { "sha256": hex(&bin_bytes), "size": bin_bytes.len() },
+                "vmlinux-linux-amd64": { "sha256": hex(&kern_bytes), "size": kern_bytes.len() },
+                "initrd-linux-amd64": { "sha256": hex(&initrd_bytes), "size": initrd_bytes.len() },
+            }
+        });
+        let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        routes.insert(
+            "/v0.11.2/manifest.json".into(),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        routes.insert("/v0.11.2/SHA256SUMS".into(), sums.into_bytes());
+        routes.insert("/v0.11.2/falsim-linux-amd64".into(), bin_bytes);
+        routes.insert("/v0.11.2/vmlinux-linux-amd64".into(), kern_bytes);
+        routes.insert("/v0.11.2/initrd-linux-amd64".into(), initrd_bytes);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let hits_bg = Arc::clone(&hits);
+        let bg = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        loop {
+                            let mut hdr = String::new();
+                            match reader.read_line(&mut hdr) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        let path = line.split_whitespace().nth(1).unwrap_or("/");
+                        hits_bg.fetch_add(1, Ordering::Relaxed);
+                        let (status, body) = match routes.get(path) {
+                            Some(b) => (200, b.as_slice()),
+                            None => (404, b"missing".as_slice()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let base_url = format!("http://{addr}");
+        let make_cfg = |offline| FetchConfig::for_test(cache_dir.clone(), &base_url, offline).unwrap();
+
+        let env_map = |pairs: &[(&str, &str)]| {
+            let pairs: Vec<(String, OsString)> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_owned(), OsString::from(v)))
+                .collect();
+            move |name: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, v)| v.clone())
+            }
+        };
+
+        // 1. Explicit FALSIM_BIN never touches the network.
+        let explicit = resolve_server_launch_with(
+            "0.11.2",
+            HostPlatform::LinuxX86_64,
+            env_map(&[("FALSIM_BIN", "/custom/falsim")]),
+            Some(make_cfg(false)),
+        )
+        .unwrap();
+        assert_eq!(explicit.bin, PathBuf::from("/custom/falsim"));
+        assert_eq!(explicit.kernel, None);
+        assert_eq!(explicit.initrd, None);
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // 2. Matching PATH binary with bundled guest never touches the network.
+        let path_root = tmp.path().join("bundled");
+        std::fs::create_dir_all(path_root.join("bin")).unwrap();
+        std::fs::create_dir_all(path_root.join("share/falsim")).unwrap();
+        let fake_bin = path_root.join("bin/falsim");
+        std::fs::write(&fake_bin, "#!/bin/sh\necho 'falsim 0.11.2 (111122223333)'\n").unwrap();
+        std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(path_root.join("share/falsim/vmlinux"), "k").unwrap();
+        std::fs::write(path_root.join("share/falsim/initrd"), "i").unwrap();
+        let path_dir = path_root.join("bin").to_string_lossy().into_owned();
+        let from_path = resolve_server_launch_with(
+            "0.11.2",
+            HostPlatform::LinuxX86_64,
+            env_map(&[("PATH", &path_dir)]),
+            Some(make_cfg(false)),
+        )
+        .unwrap();
+        assert_eq!(from_path.bin, std::path::absolute(&fake_bin).unwrap());
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // 3. Matching PATH binary WITHOUT guest images falls through to auto-fetch.
+        let bare_dir = tmp.path().join("bare-bin");
+        std::fs::create_dir_all(&bare_dir).unwrap();
+        let bare_bin = bare_dir.join("falsim");
+        std::fs::write(&bare_bin, "#!/bin/sh\necho 'falsim 0.11.2'\n").unwrap();
+        std::fs::set_permissions(&bare_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let bare_str = bare_dir.to_string_lossy().into_owned();
+        // Offline first -> fails loudly without network hits.
+        assert!(
+            resolve_server_launch_with(
+                "0.11.2",
+                HostPlatform::LinuxX86_64,
+                env_map(&[("PATH", &bare_str)]),
+                Some(make_cfg(true)),
+            )
+            .is_err()
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // Online -> auto-fetches into cache and keeps explicit FALSIM_KERNEL override untouched.
+        let fetched = resolve_server_launch_with(
+            "0.11.2",
+            HostPlatform::LinuxX86_64,
+            env_map(&[("PATH", &bare_str), ("FALSIM_KERNEL", "/override/vmlinux")]),
+            Some(make_cfg(false)),
+        )
+        .unwrap();
+        assert!(fetched.bin.ends_with("releases/v0.11.2/falsim-linux-amd64"));
+        assert_eq!(fetched.kernel, None);
+        assert!(
+            fetched
+                .initrd
+                .as_ref()
+                .unwrap()
+                .ends_with("releases/v0.11.2/initrd-linux-amd64")
+        );
+        let after_fetch = hits.load(Ordering::Relaxed);
+        assert!(after_fetch > 0);
+
+        // Warm cache hit -> zero additional HTTP requests.
+        let warm = resolve_server_launch_with(
+            "0.11.2",
+            HostPlatform::LinuxX86_64,
+            env_map(&[("PATH", &bare_str)]),
+            Some(make_cfg(false)),
+        )
+        .unwrap();
+        assert_eq!(warm.bin, fetched.bin);
+        assert!(warm.kernel.is_some());
+        assert!(warm.initrd.is_some());
+        assert_eq!(hits.load(Ordering::Relaxed), after_fetch);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = bg.join();
     }
 }

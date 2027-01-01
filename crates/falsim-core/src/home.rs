@@ -75,6 +75,7 @@ pub struct Home {
     oci: PathBuf,
     project: PathBuf,
     entry_dir: Option<PathBuf>,
+    isolated: bool,
 }
 
 /// The variable naming the data directory the default home is under.
@@ -89,6 +90,27 @@ const USER_DATA_DIR: &str = ".local/share";
 
 /// The default home's directory under the data directory.
 const DEFAULT_HOME_DIR: &str = "falsim";
+
+fn ebpf_cache_from(
+    oci: &Path,
+    isolated: bool,
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> PathBuf {
+    let set = |name: &str| var(name).filter(|v| !v.is_empty());
+    let raw = if let Some(dir) = set("FALSIM_EBPF_CACHE_DIR") {
+        PathBuf::from(dir)
+    } else if let Some(cache) = set(falsim_trace::release::ENV_CACHE_DIR) {
+        PathBuf::from(cache).join("ebpf")
+    } else if !isolated
+        && set(ENV_HOME).is_none()
+        && let Ok(cache) = falsim_trace::release::cache_dir_from(&var)
+    {
+        cache.join("ebpf")
+    } else {
+        oci.join("ebpf")
+    };
+    std::path::absolute(&raw).unwrap_or(raw)
+}
 
 /// Where the home is: FALSIM_HOME, else falsim under XDG_DATA_HOME, else
 /// under ~/.local/share, each variable read through `var`. A variable set
@@ -113,26 +135,27 @@ impl Home {
     pub fn open() -> Result<Home> {
         let project = std::env::current_dir()?;
         let oci = root_from(|name| std::env::var_os(name))?;
-        Self::new(project.join(".falsim/.staging"), project, oci)
+        Self::new(project.join(".falsim/.staging"), project, oci, false)
     }
 
     /// Construct an isolated project and image cache under a caller-owned root.
     pub fn at(root: PathBuf) -> Result<Home> {
         fs::create_dir_all(&root)?;
-        let home = Self::new(root.clone(), root.clone(), root.join("oci"))?;
+        let home = Self::new(root.clone(), root.clone(), root.join("oci"), true)?;
         fs::create_dir_all(home.runs())?;
         fs::create_dir_all(home.clusters())?;
         fs::create_dir_all(home.images())?;
         Ok(home)
     }
 
-    fn new(root: PathBuf, project: PathBuf, oci: PathBuf) -> Result<Self> {
+    fn new(root: PathBuf, project: PathBuf, oci: PathBuf, isolated: bool) -> Result<Self> {
         Ok(Home {
             forks: Default::default(),
             root,
             project: project.canonicalize()?,
             oci,
             entry_dir: None,
+            isolated,
         })
     }
 
@@ -227,16 +250,19 @@ impl Home {
         self.oci.clone()
     }
 
-    /// Global content-hashed Rust-to-eBPF compilation cache (honors
-    /// `FALSIM_EBPF_CACHE_DIR` when set, otherwise `<oci_cache>/ebpf`).
+    /// Global content-hashed Rust-to-eBPF compilation cache.
+    ///
+    /// Resolution order:
+    /// 1. `FALSIM_EBPF_CACHE_DIR` when set
+    /// 2. `<FALSIM_CACHE_DIR>/ebpf` when `FALSIM_CACHE_DIR` is set
+    /// 3. `${XDG_CACHE_HOME:-$HOME/.cache}/falsim/ebpf` for default non-isolated
+    ///    homes when `FALSIM_HOME` is unset
+    /// 4. `<oci_cache>/ebpf` (isolated `Home::at` or explicit `FALSIM_HOME`)
+    ///
     /// Resolved against the current directory so child builds remain valid
     /// after changing working directory.
     pub fn ebpf_cache(&self) -> PathBuf {
-        let raw = std::env::var_os("FALSIM_EBPF_CACHE_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| self.oci.join("ebpf"));
-        std::path::absolute(&raw).unwrap_or(raw)
+        ebpf_cache_from(&self.oci, self.isolated, |k| std::env::var_os(k))
     }
 
     /// The kernel, initramfs and image of each imported replayable run,
@@ -441,6 +467,7 @@ mod tests {
             project.join(".falsim/.staging"),
             project.clone(),
             oci.clone(),
+            false,
         )
         .unwrap();
         let entry = project.join("suite.ts");
@@ -489,5 +516,49 @@ mod tests {
         let data = vars(&[("XDG_DATA_HOME", "/x"), ("HOME", "/h")]);
         assert_eq!(root_from(data).unwrap(), PathBuf::from("/x/falsim"));
         assert!(root_from(vars(&[("HOME", "")])).is_err());
+    }
+
+    #[test]
+    fn ebpf_cache_defaults_under_falsim_cache_dir_and_preserves_overrides() {
+        let oci = PathBuf::from("/oci");
+        assert_eq!(
+            ebpf_cache_from(
+                &oci,
+                false,
+                vars(&[
+                    ("FALSIM_EBPF_CACHE_DIR", "/explicit-ebpf"),
+                    ("FALSIM_CACHE_DIR", "/cache"),
+                ])
+            ),
+            PathBuf::from("/explicit-ebpf")
+        );
+        assert_eq!(
+            ebpf_cache_from(&oci, false, vars(&[("FALSIM_CACHE_DIR", "/cache")])),
+            PathBuf::from("/cache/ebpf")
+        );
+        assert_eq!(
+            ebpf_cache_from(&oci, true, vars(&[("FALSIM_CACHE_DIR", "/cache")])),
+            PathBuf::from("/cache/ebpf")
+        );
+        assert_eq!(
+            ebpf_cache_from(&oci, false, vars(&[("HOME", "/h")])),
+            PathBuf::from("/h/.cache/falsim/ebpf")
+        );
+        assert_eq!(
+            ebpf_cache_from(
+                &oci,
+                false,
+                vars(&[("XDG_CACHE_HOME", "/xdg-cache"), ("HOME", "/h")])
+            ),
+            PathBuf::from("/xdg-cache/falsim/ebpf")
+        );
+        assert_eq!(
+            ebpf_cache_from(&oci, false, vars(&[("FALSIM_HOME", "/home"), ("HOME", "/h")])),
+            PathBuf::from("/oci/ebpf")
+        );
+        assert_eq!(
+            ebpf_cache_from(&oci, true, vars(&[("HOME", "/h")])),
+            PathBuf::from("/oci/ebpf")
+        );
     }
 }

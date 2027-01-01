@@ -843,11 +843,17 @@ dependencies = [
 name = "falsim-trace"
 version = "0.11.1"
 dependencies = [
+ "anyhow",
  "falsim-init",
+ "flate2",
+ "rustls",
  "serde",
  "serde_json",
+ "sha2",
  "tar",
+ "tempfile",
  "thiserror",
+ "ureq",
 ]
 
 [[package]]

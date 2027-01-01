@@ -39,6 +39,8 @@ pub mod net_log;
 pub mod perfetto;
 pub mod properties;
 pub mod prune;
+#[cfg(feature = "release-fetch")]
+pub mod release;
 pub mod replaying;
 pub mod schedule;
 pub mod sdk;

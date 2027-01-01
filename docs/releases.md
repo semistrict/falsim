@@ -55,6 +55,66 @@ Stable `v*` releases with new native builds also publish the Apple Silicon app
 `falsim-debug-x86_64-linux.tar.gz`, `falsim-debug-aarch64-linux.tar.gz`, and
 `checksums.json` (used by `npx falsim`).
 
+## Automatic release fetching and caching
+
+Both `falsim-test` and `falsim-core` can download, SHA-256-verify, and cache
+matching prebuilt GitHub Release artifacts automatically without custom
+download scripts.
+
+### Engine auto-fetch in `falsim-test`
+
+When starting a local `falsim serve` process, `falsim-test` resolves the engine
+in this order:
+
+1. `FALSIM_BIN` when set (used verbatim; never touches the network).
+2. A `falsim` executable on `PATH` whose `--version` matches `falsim-test`'s
+   crate version and that has guest images available (via `FALSIM_KERNEL` /
+   `FALSIM_INITRD` or bundled `../share/falsim/{vmlinux|Image,initrd}`).
+3. The verified versioned cache at
+   `${FALSIM_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/falsim}/releases/v<VERSION>/`.
+4. On a cache miss: fetches `manifest.json`, `SHA256SUMS`, and the host
+   platform assets from
+   `${FALSIM_RELEASE_BASE_URL:-https://github.com/semistrict/falsim/releases/download}/v<VERSION>/`
+   (following `reused_binaries: true` -> `binary_release_tag` automatically),
+   verifies file sizes and SHA-256 digests against both `manifest.json` and
+   `SHA256SUMS`, safely extracts archives on macOS `aarch64`, and promotes the
+   staged directory atomically so concurrent test processes share one download.
+
+Supported platforms are Linux `x86_64` (`falsim-linux-amd64`,
+`vmlinux-linux-amd64`, `initrd-linux-amd64`), Linux `aarch64`
+(`falsim-linux-arm64`, `Image-linux-arm64`, `initrd-linux-arm64`), and macOS
+`aarch64` (`falsim-aarch64-darwin.tar.gz`). Explicit `FALSIM_KERNEL` or
+`FALSIM_INITRD` overrides remain intact.
+
+### On-demand BPF toolchain auto-fetch in `falsim-core`
+
+When compiling `EbpfSpec::RustSource` (from `falsim-test` or the `falsim` CLI),
+`falsim-core` resolves the compiler in this order:
+
+1. `FALSIM_BPF_TOOLCHAIN_DIR` when set (never touches the network).
+2. Bundled `<bin>/../share/falsim/bpf-toolchain` when present.
+3. Local `rustup` with the pinned nightly, `rust-src`, and `bpf-linker`.
+4. On Linux `x86_64` and `aarch64`, the verified cache at
+   `${FALSIM_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/falsim}/bpf-toolchain/<tag>/`
+   (using `v<VERSION>` for tagged releases and `sha-<short12>` for newer
+   commit snapshots), fetching and safely extracting
+   `falsim-bpf-toolchain-linux-{amd64,arm64}.tar.gz` on cache miss after
+   SHA-256 verification.
+
+Recorded replays (`CompareMachine::Every` / `falsim replay`) load persisted
+compiled eBPF objects and never invoke the compiler or touch the network.
+
+### Unified cache layout and offline mode
+
+When `FALSIM_EBPF_CACHE_DIR` is unset and `FALSIM_CACHE_DIR` is set (or no
+explicit `FALSIM_HOME` is configured), compiled eBPF objects default to
+`${FALSIM_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/falsim}/ebpf`, so caching
+a single directory (`$FALSIM_CACHE_DIR` or `~/.cache/falsim`) in CI preserves
+engine binaries, the BPF toolchain, and compiled eBPF objects together.
+
+Set `FALSIM_OFFLINE=1` to forbid all network downloads; warm caches continue to
+verify and run offline, while cold cache misses fail with an actionable error.
+
 ## Verification contract
 
 Every release is staged as an invisible GitHub draft until all assets,
