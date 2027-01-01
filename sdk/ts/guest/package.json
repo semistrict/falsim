@@ -1,6 +1,6 @@
 {
   "name": "falsim-guest",
-  "version": "0.11.0",
+  "version": "0.11.1",
   "private": true,
   "description": "Zero-dependency in-guest TypeScript SDK for Falsim (/dev/falsim, /dev/falsim-cov, http://falsim)",
   "license": "MIT",
