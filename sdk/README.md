@@ -834,6 +834,101 @@ takeover with the bucket unavailable. Observe whether the old writer
 actually requests deletion and whether the backup accepts it. Preserve
 real fencing and verify every acknowledged commit on the new owner.
 
+#### Disposable audits in guided tests
+
+Use `sim::audit` when you want to run a destructive check and keep driving
+the original workload. Use `sim::audit_map` to compare several named
+computations from the same live state. Call either in the driver after
+guided setup, including after `sim::operations` or an explicit alternative.
+Ordinary `sim::fork` and `sim::fork_map` keep their existing behavior.
+
+```rust
+use falsim_test::sim::{self, AuditVariant, Observation};
+
+let programs = [
+    AuditVariant::new("immediate", vec![Read]),
+    AuditVariant::new("after-cleanup", vec![Cleanup, Read]).timeout_ms(2000),
+];
+let results = sim::audit_map("live-bytes", &programs, |name, ops| {
+    let mut collected = false;
+    for op in ops {
+        match op {
+            Cleanup => collected = run_collector_pass()?,
+            Read => {
+                anyhow::ensure!(name == "immediate" || collected, "collector skipped");
+                let evidence = if collected { "collected-and-read" } else { "read" };
+                return Ok(Observation::new(evidence, read_live_value()?));
+            }
+        }
+    }
+    anyhow::bail!("no read")
+})?;
+sdk::always!(results[0].value == results[1].value, "cleanup-preserves-live-bytes");
+```
+
+The callback runs once per copy. The parent receives a vector in input
+order. The driver chooses the comparison and a stable assertion name.
+For a single check, `sim::audit("live", || check_live())?` returns one
+`Observation<T>`. Use `audit_async` or `audit_map_async` with async
+callbacks. Operations and values must round-trip through JSON.
+
+The worker parks the driver request and checkpoints all VMs and the
+virtual switch. Each copy starts with the same model, pending faults,
+random state, and virtual clock. After each callback the worker rewinds
+the checkpoint, including on failure. The parent sees only its reply.
+Child probes, coverage, and guidance earn no discovery credit. Child work
+uses the current worker and counts against wall time. It consumes no
+extra guided branches. Child virtual time stays local to each copy.
+
+| Limit | Scope |
+| --- | --- |
+| 1–8 distinct variant names, 16 KiB JSON request | Per call |
+| 32 children | Across calls on one branch, including its prefix |
+| 64 operations and a 4 KiB JSON value | Per child |
+| 1–60,000 virtual ms, default 5,000 | Per child, also subject to the cluster end time |
+| 30 wall seconds | Per child or the remaining branch or campaign deadline, whichever comes first |
+| 128 UTF-8 bytes each | Nonblank observation name, variant name, and evidence |
+
+A callback error, failed child assertion, missing return, invalid evidence
+or timeout fails the branch even if the parent catches the error. The
+first failure stops the batch. Remaining variants show as unrun. Nested
+audits, alternative points, and ordinary forks inside a child are unsupported.
+Inspect `outcomes[].lineage[0].audits` for programs, named results, errors,
+virtual elapsed nanoseconds and cluster step counts. A returned JSON
+`null` is a valid value and is distinct from an absent result.
+
+Shrinking tries whole-operation deletions from the shared history and
+each child program under one minimization budget. Execute the supplied
+`ops` slice, including when it is empty. Record evidence from work the
+child actually completed. The reducer keeps the original request identity,
+ordered variants, all evidence and exact observed values, and the same
+failure. Keep incidental timing or counters out of the returned value.
+`replay-repro` reruns the common prefix and all computations, then checks
+the full log. Machine replay of a recorded parent follows the recorded
+control reply. Use the reproducer to recheck both sides.
+
+Python exposes `await sim.audit_map(label, variants, callback)` and
+`await sim.audit(name, callback)`. TypeScript exposes `sim.auditMap` and
+`sim.audit` with `timeoutMs`. The standalone Rust `SimClient` accepts
+JSON through `audit_map` and `audit`. These clients send a guided driver
+`POST /sim/audit` with `observation` and `variants` containing `name`,
+`operations` and `timeout_ms`. Children receive `index` and `operations`,
+then park at `POST /sim/audit-return` with either `{evidence, value}`
+or `{error}`. Only the parent receives `{results}` or an HTTP error.
+Use matching guest clients, workers and replay binaries on local and
+Hotbed runs.
+
+Run the [two-VM comparison](../crates/falsim-test/tests/audits.rs)
+with the guest images from the alternatives example.
+
+```sh
+FALSIM_BIN="$PWD/target/debug/falsim" cargo test --locked -p falsim-test --test audits -- --ignored --nocapture --test-threads=1
+```
+
+The test checks a healthy cleanup and a deliberate lost value. It verifies
+the minimized shared write and both reduced reads, replays the failure,
+and checks that skipping cleanup invalidates the local reproducer.
+
 #### Native Hotbed execution
 
 With a signed-in Hotbed CLI, select a project and run the same test.

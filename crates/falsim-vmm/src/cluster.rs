@@ -1120,15 +1120,13 @@ enum WorkerReq {
     CanReleaseCheckpoint {
         id: CheckpointId,
         vm_gen: u64,
-        #[cfg(target_os = "macos")]
-        parked: bool,
+        allow_anchor: bool,
     },
     ReleaseCheckpoint {
         id: Option<CheckpointId>,
         vm_gen: u64,
         disk_cp: Option<u64>,
-        #[cfg(target_os = "macos")]
-        parked: bool,
+        allow_anchor: bool,
     },
     CanRewind {
         id: Option<CheckpointId>,
@@ -2440,11 +2438,16 @@ fn worker_loop(
                 }
                 WorkerResp::Unit
             }
-            WorkerReq::CanReleaseCheckpoint { id, vm_gen } => {
+            WorkerReq::CanReleaseCheckpoint {
+                id,
+                vm_gen,
+                allow_anchor,
+            } => {
                 let res = if current_vm_gen == vm_gen
                     && let Some(m) = machine.as_ref()
                 {
-                    m.can_release_checkpoint(id).map(|()| true)
+                    m.can_release_checkpoint_inner(id, allow_anchor)
+                        .map(|()| true)
                 } else if let Some(parked) = parked_machines.get(&vm_gen) {
                     parked.can_release_parked_checkpoint(id).map(|()| true)
                 } else {
@@ -2456,13 +2459,14 @@ fn worker_loop(
                 id,
                 vm_gen,
                 disk_cp,
+                allow_anchor,
             } => {
                 let res = (|| -> Result<bool> {
                     if let Some(cp_id) = id {
                         if current_vm_gen == vm_gen
                             && let Some(m) = machine.as_mut()
                         {
-                            m.release_checkpoint(cp_id)?;
+                            m.release_checkpoint_inner(cp_id, allow_anchor)?;
                         } else if let Some(parked) = parked_machines.get_mut(&vm_gen) {
                             parked.release_parked_checkpoint(cp_id)?;
                             let is_restart_vm = parked_restart_gens.contains(&vm_gen);
@@ -3441,19 +3445,25 @@ mod proc_worker {
                     disk_cp,
                 },
                 WorkerReq::HasCheckpoints => WireReq::HasCheckpoints,
-                WorkerReq::CanReleaseCheckpoint { id, vm_gen, parked } => {
-                    WireReq::CanReleaseCheckpoint { id, vm_gen, parked }
-                }
+                WorkerReq::CanReleaseCheckpoint {
+                    id,
+                    vm_gen,
+                    allow_anchor,
+                } => WireReq::CanReleaseCheckpoint {
+                    id,
+                    vm_gen,
+                    parked: allow_anchor,
+                },
                 WorkerReq::ReleaseCheckpoint {
                     id,
                     vm_gen,
                     disk_cp,
-                    parked,
+                    allow_anchor,
                 } => WireReq::ReleaseCheckpoint {
                     id,
                     vm_gen,
                     disk_cp,
-                    parked,
+                    parked: allow_anchor,
                 },
                 WorkerReq::CanRewind {
                     id,
@@ -8923,7 +8933,7 @@ impl Cluster {
                 )
             })
             .collect();
-        self.preflight_release_checkpoint(&targets).is_ok()
+        self.preflight_release_checkpoint(&targets, false).is_ok()
     }
 
     /// Read-only Phase 1 validation shared by [`Cluster::can_release_checkpoint`]
@@ -8932,6 +8942,7 @@ impl Cluster {
     fn preflight_release_checkpoint(
         &self,
         targets: &[(Option<CheckpointId>, u64, Option<u64>, bool)],
+        allow_anchor: bool,
     ) -> Result<()> {
         let mut preflight_err: Option<anyhow::Error> = None;
         #[cfg(target_os = "macos")]
@@ -8950,19 +8961,18 @@ impl Cluster {
                     let res = if node.vm_gen == vm_gen
                         && let Some(m) = opt.as_deref()
                     {
-                        m.can_release_checkpoint(cp_id).with_context(|| {
-                            format!("checking checkpoint release on node {}", node.cfg.name)
-                        })
+                        m.can_release_checkpoint_inner(cp_id, allow_anchor)
                     } else if let Some(parked) = node.parked_machines.get(&vm_gen) {
-                        parked.can_release_parked_checkpoint(cp_id).with_context(|| {
-                            format!(
-                                "checking parked vm_gen {vm_gen} checkpoint release on node {}",
-                                node.cfg.name
-                            )
-                        })
+                        parked.can_release_parked_checkpoint(cp_id)
                     } else {
                         Ok(())
-                    };
+                    }
+                    .with_context(|| {
+                        format!(
+                            "checking checkpoint release on node {} vm_gen {vm_gen}",
+                            node.cfg.name
+                        )
+                    });
                     if let Err(e) = res
                         && preflight_err.is_none()
                     {
@@ -8972,7 +8982,11 @@ impl Cluster {
                 NodeBackend::Worker(w) => {
                     #[cfg(not(target_os = "macos"))]
                     {
-                        match w.send(WorkerReq::CanReleaseCheckpoint { id: cp_id, vm_gen }) {
+                        match w.send(WorkerReq::CanReleaseCheckpoint {
+                            id: cp_id,
+                            vm_gen,
+                            allow_anchor,
+                        }) {
                             Ok(()) => preflight_pending.push(idx),
                             Err(e) => {
                                 if preflight_err.is_none() {
@@ -8987,7 +9001,7 @@ impl Cluster {
                             match w.send(WorkerReq::CanReleaseCheckpoint {
                                 id: cp_id,
                                 vm_gen,
-                                parked: false,
+                                allow_anchor,
                             }) {
                                 Ok(()) => preflight_pending.push((idx, None)),
                                 Err(e) => {
@@ -9004,7 +9018,7 @@ impl Cluster {
                                 .send(WorkerReq::CanReleaseCheckpoint {
                                     id: cp_id,
                                     vm_gen,
-                                    parked: true,
+                                    allow_anchor: true,
                                 })
                                 .is_ok()
                             {
@@ -9090,6 +9104,21 @@ impl Cluster {
     /// cleared so a mid-commit worker error stays retryable without losing the
     /// handle.
     pub fn release_checkpoint(&mut self, id: ClusterCheckpointId) -> Result<()> {
+        self.release_checkpoint_inner(id, false)
+    }
+
+    /// Discard a temporary leaf after rewinding it. Fold its dirty pages into
+    /// the parent delta so the previous anchor remains independently usable.
+    /// As with normal release, preflight every node and reject kept descendants.
+    pub fn discard_leaf_checkpoint(&mut self, id: ClusterCheckpointId) -> Result<()> {
+        self.release_checkpoint_inner(id, true)
+    }
+
+    fn release_checkpoint_inner(
+        &mut self,
+        id: ClusterCheckpointId,
+        allow_anchor: bool,
+    ) -> Result<()> {
         let Some(cp) = self.checkpoints.get(&id) else {
             bail!("unknown, invalidated, or released cluster checkpoint {id:?}");
         };
@@ -9107,7 +9136,7 @@ impl Cluster {
             .collect();
 
         // Phase 1: read-only validation across all remaining nodes with zero mutation.
-        self.preflight_release_checkpoint(&targets)?;
+        self.preflight_release_checkpoint(&targets, allow_anchor)?;
 
         // Phase 2: mark the handle `releasing = true` (so no rewind can ever
         // target a half-released checkpoint) while keeping `id` in
@@ -9131,7 +9160,7 @@ impl Cluster {
                         if node.vm_gen == vm_gen
                             && let Some(m) = opt.as_deref_mut()
                         {
-                            m.release_checkpoint(cp_id)
+                            m.release_checkpoint_inner(cp_id, allow_anchor)
                         } else if let Some(parked) = node.parked_machines.get_mut(&vm_gen) {
                             let r = parked.release_parked_checkpoint(cp_id);
                             let is_restart_vm = node.parked_restart_gens.contains(&vm_gen);
@@ -9173,6 +9202,7 @@ impl Cluster {
                                 id: machine_cp,
                                 vm_gen,
                                 disk_cp,
+                                allow_anchor,
                             })
                             .and_then(|()| match w.recv()? {
                                 WorkerResp::Released(r) => r.map(|_| ()).with_context(|| {
@@ -9204,7 +9234,7 @@ impl Cluster {
                                     id: machine_cp,
                                     vm_gen,
                                     disk_cp,
-                                    parked: false,
+                                    allow_anchor,
                                 })
                                 .and_then(|()| match w.recv()? {
                                     WorkerResp::Released(r) => r.map(|_| ()).with_context(|| {
@@ -9229,7 +9259,7 @@ impl Cluster {
                                     id: machine_cp,
                                     vm_gen,
                                     disk_cp,
-                                    parked: true,
+                                    allow_anchor: true,
                                 })
                                 .and_then(|()| parked_w.recv());
                             match ipc_res {
@@ -12564,7 +12594,7 @@ impl Cluster {
                                 id: cp_id,
                                 vm_gen: saved_vm_gen,
                                 disk_cp,
-                                parked: true,
+                                allow_anchor: true,
                             });
                             if let Ok(WorkerResp::Released(Ok(false))) = parked_w.recv() {
                                 n.parked_workers.remove(&saved_vm_gen);
@@ -12574,7 +12604,7 @@ impl Cluster {
                                 id: cp_id,
                                 vm_gen: saved_vm_gen,
                                 disk_cp,
-                                parked: false,
+                                allow_anchor: false,
                             });
                             let _ = w.recv();
                         }
@@ -12586,6 +12616,7 @@ impl Cluster {
                                 id: cp_id,
                                 vm_gen: saved_vm_gen,
                                 disk_cp,
+                                allow_anchor: false,
                             });
                             let _ = w.recv();
                         }

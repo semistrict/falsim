@@ -77,6 +77,7 @@ fn fits(ops: &[Operation]) -> bool {
 }
 
 pub(super) fn validate_lineage(lineage: &[LineageStep], structured: bool) -> Result<()> {
+    super::audit::validate(lineage)?;
     super::alternatives::validate(lineage)?;
     let input = lineage.first().and_then(|s| s.operations.as_deref());
     ensure!(

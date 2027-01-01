@@ -327,6 +327,23 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
         );
     }
     for (branch, outcome) in report.outcomes.iter().enumerate() {
+        for call in outcome.lineage.iter().flat_map(|step| &step.audits) {
+            let _ = write!(
+                properties_section,
+                "<section><h2>Branch {branch} audit {} on node {} at {}ns</h2>",
+                escape_html(&call.observation),
+                call.node,
+                call.at_ns
+            );
+            for variant in &call.variants {
+                let _ = write!(
+                    properties_section,
+                    "<p><code>{}</code></p>",
+                    escape_html(&variant.to_string())
+                );
+            }
+            properties_section.push_str("</section>");
+        }
         for gate in &outcome.interventions {
             let _ = write!(
                 properties_section,

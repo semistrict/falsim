@@ -7003,6 +7003,7 @@ impl SyscallTriggerWatch {
 
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
+    pub(crate) audits: crate::explore::audit::Log,
     pub(crate) interventions: crate::intervention::Controller,
     pub(crate) probe_trace: Option<crate::explore::order::Trace>,
     pub(crate) statuses: Vec<Option<i32>>,
@@ -7060,11 +7061,32 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
+            audits: Default::default(),
             interventions: Default::default(),
             pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
             next_mark_signal_seq: crate::guest_control::SYNTHETIC_MARK_SEQ_BASE,
+        }
+    }
+
+    /// Preserve the guest-visible prefix without importing parent failures,
+    /// coverage guidance or trace capture into a disposable computation.
+    pub(crate) fn for_audit(
+        statuses: &[Option<i32>],
+        signals: &[falsim_vmm::control::ControlSignal],
+        node_slice_ns: &[u64],
+        interventions: &crate::intervention::Controller,
+        pending: impl Iterator<Item = falsim_vmm::control::ControlSignal>,
+    ) -> Self {
+        Self {
+            statuses: statuses.to_vec(),
+            signals: signals.to_vec(),
+            next_mark_signal_seq: Self::next_mark_seq_from(signals),
+            node_slice_ns: node_slice_ns.to_vec(),
+            interventions: interventions.clone(),
+            pending_guest_control: pending.collect(),
+            ..Self::new(statuses.len())
         }
     }
 
@@ -7096,6 +7118,7 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
+            audits: Default::default(),
             interventions: Default::default(),
             pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),

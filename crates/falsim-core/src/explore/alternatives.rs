@@ -104,6 +104,7 @@ pub(super) enum Mode {
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(super) struct Plan {
+    pub audits: Option<Vec<super::audit::Audit>>,
     pub mode: Mode,
     pub choices: Vec<Choice>,
 }
@@ -111,6 +112,8 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn new(mode: Mode, lineage: &[LineageStep]) -> Self {
         Self {
+            audits: matches!(mode, Mode::Reduce | Mode::Replay)
+                .then(|| super::audit::path(lineage).to_vec()),
             mode,
             choices: path(lineage).to_vec(),
         }
@@ -119,6 +122,7 @@ impl Plan {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Observed {
+    pub audits: Vec<super::audit::Audit>,
     pub choices: Vec<Choice>,
     // Only newly encountered calls need to transmit the other possible values.
     pub menus: Vec<(usize, Vec<Operation>)>,
@@ -137,6 +141,7 @@ pub(super) struct Parked {
 }
 
 pub(super) struct Trial<'a> {
+    pub deadline: Option<std::time::Instant>,
     pub plan: Plan,
     pub observed: Observed,
     pub stack: &'a mut Vec<Parked>,
@@ -346,6 +351,7 @@ impl Frontier {
 
 pub(super) fn apply(outcome: &mut BranchOutcome, observed: Observed) {
     if let Some(first) = outcome.lineage.first_mut() {
+        first.audits = observed.audits;
         first.alternatives = observed.choices;
     }
 }

@@ -601,6 +601,7 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         .entries
         .push(falsim_core::explore::PersistedCorpusEntry {
             lineage: vec![falsim_core::explore::LineageStep {
+                audits: Vec::new(),
                 alternatives: Vec::new(),
                 operations: None,
                 from_ns: persisted.root_ns,

@@ -1271,6 +1271,16 @@ function ExploreCampaignsPage() {
                             Time budget interrupted {gate.node} · {gate.site} · {JSON.stringify(gate.hit?.context ?? gate.filter)}
                           </div>
                         ))}
+                        {report.outcomes.map((branch, i) => branch.lineage[0]?.audits?.map((audit, j) => (
+                          <div key={j} className="rounded-md border p-3 break-all font-mono text-xs">
+                            <strong>Branch {i} · Audit {audit.observation} on node {audit.node} at {audit.at_ns} ns</strong>
+                            {audit.variants.map((v) => (
+                              <div key={v.name} className={v.result ? "" : "text-amber-400"}>
+                                {v.name} · {v.steps} steps · {v.elapsed_ns} ns · {v.result ? <>{v.result.evidence} = {JSON.stringify(v.result.value)}</> : (v.error ?? "Not run")}
+                              </div>
+                            ))}
+                          </div>
+                        )))}
                         {report.outcomes.map((branch, i) => branch.interventions?.map((gate, j) => (
                           <div key={j} className="break-all font-mono text-xs">
                             Branch {i} · {gate.node} · {gate.site} · {gate.hit ? <>boot {gate.hit.boot} #{gate.hit.seq} at {gate.hit.at_ns} ns</> : "Never matched"}

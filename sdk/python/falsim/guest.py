@@ -699,6 +699,43 @@ class GuestSimClient:
             raise ClusterError(f"POST /sim/{op} failed ({status}): {err_msg}")
         return parsed
 
+    async def audit_map(
+        self, observation: str, variants: Iterable[Mapping[str, Any]],
+        callback: Callable[[str, list[Any]], Awaitable[Mapping[str, Any]]],
+    ) -> list[Dict[str, Any]]:
+        """Run named disposable programs in a guided driver and return evidence and values."""
+        programs = [{"timeout_ms": 5000, **variant} for variant in variants]
+        if not 1 <= len(programs) <= 8:
+            raise ValueError("expected 1 to 8 audit variants")
+        reply = await self.call(
+            "audit", {"observation": observation, "variants": programs}, timeout=None
+        )
+        if "results" in reply:
+            results = reply["results"]
+            if not isinstance(results, list) or len(results) != len(programs):
+                raise ClusterError("incomplete audit results")
+            return results
+        index = reply.get("index")
+        if type(index) is not int or not 0 <= index < len(programs):
+            raise ClusterError("invalid audit index")
+        try:
+            result = dict(await callback(programs[index]["name"], reply["operations"]))
+            if len(json.dumps(result).encode()) > 32_768:
+                raise ValueError("oversized audit result")
+        except Exception as exc:
+            result = {"error": str(exc)[:256]}
+        await self.call("audit-return", result, timeout=None)
+        raise ClusterError("audit child resumed after returning")
+
+    async def audit(
+        self, name: str, callback: Callable[[], Awaitable[Mapping[str, Any]]],
+    ) -> Dict[str, Any]:
+        """Run one destructive check and resume at the original checkpoint."""
+        results = await self.audit_map(
+            name, [{"name": name, "operations": []}], lambda _name, _ops: callback()
+        )
+        return results[0]
+
     async def arm_response(
         self, node: str, site: str, match: Mapping[str, str | bool | int],
     ) -> int:

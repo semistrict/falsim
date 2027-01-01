@@ -17,6 +17,26 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
                 await guest.sim.network.heal()
             connect.assert_awaited_once_with("falsim", 80)
 
+    async def test_guided_audits(self) -> None:
+        value = {"evidence": "read", "value": None}
+        callback = mock.AsyncMock(return_value=value)
+        with mock.patch.object(guest.sim, "call", return_value={"results": [value]}) as call:
+            self.assertEqual(await guest.sim.audit("live", callback), value)
+            call.assert_awaited_once_with(
+                "audit",
+                {"observation": "live", "variants": [{"name": "live", "operations": [], "timeout_ms": 5000}]},
+                timeout=None,
+            )
+            callback.assert_not_awaited()
+            call.return_value = {"results": []}
+            with self.assertRaisesRegex(guest.ClusterError, "incomplete"):
+                await guest.sim.audit("live", callback)
+            call.side_effect = [{"index": 0, "operations": [3]}, {"unexpected": True}]
+            with self.assertRaisesRegex(guest.ClusterError, "resumed"):
+                await guest.sim.audit_map("live", [{"name": "now", "operations": [1, 3]}], callback)
+            callback.assert_awaited_once_with("now", [3])
+            call.assert_awaited_with("audit-return", value, timeout=None)
+
     async def test_response_controls(self) -> None:
         fields = {"attempt": 1, "cell": "A", "committed": True}
         with mock.patch.object(guest.sim, "call", return_value={"id": 3}) as call:

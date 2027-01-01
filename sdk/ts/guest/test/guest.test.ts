@@ -458,6 +458,22 @@ describe("in-guest http://falsim control-plane client", () => {
         const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
         received.push({ url: req.url ?? "", body: parsed });
 
+        if (req.url === "/sim/audit") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify(
+              parsed.observation === "child"
+                ? { index: 0, operations: [3] }
+                : { results: [{ evidence: "read", value: null }] },
+            ),
+          );
+          return;
+        }
+        if (req.url === "/sim/audit-return") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{}");
+          return;
+        }
         if (req.url === "/sim/intervention") {
           res.end(
             JSON.stringify({
@@ -564,6 +580,30 @@ describe("in-guest http://falsim control-plane client", () => {
 
     try {
       const filter = { attempt: 2, cell: "A", committed: true };
+      const observed = { evidence: "read", value: null };
+      assert.deepEqual(await sim.audit("live", () => assert.fail()), observed);
+      assert.deepEqual(received.at(-1), {
+        url: "/sim/audit",
+        body: {
+          observation: "live",
+          variants: [{ name: "live", operations: [], timeout_ms: 5000 }],
+        },
+      });
+      const programs = [{ name: "now", operations: [1, 3], timeoutMs: 20 }];
+      await assert.rejects(
+        () =>
+          sim.auditMap("child", programs, (name, ops) => {
+            assert.equal(name, "now");
+            assert.deepEqual(ops, [3]);
+            return observed;
+          }),
+        /resumed/,
+      );
+      assert.deepEqual(received.at(-1), { url: "/sim/audit-return", body: observed });
+      await assert.rejects(
+        () => sim.auditMap("live", [...programs, ...programs], () => observed),
+        /incomplete/,
+      );
       const arm = await sim.armResponse("head", "held", filter);
       assert.equal(arm, 3);
       assert.deepEqual(received.at(-1), {

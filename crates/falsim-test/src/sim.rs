@@ -10,6 +10,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+mod audit;
+pub use audit::{AuditVariant, Observation, audit, audit_async, audit_map, audit_map_async};
 mod response;
 pub use response::{
     ResponseAction, ResponseArm, ResponseMatch, arm_response, arm_response_async, response_point,

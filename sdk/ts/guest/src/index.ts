@@ -100,6 +100,8 @@ export {
   meta,
   signal,
   sim,
+  type AuditVariant,
+  type AuditObservation,
   type ControlCallOptions,
   type GuestDiskFaultsOptions,
   type GuestDurationOptions,
