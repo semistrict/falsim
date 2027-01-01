@@ -22,15 +22,19 @@ let
   bootImage = kernel.bootImage or "vmlinux";
 
   # The engine built against musl, with dependencies of its own: the
-  # dynamically linked package's are for another target.
+  # dynamically linked package's are for another target. fixupPhase strips
+  # debug info from the static binary, so disable DWARF generation during
+  # ThinLTO to speed up release builds and shrink cached artifacts.
   static = rust.craneLibStatic.buildPackage (
     rust.engine
     // {
       pname = "falsim-static";
+      CARGO_PROFILE_RELEASE_DEBUG = "none";
       cargoArtifacts = rust.craneLibStatic.buildDepsOnly (
-        rust.engine
+        rust.engineDeps
         // {
           pname = "falsim-static";
+          CARGO_PROFILE_RELEASE_DEBUG = "none";
           doCheck = false;
         }
       );
