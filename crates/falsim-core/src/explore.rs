@@ -12033,15 +12033,29 @@ fn completes_cutoff(candidate: &BranchOutcome, prefix: &BranchOutcome) -> bool {
 }
 
 fn reasons_match_budget_cutoff(candidate_reasons: &[String], target_reasons: &[String]) -> bool {
-    let cand_guest: Vec<String> = candidate_reasons
+    // The judge joins the assertions from one node in emission order.
+    // A completed run can append assertions, including repeated failures.
+    let mut remaining: Vec<_> = candidate_reasons
         .iter()
         .filter(|r| r.as_str() != crate::cluster::CLUSTER_WALL_TIMEOUT_REASON)
         .map(|r| canonicalize_failure_reason(r))
         .collect();
-    !cand_guest.is_empty()
-        && target_reasons
-            .iter()
-            .all(|t| cand_guest.contains(&canonicalize_failure_reason(t)))
+    !target_reasons.is_empty()
+        && target_reasons.iter().all(|reason| {
+            let prefix = canonicalize_failure_reason(reason);
+            let assertions = reason.starts_with("node ") && reason.contains(": step ");
+            let Some(i) = remaining.iter().position(|full| {
+                full == &prefix
+                    || (assertions
+                        && full
+                            .strip_prefix(&prefix)
+                            .is_some_and(|s| s.starts_with("; ")))
+            }) else {
+                return false;
+            };
+            remaining.swap_remove(i);
+            true
+        })
 }
 
 fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
@@ -14115,7 +14129,12 @@ pub fn explore_cluster_spec(
         trigger_probes: trigger_probes.clone(),
     };
     let started = Instant::now();
-    let found = pool.search(&cfg, on_outcome)?;
+    let mut found = pool.search(&cfg, on_outcome)?;
+    if found.outcomes.is_empty() && effective_max_branches > 0 {
+        found
+            .aborted_reason
+            .get_or_insert_with(|| "no branch completed before exploration stopped".into());
+    }
     let elapsed = started.elapsed();
 
     let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
@@ -14141,6 +14160,12 @@ pub fn explore_cluster_spec(
     } else {
         0
     };
+    let minimize_only = do_minimize && record_limit == 0 && opts.repro_out.is_none();
+    let completion_started = Instant::now();
+    let completion_deadline = opts
+        .minimize_budget
+        .filter(|_| minimize_only)
+        .map(|b| completion_started + b);
     let needs_witness = usize::from(do_minimize || opts.repro_out.is_some()).max(record_limit);
     for (_, representative) in grouped.iter_mut().take(needs_witness) {
         if !representative.budget_cutoff {
@@ -14150,7 +14175,7 @@ pub fn explore_cluster_spec(
             std::slice::from_ref(&representative.lineage),
             &branch_template,
             opts.wall_timeout,
-            None,
+            completion_deadline,
             ChoiceMode::Guided,
         );
         if let Some(Some(full)) = replay.outcomes.pop()
@@ -14159,10 +14184,15 @@ pub fn explore_cluster_spec(
             *representative = full;
         }
     }
+    let completion_ms = completion_started.elapsed().as_millis() as u64;
     let witness = grouped.first().map(|(_, o)| o).filter(|o| !o.budget_cutoff);
     let minimized_failure = if do_minimize {
         if let Some(fail) = witness {
-            let min_started = Instant::now();
+            let min_started = if minimize_only {
+                completion_started
+            } else {
+                Instant::now()
+            };
             let orig_steps = fail.lineage.len();
             let orig_mutations = lineage_mutation_count(&fail.lineage);
             let max_trials = opts.minimize_max_trials.unwrap_or(MAX_MINIMIZE_TRIALS);
@@ -14365,11 +14395,14 @@ pub fn explore_cluster_spec(
         },
     );
     let record_ms = if record_limit > 0 && !grouped.is_empty() {
-        record_started.elapsed().as_millis() as u64
+        completion_ms + record_started.elapsed().as_millis() as u64
     } else {
         0
     };
-    let minimize_ms = minimized_failure.as_ref().map_or(0, |m| m.elapsed_ms);
+    let minimize_ms = minimized_failure.as_ref().map_or_else(
+        || if minimize_only { completion_ms } else { 0 },
+        |m| m.elapsed_ms,
+    );
     let failure_groups: Vec<FailureGroup> = grouped.into_iter().map(|(g, _)| g).collect();
     let recorded_run_id = failure_groups
         .first()
@@ -14379,6 +14412,7 @@ pub fn explore_cluster_spec(
     let unmet_properties = compute_unmet_properties(&found.properties);
     let properties_failed = opts.strict_properties && !unmet_properties.is_empty();
     let verdict = if failed > 0
+        || found.aborted_reason.is_some()
         || properties_failed
         || !found.interrupted_interventions.is_empty()
         || found.alternatives.iter().any(|a| !a.missing.is_empty())
@@ -14918,6 +14952,8 @@ pub fn merge_explore_reports(
         .flat_map(|&i| reports[i].alternatives.clone())
         .collect();
     let verdict = if failed > 0
+        || total_branches == 0
+        || aborted_reason.is_some()
         || properties_failed
         || !interrupted_interventions.is_empty()
         || alternatives.iter().any(|a| !a.missing.is_empty())
@@ -19534,6 +19570,35 @@ mod tests {
     }
 
     #[test]
+    fn cutoff_matches_only_an_ordered_prefix_of_the_same_nodes_assertions() {
+        let a = "node d: step 1: always \"A\" failed".to_string();
+        let aa = format!("{a}; step 3: always \"A\" failed");
+        let ab = format!("{a}; step 3: always \"B\" failed");
+        let prefix = std::slice::from_ref(&a);
+        assert!(reasons_match_budget_cutoff(
+            std::slice::from_ref(&aa),
+            prefix
+        ));
+        assert!(reasons_match_budget_cutoff(
+            std::slice::from_ref(&ab),
+            prefix
+        ));
+        assert!(!reasons_match_budget_cutoff(prefix, &[aa]));
+        assert!(!reasons_match_budget_cutoff(
+            &[ab.replace("node d", "node x")],
+            prefix
+        ));
+        assert!(!reasons_match_budget_cutoff(
+            &[ab.replace('A', "B")],
+            prefix
+        ));
+        assert!(!reasons_match_budget_cutoff(
+            prefix,
+            &[a.clone(), a.clone()]
+        ));
+    }
+
+    #[test]
     fn canonicalize_failure_reason_allows_ddmin_and_dedup_across_shifted_assertion_steps() {
         let root_ns = 100_000_000u64;
         let mut faults = Vec::new();
@@ -20622,6 +20687,22 @@ mod tests {
                 outcomes: Vec::new(),
             }
         };
+
+        let mut empty = make_report(0, 0, 0, &[], &[]);
+        empty.strict_properties = false;
+        let merged =
+            merge_explore_reports(std::slice::from_ref(&empty), &[], None, None, &[]).unwrap();
+        assert_eq!(merged.verdict, "failed");
+        empty.aborted_reason = Some("no branch completed".into());
+        let merged = merge_explore_reports(
+            &[empty, make_report(1, 2, 0, &[], &[])],
+            &[],
+            None,
+            None,
+            &[],
+        )
+        .unwrap();
+        assert_eq!(merged.verdict, "failed");
 
         let r0_path = dir.join("r0.json");
         let r1_path = dir.join("r1.json");
