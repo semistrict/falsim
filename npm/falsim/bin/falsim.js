@@ -310,11 +310,22 @@ function resolveReleasePaths(target, key, opts = {}) {
   return { releaseTag, installDir, binPath, url, expectedSha256 };
 }
 
-async function ensureReleaseInstalled(target, key) {
-  const { installDir, binPath, url, expectedSha256 } = resolveReleasePaths(target, key);
+function isOffline(env = process.env) {
+  const raw = env.FALSIM_OFFLINE;
+  if (!raw) return false;
+  const norm = String(raw).trim().toLowerCase();
+  return !["", "0", "false", "no", "off"].includes(norm);
+}
+
+async function ensureReleaseInstalled(target, key, opts = {}) {
+  const env = opts.env ?? process.env;
+  const { installDir, binPath, url, expectedSha256 } = resolveReleasePaths(target, key, opts);
 
   if (!fs.existsSync(binPath)) {
-    if (!expectedSha256 && !process.env.FALSIM_RELEASE_BASE_URL) {
+    if (isOffline(env)) {
+      throw new Error(`prebuilt binary is not cached at ${binPath} and FALSIM_OFFLINE is set`);
+    }
+    if (!expectedSha256 && !env.FALSIM_RELEASE_BASE_URL) {
       throw new Error(`missing SHA-256 checksum for ${target.archive} in package metadata`);
     }
     await downloadAndExtract(url, expectedSha256, installDir);
@@ -506,7 +517,9 @@ module.exports = {
   buildRuntimeEnv,
   cacheBaseDir,
   ensureExecutablePermissions,
+  ensureReleaseInstalled,
   findExtractedRoot,
+  isOffline,
   isWorkloadFileArg,
   parseUiArgs,
   resolveReleasePaths,

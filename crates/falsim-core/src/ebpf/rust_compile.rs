@@ -18,6 +18,9 @@ use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
+use falsim_trace::release::{
+    FetchConfig, HostPlatform, ensure_bpf_toolchain, is_offline, parse_short_commit,
+};
 
 use super::validate_raw_elf64;
 
@@ -522,37 +525,260 @@ fn find_vendor_dir(toolchain_dir: Option<&ResolvedToolchainDir>) -> Result<Optio
     find_vendor_dir_from(env::var_os("FALSIM_BPF_VENDOR_DIR"), toolchain_dir)
 }
 
+#[derive(Clone, Debug)]
+struct LocalRustupProbe {
+    sysroot_lib: PathBuf,
+    rustc_version: String,
+    linker_version: String,
+}
+
+fn try_probe_local_rustup(toolchain: &str, bpf_linker: &Path) -> Option<LocalRustupProbe> {
+    let sysroot_out = Command::new("rustup")
+        .args(["run", toolchain, "rustc", "--print", "sysroot"])
+        .output()
+        .ok()?;
+    if !sysroot_out.status.success() {
+        return None;
+    }
+    let rustc_ver_out = Command::new("rustup")
+        .args(["run", toolchain, "rustc", "--version", "--verbose"])
+        .output()
+        .ok()?;
+    if !rustc_ver_out.status.success() {
+        return None;
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+    if !sysroot.join("lib/rustlib/src/rust/library/core").is_dir() {
+        return None;
+    }
+    let sysroot_lib = sysroot.join("lib");
+    let mut linker_cmd = Command::new(bpf_linker);
+    linker_cmd.arg("--version");
+    apply_lib_path(&mut linker_cmd, &sysroot_lib);
+    let linker_out = linker_cmd.output().ok()?;
+    if !linker_out.status.success() {
+        return None;
+    }
+    Some(LocalRustupProbe {
+        sysroot_lib,
+        rustc_version: String::from_utf8_lossy(&rustc_ver_out.stdout)
+            .trim()
+            .to_owned(),
+        linker_version: String::from_utf8_lossy(&linker_out.stdout)
+            .trim()
+            .to_owned(),
+    })
+}
+
+fn probe_direct_toolchain(
+    tc_dir: &ResolvedToolchainDir,
+    rustc: &Path,
+    bpf_linker: &Path,
+) -> Result<(PathBuf, String, String)> {
+    let bundled_lib = Some(tc_dir.root.join("lib")).filter(|p| p.is_dir());
+    let run_direct_probe = |args: &[&str]| -> Result<std::process::Output> {
+        let mut cmd = Command::new(rustc);
+        cmd.args(args);
+        cmd.env_clear();
+        if let Some(ref lib) = bundled_lib {
+            apply_isolated_lib_path(&mut cmd, lib);
+        }
+        if let Some(path) = env::var_os("PATH") {
+            cmd.env("PATH", path);
+        }
+        cmd.output()
+            .with_context(|| format!("running {} {}", rustc.display(), args.join(" ")))
+    };
+    let sysroot_out = run_direct_probe(&["--print", "sysroot"])?;
+    let rustc_ver_out = run_direct_probe(&["--version", "--verbose"])?;
+    if !sysroot_out.status.success() || !rustc_ver_out.status.success() {
+        bail!(
+            "BPF toolchain at {} failed rustc probe:\n{}",
+            tc_dir.root.display(),
+            String::from_utf8_lossy(&sysroot_out.stderr)
+        );
+    }
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
+    let rust_src = sysroot.join("lib/rustlib/src/rust/library/core");
+    if !rust_src.is_dir() {
+        bail!(
+            "BPF toolchain at {} is missing the rust-src component",
+            sysroot.display()
+        );
+    }
+    let sysroot_lib = sysroot.join("lib");
+
+    let mut linker_cmd = Command::new(bpf_linker);
+    linker_cmd.arg("--version");
+    linker_cmd.env_clear();
+    apply_isolated_lib_path(&mut linker_cmd, &sysroot_lib);
+    if let Some(path) = env::var_os("PATH") {
+        linker_cmd.env("PATH", path);
+    }
+    let linker_out = linker_cmd
+        .output()
+        .with_context(|| format!("running {} --version", bpf_linker.display()))?;
+    if !linker_out.status.success() {
+        bail!(
+            "bpf-linker at {} failed --version: {}",
+            bpf_linker.display(),
+            String::from_utf8_lossy(&linker_out.stderr)
+        );
+    }
+
+    Ok((
+        sysroot_lib,
+        String::from_utf8_lossy(&rustc_ver_out.stdout)
+            .trim()
+            .to_owned(),
+        String::from_utf8_lossy(&linker_out.stdout)
+            .trim()
+            .to_owned(),
+    ))
+}
+
+#[derive(Clone, Debug)]
+enum ToolchainSelection {
+    Direct(ResolvedToolchainDir),
+    Rustup {
+        toolchain: String,
+        bpf_linker: PathBuf,
+        probe: LocalRustupProbe,
+    },
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "explicit inputs keep toolchain selection unit-testable without mutating process env"
+)]
+fn select_toolchain_source_with(
+    explicit_dir_env: Option<std::ffi::OsString>,
+    bundled_dir: Option<PathBuf>,
+    explicit_toolchain_env: Option<String>,
+    explicit_linker_env: Option<std::ffi::OsString>,
+    explicit_vendor_env: Option<std::ffi::OsString>,
+    platform: Result<HostPlatform>,
+    pkg_version: &str,
+    short_commit: Option<&str>,
+    fetch_config: impl FnOnce() -> Result<FetchConfig>,
+    probe_local_rustup: impl FnOnce(&str, &Path) -> Option<LocalRustupProbe>,
+) -> Result<ToolchainSelection> {
+    // 1. Explicit FALSIM_BPF_TOOLCHAIN_DIR -> never touch network.
+    if let Some(p) = explicit_dir_env.filter(|v| !v.is_empty()) {
+        return Ok(ToolchainSelection::Direct(resolve_toolchain_dir(
+            PathBuf::from(p),
+        )?));
+    }
+    // 2. Bundled <bin>/../share/falsim/bpf-toolchain -> never touch network.
+    if let Some(dir) = bundled_dir {
+        return Ok(ToolchainSelection::Direct(resolve_toolchain_dir(dir)?));
+    }
+
+    // Fail closed early if explicit FALSIM_BPF_LINKER or FALSIM_BPF_VENDOR_DIR is invalid.
+    let local_linker = find_bpf_linker_from(explicit_linker_env, None)?;
+    let _ = find_vendor_dir_from(explicit_vendor_env, None)?;
+
+    let custom_toolchain = explicit_toolchain_env
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty());
+    let toolchain_name = custom_toolchain
+        .clone()
+        .unwrap_or_else(|| DEFAULT_BPF_TOOLCHAIN.to_owned());
+
+    // 3. Local rustup + pinned nightly + rust-src + bpf-linker -> never touch network.
+    if let Some(linker) = local_linker
+        && let Some(probe) = probe_local_rustup(&toolchain_name, &linker)
+    {
+        return Ok(ToolchainSelection::Rustup {
+            toolchain: toolchain_name,
+            bpf_linker: linker,
+            probe,
+        });
+    }
+
+    // Respect explicit non-default FALSIM_BPF_TOOLCHAIN overrides instead of
+    // silently substituting the default prebuilt release bundle.
+    if let Some(custom) = custom_toolchain
+        && custom != DEFAULT_BPF_TOOLCHAIN
+    {
+        bail!(
+            "Rust BPF toolchain {custom:?} with rust-src and bpf-linker is unavailable; install it with:\n  \
+             rustup toolchain install {custom} --profile minimal --component rust-src\n  \
+             or run tools/install-bpf-toolchain.sh, set FALSIM_BPF_TOOLCHAIN_DIR, or use --backend hotbed"
+        );
+    }
+
+    // 4. Cached / auto-fetched relocatable BPF toolchain on Linux x86_64/aarch64.
+    if let Ok(host_platform) = platform
+        && host_platform.bpf_toolchain_asset().is_some()
+    {
+        let cfg = fetch_config()?;
+        let fetched = ensure_bpf_toolchain(pkg_version, short_commit, host_platform, &cfg)
+            .with_context(|| {
+                format!(
+                    "auto-fetching relocatable BPF toolchain for Falsim v{pkg_version} \
+                     (set FALSIM_BPF_TOOLCHAIN_DIR, install rustup + {DEFAULT_BPF_TOOLCHAIN} + bpf-linker, \
+                     or use --backend hotbed)"
+                )
+            })?;
+        return Ok(ToolchainSelection::Direct(resolve_toolchain_dir(
+            fetched.toolchain_root,
+        )?));
+    }
+
+    bail!(
+        "Rust BPF toolchain {toolchain_name:?} with rust-src and bpf-linker is unavailable; install it with:\n  \
+         rustup toolchain install {toolchain_name} --profile minimal --component rust-src\n  \
+         or run tools/install-bpf-toolchain.sh, set FALSIM_BPF_TOOLCHAIN_DIR, or use --backend hotbed"
+    );
+}
+
 fn resolve_toolchain() -> Result<ResolvedToolchain> {
-    let explicit_dir = match env::var_os("FALSIM_BPF_TOOLCHAIN_DIR").filter(|v| !v.is_empty()) {
-        Some(p) => Some(resolve_toolchain_dir(PathBuf::from(p))?),
-        None => find_bundled_dir("bpf-toolchain")
-            .map(resolve_toolchain_dir)
-            .transpose()?,
-    };
-
-    let toolchain_name = env::var("FALSIM_BPF_TOOLCHAIN")
-        .ok()
-        .filter(|v| !v.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_BPF_TOOLCHAIN.to_string());
-
-    let mode = if let Some(ref tc_dir) = explicit_dir {
-        ToolchainMode::Direct {
-            cargo: tc_dir.root.join("bin/cargo"),
-            rustc: tc_dir.root.join("bin/rustc"),
-        }
-    } else {
-        ToolchainMode::Rustup {
-            toolchain: toolchain_name.clone(),
-        }
-    };
+    let selection = select_toolchain_source_with(
+        env::var_os("FALSIM_BPF_TOOLCHAIN_DIR"),
+        find_bundled_dir("bpf-toolchain"),
+        env::var("FALSIM_BPF_TOOLCHAIN").ok(),
+        env::var_os("FALSIM_BPF_LINKER"),
+        env::var_os("FALSIM_BPF_VENDOR_DIR"),
+        HostPlatform::current(),
+        env!("CARGO_PKG_VERSION"),
+        parse_short_commit(crate::VERSION),
+        FetchConfig::from_env,
+        try_probe_local_rustup,
+    )?;
 
     let target_arch = resolve_bpf_target_arch()?;
-    let Some(bpf_linker) = find_bpf_linker(explicit_dir.as_ref())? else {
-        bail!(
-            "bpf-linker not found on PATH (or FALSIM_BPF_LINKER); run tools/install-bpf-toolchain.sh or use --backend hotbed"
-        );
+    let (mode, direct_dir, bpf_linker, vendor_dir, pre_probe) = match selection {
+        ToolchainSelection::Direct(tc_dir) => {
+            let Some(bpf_linker) = find_bpf_linker(Some(&tc_dir))? else {
+                bail!(
+                    "bpf-linker not found in {} or on PATH (or FALSIM_BPF_LINKER); \
+                     run tools/install-bpf-toolchain.sh or use --backend hotbed",
+                    tc_dir.root.display()
+                );
+            };
+            let vendor_dir = find_vendor_dir(Some(&tc_dir))?;
+            let mode = ToolchainMode::Direct {
+                cargo: tc_dir.root.join("bin/cargo"),
+                rustc: tc_dir.root.join("bin/rustc"),
+            };
+            (mode, Some(tc_dir), bpf_linker, vendor_dir, None)
+        }
+        ToolchainSelection::Rustup {
+            toolchain,
+            bpf_linker,
+            probe,
+        } => {
+            let vendor_dir = find_vendor_dir(None)?;
+            (
+                ToolchainMode::Rustup { toolchain },
+                None,
+                bpf_linker,
+                vendor_dir,
+                Some(probe),
+            )
+        }
     };
-    let vendor_dir = find_vendor_dir(explicit_dir.as_ref())?;
 
     let cache_lookup_key = format!(
         "{:?}|{}|{:?}|{}",
@@ -576,97 +802,22 @@ fn resolve_toolchain() -> Result<ResolvedToolchain> {
         });
     }
 
-    let (sysroot_out, rustc_ver_out) = match &mode {
-        ToolchainMode::Direct { rustc, .. } => {
-            let bundled_lib = explicit_dir
-                .as_ref()
-                .map(|d| d.root.join("lib"))
-                .filter(|p| p.is_dir());
-            let run_direct_probe = |args: &[&str]| -> Result<std::process::Output> {
-                let mut cmd = Command::new(rustc);
-                cmd.args(args);
-                cmd.env_clear();
-                if let Some(ref lib) = bundled_lib {
-                    apply_isolated_lib_path(&mut cmd, lib);
-                }
-                if let Some(path) = env::var_os("PATH") {
-                    cmd.env("PATH", path);
-                }
-                cmd.output().with_context(|| {
-                    format!("running {} {}", rustc.display(), args.join(" "))
-                })
-            };
-            let sr = run_direct_probe(&["--print", "sysroot"])?;
-            let rv = run_direct_probe(&["--version", "--verbose"])?;
-            (sr, rv)
+    let (sysroot_lib, rustc_version, linker_version) = match (&mode, direct_dir.as_ref(), pre_probe)
+    {
+        (ToolchainMode::Direct { rustc, .. }, Some(tc_dir), _) => {
+            probe_direct_toolchain(tc_dir, rustc, &bpf_linker)?
         }
-        ToolchainMode::Rustup { toolchain } => {
-            let sr = Command::new("rustup")
-                .args(["run", toolchain, "rustc", "--print", "sysroot"])
-                .output()
-                .with_context(|| {
-                    format!(
-                        "compiling RustSource eBPF requires a BPF toolchain ({toolchain} with rust-src and bpf-linker), FALSIM_BPF_TOOLCHAIN_DIR, or --backend hotbed"
-                    )
-                })?;
-            let rv = Command::new("rustup")
-                .args(["run", toolchain, "rustc", "--version", "--verbose"])
-                .output()
-                .with_context(|| format!("probing rustc version for {toolchain}"))?;
-            (sr, rv)
-        }
+        (ToolchainMode::Rustup { .. }, _, Some(probe)) => (
+            probe.sysroot_lib,
+            probe.rustc_version,
+            probe.linker_version,
+        ),
+        _ => bail!("internal error resolving BPF toolchain mode"),
     };
 
-    if !sysroot_out.status.success() || !rustc_ver_out.status.success() {
-        bail!(
-            "Rust BPF toolchain {toolchain_name:?} is unavailable; install it with:\n  \
-             rustup toolchain install {toolchain_name} --profile minimal --component rust-src\n  \
-             or run tools/install-bpf-toolchain.sh, set FALSIM_BPF_TOOLCHAIN_DIR, or use --backend hotbed\n{}",
-            String::from_utf8_lossy(&sysroot_out.stderr)
-        );
-    }
-
-    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot_out.stdout).trim());
-    let rust_src = sysroot.join("lib/rustlib/src/rust/library/core");
-    if !rust_src.is_dir() {
-        bail!(
-            "BPF toolchain at {} is missing the rust-src component (run: rustup component add --toolchain {toolchain_name} rust-src)",
-            sysroot.display()
-        );
-    }
-    let sysroot_lib = sysroot.join("lib");
-
-    let mut linker_cmd = Command::new(&bpf_linker);
-    linker_cmd.arg("--version");
-    match &mode {
-        ToolchainMode::Direct { .. } => {
-            linker_cmd.env_clear();
-            apply_isolated_lib_path(&mut linker_cmd, &sysroot_lib);
-            if let Some(path) = env::var_os("PATH") {
-                linker_cmd.env("PATH", path);
-            }
-        }
-        ToolchainMode::Rustup { .. } => {
-            apply_lib_path(&mut linker_cmd, &sysroot_lib);
-        }
-    }
-    let linker_out = linker_cmd
-        .output()
-        .with_context(|| format!("running {} --version", bpf_linker.display()))?;
-    if !linker_out.status.success() {
-        bail!(
-            "bpf-linker at {} failed --version: {}",
-            bpf_linker.display(),
-            String::from_utf8_lossy(&linker_out.stderr)
-        );
-    }
-
     let fingerprint = format!(
-        "{}\n{}\nlinker={}\narch={}",
-        String::from_utf8_lossy(&rustc_ver_out.stdout).trim(),
-        String::from_utf8_lossy(&linker_out.stdout).trim(),
+        "{rustc_version}\n{linker_version}\nlinker={}\narch={target_arch}",
         bpf_linker.display(),
-        target_arch,
     );
 
     if let Ok(mut guard) = fp_map.lock() {
@@ -875,6 +1026,7 @@ fn build_cargo_command(
     project_dir: &Path,
     target_dir: &Path,
     src_file: &Path,
+    offline: bool,
 ) -> Result<Command> {
     let mut cmd = match &tc.mode {
         ToolchainMode::Direct { cargo, .. } => Command::new(cargo),
@@ -906,7 +1058,8 @@ fn build_cargo_command(
         "--target-dir",
     ])
     .arg(target_dir);
-    if tc.vendor_dir.is_some() {
+    let force_offline = tc.vendor_dir.is_some() || offline;
+    if force_offline {
         cmd.arg("--offline");
     }
 
@@ -932,9 +1085,11 @@ fn build_cargo_command(
         fs::create_dir_all(&isolated_cargo_home)
             .with_context(|| format!("creating {}", isolated_cargo_home.display()))?;
         cmd.env("CARGO_HOME", &isolated_cargo_home);
-        cmd.env("CARGO_NET_OFFLINE", "true");
     } else if let Some(val) = env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
         cmd.env("CARGO_HOME", val);
+    }
+    if force_offline {
+        cmd.env("CARGO_NET_OFFLINE", "true");
     }
 
     if let ToolchainMode::Direct { rustc, .. } = &tc.mode {
@@ -1055,6 +1210,7 @@ pub fn compile_rust_source(source: &str, cache_dir: &Path) -> Result<Vec<u8>> {
         &project_dir,
         &target_dir,
         &src_file,
+        is_offline(),
     )?;
 
     let output = cmd
@@ -1259,6 +1415,7 @@ mod tests {
             &work.path().join("project"),
             &poisoned_cache.join("target"),
             &poisoned_cache.join("sources/test.rs"),
+            false,
         )
         .unwrap();
 
@@ -1301,6 +1458,59 @@ mod tests {
             Some("/opt/bpf/lib"),
             "Direct mode must set library path exclusively to sysroot_lib without inheriting host entries"
         );
+
+        // Non-vendored Rustup and unmarked Direct modes must also pass --offline
+        // and CARGO_NET_OFFLINE=true whenever FALSIM_OFFLINE is enabled.
+        for mode in [
+            ToolchainMode::Rustup {
+                toolchain: DEFAULT_BPF_TOOLCHAIN.into(),
+            },
+            ToolchainMode::Direct {
+                cargo: PathBuf::from("/opt/bpf/bin/cargo"),
+                rustc: PathBuf::from("/opt/bpf/bin/rustc"),
+            },
+        ] {
+            let unvendored = ResolvedToolchain {
+                mode,
+                sysroot_lib: PathBuf::from("/opt/bpf/lib"),
+                bpf_linker: PathBuf::from("/opt/custom-linker/my-bpf-linker"),
+                vendor_dir: None,
+                target_arch: "x86_64".into(),
+                fingerprint: "fp".into(),
+            };
+            let offline_cmd = build_cargo_command(
+                &unvendored,
+                &poisoned_cache,
+                work.path(),
+                &work.path().join("project"),
+                &poisoned_cache.join("target"),
+                &poisoned_cache.join("sources/test.rs"),
+                true,
+            )
+            .unwrap();
+            let args: Vec<String> = offline_cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|a| a == "--offline"),
+                "non-vendored offline mode must pass --offline: {args:?}"
+            );
+            let offline_envs: HashMap<String, String> = offline_cmd
+                .get_envs()
+                .filter_map(|(k, v)| {
+                    Some((
+                        k.to_string_lossy().into_owned(),
+                        v?.to_string_lossy().into_owned(),
+                    ))
+                })
+                .collect();
+            assert_eq!(
+                offline_envs.get("CARGO_NET_OFFLINE").map(String::as_str),
+                Some("true"),
+                "non-vendored offline mode must set CARGO_NET_OFFLINE=true"
+            );
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 
@@ -1433,5 +1643,235 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn toolchain_selection_respects_explicit_dir_rustup_offline_and_autofetch() {
+        use std::collections::BTreeMap;
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use flate2::Compression;
+        use flate2::write::GzEncoder;
+        use sha2::{Digest, Sha256};
+
+        fn hex(bytes: &[u8]) -> String {
+            Sha256::digest(bytes)
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect()
+        }
+
+        let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+        {
+            let mut tb = tar::Builder::new(&mut gz);
+            for (path, is_dir, data) in [
+                ("falsim-bpf-toolchain", true, b"".as_slice()),
+                ("falsim-bpf-toolchain/.falsim-bpf-toolchain", false, b"toolchain=test\n".as_slice()),
+                ("falsim-bpf-toolchain/bin", true, b"".as_slice()),
+                ("falsim-bpf-toolchain/bin/cargo", false, b"#!/bin/sh\n".as_slice()),
+                ("falsim-bpf-toolchain/bin/rustc", false, b"#!/bin/sh\n".as_slice()),
+                ("falsim-bpf-toolchain/bin/bpf-linker", false, b"#!/bin/sh\n".as_slice()),
+                ("falsim-bpf-toolchain/vendor", true, b"".as_slice()),
+            ] {
+                let mut hdr = tar::Header::new_gnu();
+                hdr.set_entry_type(if is_dir {
+                    tar::EntryType::Directory
+                } else {
+                    tar::EntryType::Regular
+                });
+                hdr.set_mode(0o755);
+                hdr.set_size(data.len() as u64);
+                hdr.set_cksum();
+                tb.append_data(&mut hdr, Path::new(path), data).unwrap();
+            }
+            tb.finish().unwrap();
+        }
+        let tar_bytes = gz.finish().unwrap();
+        let tar_sha = hex(&tar_bytes);
+        let commit = "dddddddddddddddddddddddddddddddddddddddd";
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "mode": "release",
+            "tag": "v0.11.2",
+            "version": "0.11.2",
+            "commit": commit,
+            "short_commit": &commit[..12],
+            "assets": {
+                "falsim-bpf-toolchain-linux-amd64.tar.gz": {
+                    "sha256": tar_sha,
+                    "size": tar_bytes.len(),
+                }
+            }
+        });
+        let sums = format!("{tar_sha}  falsim-bpf-toolchain-linux-amd64.tar.gz\n");
+        let mut routes: BTreeMap<String, Vec<u8>> = BTreeMap::new();
+        routes.insert(
+            "/v0.11.2/manifest.json".into(),
+            serde_json::to_vec(&manifest).unwrap(),
+        );
+        routes.insert("/v0.11.2/SHA256SUMS".into(), sums.into_bytes());
+        routes.insert(
+            "/v0.11.2/falsim-bpf-toolchain-linux-amd64.tar.gz".into(),
+            tar_bytes,
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let stop_bg = Arc::clone(&stop);
+        let hits_bg = Arc::clone(&hits);
+        let bg = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let mut reader = BufReader::new(stream.try_clone().unwrap());
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).is_err() {
+                            continue;
+                        }
+                        loop {
+                            let mut hdr = String::new();
+                            match reader.read_line(&mut hdr) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                                Ok(_) => {}
+                            }
+                        }
+                        let path = line.split_whitespace().nth(1).unwrap_or("/");
+                        hits_bg.fetch_add(1, Ordering::Relaxed);
+                        let (status, body) = match routes.get(path) {
+                            Some(b) => (200, b.as_slice()),
+                            None => (404, b"missing".as_slice()),
+                        };
+                        let resp = format!(
+                            "HTTP/1.1 {status} OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(body);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let explicit_dir = tmp.path().join("explicit-tc");
+        fs::create_dir_all(explicit_dir.join("bin")).unwrap();
+        fs::write(explicit_dir.join("bin/cargo"), "").unwrap();
+        fs::write(explicit_dir.join("bin/rustc"), "").unwrap();
+        let cache_dir = tmp.path().join("cache");
+        let base_url = format!("http://{addr}");
+
+        // 1. Explicit FALSIM_BPF_TOOLCHAIN_DIR never touches network.
+        let sel = select_toolchain_source_with(
+            Some(explicit_dir.clone().into_os_string()),
+            None,
+            None,
+            None,
+            None,
+            Ok(HostPlatform::LinuxX86_64),
+            "0.11.2",
+            Some(&commit[..12]),
+            || FetchConfig::for_test(cache_dir.clone(), &base_url, false),
+            |_, _| None,
+        )
+        .unwrap();
+        assert!(matches!(sel, ToolchainSelection::Direct(_)));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // 2. Local rustup + bpf-linker available never touches network.
+        let fake_linker = tmp.path().join("bpf-linker");
+        fs::write(&fake_linker, "").unwrap();
+        let sel = select_toolchain_source_with(
+            None,
+            None,
+            None,
+            Some(fake_linker.clone().into_os_string()),
+            None,
+            Ok(HostPlatform::LinuxX86_64),
+            "0.11.2",
+            Some(&commit[..12]),
+            || FetchConfig::for_test(cache_dir.clone(), &base_url, false),
+            |_, _| {
+                Some(LocalRustupProbe {
+                    sysroot_lib: tmp.path().join("lib"),
+                    rustc_version: "rustc test".into(),
+                    linker_version: "bpf-linker test".into(),
+                })
+            },
+        )
+        .unwrap();
+        assert!(matches!(sel, ToolchainSelection::Rustup { .. }));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // 3. Offline cold cache fails loudly without hitting network.
+        let err = select_toolchain_source_with(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Ok(HostPlatform::LinuxX86_64),
+            "0.11.2",
+            Some(&commit[..12]),
+            || FetchConfig::for_test(cache_dir.clone(), &base_url, true),
+            |_, _| None,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("FALSIM_OFFLINE"));
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // 4. Online auto-fetch downloads, verifies, extracts, and returns Direct bundle.
+        let sel = select_toolchain_source_with(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Ok(HostPlatform::LinuxX86_64),
+            "0.11.2",
+            Some(&commit[..12]),
+            || FetchConfig::for_test(cache_dir.clone(), &base_url, false),
+            |_, _| None,
+        )
+        .unwrap();
+        let ToolchainSelection::Direct(dir) = sel else {
+            panic!("expected Direct bundle after auto-fetch");
+        };
+        assert!(dir.is_bundle);
+        assert!(dir.root.join("bin/bpf-linker").is_file());
+        assert!(dir.root.join("vendor").is_dir());
+        let after_first = hits.load(Ordering::Relaxed);
+        assert_eq!(after_first, 3);
+
+        // 5. Warm cache hit makes zero HTTP requests.
+        let sel2 = select_toolchain_source_with(
+            None,
+            None,
+            None,
+            None,
+            None,
+            Ok(HostPlatform::LinuxX86_64),
+            "0.11.2",
+            Some(&commit[..12]),
+            || FetchConfig::for_test(cache_dir.clone(), &base_url, false),
+            |_, _| None,
+        )
+        .unwrap();
+        assert!(matches!(sel2, ToolchainSelection::Direct(_)));
+        assert_eq!(hits.load(Ordering::Relaxed), after_first);
+
+        stop.store(true, Ordering::Relaxed);
+        let _ = bg.join();
     }
 }
