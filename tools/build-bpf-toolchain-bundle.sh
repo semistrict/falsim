@@ -3,6 +3,11 @@
 # and/or `.tar.gz` archive) for offline `EbpfSpec::RustSource` compilation
 # without `rustup`, network access, or `LD_LIBRARY_PATH` overrides.
 #
+# Host prerequisite for cold-cache compilations: a system C linker (`cc` on
+# `PATH`, such as `/usr/bin/cc` from `gcc` or `clang`) to link host build
+# scripts and proc-macros (`aya-ebpf-macros`). Warm `FALSIM_EBPF_CACHE_DIR`
+# hits and recorded replays do not invoke the compiler or `cc`.
+#
 # Archive layout (single top-level directory `falsim-bpf-toolchain/`):
 #   falsim-bpf-toolchain/.falsim-bpf-toolchain
 #   falsim-bpf-toolchain/bin/{cargo,rustc,bpf-linker}
@@ -150,7 +155,8 @@ if [[ -n "$OUT_DIR" && ( -e "$OUT_DIR" || -L "$OUT_DIR" ) ]]; then
     exit 1
   fi
   if [[ ! -f "$OUT_DIR/$BUNDLE_MARKER" ]]; then
-    if [[ -n "$(ls -A "$OUT_DIR")" ]]; then
+    out_dir_entries="$(ls -A "$OUT_DIR")"
+    if [[ -n "$out_dir_entries" ]]; then
       echo "refusing to overwrite populated unmanaged directory --out-dir: $OUT_DIR" >&2
       exit 1
     fi
@@ -183,12 +189,28 @@ fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/falsim-bpf-bundle.XXXXXX")"
 OUT_DIR_TMP=""
 OUT_DIR_BACKUP=""
+OUT_DIR_WAS_EMPTY=0
+OUT_DIR_SWAPPED=0
+COMMIT_COMPLETE=0
 OUT_TAR_TMP=""
 cleanup() {
-  # Restore previous --out-dir if interrupted mid-swap.
-  if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && -n "$OUT_DIR" && ! -e "$OUT_DIR" ]]; then
+  # Roll back --out-dir if interrupted or if a subsequent --out-tar commit fails.
+  if [[ "$COMMIT_COMPLETE" -eq 0 && "$OUT_DIR_SWAPPED" -eq 1 && -n "$OUT_DIR" ]]; then
+    if [[ -d "$OUT_DIR" && -f "$OUT_DIR/$BUNDLE_MARKER" ]]; then
+      chmod -R u+w "$OUT_DIR" 2>/dev/null || true
+      rm -rf "$OUT_DIR" 2>/dev/null || true
+    fi
+    if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && ! -e "$OUT_DIR" ]]; then
+      mv "$OUT_DIR_BACKUP" "$OUT_DIR" 2>/dev/null || true
+      OUT_DIR_BACKUP=""
+    elif [[ "$OUT_DIR_WAS_EMPTY" -eq 1 && ! -e "$OUT_DIR" ]]; then
+      mkdir -p "$OUT_DIR" 2>/dev/null || true
+    fi
+  elif [[ "$COMMIT_COMPLETE" -eq 0 && -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && -n "$OUT_DIR" && ! -e "$OUT_DIR" ]]; then
     mv "$OUT_DIR_BACKUP" "$OUT_DIR" 2>/dev/null || true
     OUT_DIR_BACKUP=""
+  elif [[ "$COMMIT_COMPLETE" -eq 0 && "$OUT_DIR_WAS_EMPTY" -eq 1 && -n "$OUT_DIR" && ! -e "$OUT_DIR" ]]; then
+    mkdir -p "$OUT_DIR" 2>/dev/null || true
   fi
   # Restore write bits on any read-only verify copy before deleting temp paths.
   chmod -R u+w "$WORK_DIR" 2>/dev/null || true
@@ -197,7 +219,7 @@ cleanup() {
     chmod -R u+w "$OUT_DIR_TMP" 2>/dev/null || true
     rm -rf "$OUT_DIR_TMP"
   fi
-  if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" ]]; then
+  if [[ "$COMMIT_COMPLETE" -eq 1 && -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && -f "$OUT_DIR_BACKUP/$BUNDLE_MARKER" ]]; then
     chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
     rm -rf "$OUT_DIR_BACKUP"
   fi
@@ -486,25 +508,64 @@ EOF
   echo "Verified relocated read-only BPF toolchain offline compile: $OUT_ELF ($(wc -c < "$OUT_ELF") bytes)"
 fi
 
-# 9. Commit staged outputs with recoverable replacement for --out-dir.
+# 9. Commit staged outputs atomically: re-validate --out-dir at commit time and
+#    retain any backup until --out-tar has also committed so failures roll back.
 if [[ -n "$OUT_DIR" ]]; then
-  if [[ -e "$OUT_DIR" ]]; then
-    OUT_DIR_BACKUP="$(mktemp -d "$(dirname "$OUT_DIR")/.falsim-bpf-old.XXXXXX")"
-    rm -rf "$OUT_DIR_BACKUP"
-    mv "$OUT_DIR" "$OUT_DIR_BACKUP"
+  if [[ -e "$OUT_DIR" || -L "$OUT_DIR" ]]; then
+    if [[ -L "$OUT_DIR" || ! -d "$OUT_DIR" ]]; then
+      echo "refusing to overwrite non-directory --out-dir at commit time: $OUT_DIR" >&2
+      exit 1
+    fi
+    if [[ -f "$OUT_DIR/$BUNDLE_MARKER" ]]; then
+      OUT_DIR_BACKUP="$(mktemp -d "$(dirname "$OUT_DIR")/.falsim-bpf-old.XXXXXX")"
+      rm -rf "$OUT_DIR_BACKUP"
+      mv "$OUT_DIR" "$OUT_DIR_BACKUP"
+      if [[ ! -f "$OUT_DIR_BACKUP/$BUNDLE_MARKER" ]]; then
+        echo "moved-aside --out-dir lost bundle marker; aborting and restoring" >&2
+        exit 1
+      fi
+    else
+      # Atomically require the unmarked directory to still be empty at commit time.
+      if ! rmdir "$OUT_DIR"; then
+        echo "refusing to overwrite populated unmanaged directory --out-dir: $OUT_DIR" >&2
+        exit 1
+      fi
+      OUT_DIR_WAS_EMPTY=1
+    fi
   fi
-  mv "$OUT_DIR_TMP" "$OUT_DIR"
+  if [[ "$(mv --version 2>/dev/null || true)" == *"GNU coreutils"* ]]; then
+    mv -T "$OUT_DIR_TMP" "$OUT_DIR"
+  else
+    mv "$OUT_DIR_TMP" "$OUT_DIR"
+  fi
   OUT_DIR_TMP=""
-  if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" ]]; then
-    chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
-    rm -rf "$OUT_DIR_BACKUP"
-    OUT_DIR_BACKUP=""
-  fi
-  echo "Relocatable BPF toolchain directory ready: $OUT_DIR"
+  OUT_DIR_SWAPPED=1
 fi
 
 if [[ -n "$OUT_TAR" ]]; then
-  mv "$OUT_TAR_TMP" "$OUT_TAR"
+  if [[ -d "$OUT_TAR" ]]; then
+    echo "--out-tar points to an existing directory at commit time: $OUT_TAR" >&2
+    exit 1
+  fi
+  if [[ "$(mv --version 2>/dev/null || true)" == *"GNU coreutils"* ]]; then
+    mv -T "$OUT_TAR_TMP" "$OUT_TAR"
+  else
+    mv "$OUT_TAR_TMP" "$OUT_TAR"
+  fi
   OUT_TAR_TMP=""
+fi
+
+COMMIT_COMPLETE=1
+
+if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && -f "$OUT_DIR_BACKUP/$BUNDLE_MARKER" ]]; then
+  chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
+  rm -rf "$OUT_DIR_BACKUP"
+  OUT_DIR_BACKUP=""
+fi
+
+if [[ -n "$OUT_DIR" ]]; then
+  echo "Relocatable BPF toolchain directory ready: $OUT_DIR"
+fi
+if [[ -n "$OUT_TAR" ]]; then
   echo "Relocatable BPF toolchain archive ready: $OUT_TAR ($(du -h "$OUT_TAR" | awk '{print $1}'))"
 fi

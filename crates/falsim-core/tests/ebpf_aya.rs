@@ -719,6 +719,33 @@ fn relocated_readonly_bpf_toolchain_dir_compiles_offline_deterministically() {
         return;
     }
 
+    // When only FALSIM_BPF_TOOLCHAIN_DIR is set, skip cleanly if it points to
+    // a split custom sysroot (separate FALSIM_BPF_LINKER / FALSIM_BPF_VENDOR_DIR)
+    // rather than a self-contained bundle.
+    let bundle_dir = if tar_path.is_none() {
+        let src = PathBuf::from(dir_path.as_ref().expect("dir_path checked"));
+        let inner = if src.join("falsim-bpf-toolchain/bin/rustc").is_file() {
+            src.join("falsim-bpf-toolchain")
+        } else {
+            src
+        };
+        let is_complete_bundle = inner.join(".falsim-bpf-toolchain").is_file()
+            || (inner.join("bin/cargo").is_file()
+                && inner.join("bin/rustc").is_file()
+                && inner.join("bin/bpf-linker").is_file()
+                && inner.join("vendor").is_dir());
+        if !is_complete_bundle {
+            eprintln!(
+                "skipping relocated bundle test: FALSIM_BPF_TOOLCHAIN_DIR {} is not a self-contained bundle",
+                inner.display()
+            );
+            return;
+        }
+        Some(inner)
+    } else {
+        None
+    };
+
     struct RoCleanup(PathBuf);
     impl Drop for RoCleanup {
         fn drop(&mut self) {
@@ -754,13 +781,7 @@ fn relocated_readonly_bpf_toolchain_dir_compiles_offline_deterministically() {
             .status()
             .expect("extract direct tarball");
         assert!(status.success(), "tar extract (direct) failed");
-    } else if let Some(dir) = dir_path {
-        let src = PathBuf::from(dir);
-        let inner = if src.join("falsim-bpf-toolchain/bin/rustc").is_file() {
-            src.join("falsim-bpf-toolchain")
-        } else {
-            src
-        };
+    } else if let Some(inner) = bundle_dir {
         let status = Command::new("cp")
             .args(["-pR"])
             .arg(&inner)

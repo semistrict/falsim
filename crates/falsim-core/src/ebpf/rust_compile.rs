@@ -26,7 +26,7 @@ pub const DEFAULT_BPF_TOOLCHAIN: &str = "nightly-2026-10-12";
 
 const BPF_TARGET: &str = "bpfel-unknown-none";
 const INLINE_BIN: &str = "falsim-inline";
-const CACHE_FORMAT_TAG: &[u8] = b"falsim-rust-ebpf-v1\0";
+const CACHE_FORMAT_TAG: &[u8] = b"falsim-rust-ebpf-v2\0";
 
 // Embedded standalone template crate and `falsim-ebpf` library source so a
 // standalone `falsim` binary compiles `RustSource` without reading the repo.
@@ -1142,6 +1142,23 @@ mod tests {
         assert_ne!(k1, k3);
         assert_ne!(k1, k4);
         assert_ne!(k1, k5);
+        // Ensure the v2 format tag does not collide with pre-upgrade v1 cache keys.
+        let mut h = blake3::Hasher::new();
+        h.update(b"falsim-rust-ebpf-v1\0");
+        for piece in [
+            "x86_64",
+            "rustc 1.101",
+            TEMPLATE_CARGO_TOML,
+            TEMPLATE_CARGO_LOCK,
+            TEMPLATE_INLINE_RS,
+            TEMPLATE_FALSIM_EBPF_TOML,
+            TEMPLATE_FALSIM_EBPF_LIB,
+            "mod a {}",
+        ] {
+            h.update(&(piece.len() as u64).to_le_bytes());
+            h.update(piece.as_bytes());
+        }
+        assert_ne!(k1, h.finalize().to_hex().to_string());
     }
 
     #[test]

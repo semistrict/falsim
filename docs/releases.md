@@ -102,9 +102,12 @@ anywhere (even under a read-only mount), and set `FALSIM_BPF_TOOLCHAIN_DIR` to
 the extracted directory (with or without `--strip-components=1`) plus a writable
 `FALSIM_EBPF_CACHE_DIR`. Falsim discovers `bin/cargo`, `bin/rustc`,
 `bin/bpf-linker`, and `vendor/` automatically with no `LD_LIBRARY_PATH`,
-`RUSTUP_HOME`, or `CARGO_HOME` overrides. For a lightweight `v*` release with
-`reused_binaries: true`, download both the archive and `SHA256SUMS` from its
-`binary_release_tag` in `manifest.json`.
+`RUSTUP_HOME`, or `CARGO_HOME` overrides. Cold-cache builds require a system C
+linker (`cc` on `PATH`, such as `/usr/bin/cc` from `gcc` or `clang`) to link
+host build scripts and proc-macros (`aya-ebpf-macros`); warm cache hits and
+replays require neither the toolchain nor `cc`. For a lightweight `v*` release
+with `reused_binaries: true`, download both the archive and `SHA256SUMS` from
+its `binary_release_tag` in `manifest.json`.
 
 ### Structured lookup via `manifest.json` (Hotbed L0 overrides and fleet upgrades)
 
