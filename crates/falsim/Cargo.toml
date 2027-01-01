@@ -17,10 +17,10 @@ name = "falsim"
 path = "src/main.rs"
 
 [dependencies]
-falsim-core = { version = "0.10.0", path = "../falsim-core" }
-falsim-init = { version = "0.10.0", path = "../falsim-init" }
-falsim-trace = { version = "0.10.0", path = "../falsim-trace" }
-falsim-vmm = { version = "0.10.0", path = "../falsim-vmm" }
+falsim-core = { version = "0.11.0", path = "../falsim-core" }
+falsim-init = { version = "0.11.0", path = "../falsim-init" }
+falsim-trace = { version = "0.11.0", path = "../falsim-trace" }
+falsim-vmm = { version = "0.11.0", path = "../falsim-vmm" }
 anyhow = "1"
 # Derive-based argument parsing.
 clap = { version = "4", features = ["derive", "env", "wrap_help"] }
