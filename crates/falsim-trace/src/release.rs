@@ -204,7 +204,9 @@ impl FetchConfig {
     }
 
     fn https_only(&self) -> bool {
-        self.base_url.starts_with("https://")
+        self.base_url
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
     }
 }
 
@@ -250,8 +252,14 @@ struct ExtractedRecord {
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum RecordedEntry {
     Dir,
-    File { sha256: String, size: u64 },
-    Symlink { target: String },
+    File {
+        sha256: String,
+        size: u64,
+        executable: bool,
+    },
+    Symlink {
+        target: String,
+    },
 }
 
 /// Verified engine binary and matching guest kernel/initrd in the local cache.
@@ -329,10 +337,15 @@ pub fn validate_release_base_url(raw: &str) -> Result<String> {
         .parse()
         .with_context(|| format!("invalid {ENV_RELEASE_BASE_URL} {raw:?}"))?;
     let scheme = uri.scheme_str().unwrap_or("");
-    ensure!(
-        matches!(scheme, "https" | "http"),
-        "invalid {ENV_RELEASE_BASE_URL} {raw:?}: only http:// and https:// URLs are allowed"
-    );
+    let normalized_scheme = if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else {
+        bail!(
+            "invalid {ENV_RELEASE_BASE_URL} {raw:?}: only http:// and https:// URLs are allowed"
+        );
+    };
     let authority = uri
         .authority()
         .with_context(|| format!("invalid {ENV_RELEASE_BASE_URL} {raw:?}: missing host"))?;
@@ -344,7 +357,8 @@ pub fn validate_release_base_url(raw: &str) -> Result<String> {
         uri.query().is_none(),
         "invalid {ENV_RELEASE_BASE_URL} {raw:?}: query parameters are not allowed"
     );
-    Ok(trimmed.to_owned())
+    let rest = &trimmed[scheme.len()..];
+    Ok(format!("{normalized_scheme}{rest}"))
 }
 
 /// Returns true when `FALSIM_OFFLINE` disables network fetches.
@@ -1002,139 +1016,147 @@ fn extract_tar_gz_safe_with_limits(
     let mut archive = tar::Archive::new(bounded);
     let mut entry_count = 0usize;
 
-    let entries = archive
-        .entries()
-        .with_context(|| format!("reading tar entries from {}", archive_path.display()))?;
+    {
+        let entries = archive
+            .entries()
+            .with_context(|| format!("reading tar entries from {}", archive_path.display()))?;
 
-    for entry in entries {
-        entry_count += 1;
-        ensure!(
-            entry_count <= max_entries,
-            "archive exceeded entry limit of {max_entries} entries"
-        );
-        let mut entry =
-            entry.with_context(|| format!("decoding tar entry in {}", archive_path.display()))?;
-        let raw_path = entry
-            .path()
-            .with_context(|| format!("reading tar entry path in {}", archive_path.display()))?
-            .into_owned();
-        let clean_rel = clean_relative_path(&raw_path)?;
-        let entry_type = entry.header().entry_type();
-        let mode = entry.header().mode().unwrap_or(0o644);
-
-        if clean_rel.as_os_str().is_empty() {
+        for entry in entries {
+            entry_count += 1;
             ensure!(
-                entry_type.is_dir(),
-                "non-directory tar entry has empty path: {}",
-                raw_path.display()
+                entry_count <= max_entries,
+                "archive exceeded entry limit of {max_entries} entries"
             );
-            continue;
-        }
+            let mut entry =
+                entry.with_context(|| format!("decoding tar entry in {}", archive_path.display()))?;
+            let raw_path = entry
+                .path()
+                .with_context(|| format!("reading tar entry path in {}", archive_path.display()))?
+                .into_owned();
+            let clean_rel = clean_relative_path(&raw_path)?;
+            let entry_type = entry.header().entry_type();
+            let mode = entry.header().mode().unwrap_or(0o644);
 
-        ensure_no_symlink_ancestors(&dest_real, &clean_rel)?;
-        let dest = dest_real.join(&clean_rel);
-
-        if entry_type.is_dir() {
-            if let Ok(meta) = fs::symlink_metadata(&dest) {
+            if clean_rel.as_os_str().is_empty() {
                 ensure!(
-                    !meta.file_type().is_symlink() && meta.is_dir(),
-                    "archive directory entry collides with non-directory {}",
+                    entry_type.is_dir(),
+                    "non-directory tar entry has empty path: {}",
+                    raw_path.display()
+                );
+                continue;
+            }
+
+            ensure_no_symlink_ancestors(&dest_real, &clean_rel)?;
+            let dest = dest_real.join(&clean_rel);
+
+            if entry_type.is_dir() {
+                if let Ok(meta) = fs::symlink_metadata(&dest) {
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.is_dir(),
+                        "archive directory entry collides with non-directory {}",
+                        clean_rel.display()
+                    );
+                } else {
+                    fs::create_dir_all(&dest)
+                        .with_context(|| format!("creating directory {}", dest.display()))?;
+                }
+                set_safe_dir_mode(&dest, mode)?;
+            } else if entry_type.is_file() {
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("creating parent directory {}", parent.display()))?;
+                }
+                let mut out = OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&dest)
+                    .with_context(|| {
+                        format!(
+                            "creating extracted file {} (duplicate or colliding archive entry)",
+                            clean_rel.display()
+                        )
+                    })?;
+                io::copy(&mut entry, &mut out)
+                    .with_context(|| format!("extracting {}", clean_rel.display()))?;
+                out.flush()
+                    .with_context(|| format!("flushing {}", dest.display()))?;
+                set_safe_file_mode(&dest, mode)?;
+            } else if entry_type.is_symlink() {
+                let link_target = entry
+                    .link_name()
+                    .with_context(|| format!("reading symlink target for {}", clean_rel.display()))?
+                    .with_context(|| format!("missing symlink target for {}", clean_rel.display()))?
+                    .into_owned();
+                validate_relative_symlink_lexical(&clean_rel, &link_target)?;
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("creating parent directory {}", parent.display()))?;
+                }
+                if fs::symlink_metadata(&dest).is_ok() {
+                    bail!(
+                        "archive symlink entry collides with existing path {}",
+                        clean_rel.display()
+                    );
+                }
+                create_symlink(&link_target, &dest)?;
+            } else if entry_type.is_hard_link() {
+                let link_target = entry
+                    .link_name()
+                    .with_context(|| format!("reading hardlink target for {}", clean_rel.display()))?
+                    .with_context(|| format!("missing hardlink target for {}", clean_rel.display()))?
+                    .into_owned();
+                let clean_target = clean_relative_path(&link_target)?;
+                ensure!(
+                    !clean_target.as_os_str().is_empty(),
+                    "empty hardlink target for {}",
                     clean_rel.display()
                 );
-            } else {
-                fs::create_dir_all(&dest)
-                    .with_context(|| format!("creating directory {}", dest.display()))?;
-            }
-            set_safe_dir_mode(&dest, mode)?;
-        } else if entry_type.is_file() {
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("creating parent directory {}", parent.display()))?;
-            }
-            let mut out = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&dest)
-                .with_context(|| {
+                ensure_no_symlink_ancestors(&dest_real, &clean_target)?;
+                let target_abs = dest_real.join(&clean_target);
+                let target_meta = fs::symlink_metadata(&target_abs).with_context(|| {
                     format!(
-                        "creating extracted file {} (duplicate or colliding archive entry)",
+                        "hardlink target {} for {} does not exist inside archive",
+                        clean_target.display(),
                         clean_rel.display()
                     )
                 })?;
-            io::copy(&mut entry, &mut out)
-                .with_context(|| format!("extracting {}", clean_rel.display()))?;
-            out.flush()
-                .with_context(|| format!("flushing {}", dest.display()))?;
-            set_safe_file_mode(&dest, mode)?;
-        } else if entry_type.is_symlink() {
-            let link_target = entry
-                .link_name()
-                .with_context(|| format!("reading symlink target for {}", clean_rel.display()))?
-                .with_context(|| format!("missing symlink target for {}", clean_rel.display()))?
-                .into_owned();
-            validate_relative_symlink_lexical(&clean_rel, &link_target)?;
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("creating parent directory {}", parent.display()))?;
-            }
-            if fs::symlink_metadata(&dest).is_ok() {
+                ensure!(
+                    target_meta.is_file() && !target_meta.file_type().is_symlink(),
+                    "hardlink target {} is not a regular file",
+                    clean_target.display()
+                );
+                if let Some(parent) = dest.parent() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("creating parent directory {}", parent.display()))?;
+                }
+                if fs::symlink_metadata(&dest).is_ok() {
+                    bail!(
+                        "archive hardlink entry collides with existing path {}",
+                        clean_rel.display()
+                    );
+                }
+                fs::hard_link(&target_abs, &dest).with_context(|| {
+                    format!(
+                        "creating hardlink {} -> {}",
+                        dest.display(),
+                        target_abs.display()
+                    )
+                })?;
+            } else {
                 bail!(
-                    "archive symlink entry collides with existing path {}",
+                    "unsupported tar entry type {:?} for {}",
+                    entry_type,
                     clean_rel.display()
                 );
             }
-            create_symlink(&link_target, &dest)?;
-        } else if entry_type.is_hard_link() {
-            let link_target = entry
-                .link_name()
-                .with_context(|| format!("reading hardlink target for {}", clean_rel.display()))?
-                .with_context(|| format!("missing hardlink target for {}", clean_rel.display()))?
-                .into_owned();
-            let clean_target = clean_relative_path(&link_target)?;
-            ensure!(
-                !clean_target.as_os_str().is_empty(),
-                "empty hardlink target for {}",
-                clean_rel.display()
-            );
-            ensure_no_symlink_ancestors(&dest_real, &clean_target)?;
-            let target_abs = dest_real.join(&clean_target);
-            let target_meta = fs::symlink_metadata(&target_abs).with_context(|| {
-                format!(
-                    "hardlink target {} for {} does not exist inside archive",
-                    clean_target.display(),
-                    clean_rel.display()
-                )
-            })?;
-            ensure!(
-                target_meta.is_file() && !target_meta.file_type().is_symlink(),
-                "hardlink target {} is not a regular file",
-                clean_target.display()
-            );
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)
-                    .with_context(|| format!("creating parent directory {}", parent.display()))?;
-            }
-            if fs::symlink_metadata(&dest).is_ok() {
-                bail!(
-                    "archive hardlink entry collides with existing path {}",
-                    clean_rel.display()
-                );
-            }
-            fs::hard_link(&target_abs, &dest).with_context(|| {
-                format!(
-                    "creating hardlink {} -> {}",
-                    dest.display(),
-                    target_abs.display()
-                )
-            })?;
-        } else {
-            bail!(
-                "unsupported tar entry type {:?} for {}",
-                entry_type,
-                clean_rel.display()
-            );
         }
     }
+
+    // Drain any remaining decoded stream bytes so GzDecoder verifies the gzip
+    // CRC32/ISIZE footer and BoundedReader enforces the budget through EOF.
+    let mut bounded = archive.into_inner();
+    io::copy(&mut bounded, &mut io::sink())
+        .with_context(|| format!("verifying gzip stream trailer of {}", archive_path.display()))?;
 
     audit_extracted_symlinks(&dest_real, &dest_real)?;
     Ok(())
@@ -1198,6 +1220,34 @@ fn set_executable(path: &Path) -> Result<()> {
 #[cfg(not(unix))]
 fn set_executable(_path: &Path) -> Result<()> {
     Ok(())
+}
+
+#[cfg(unix)]
+fn ensure_owner_executable(path: &Path) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let current = fs::metadata(path)
+        .with_context(|| format!("reading permissions on {}", path.display()))?
+        .permissions()
+        .mode();
+    let safe = (current & 0o755) | 0o700;
+    fs::set_permissions(path, fs::Permissions::from_mode(safe))
+        .with_context(|| format!("setting owner-executable mode on {}", path.display()))
+}
+
+#[cfg(not(unix))]
+fn ensure_owner_executable(_path: &Path) -> Result<()> {
+    Ok(())
+}
+
+#[cfg(unix)]
+fn is_owner_executable(meta: &fs::Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    meta.permissions().mode() & 0o100 != 0
+}
+
+#[cfg(not(unix))]
+fn is_owner_executable(_meta: &fs::Metadata) -> bool {
+    true
 }
 
 #[cfg(unix)]
@@ -1404,7 +1454,15 @@ fn walk_extracted_entries(
             walk_extracted_entries(root, &path, out)?;
         } else if ft.is_file() {
             let (sha256, size) = sha256_and_size_file(&path)?;
-            out.insert(key, RecordedEntry::File { sha256, size });
+            let executable = is_owner_executable(&meta);
+            out.insert(
+                key,
+                RecordedEntry::File {
+                    sha256,
+                    size,
+                    executable,
+                },
+            );
         } else {
             bail!(
                 "unsupported file type in extracted bundle at {}",
@@ -1445,6 +1503,7 @@ fn verify_extracted_record(
     effective: &ReleaseManifest,
     sums: &BTreeMap<String, String>,
     expected_asset: &str,
+    required_executables: &[&str],
     required_files: &[&str],
     required_dirs: &[&str],
 ) -> Result<PathBuf> {
@@ -1500,6 +1559,19 @@ fn verify_extracted_record(
     let root_real =
         fs::canonicalize(&root).with_context(|| format!("canonicalizing {}", root.display()))?;
 
+    for &req in required_executables {
+        ensure!(
+            matches!(
+                record.entries.get(req),
+                Some(RecordedEntry::File {
+                    executable: true,
+                    ..
+                })
+            ),
+            "cached {} is missing required executable entry {req:?}",
+            record_path.display()
+        );
+    }
     for &req in required_files {
         ensure!(
             matches!(record.entries.get(req), Some(RecordedEntry::File { .. })),
@@ -1601,7 +1673,16 @@ fn verify_engine_cache_dir(
             validate_required_assets_in_manifest(effective, &sums, &required)?
         {
             let path = dir.join(name);
-            ensure!(path.is_file(), "cached release asset missing: {}", path.display());
+            let meta = fs::metadata(&path)
+                .with_context(|| format!("cached release asset missing: {}", path.display()))?;
+            ensure!(meta.is_file(), "cached release asset is not a file: {}", path.display());
+            if name == bin_name {
+                ensure!(
+                    is_owner_executable(&meta),
+                    "cached falsim binary {} is not executable",
+                    path.display()
+                );
+            }
             let (actual_sha, actual_size) = sha256_and_size_file(&path)?;
             ensure!(
                 actual_size == expected_size,
@@ -1636,12 +1717,8 @@ fn verify_engine_cache_dir(
         effective,
         &sums,
         DARWIN_ARCHIVE,
-        &[
-            "bin/falsim",
-            "libexec/falsim",
-            "share/falsim/Image",
-            "share/falsim/initrd",
-        ],
+        &["bin/falsim", "libexec/falsim"],
+        &["share/falsim/Image", "share/falsim/initrd"],
         &[],
     )?;
     Ok(EngineRelease {
@@ -1746,8 +1823,8 @@ pub fn ensure_engine_release(
             format!("bundle/{sub}")
         };
         let root = stage_dir.path().join(&root_rel);
-        set_executable(&root.join("bin/falsim"))?;
-        set_executable(&root.join("libexec/falsim"))?;
+        ensure_owner_executable(&root.join("bin/falsim"))?;
+        ensure_owner_executable(&root.join("libexec/falsim"))?;
         let tools_dir = root.join("libexec/falsim-tools");
         if tools_dir.is_dir() {
             for entry in fs::read_dir(&tools_dir)
@@ -1755,7 +1832,7 @@ pub fn ensure_engine_release(
             {
                 let entry = entry?;
                 if entry.file_type()?.is_file() {
-                    set_executable(&entry.path())?;
+                    ensure_owner_executable(&entry.path())?;
                 }
             }
         }
@@ -1788,7 +1865,8 @@ fn verify_bpf_toolchain_cache_dir(
         effective,
         &sums,
         asset,
-        &[BPF_BUNDLE_MARKER, "bin/cargo", "bin/rustc", "bin/bpf-linker"],
+        &["bin/cargo", "bin/rustc", "bin/bpf-linker"],
+        &[BPF_BUNDLE_MARKER],
         &["vendor"],
     )?;
     Ok(BpfToolchainRelease {
@@ -1848,7 +1926,7 @@ fn stage_and_promote_bpf_toolchain(
         root.display()
     );
     for bin in ["bin/cargo", "bin/rustc", "bin/bpf-linker"] {
-        set_executable(&root.join(bin))?;
+        ensure_owner_executable(&root.join(bin))?;
     }
 
     let record = build_extracted_record(stage_dir.path(), asset, sha, size, &root_rel)?;
@@ -1870,7 +1948,6 @@ fn check_cached_bpf_toolchain(
     short_commit: Option<&str>,
     platform_key: &str,
     asset: &str,
-    allow_version_commit_mismatch: bool,
 ) -> Result<Option<BpfToolchainRelease>> {
     let version_dir = parent_dir.join(version_tag).join(platform_key);
     if version_dir.exists() {
@@ -1883,7 +1960,7 @@ fn check_cached_bpf_toolchain(
                 )
             })?;
         let commit_matches = short_commit.is_none_or(|c| verified.commit.starts_with(c));
-        if commit_matches || allow_version_commit_mismatch {
+        if commit_matches {
             return Ok(Some(verified));
         }
     }
@@ -1940,7 +2017,6 @@ pub fn ensure_bpf_toolchain(
         clean_commit,
         platform_key,
         asset,
-        false,
     )? {
         return Ok(hit);
     }
@@ -1953,25 +2029,11 @@ pub fn ensure_bpf_toolchain(
         clean_commit,
         platform_key,
         asset,
-        false,
     )? {
         return Ok(hit);
     }
 
     if config.offline {
-        // If offline and an exact-commit snapshot is absent, accept a verified
-        // cached v<version> toolchain from a previous local-dev fallback.
-        if let Some(hit) = check_cached_bpf_toolchain(
-            &parent_dir,
-            &version_tag,
-            commit_tag.as_deref(),
-            clean_commit,
-            platform_key,
-            asset,
-            true,
-        )? {
-            return Ok(hit);
-        }
         let target_hint = match &commit_tag {
             Some(ctag) => format!(
                 "{} or {}",
@@ -2462,6 +2524,17 @@ mod tests {
         assert!(second.cache_hit);
         assert_eq!(second.bin, amd64.bin);
         assert_eq!(server.request_count(), after_first);
+
+        // Losing execute permission on a cached binary fails warm verification.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&amd64.bin, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(
+                ensure_engine_release("0.11.2", HostPlatform::LinuxX86_64, &offline_cfg).is_err()
+            );
+            fs::set_permissions(&amd64.bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
     }
 
     #[test]
@@ -2704,7 +2777,7 @@ mod tests {
 
         // Case 2: Once sha-<12>/manifest.json returns 200, a missing SHA256SUMS
         // (404) must fail closed rather than silently falling back to v0.11.1.
-        let mut incomplete_routes = routes;
+        let mut incomplete_routes = routes.clone();
         incomplete_routes.remove(&format!("/{sha_tag}/{SHA256SUMS_FILE}"));
         let server2 = MockHttpServer::start(incomplete_routes);
         let tmp2 = tempfile::tempdir().unwrap();
@@ -2720,6 +2793,30 @@ mod tests {
             .is_err()
         );
         assert!(!tmp2.path().join("bpf-toolchain/v0.11.1/linux-amd64").exists());
+
+        // Case 3: Offline mode must not accept a cached v0.11.1 toolchain built
+        // from COMMIT_A when asked for COMMIT_B without an exact-commit cache entry.
+        let server3 = MockHttpServer::start(routes);
+        let tmp3 = tempfile::tempdir().unwrap();
+        let cfg3_online =
+            FetchConfig::for_test(tmp3.path().to_path_buf(), &server3.base_url, false).unwrap();
+        ensure_bpf_toolchain(
+            "0.11.1",
+            Some(&COMMIT_A[..12]),
+            HostPlatform::LinuxX86_64,
+            &cfg3_online,
+        )
+        .unwrap();
+        let cfg3_offline =
+            FetchConfig::for_test(tmp3.path().to_path_buf(), &server3.base_url, true).unwrap();
+        let err = ensure_bpf_toolchain(
+            "0.11.1",
+            Some(&COMMIT_B[..12]),
+            HostPlatform::LinuxX86_64,
+            &cfg3_offline,
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("FALSIM_OFFLINE"));
     }
 
     #[test]
@@ -2896,6 +2993,14 @@ mod tests {
             );
         }
 
+        // Mixed-case HTTPS scheme normalizes to lowercase and keeps https_only enabled.
+        let mixed = validate_release_base_url("HTTPS://Example.COM/releases/").unwrap();
+        assert_eq!(mixed, "https://Example.COM/releases");
+        let https_cfg =
+            FetchConfig::for_test(tmp.path().to_path_buf(), "HTTPS://example.com/releases", false)
+                .unwrap();
+        assert!(https_cfg.https_only());
+
         // HTTPS-only agent refuses plain HTTP URLs (including downgrades across redirects).
         let https_agent = build_http_agent(true);
         let http_err = https_agent
@@ -3048,6 +3153,21 @@ mod tests {
             let stage = create_private_stage_dir(tmp.path(), ".priv-").unwrap();
             let stage_mode = fs::metadata(stage.path()).unwrap().permissions().mode() & 0o777;
             assert_eq!(stage_mode, 0o700);
+
+            // ensure_owner_executable preserves owner-only permissions without broadening to 0755.
+            let owner_only = perm_dest.join("dir777/owner_exec");
+            fs::set_permissions(&owner_only, fs::Permissions::from_mode(0o600)).unwrap();
+            ensure_owner_executable(&owner_only).unwrap();
+            let after_exec = fs::metadata(&owner_only).unwrap().permissions().mode() & 0o777;
+            assert_eq!(after_exec, 0o700);
         }
+
+        // Corrupted gzip CRC32 trailer after tar EOF blocks must be rejected.
+        let mut bad_crc = make_tar_gz(&[("ok.txt", tar::EntryType::Regular, 0o644, b"hello", None)]);
+        let len = bad_crc.len();
+        bad_crc[len - 6] ^= 0xff;
+        let bad_crc_archive = tmp.path().join("bad-crc.tar.gz");
+        fs::write(&bad_crc_archive, &bad_crc).unwrap();
+        assert!(extract_tar_gz_safe(&bad_crc_archive, &tmp.path().join("out-bad-crc")).is_err());
     }
 }

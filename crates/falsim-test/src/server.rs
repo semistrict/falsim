@@ -118,7 +118,14 @@ fn find_matching_path_binary(
 ) -> Option<ServerLaunch> {
     let path_var = path_var?;
     for dir in std::env::split_paths(path_var) {
-        let candidate = dir.join("falsim");
+        let base_dir = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir
+        };
+        let Ok(candidate) = std::path::absolute(base_dir.join("falsim")) else {
+            continue;
+        };
         if !is_executable_file(&candidate) {
             continue;
         }
@@ -145,9 +152,8 @@ fn find_matching_path_binary(
         if parse_falsim_version_output(&stdout) != Some(expected_version) {
             continue;
         }
-        let bin = std::path::absolute(&candidate).unwrap_or(candidate);
         return Some(ServerLaunch {
-            bin,
+            bin: candidate,
             kernel,
             initrd,
         });
