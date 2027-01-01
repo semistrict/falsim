@@ -178,6 +178,7 @@ struct SessionRecorder {
     pending_guest_control: Vec<ControlSignal>,
     pending_guest_fork: std::collections::VecDeque<ControlSignal>,
     explore_compat: bool,
+    interventions: Option<crate::intervention::Controller>,
     alternatives: std::collections::VecDeque<crate::explore::Choice>,
     guest_reports: Vec<serde_json::Value>,
     warmup: Option<Warmup>,
@@ -204,6 +205,7 @@ impl SessionRecorder {
             pending_guest_control: Vec::new(),
             pending_guest_fork: std::collections::VecDeque::new(),
             explore_compat: false,
+            interventions: None,
             alternatives: Default::default(),
             guest_reports: Vec::new(),
             warmup: None,
@@ -2336,6 +2338,7 @@ impl ClusterSession {
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
             explore_compat: false,
+            interventions: None,
             alternatives: Default::default(),
             guest_reports: saved.guest_reports,
             warmup: None,
@@ -2467,6 +2470,7 @@ impl ClusterSession {
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
             explore_compat: false,
+            interventions: None,
             alternatives: Default::default(),
             guest_reports: saved.guest_reports,
             warmup: None,
@@ -2613,7 +2617,15 @@ impl ClusterSession {
     }
 
     pub(crate) fn expect_alternatives(&mut self, choices: &[crate::explore::Choice]) {
+        self.recorder.interventions = Some(Default::default());
         self.recorder.alternatives = choices.iter().cloned().collect();
+    }
+
+    pub(crate) fn interventions(&self) -> Vec<crate::intervention::Intervention> {
+        self.recorder
+            .interventions
+            .as_ref()
+            .map_or_else(Vec::new, |i| i.records())
     }
 
     pub(crate) fn alternatives_consumed(&self) -> bool {
@@ -2636,6 +2648,18 @@ impl ClusterSession {
             let pending = std::mem::take(&mut self.recorder.pending_guest_control);
             for sig in pending {
                 serviced = true;
+                if crate::guest_control::is_intervention(&sig)
+                    && let Some(state) = &self.recorder.interventions
+                {
+                    let update = state.stage(&sig, &self.cluster, &self.node_names, |i| {
+                        self.prepared.manifest.nodes[i].role == "driver"
+                    });
+                    for reply in update.replies {
+                        self.apply_interactive_fault(reply)?;
+                    }
+                    self.recorder.interventions = Some(update.state);
+                    continue;
+                }
                 let resp =
                     if self.is_explore_compat() && crate::guest_control::is_alternatives(&sig) {
                         self.recorder
@@ -4733,7 +4757,15 @@ impl ClusterSession {
         crate::cluster::append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
 
         let before_checks = failure_reasons.len();
-        crate::recovery::check(net_cfg.recovery_at_ns, &outcome, &self.recorder.signals, &mut failure_reasons);
+        crate::recovery::check(
+            net_cfg.recovery_at_ns,
+            &outcome,
+            &self.recorder.signals,
+            &mut failure_reasons,
+        );
+        if let Some(gates) = &self.recorder.interventions {
+            gates.check(&mut failure_reasons);
+        }
         let verdict = match verdict_override {
             Some(true) if before_checks == failure_reasons.len() => ClusterVerdict::Passed,
             Some(true) => ClusterVerdict::Failed { reasons: failure_reasons },

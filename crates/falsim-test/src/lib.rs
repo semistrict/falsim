@@ -377,6 +377,7 @@ impl Suite {
                 name,
                 self.explore.is_some(),
                 self.test_node.as_deref(),
+                self.runtime.is_some(),
             )
             .await?;
             workload = serde_json::from_value(spec)?;

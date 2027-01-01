@@ -39,6 +39,23 @@ export interface GuestMeta {
   [key: string]: unknown;
 }
 
+export type ResponseAction = "deliver" | "suppress" | { delay_ms: number };
+export type ResponseContext = Record<string, string | boolean | number>;
+export interface ResponseStatus {
+  hit: { boot: number; seq: number; at_ns: number; context: ResponseContext } | null;
+  decision: ResponseAction | null;
+}
+
+function checkResponseContext(context: ResponseContext) {
+  for (const value of Object.values(context)) {
+    if (typeof value === "string" || typeof value === "boolean") continue;
+    if (!Number.isSafeInteger(value) || value < 0)
+      throw new GuestError(
+        "expected an unsigned integer, boolean or string, use a string for a large ID",
+      );
+  }
+}
+
 export interface ControlCallOptions {
   baseUrl?: string;
   /** Request timeout in milliseconds (`null` disables timeout). */
@@ -751,6 +768,45 @@ export class GuestSimClient {
       throw new GuestError(`POST /sim/${op} failed (${res.status}): ${msg}`, res.status);
     }
     return parsed as T;
+  }
+
+  /** Hold one matching service reply in a guided branch. */
+  async armResponse(node: string, site: string, filter: ResponseContext): Promise<number> {
+    checkResponseContext(filter);
+    const { id } = await this.call<{ id: number }>("intervention", {
+      action: "arm",
+      node,
+      site,
+      filter,
+    });
+    if (!Number.isInteger(id) || id < 0) throw new GuestError("invalid response arm");
+    return id;
+  }
+
+  /** Both hit and decision are initially null. */
+  async pollResponse(id: number): Promise<ResponseStatus> {
+    const reply = await this.call<ResponseStatus>("intervention", { action: "poll", id });
+    if (reply.hit) checkResponseContext(reply.hit.context);
+    return reply;
+  }
+
+  async resolveResponse(id: number, decision: ResponseAction): Promise<void> {
+    await this.call("intervention", { action: "resolve", id, decision });
+  }
+
+  /** After committing the operation, send its reply only if this returns true. */
+  async responsePoint(site: string, context: ResponseContext): Promise<boolean> {
+    checkResponseContext(context);
+    const { decision } = await this.call<{ decision: ResponseAction }>(
+      "intervention",
+      { action: "point", site, context },
+      { timeoutMs: null },
+    );
+    if (decision === "deliver" || decision === "suppress") return decision === "deliver";
+    if (!Number.isInteger(decision?.delay_ms) || decision.delay_ms < 1 || decision.delay_ms > 60000)
+      throw new GuestError("invalid response decision");
+    await sleep(decision.delay_ms);
+    return true;
   }
 
   /** Run each value from the same live checkpoint in guided exploration. */

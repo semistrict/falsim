@@ -504,6 +504,16 @@ fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: b
         report["features"], report["corpus_size"]
     );
     ensure!(report["mode"] == "guided", "expected guided exploration");
+    let mut incomplete = Vec::new();
+    let interrupted = &report["interrupted_interventions"];
+    if interrupted
+        .as_array()
+        .is_some_and(|gates| !gates.is_empty())
+    {
+        incomplete.push(format!(
+            "time budget interrupted response interventions: {interrupted}"
+        ));
+    }
     let mut missing = Vec::new();
     for point in report["alternatives"].as_array().into_iter().flatten() {
         let point: Alternatives = serde_json::from_value(point.clone())?;
@@ -517,11 +527,13 @@ fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: b
             }
         }
     }
-    ensure!(
-        missing.is_empty(),
-        "missing exploration alternatives: {}",
-        missing.join(", ")
-    );
+    if !missing.is_empty() {
+        incomplete.push(format!(
+            "missing exploration alternatives: {}",
+            missing.join(", ")
+        ));
+    }
+    ensure!(incomplete.is_empty(), "{}", incomplete.join("\n"));
     let passed =
         report["verdict"] == "passed" && report["passed"] == total && report["failed"] == 0;
     let only_deadlines = inconclusive > 0
@@ -561,6 +573,20 @@ fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cutoff_names_both_the_held_reply_and_unvisited_choices() {
+        let report = json!({
+            "mode":"guided", "verdict":"failed", "total_branches":0,
+            "interrupted_interventions":[{"site":"committed"}],
+            "alternatives":[{"checkpoint":"abc", "node":1, "at_ns":4, "seed":0, "path":[],
+                "choices":[{"value":"suppress","passed":0,"failed":0}],"missing":[0]}]
+        });
+        let reason = check_report(&report, "case", 0, false)
+            .unwrap_err()
+            .to_string();
+        assert!(reason.contains("committed") && reason.contains("suppress"));
+    }
 
     #[test]
     fn require_completion_on_every_branch() {

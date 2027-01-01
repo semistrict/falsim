@@ -1437,6 +1437,7 @@ pub(crate) fn cmd_explore(
             report.failed
                 + usize::from(
                     report.properties_failed
+                        || !report.interrupted_interventions.is_empty()
                         || report.alternatives.iter().any(|a| !a.missing.is_empty()),
                 ),
             report.errors,
@@ -1666,6 +1667,7 @@ pub(crate) fn cmd_explore(
         report.failed
             + usize::from(
                 report.properties_failed
+                    || !report.interrupted_interventions.is_empty()
                     || report.alternatives.iter().any(|a| !a.missing.is_empty()),
             ),
         report.errors,
@@ -1725,6 +1727,7 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
         report.failed
             + usize::from(
                 report.properties_failed
+                    || !report.interrupted_interventions.is_empty()
                     || report.alternatives.iter().any(|a| !a.missing.is_empty()),
             ),
         report.errors,
@@ -1732,6 +1735,14 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
 }
 
 fn print_failure_groups(report: &falsim_core::explore::ExploreReport) {
+    for gate in &report.interrupted_interventions {
+        println!("  interrupted by time budget: {gate}");
+    }
+    for (branch, outcome) in report.outcomes.iter().enumerate() {
+        for gate in &outcome.interventions {
+            println!("  branch {branch} intervention on {gate}");
+        }
+    }
     for point in &report.alternatives {
         println!(
             "  alternatives on node {} at {}ns ({})",

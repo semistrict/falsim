@@ -380,7 +380,25 @@ export interface LineageStep {
   delayed_faults: [number, unknown][];
 }
 
+export interface ResponseIntervention {
+  driver: number;
+  driver_boot: number;
+  node: string;
+  site: string;
+  filter: Record<string, boolean | number | string>;
+  armed_at_ns: number;
+  hit: {
+    boot: number;
+    seq: number;
+    at_ns: number;
+    context: Record<string, boolean | number | string>;
+  } | null;
+  decision: "deliver" | "suppress" | { delay_ms: number } | null;
+  decided_at_ns: number | null;
+}
+
 export interface BranchOutcome {
+  interventions?: ResponseIntervention[];
   seed: number;
   schedule: number;
   passed: boolean;
@@ -470,6 +488,7 @@ export interface CorpusEntry {
 }
 
 export interface ExploreReport {
+  interrupted_interventions?: ResponseIntervention[];
   alternatives?: { checkpoint:string; seed:number; node:number; at_ns:number; path:number[]; choices:{value:unknown;passed:number;failed:number}[]; missing:number[] }[];
   name: string;
   mode: string;

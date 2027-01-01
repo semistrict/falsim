@@ -31,6 +31,7 @@ pub mod host_instructions;
 pub mod hotbed_backend;
 pub mod image;
 pub mod inspect;
+pub mod intervention;
 pub mod keyframes;
 pub mod link_map;
 pub mod maps;

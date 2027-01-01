@@ -173,8 +173,7 @@ pub fn test_end(name: &str, result: TestResult) {
 /// writes a failure as it unwinds and continues to the test harness.
 ///
 /// ```
-/// #[test]
-/// fn balance() -> std::process::ExitCode {
+/// fn main() -> std::process::ExitCode {
 ///     falsim_sdk::guest_test("balance", || assert_eq!(20 + 22, 42))
 /// }
 /// ```

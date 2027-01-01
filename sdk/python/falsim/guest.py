@@ -699,6 +699,42 @@ class GuestSimClient:
             raise ClusterError(f"POST /sim/{op} failed ({status}): {err_msg}")
         return parsed
 
+    async def arm_response(
+        self, node: str, site: str, match: Mapping[str, str | bool | int],
+    ) -> int:
+        """Hold one matching service reply in a guided branch."""
+        reply = await self.call(
+            "intervention", {"action": "arm", "node": node, "site": site, "filter": dict(match)}
+        )
+        arm = reply.get("id")
+        if type(arm) is not int or arm < 0:
+            raise ClusterError("invalid response arm")
+        return arm
+
+    async def poll_response(self, arm: int) -> Dict[str, Any]:
+        """Return hit and decision. Both are initially None."""
+        return await self.call("intervention", {"action": "poll", "id": arm})
+
+    async def resolve_response(
+        self, arm: int, decision: Literal["deliver", "suppress"] | Dict[str, int],
+    ) -> None:
+        """Choose delivery, suppression or a delay in guest milliseconds."""
+        await self.call("intervention", {"action": "resolve", "id": arm, "decision": decision})
+
+    async def response_point(self, site: str, context: Mapping[str, str | bool | int]) -> bool:
+        """After committing the operation, send its reply only if this returns True."""
+        reply = await self.call(
+            "intervention", {"action": "point", "site": site, "context": dict(context)}, timeout=None
+        )
+        decision = reply.get("decision")
+        if decision in ("deliver", "suppress"):
+            return decision == "deliver"
+        ms = decision.get("delay_ms") if isinstance(decision, dict) else None
+        if type(ms) is not int or not 1 <= ms <= 60_000:
+            raise ClusterError("invalid response decision")
+        await asyncio.sleep(ms / 1000)
+        return True
+
     async def explore_alternatives(self, values: Iterable[_T]) -> _T:
         """Explore every value from the same guided checkpoint."""
         choices = list(values)

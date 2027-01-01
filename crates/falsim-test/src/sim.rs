@@ -10,6 +10,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+mod response;
+pub use response::{
+    ResponseAction, ResponseArm, ResponseMatch, arm_response, arm_response_async, response_point,
+    response_point_async,
+};
+
 const MAX_RESPONSE: usize = 32 << 20;
 // The switch buffers 64 KiB including the request line and headers. Reserve
 // space for the fixed HTTP fields emitted by both guest clients.

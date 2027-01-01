@@ -1266,6 +1266,18 @@ function ExploreCampaignsPage() {
 
                       {/* Property Scorecard */}
                       <TabsContent value="scorecard" className="space-y-3">
+                        {report.interrupted_interventions?.map((gate, i) => (
+                          <div key={i} className="break-all font-mono text-xs text-amber-400">
+                            Time budget interrupted {gate.node} · {gate.site} · {JSON.stringify(gate.hit?.context ?? gate.filter)}
+                          </div>
+                        ))}
+                        {report.outcomes.map((branch, i) => branch.interventions?.map((gate, j) => (
+                          <div key={j} className="break-all font-mono text-xs">
+                            Branch {i} · {gate.node} · {gate.site} · {gate.hit ? <>boot {gate.hit.boot} #{gate.hit.seq} at {gate.hit.at_ns} ns</> : "Never matched"}
+                            {" · "}{JSON.stringify(gate.hit?.context ?? gate.filter)}
+                            {gate.hit && <> · {gate.decision ? JSON.stringify(gate.decision) : "Never resolved"}</>}
+                          </div>
+                        )))}
                         {report.alternatives?.map((point) => (
                           <div key={point.checkpoint} className="rounded-md border p-3 font-mono text-xs">
                             <strong>Alternatives on node {point.node} at {point.at_ns} ns · {point.checkpoint.slice(0, 12)}</strong>
