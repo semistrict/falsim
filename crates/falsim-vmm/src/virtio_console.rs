@@ -187,11 +187,10 @@ impl VirtioConsole {
             .checked_add(data.len())
             .ok_or_else(|| anyhow::anyhow!("virtio-console input buffer length overflow"))?;
         if total_rx > MAX_RX_QUEUE_BYTES {
-            bail!(
-                "virtio-console input buffer full ({} + {} > {MAX_RX_QUEUE_BYTES} bytes)",
-                self.rx_queue.len(),
-                data.len()
-            );
+            bail!(crate::cluster::FaultRejection::ConsoleFull {
+                buffered: self.rx_queue.len(),
+                incoming: data.len(),
+            });
         }
         // Stage all descriptors that will be consumed before modifying rx_queue or RAM.
         let staged = self.stage_rx(total_rx, ram_base, ram)?;
@@ -530,7 +529,10 @@ mod tests {
 
         // Exceeding MAX_RX_QUEUE_BYTES fails closed without dropping prior bytes.
         let huge = vec![b'x'; MAX_RX_QUEUE_BYTES + 1];
-        assert!(con.push_input(&huge, 0, &mut ram).is_err());
+        let Err(full) = con.push_input(&huge, 0, &mut ram) else {
+            panic!("oversized console input accepted");
+        };
+        assert!(full.is::<crate::cluster::FaultRejection>());
         assert_eq!(con.rx_buffered(), 0);
 
         // Pre-reset host input survives Linux's initial driver reset and drains on DRIVER_OK.
@@ -578,7 +580,10 @@ mod tests {
         ram.as_mut_slice()[0x8300..0x8308].fill(0);
         write_desc(&mut ram, 0x1000, 1, 0x8300, 8, VRING_DESC_F_WRITE, 0);
         push_avail(&mut ram, 0x2000, 1, 1);
-        assert!(con.push_input(b"atomic", 0, &mut ram).is_err());
+        let Err(malformed) = con.push_input(b"atomic", 0, &mut ram) else {
+            panic!("malformed receive ring accepted");
+        };
+        assert!(!malformed.is::<crate::cluster::FaultRejection>());
         assert_eq!(con.rx_buffered(), 0);
         assert_eq!(&ram.as_slice()[0x8300..0x8306], &[0u8; 6]);
     }

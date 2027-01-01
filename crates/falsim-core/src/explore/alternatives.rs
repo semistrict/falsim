@@ -114,6 +114,7 @@ pub(super) enum Mode {
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(super) struct Plan {
     pub recovery_prefix: Option<crate::recovery::Prefix>,
+    pub audits: Option<Vec<super::audit::Audit>>,
     pub mode: Mode,
     pub choices: Vec<Choice>,
 }
@@ -121,6 +122,8 @@ pub(super) struct Plan {
 impl Plan {
     pub(super) fn new(mode: Mode, lineage: &[LineageStep]) -> Self {
         Self {
+            audits: matches!(mode, Mode::Reduce | Mode::Replay)
+                .then(|| super::audit::path(lineage).to_vec()),
             mode,
             recovery_prefix: None,
             choices: path(lineage).to_vec(),
@@ -131,6 +134,8 @@ impl Plan {
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Observed {
     pub recovery_prefix: Option<crate::recovery::Prefix>,
+    pub interrupted_audit: Option<super::audit::Interrupted>,
+    pub audits: Vec<super::audit::Audit>,
     pub choices: Vec<Choice>,
     // Only newly encountered calls need to transmit the other possible values.
     pub menus: Vec<(usize, Vec<Operation>)>,
@@ -161,6 +166,8 @@ pub(super) struct Parked {
 }
 
 pub(super) struct Trial<'a> {
+    pub bounded_by_budget: bool,
+    pub deadline: Option<std::time::Instant>,
     pub plan: Plan,
     pub observed: &'a mut Observed,
     pub stack: &'a mut Vec<Parked>,
@@ -384,6 +391,8 @@ fn a_rejected_reply_cannot_seed_a_later_reduction() {
     let mut observed = Observed::default();
     assert!(observed.reusable_prefix());
     let mut trial = Trial {
+        bounded_by_budget: false,
+        deadline: None,
         plan: Plan::new(Mode::Reduce, &[]),
         observed: &mut observed,
         stack: &mut Vec::new(),
@@ -396,6 +405,7 @@ fn a_rejected_reply_cannot_seed_a_later_reduction() {
 
 pub(super) fn apply(outcome: &mut BranchOutcome, observed: Observed) {
     if let Some(first) = outcome.lineage.first_mut() {
+        first.audits = observed.audits;
         first.alternatives = observed.choices;
     }
 }

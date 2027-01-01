@@ -367,7 +367,26 @@ export interface GrowthPoint {
   corpus: number;
 }
 
+/** One checkpoint and its ordered disposable computations. */
+export interface ExploreAudit {
+  rejection?: string | null;
+  observation: string;
+  node: number;
+  at_ns: number;
+  request_hash: string;
+  variants: {
+    name: string;
+    operations: unknown[];
+    timeout_ms: number;
+    elapsed_ns: number;
+    steps: number;
+    result: { evidence: string; value: unknown } | null;
+    error: string | null;
+  }[];
+}
+
 export interface LineageStep {
+  audits?: ExploreAudit[];
   alternatives?: { node:number; at_ns:number; index:number; value:unknown; menu_hash:string; checkpoint:string }[];
   operations?: unknown[] | null;
   from_ns: number;
@@ -488,6 +507,7 @@ export interface CorpusEntry {
 }
 
 export interface ExploreReport {
+  interrupted_audits?: (Omit<ExploreAudit, "variants" | "rejection"> & { variant: string })[];
   interrupted_interventions?: ResponseIntervention[];
   alternatives?: { checkpoint:string; seed:number; node:number; at_ns:number; path:number[]; choices:{value:unknown;passed:number;failed:number}[]; missing:number[] }[];
   name: string;

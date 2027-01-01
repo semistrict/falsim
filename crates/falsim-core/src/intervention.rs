@@ -204,7 +204,30 @@ impl Controller {
     }
 
     pub(crate) fn check(&self, reasons: &mut Vec<String>) {
-        for (id, gate) in self.0.iter().enumerate() {
+        self.check_since(&Self::default(), reasons);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_unmatched_arm() -> Self {
+        Self(vec![Gate {
+            record: Intervention {
+                driver: 0,
+                driver_boot: 1,
+                node: "backup".into(),
+                site: "reply".into(),
+                filter: json!({}).into(),
+                armed_at_ns: 10,
+                hit: None,
+                decision: None,
+                decided_at_ns: None,
+            },
+            filter: json!({}),
+            waiter: None,
+        }])
+    }
+
+    pub(crate) fn check_since(&self, parent: &Self, reasons: &mut Vec<String>) {
+        for (id, gate) in self.0.iter().enumerate().skip(parent.0.len()) {
             let r = &gate.record;
             if r.decision.is_none() {
                 // Keep incidental request times and sequence numbers out of

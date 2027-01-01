@@ -1410,7 +1410,11 @@ impl Machine {
         self.can_release_checkpoint_inner(id, true)
     }
 
-    fn can_release_checkpoint_inner(&self, id: CheckpointId, allow_anchor: bool) -> Result<()> {
+    pub(crate) fn can_release_checkpoint_inner(
+        &self,
+        id: CheckpointId,
+        allow_anchor: bool,
+    ) -> Result<()> {
         if !self.checkpoints.taken.contains_key(&id) {
             bail!("no checkpoint {id:?}");
         }
@@ -1479,7 +1483,11 @@ impl Machine {
         self.checkpoints.origin_pages = kept;
     }
 
-    fn release_checkpoint_inner(&mut self, id: CheckpointId, allow_anchor: bool) -> Result<()> {
+    pub(crate) fn release_checkpoint_inner(
+        &mut self,
+        id: CheckpointId,
+        allow_anchor: bool,
+    ) -> Result<()> {
         self.can_release_checkpoint_inner(id, allow_anchor)?;
         if allow_anchor && self.checkpoints.anchor == Some(id) {
             if let Some(written) = self.checkpoints.tree.written.get(&id) {

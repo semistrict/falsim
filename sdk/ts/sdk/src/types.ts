@@ -948,8 +948,27 @@ export type ExploreBranchFault =
   | { set_disk_error: { node: number; io_error_ppm: number; until_ns: number } }
   | Record<string, unknown>;
 
+/** One checkpoint and its ordered disposable computations. */
+export interface ExploreAudit {
+  rejection?: string | null;
+  observation: string;
+  node: number;
+  at_ns: number;
+  request_hash: string;
+  variants: {
+    name: string;
+    operations: unknown[];
+    timeout_ms: number;
+    elapsed_ns: number;
+    steps: number;
+    result: { evidence: string; value: unknown } | null;
+    error: string | null;
+  }[];
+}
+
 /** One step of an exploration branch's lineage (`LineageStep`). */
 export interface ExploreLineageStep {
+  audits?: ExploreAudit[];
   alternatives?: {
     node: number;
     at_ns: number;
@@ -1158,6 +1177,7 @@ export interface ExploreMinimizedFailure {
 
 /** Structured campaign result returned by `Cluster.explore()` and `HotbedBackend.explore()` (`ExploreReport`). */
 export interface ExploreReport {
+  interrupted_audits?: (Omit<ExploreAudit, "variants" | "rejection"> & { variant: string })[];
   interrupted_interventions?: ResponseIntervention[];
   alternatives?: {
     checkpoint: string;

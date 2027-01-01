@@ -6,6 +6,7 @@
  * dependencies.
  */
 
+import { createHash } from "node:crypto";
 import net from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -37,6 +38,16 @@ export interface GuestMeta {
   nodes: Array<Record<string, unknown>>;
   peers?: Array<Record<string, unknown>>;
   [key: string]: unknown;
+}
+
+export interface AuditVariant<O> {
+  name: string;
+  operations: readonly O[];
+  timeoutMs?: number;
+}
+export interface AuditObservation<T> {
+  evidence: string;
+  value: T;
 }
 
 export type ResponseAction = "deliver" | "suppress" | { delay_ms: number };
@@ -768,6 +779,63 @@ export class GuestSimClient {
       throw new GuestError(`POST /sim/${op} failed (${res.status}): ${msg}`, res.status);
     }
     return parsed as T;
+  }
+
+  /** Run each program from the same guided checkpoint, in input order. */
+  async auditMap<O, T>(
+    observation: string,
+    variants: readonly AuditVariant<O>[],
+    callback: (
+      name: string,
+      operations: readonly O[],
+    ) => Promise<AuditObservation<T>> | AuditObservation<T>,
+  ): Promise<AuditObservation<T>[]> {
+    if (!variants.length || variants.length > 8)
+      throw new GuestError("expected 1 to 8 audit variants");
+    const programs = variants.map(({ name, operations, timeoutMs }) => ({
+      name,
+      operations,
+      timeout_ms: timeoutMs ?? 5000,
+    }));
+    const reply = await this.call<
+      { results: AuditObservation<T>[] } | { index: number; operations: O[] }
+    >("audit", { observation, variants: programs }, { timeoutMs: null });
+    if ("results" in reply) {
+      if (!Array.isArray(reply.results) || reply.results.length !== programs.length)
+        throw new GuestError("incomplete audit results");
+      return reply.results;
+    }
+    const program = programs[reply.index];
+    if (!Number.isInteger(reply.index) || !program) throw new GuestError("invalid audit index");
+    let result: Record<string, unknown>;
+    try {
+      const { evidence, value } = await callback(program.name, reply.operations);
+      result = { evidence, value };
+      if (Buffer.byteLength(JSON.stringify(result)) > 8192)
+        throw new GuestError("oversized audit result");
+    } catch (err) {
+      const message = String(err);
+      const chars = Array.from(message);
+      const error =
+        chars.length <= 256
+          ? message
+          : chars.slice(0, 180).join("") +
+            " [sha256:" +
+            createHash("sha256").update(message).digest("hex") +
+            "]";
+      result = { error };
+    }
+    await this.call("audit-return", result, { timeoutMs: null });
+    throw new GuestError("audit child resumed after returning");
+  }
+
+  /** Run one destructive check and resume at the original checkpoint. */
+  async audit<T>(
+    name: string,
+    callback: () => Promise<AuditObservation<T>> | AuditObservation<T>,
+  ): Promise<AuditObservation<T>> {
+    const results = await this.auditMap(name, [{ name, operations: [] }], callback);
+    return results[0]!;
   }
 
   /** Hold one matching service reply in a guided branch. */

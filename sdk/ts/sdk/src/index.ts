@@ -187,6 +187,7 @@ export {
   type ExploreFailureVerification,
   type ExploreGrowthPoint,
   type ExploreGuidanceSummary,
+  type ExploreAudit,
   type ExploreLineageStep,
   type ExploreLogDivergence,
   type ExploreMinimizedFailure,

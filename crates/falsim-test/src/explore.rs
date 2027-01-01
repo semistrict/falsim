@@ -512,6 +512,11 @@ fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: b
     );
     ensure!(report["mode"] == "guided", "expected guided exploration");
     let mut incomplete = Vec::new();
+    if let Some(audits) = report["interrupted_audits"].as_array() {
+        for audit in audits {
+            incomplete.push(format!("time budget interrupted audit: {audit}"));
+        }
+    }
     let interrupted = &report["interrupted_interventions"];
     if interrupted
         .as_array()
@@ -582,9 +587,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_cutoff_names_both_the_held_reply_and_unvisited_choices() {
+    fn a_cutoff_names_audits_held_replies_and_unvisited_choices() {
         let report = json!({
             "mode":"guided", "verdict":"failed", "total_branches":0,
+            "interrupted_audits":[{"observation":"live","variant":"readback"}],
             "interrupted_interventions":[{"site":"committed"}],
             "alternatives":[{"checkpoint":"abc", "node":1, "at_ns":4, "seed":0, "path":[],
                 "choices":[{"value":"suppress","passed":0,"failed":0}],"missing":[0]}]
@@ -592,7 +598,11 @@ mod tests {
         let reason = check_report(&report, "case", 0, false)
             .unwrap_err()
             .to_string();
-        assert!(reason.contains("committed") && reason.contains("suppress"));
+        assert!(
+            reason.contains("readback")
+                && reason.contains("committed")
+                && reason.contains("suppress")
+        );
     }
 
     #[test]

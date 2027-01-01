@@ -833,6 +833,25 @@ describe("Hotbed L0 bridge parity & typed wire/report contracts", () => {
     assert.equal(estimateHotbedMemBytes(huge, 8), 32 * GIB);
   });
 
+  test("audit programs and results retain nested integer tokens in SDK and UI reports", () => {
+    const raw =
+      '{"observation":"read","request_hash":"a","variants":[{"operations":[9007199254740993,{"seq":9007199254740992},-9007199254740993],"result":{"value":[{"id":9007199254740993},"9007199254740993",9007199254740992]}}]}';
+    assert.equal(JSON.stringify(parseReportJson(raw)), raw);
+    const ui = parseReportJson(raw, true) as {
+      variants: { operations: unknown[]; result: { value: unknown } }[];
+    };
+    assert.deepEqual(ui.variants[0]!.operations, [
+      { u64: "9007199254740993" },
+      { seq: { u64: "9007199254740992" } },
+      { i64: "-9007199254740993" },
+    ]);
+    assert.deepEqual(ui.variants[0]!.result.value, [
+      { id: { u64: "9007199254740993" } },
+      "9007199254740993",
+      { u64: "9007199254740992" },
+    ]);
+  });
+
   test("intervention evidence preserves adjacent u64 values and string IDs", () => {
     const raw =
       '{"driver_boot":1,"filter":{"id":9007199254740992},"hit":{"boot":1,"seq":1,"context":{"id":"9007199254740993","seq":9007199254740993}}}';

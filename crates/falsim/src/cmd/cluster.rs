@@ -1716,10 +1716,28 @@ fn print_failure_groups(report: &falsim_core::explore::ExploreReport) {
     } else if report.verdict != "passed" {
         println!("  campaign verdict: {}", report.verdict);
     }
+    for audit in &report.interrupted_audits {
+        println!(
+            "  interrupted by time budget: audit {:?} variant {:?} on node {}",
+            audit.observation, audit.variant, audit.node
+        );
+    }
     for gate in &report.interrupted_interventions {
         println!("  interrupted by time budget: {gate}");
     }
     for (branch, outcome) in report.outcomes.iter().enumerate() {
+        for call in outcome.lineage.iter().flat_map(|step| &step.audits) {
+            println!(
+                "  branch {branch} audit {:?} on node {} at {}ns",
+                call.observation, call.node, call.at_ns
+            );
+            if let Some(reason) = &call.rejection {
+                println!("    {reason}");
+            }
+            for variant in &call.variants {
+                println!("    {variant}");
+            }
+        }
         for gate in &outcome.interventions {
             println!("  branch {branch} intervention on {gate}");
         }

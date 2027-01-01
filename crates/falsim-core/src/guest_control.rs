@@ -584,6 +584,14 @@ pub(crate) fn is_guest_fork_signal(sig: &ControlSignal) -> bool {
                 .is_some_and(|rest| rest.starts_with(':')))
 }
 
+pub(crate) fn is_audit(sig: &ControlSignal) -> bool {
+    is_internal_guest_control_signal(sig) && extract_guest_control_op(&sig.name) == "audit"
+}
+
+pub(crate) fn is_audit_return(sig: &ControlSignal) -> bool {
+    is_internal_guest_control_signal(sig) && extract_guest_control_op(&sig.name) == "audit-return"
+}
+
 pub(crate) fn is_intervention(sig: &ControlSignal) -> bool {
     is_internal_guest_control_signal(sig) && extract_guest_control_op(&sig.name) == "intervention"
 }
@@ -861,6 +869,10 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
 ) -> (u16, Value) {
 
     match op {
+        "audit" | "audit-return" => (
+            409,
+            json!({"error":"audits require a guided driver after setup"}),
+        ),
         "intervention" => (
             409,
             json!({"error":"interventions require guided exploration after setup"}),
