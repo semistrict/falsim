@@ -60,7 +60,11 @@ use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 use crate::session_db::{SessionDb, cluster_chunks_dir, cluster_db_path};
 
-const FRAME_MAGIC: [u8; 4] = *b"FLE5";
+mod operations;
+use falsim_trace::cluster::RUST_OPERATIONS_BARRIER;
+pub(crate) use operations::matches_warm_signal;
+
+const FRAME_MAGIC: [u8; 4] = *b"FLE6";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -212,6 +216,9 @@ impl BranchFault {
 /// applied. The first step is at the root.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LineageStep {
+    /// Exact guest input on the first step. Some([]) still releases the driver.
+    #[serde(default, with = "operations")]
+    pub operations: Option<Vec<serde_json::Value>>,
     pub from_ns: u64,
     pub seed: u64,
     pub schedule: u64,
@@ -1239,6 +1246,7 @@ enum ExploreReq {
 #[derive(Serialize, Deserialize)]
 enum ExploreResp {
     Ready {
+        operation_seeds: Option<String>,
         root_ns: u64,
         root_step: u64,
         boot_ms: u64,
@@ -4503,6 +4511,15 @@ pub fn run_explore_worker_stdio() -> Result<()> {
     write_frame(
         &mut stdout,
         &ExploreResp::Ready {
+            operation_seeds: warm
+                .root_observer
+                .signals()
+                .iter()
+                .find(|signal| {
+                    warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER)
+                        && matches_warm_signal(RUST_OPERATIONS_BARRIER, signal)
+                })
+                .map(|signal| signal.payload.clone()),
             root_ns: warm.root_ns,
             root_step: warm.cluster.cluster_step(),
             boot_ms,
@@ -4578,6 +4595,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
 }
 
 struct WorkerHandle {
+    operation_seeds: Option<String>,
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
     stdout: BufReader<ChildStdout>,
@@ -4662,6 +4680,7 @@ impl WorkerHandle {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            operation_seeds: None,
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
@@ -4690,6 +4709,7 @@ impl WorkerHandle {
         .map_err(WorkerInitError::Fatal)?;
         match read_frame::<_, ExploreResp>(&mut handle.stdout).map_err(WorkerInitError::Fatal)? {
             Some(ExploreResp::Ready {
+                operation_seeds,
                 boot_ms,
                 root_ns,
                 root_guidance,
@@ -4699,6 +4719,7 @@ impl WorkerHandle {
                 ..
             }) => {
                 handle.ready = true;
+                handle.operation_seeds = operation_seeds;
                 handle.boot_ms = boot_ms;
                 handle.root_ns = root_ns;
                 handle.root_guidance = root_guidance;
@@ -6418,6 +6439,7 @@ struct Burst {
 /// The state every worker thread shares: the virgin map, the corpus, and
 /// what to run next.
 struct Search<'a> {
+    operations: Option<operations::Seeds>,
     cfg: &'a SearchConfig,
     root_ns: u64,
     node_count: usize,
@@ -6541,6 +6563,7 @@ impl<'a> Search<'a> {
         disk_nodes: Vec<bool>,
     ) -> Search<'a> {
         Search {
+            operations: None,
             cfg,
             root_ns,
             node_count,
@@ -6756,6 +6779,7 @@ impl<'a> Search<'a> {
             let schedule = self.salt;
             if !self.reserved_roots.contains(&(seed, schedule)) {
                 return LineageStep {
+                    operations: None,
                     from_ns,
                     seed,
                     schedule,
@@ -6797,6 +6821,36 @@ impl<'a> Search<'a> {
         if self.out_of_budget() {
             return None;
         }
+        if let Some(input) = self
+            .operations
+            .as_ref()
+            .and_then(|s| s.sequences.get(self.dispatched))
+        {
+            let operations = Some(input.clone());
+            let mut root = self.fresh_step(self.root_ns);
+            root.operations = operations;
+            self.dispatched += 1;
+            return Some(Job {
+                lineage: vec![root],
+                parent: None,
+                target: None,
+                op: None,
+                is_seed: false,
+            });
+        }
+        let mut job = self.schedule_job(wid, burst, burst_len)?;
+        if self.operations.is_some() && !job.is_seed {
+            self.choose_operations(&mut job);
+        }
+        Some(job)
+    }
+
+    fn schedule_job(
+        &mut self,
+        wid: usize,
+        burst: &mut Option<Burst>,
+        burst_len: usize,
+    ) -> Option<Job> {
         if self.cfg.mode == ExploreMode::Guided && !self.pending_seeds.is_empty() {
             if self
                 .cfg
@@ -9774,6 +9828,17 @@ impl ExplorePool {
             )
         };
 
+        if warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER) {
+            let seeds = workers[0]
+                .operation_seeds
+                .as_deref()
+                .context("missing operation seeds")?;
+            if workers.iter().any(|w| {
+                w.operation_seeds.as_deref() != Some(seeds) || w.root_ns != workers[0].root_ns
+            }) {
+                bail!("workers reached different operation checkpoints");
+            }
+        }
         Ok(Self {
             workers,
             node_count: base_config.nodes.len(),
@@ -9834,6 +9899,7 @@ impl ExplorePool {
                             break;
                         };
                         let lineage = vec![LineageStep {
+                            operations: None,
                             from_ns: root_ns,
                             seed: b.seed,
                             schedule: b.schedule,
@@ -9903,6 +9969,7 @@ impl ExplorePool {
             self.disk_nodes.clone(),
         );
         if let Some(w0) = self.workers.first() {
+            search_state.configure_operations(w0.operation_seeds.as_deref())?;
             search_state.seed_warm_root(
                 &w0.root_guidance,
                 &w0.root_properties,
@@ -10499,6 +10566,10 @@ impl MinimizedReproducer {
     /// Single authority validating schema version and required immutable replay
     /// identity fields on both load and replay (#1584).
     pub fn validate(&self) -> Result<()> {
+        operations::validate_lineage(
+            &self.lineage,
+            self.warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER),
+        )?;
         if self.format_version != MINIMIZED_REPRODUCER_VERSION {
             bail!(
                 "unsupported minimized reproducer format_version {} (expected {})",
@@ -11455,6 +11526,7 @@ fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
         .iter()
         .map(|s| {
             s.faults.len()
+                + s.operations.as_ref().map_or(0, Vec::len)
                 + s.delayed_faults.len()
                 + s.force_buggify.len()
                 + usize::from(s.nemesis)
@@ -11682,17 +11754,24 @@ fn minimize_lineage_with_progress(
         // any lineage already tried in an earlier wave.
         while !best.is_empty() && transport_error.is_none() {
             let mut cands = Vec::new();
-            cands.push(Vec::new());
+            // An unbranched root would leave the driver parked indefinitely.
+            let input = &best[0].operations;
+            if input.is_none() {
+                cands.push(Vec::new());
+            }
             if best.len() > 1 {
                 if let Some(last) = best.last() {
-                    cands.push(vec![last.clone()]);
-                    if last.from_ns > root_ns {
+                    if input.is_none() {
+                        cands.push(vec![last.clone()]);
+                    }
+                    if last.from_ns > root_ns || input.is_some() {
                         let mut at_root = last.clone();
                         at_root.from_ns = root_ns;
+                        at_root.operations.clone_from(input);
                         cands.push(vec![at_root]);
                     }
                 }
-                for i in 0..best.len() {
+                for i in usize::from(input.is_some())..best.len() {
                     let mut reduced = best.clone();
                     reduced.remove(i);
                     cands.push(reduced);
@@ -11807,6 +11886,37 @@ fn minimize_lineage_with_progress(
                 && !accept_best(winners, &mut best, &mut best_outcome, &transport_error)
             {
                 break;
+            }
+        }
+
+        // Remove contiguous ranges of whole operations, down to singletons.
+        // A changed release invalidates any cached suffix via the branch JSON.
+        let mut width = best
+            .first()
+            .and_then(|step| step.operations.as_ref())
+            .map_or(0, Vec::len);
+        while width > 0 && transport_error.is_none() {
+            let len = best[0].operations.as_ref().expect("input root").len();
+            if len == 0 {
+                break;
+            }
+            if trials >= max_trials || deadline_expired(deadline) {
+                budget_exhausted = true;
+                break;
+            }
+            let candidates = (0..len)
+                .step_by(width)
+                .map(|start| {
+                    let mut c = best.clone();
+                    c[0].operations
+                        .as_mut()
+                        .expect("input root")
+                        .drain(start..(start + width).min(len));
+                    c
+                })
+                .collect();
+            if !run_candidates!(candidates) {
+                width /= 2;
             }
         }
 
@@ -11976,7 +12086,9 @@ fn select_passing_sibling_candidates(
 
     // 1. Exact parent lineage (continuing past the fork without the failing step;
     //    for single-step failures this is the empty unbranched warm-root lineage, #1568).
-    out.push((failing[..failing.len() - 1].to_vec(), last_from));
+    if last.operations.is_none() {
+        out.push((failing[..failing.len() - 1].to_vec(), last_from));
+    }
 
     // 2. Same seed/prefix with explicit faults & forced BUGGIFY stripped.
     if !last.faults.is_empty() || !last.delayed_faults.is_empty() || !last.force_buggify.is_empty()
@@ -12972,6 +13084,18 @@ fn lineage_step_branch(template: &BranchConfig, step: &LineageStep) -> BranchCon
     }
     b.force_buggify = step.force_buggify.clone();
     b.faults = step.faults.iter().map(BranchFault::to_fault_kind).collect();
+    if let Some(input) = &step.operations {
+        b.faults.insert(
+            0,
+            FaultKind::ControlRelease {
+                name: RUST_OPERATIONS_BARRIER.to_owned(),
+                node: None,
+                status: 200,
+                content_type: Some("application/json".into()),
+                body: serde_json::to_vec(input).expect("JSON operations serialize"),
+            },
+        );
+    }
     b.delayed_faults = step
         .delayed_faults
         .iter()
@@ -14376,6 +14500,7 @@ mod tests {
                 root_ns: 50_000_000,
                 root_step: 42,
                 boot_ms: 120,
+                operation_seeds: None,
                 root_guidance: Vec::new(),
                 root_properties: Vec::new(),
                 root_edge_pauses: 0,
@@ -14402,6 +14527,7 @@ mod tests {
     fn run_results_round_trip_through_the_worker_pipe() {
         let mut errored = BranchOutcome::errored(
             vec![LineageStep {
+                operations: None,
                 from_ns: 5,
                 seed: 1,
                 schedule: 2,
@@ -14417,6 +14543,7 @@ mod tests {
         let mut forced = result(&[(feature(3), 9)], 10);
         forced.coverage.max_values.push((0, 77, 42, 8));
         forced.outcome.lineage = vec![LineageStep {
+            operations: Some(vec![serde_json::json!({"put": [12, "abc"]})]),
             from_ns: 1,
             seed: 2,
             schedule: 3,
@@ -14629,6 +14756,110 @@ mod tests {
         }
     }
 
+    #[test]
+    fn operation_input_is_part_of_the_cached_prefix() {
+        let cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 50, 1, 1);
+        s.configure_operations(Some("[[1,2]]")).unwrap();
+        let mut lineage = s.next_job().unwrap().lineage;
+        lineage.push(s.fresh_step(100));
+        lineage[0].faults.push(BranchFault::Heal);
+        lineage[0].force_buggify.push((42, true));
+        let raw = |steps: &[LineageStep]| {
+            s.steps(steps)
+                .into_iter()
+                .map(|(at, b)| (at, serde_json::to_string(&b).unwrap()))
+                .collect::<Vec<_>>()
+        };
+        let original = raw(&lineage);
+        let cached = [ForkMeta {
+            prefix: &original[..1],
+            requested_at_ns: 100,
+            cluster_ns: 100,
+        }];
+        assert_eq!(select_best_fork(&cached, &original), Some((0, 1)));
+        lineage[0].operations.as_mut().unwrap().reverse();
+        assert_eq!(select_best_fork(&cached, &raw(&lineage)), None);
+        let release = &s.steps(&lineage)[0].1;
+        assert_eq!(release.force_buggify, [(42, true)]);
+        assert!(
+            matches!(&release.faults[..], [FaultKind::ControlRelease { body, .. }, FaultKind::Heal]
+            if body == b"[2,1]")
+        );
+        lineage[0].operations = Some(vec![]);
+        assert!(matches!(&s.steps(&lineage)[0].1.faults[0],
+            FaultKind::ControlRelease { body, .. } if body == b"[]"));
+    }
+
+    #[test]
+    fn operations_follow_protocol_feedback_and_survive_corpus_reload() {
+        let mut cfg = config(ExploreMode::Guided);
+        let mut s = Search::new(&cfg, 50, 1, 1);
+        let seeds = Some(r#"[[{"Put":42},"Read"]]"#);
+        s.configure_operations(seeds).unwrap();
+        let root = s.next_job().unwrap();
+        let state = Feature {
+            point: Point::State { slot: 1, value: 7 },
+            ..feature(1)
+        };
+        let input = root.lineage[0].operations.clone();
+        s.take(root, result(&[(state, 80)], 100));
+        let mut changed = false;
+        let mut inherited = false;
+        for _ in 0..32 {
+            let job = s.next_job().unwrap();
+            let lineage = &job.lineage;
+            operations::validate_lineage(lineage, true).unwrap();
+            assert!(matches!(job.target, Some(Target::Feature(f)) if f == state));
+            if lineage[0].operations != input {
+                assert!(job.parent.is_none());
+                changed = true;
+            } else if job.parent == Some(0) {
+                inherited = true;
+            }
+            let steps = s.steps(lineage);
+            assert!(
+                matches!(&steps[0].1.faults[0], FaultKind::ControlRelease { body, .. }
+                if *body == serde_json::to_vec(&lineage[0].operations).unwrap())
+            );
+        }
+        assert!(changed && inherited);
+        let entries = s.finish().persisted_entries;
+        let corpus = PersistedCorpus {
+            format_version: PERSISTED_CORPUS_VERSION,
+            root_ns: 50,
+            node_count: 1,
+            base_cluster_id: "cluster".into(),
+            spec_name: "case".into(),
+            buggify_sites: vec![],
+            entries,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("corpus.json");
+        corpus.write_atomic(&file).unwrap();
+        let loaded = PersistedCorpus::load_for_explore(&file, 90, 1, &cfg.template, false);
+        let saved = loaded.lineages[0].clone();
+        assert_eq!(saved[0].from_ns, 90);
+        assert_eq!(saved[0].operations, input);
+        let mut missing = saved.clone();
+        missing[0].operations = None;
+        cfg.seed_lineages = vec![
+            saved.clone(),
+            missing,
+            vec![saved[0].clone(), saved[0].clone()],
+        ];
+        let mut resumed = Search::new(&cfg, 90, 1, 1);
+        resumed.configure_operations(seeds).unwrap();
+        assert_eq!(resumed.corpus_dropped, 2);
+        assert!(!resumed.next_job().unwrap().is_seed);
+        let imported = resumed.next_job().unwrap();
+        assert!(imported.is_seed);
+        assert_eq!(imported.lineage, saved);
+        let mut stale = Search::new(&cfg, 90, 1, 1);
+        stale.configure_operations(Some("[[42]]")).unwrap();
+        assert_eq!(stale.corpus_dropped, 3);
+    }
+
     /// The first wave branches the root as a flat sweep does; a run joins
     /// the corpus only with a feature no run set, and the next runs fork it
     /// at times along it, after its own fork.
@@ -14641,6 +14872,7 @@ mod tests {
         assert_eq!(
             first.lineage,
             [LineageStep {
+                operations: None,
                 from_ns: 50,
                 seed: 10,
                 schedule: 1,
@@ -15704,6 +15936,7 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let step = LineageStep {
+            operations: None,
             from_ns: 75_000_000,
             seed: 42,
             schedule: 7,
@@ -15786,6 +16019,7 @@ mod tests {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            operation_seeds: None,
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
@@ -15818,6 +16052,7 @@ mod tests {
             ready: false,
             boot_ms: 0,
             root_ns: 0,
+            operation_seeds: None,
             root_guidance: Vec::new(),
             root_properties: Vec::new(),
             root_edge_pauses: 0,
@@ -16413,6 +16648,7 @@ mod tests {
 
         let original = vec![
             LineageStep {
+                operations: None,
                 from_ns: 50_000_000,
                 seed: 1,
                 schedule: 1,
@@ -16423,6 +16659,7 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
             LineageStep {
+                operations: None,
                 from_ns: 90_000_000,
                 seed: 2,
                 schedule: 2,
@@ -16433,6 +16670,7 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
             LineageStep {
+                operations: None,
                 from_ns: 140_000_000,
                 seed: 3,
                 schedule: 3,
@@ -16550,6 +16788,7 @@ mod tests {
         // revisiting Pass 1 drops step 0 cleanly.
         let fixpoint_orig = vec![
             LineageStep {
+                operations: None,
                 from_ns: 50_000_000,
                 seed: 1,
                 schedule: 1,
@@ -16560,6 +16799,7 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
             LineageStep {
+                operations: None,
                 from_ns: 90_000_000,
                 seed: 2,
                 schedule: 2,
@@ -16596,6 +16836,7 @@ mod tests {
     #[test]
     fn minimize_lineage_removes_coupled_buggify_and_reports_errors_and_budget() {
         let original = vec![LineageStep {
+            operations: None,
             from_ns: 50_000_000,
             seed: 7,
             schedule: 7,
@@ -16672,6 +16913,7 @@ mod tests {
     #[test]
     fn minimize_lineage_rejects_different_failure_reason_and_respects_budget() {
         let mk_step = |from_ns: u64, seed: u64| LineageStep {
+            operations: None,
             from_ns,
             seed,
             schedule: seed,
@@ -17084,6 +17326,7 @@ mod tests {
     #[test]
     fn select_passing_siblings_and_atomic_reproducer_roundtrip() {
         let s0 = LineageStep {
+            operations: None,
             from_ns: 50_000_000,
             seed: 1,
             schedule: 1,
@@ -17094,6 +17337,7 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let s1 = LineageStep {
+            operations: None,
             from_ns: 200_000_000,
             seed: 2,
             schedule: 2,
@@ -17104,6 +17348,7 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let s1_earlier_pass = LineageStep {
+            operations: None,
             from_ns: 120_000_000,
             seed: 9,
             schedule: 9,
@@ -17151,6 +17396,7 @@ mod tests {
         // Single-step failure with no faults/nemesis/buggify must still try the
         // empty unbranched warm-root parent (#1568).
         let single_quiet = LineageStep {
+            operations: None,
             from_ns: 50_000_000,
             seed: 4,
             schedule: 4,
@@ -18055,6 +18301,7 @@ mod tests {
     fn nemesis_materialization_and_ddmin_shrinks_large_fault_trace_to_minimal_pair() {
         let root_ns = 100_000_000u64;
         let orig_step = LineageStep {
+            operations: None,
             from_ns: root_ns,
             seed: 5,
             schedule: 7,
@@ -18172,6 +18419,7 @@ mod tests {
     fn nemesis_materialization_preserves_verified_reduction_on_mismatch() {
         let root_ns = 50_000_000u64;
         let orig = LineageStep {
+            operations: None,
             from_ns: root_ns,
             seed: 1,
             schedule: 2,
@@ -18322,6 +18570,7 @@ mod tests {
             faults.push((k * 50_000_000, f));
         }
         let step = LineageStep {
+            operations: None,
             from_ns: root_ns,
             seed: 47,
             schedule: 5,
@@ -19053,6 +19302,7 @@ mod tests {
         let root_ns = 50_000_000u64;
         let orig = vec![
             LineageStep {
+                operations: None,
                 from_ns: 80_000_000,
                 seed: 1,
                 schedule: 1,
@@ -19063,6 +19313,7 @@ mod tests {
                 delayed_faults: vec![(10_000_000, BranchFault::Pause { node: 0 })],
             },
             LineageStep {
+                operations: None,
                 from_ns: 120_000_000,
                 seed: 2,
                 schedule: 2,
@@ -19142,6 +19393,7 @@ mod tests {
         // Per-candidate errors (e.g. wall timeouts) must NOT be memoized in
         // `tested` so a subsequent round can retry and accept the reduction.
         let one_step = vec![LineageStep {
+            operations: None,
             from_ns: 80_000_000,
             seed: 3,
             schedule: 3,
@@ -19698,6 +19950,7 @@ mod tests {
         // first and rebase onto current_root_ns (including absolute ClogNode
         // deadlines), while invalid entries drop cleanly.
         let step = |from_ns, seed, nemesis, faults: Vec<BranchFault>| LineageStep {
+            operations: None,
             from_ns,
             seed,
             schedule: 1,
@@ -19868,6 +20121,7 @@ mod tests {
         // - Rejects BUGGIFY step when buggify_enabled=false, SetEdgePause when
         //   edge_pause_adaptive=false, and ineligible (driver) node targets.
         let buggify_step = vec![LineageStep {
+            operations: None,
             from_ns: 20_000_000,
             seed: 1,
             schedule: 1,
@@ -19882,6 +20136,7 @@ mod tests {
                 .is_none()
         );
         let ep_step = vec![LineageStep {
+            operations: None,
             from_ns: 20_000_000,
             seed: 1,
             schedule: 1,
@@ -19904,6 +20159,7 @@ mod tests {
         );
         // Reject SetEdgePause with adaptive=false even when adaptive mode is on (#8284).
         let ep_uniform_step = vec![LineageStep {
+            operations: None,
             from_ns: 20_000_000,
             seed: 1,
             schedule: 1,
@@ -20451,6 +20707,7 @@ mod tests {
         let reason = "node n0: lost committed key after replacement".to_string();
         let original = vec![
             LineageStep {
+                operations: None,
                 from_ns: 50_000_000,
                 seed: 1,
                 schedule: 1,
@@ -20905,6 +21162,7 @@ mod tests {
 
         // Persisted corpus rejects StallDisk on diskless node 0, accepts on disk-backed node 1.
         let bad_seed = vec![LineageStep {
+            operations: None,
             from_ns: 10_000_000,
             seed: 1,
             schedule: 1,
@@ -20918,6 +21176,7 @@ mod tests {
             delayed_faults: Vec::new(),
         }];
         let good_seed = vec![LineageStep {
+            operations: None,
             from_ns: 10_000_000,
             seed: 1,
             schedule: 1,
@@ -20969,6 +21228,7 @@ mod tests {
         });
         multi_cfg.seed_lineages = vec![vec![
             LineageStep {
+                operations: None,
                 from_ns: 10_000_000,
                 seed: 10,
                 schedule: 1,
@@ -20979,6 +21239,7 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
             LineageStep {
+                operations: None,
                 from_ns: 200_000_000,
                 seed: 11,
                 schedule: 2,

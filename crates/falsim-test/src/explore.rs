@@ -15,6 +15,8 @@ pub struct Explore {
     nemesis_enabled: bool,
     jitter_us: Option<u64>,
     minimize_max_trials: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    warm_until_signal: Option<String>,
 }
 
 impl Explore {
@@ -27,7 +29,15 @@ impl Explore {
             nemesis_enabled: false,
             jitter_us: None,
             minimize_max_trials: None,
+            warm_until_signal: None,
         }
+    }
+
+    /// Checkpoint at [`crate::sim::operations`] and explore its input together
+    /// with schedules, BUGGIFY decisions and enabled faults.
+    pub fn operations(mut self) -> Self {
+        self.warm_until_signal = Some(crate::spec::RUST_OPERATIONS_BARRIER.into());
+        self
     }
 
     /// Also bound search wall time, excluding setup and minimization.
@@ -141,6 +151,16 @@ impl Suite {
         );
         let seed = self.seed.unwrap_or(0);
         let mut options = serde_json::to_value(self.explore)?;
+        if options["warm_until_signal"] == crate::spec::RUST_OPERATIONS_BARRIER {
+            let driver = spec["nodes"]
+                .as_array_mut()
+                .and_then(|nodes| nodes.iter_mut().find(|n| n["role"] == "driver"))
+                .context("missing Rust driver")?;
+            driver["env"]
+                .as_array_mut()
+                .context("missing driver environment")?
+                .push(json!("FALSIM_RUST_OPERATIONS=1"));
+        }
         options["minimize"] = json!(!options["minimize_max_trials"].is_null());
         options["mode"] = json!("guided");
         options["warm_ms"] = json!(0);
