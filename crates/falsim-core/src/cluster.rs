@@ -7246,8 +7246,10 @@ impl ClusterObserver for InMemoryJudgeObserver {
             return;
         }
         self.signals.push(signal.clone());
-        if !signal.barrier
-            && self.stop_on_signal.as_deref() == Some(signal.name.as_str())
+        if self
+            .stop_on_signal
+            .as_deref()
+            .is_some_and(|name| crate::explore::matches_warm_signal(name, signal))
         {
             self.signal_matched = true;
         }
