@@ -1,20 +1,64 @@
 //! Guided search for a single libtest driver.
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Replay, Suite, Workload, hotbed, proto::ExploreRequest, server::Server};
 
+/// Faults applied to simulated disks, with latencies in virtual microseconds.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DiskFaults {
+    pub read_latency_us: u64,
+    pub write_latency_us: u64,
+    pub flush_latency_us: u64,
+    pub jitter_us: u64,
+    pub partial_flush_on_crash_ppm: u32,
+    pub torn_write_on_crash_ppm: u32,
+    pub io_error_ppm: u32,
+    pub arm_after_mount: bool,
+    pub fail_writes_only: bool,
+}
+
+/// Coverage reached across all branches of a single test.
+#[derive(Debug, Deserialize)]
+pub struct Coverage {
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub buggify_sites: usize,
+    pub total_branches: usize,
+    pub passed: usize,
+}
+
 /// Guided search budget and perturbations for [`Suite::explore`].
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[must_use]
 pub struct Explore {
     branches: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample_ms: Option<u64>,
+    #[serde(skip)]
+    corpus: Option<std::path::PathBuf>,
     time_budget_ms: Option<u64>,
     buggify: bool,
     nemesis_enabled: bool,
     jitter_us: Option<u64>,
     minimize_max_trials: Option<usize>,
+    warm_until_signal: Option<String>,
+    disk_faults: Option<DiskFaults>,
+    sancov: Option<String>,
+    sancov_nodes: Option<Vec<String>>,
+    trigger_probes: Vec<String>,
+    epoch: Option<u64>,
+    edge_pause_ppm: u32,
+    edge_pause_mode: Option<String>,
+    all: bool,
+    max_failure_groups: Option<usize>,
+    minimize_budget_ms: Option<u64>,
+    #[serde(skip)]
+    check: Option<fn(&Coverage) -> Result<()>>,
+    #[serde(skip)]
+    artifacts: Option<std::path::PathBuf>,
 }
 
 impl Explore {
@@ -22,12 +66,84 @@ impl Explore {
     pub fn new(branches: usize) -> Self {
         Self {
             branches,
-            time_budget_ms: None,
-            buggify: false,
-            nemesis_enabled: false,
-            jitter_us: None,
-            minimize_max_trials: None,
+            ..Self::default()
         }
+    }
+
+    /// Interval between coverage samples in virtual milliseconds.
+    pub fn sample_ms(mut self, ms: u64) -> Self {
+        self.sample_ms = Some(ms);
+        self
+    }
+
+    /// Load an existing local corpus if present and save the updated corpus.
+    /// Give each independently scheduled test its own file.
+    pub fn corpus(mut self, file: impl Into<std::path::PathBuf>) -> Self {
+        self.corpus = Some(file.into());
+        self
+    }
+
+    /// Fork the whole cluster when the guest calls [`crate::sim::checkpoint`].
+    pub fn from_checkpoint(self) -> Self {
+        self.warm_until_signal(crate::sim::CHECKPOINT)
+    }
+
+    /// Wait for an existing program's setup signal before injecting faults.
+    pub fn warm_until_signal(mut self, name: impl Into<String>) -> Self {
+        self.warm_until_signal = Some(name.into());
+        self
+    }
+
+    /// Additional host-side assertions. These cannot override guest failures.
+    pub fn check_coverage(mut self, check: fn(&Coverage) -> Result<()>) -> Self {
+        self.check = Some(check);
+        self
+    }
+
+    /// Preserve reports and reproducers in a separate directory per attempt.
+    pub fn artifacts(mut self, parent: impl Into<std::path::PathBuf>) -> Self {
+        self.artifacts = Some(parent.into());
+        self
+    }
+
+    pub fn disk_faults(mut self, config: DiskFaults) -> Self {
+        self.disk_faults = Some(config);
+        self
+    }
+
+    /// Restrict sanitizer edge guidance to named nodes. Empty disables it.
+    pub fn sanitizer_nodes(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let nodes: Vec<_> = names.into_iter().map(Into::into).collect();
+        self.sancov = Some(if nodes.is_empty() { "none" } else { "all" }.into());
+        self.sancov_nodes = (!nodes.is_empty()).then_some(nodes);
+        self
+    }
+
+    pub fn trigger_probes(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.trigger_probes = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn epoch(mut self, seconds: u64) -> Self {
+        self.epoch = Some(seconds);
+        self
+    }
+
+    pub fn adaptive_edge_pauses(mut self, ppm: u32) -> Self {
+        self.edge_pause_ppm = ppm;
+        self.edge_pause_mode = Some("adaptive".into());
+        self
+    }
+
+    pub fn collect_failures(mut self, groups: usize) -> Self {
+        self.all = true;
+        self.max_failure_groups = Some(groups);
+        self
+    }
+
+    pub fn minimize_budget_ms(mut self, ms: u64) -> Self {
+        self.minimize_budget_ms = Some(ms);
+        self
     }
 
     /// Also bound search wall time, excluding setup and minimization.
@@ -109,10 +225,30 @@ impl Suite {
             options.branches > 0
                 && options.time_budget_ms != Some(0)
                 && options.minimize_max_trials != Some(0)
-                && self.request.max_workers != Some(0),
+                && options.sample_ms != Some(0)
+                && options.minimize_budget_ms != Some(0)
+                && options.max_failure_groups != Some(0)
+                && self.request.max_workers != Some(0)
+                && self.request.wall_timeout_ms != Some(0),
             "search budgets and worker count must be positive"
         );
+        if let Some(name) = &options.warm_until_signal {
+            ensure!(!name.trim().is_empty(), "empty setup signal");
+        }
+        if let Some(faults) = &options.disk_faults {
+            ensure!(
+                faults.io_error_ppm <= 1_000_000
+                    && faults.partial_flush_on_crash_ppm <= 1_000_000
+                    && faults.torn_write_on_crash_ppm <= 1_000_000,
+                "disk fault probability exceeds one million ppm"
+            );
+        }
+        ensure!(
+            options.edge_pause_ppm <= 1_000_000,
+            "invalid edge pause probability"
+        );
         if remote {
+            ensure!(options.corpus.is_none(), "Hotbed cannot load a host corpus");
             for ms in [options.time_budget_ms, self.request.wall_timeout_ms]
                 .into_iter()
                 .flatten()
@@ -140,7 +276,26 @@ impl Suite {
             "remove corpus_out to keep test outputs isolated"
         );
         let seed = self.seed.unwrap_or(0);
-        let mut options = serde_json::to_value(self.explore)?;
+        let search = self.explore.context("missing exploration options")?;
+        if let Some(file) = &search.corpus {
+            ensure!(spec["corpus_in"].is_null(), "conflicting corpus inputs");
+            let file = std::path::absolute(file)?;
+            if file.try_exists()? {
+                spec["corpus_in"] = json!(file);
+            }
+            spec["corpus_out"] = json!(file);
+        }
+        let mut options = serde_json::to_value(&search)?;
+        if let Some(nodes) = &search.sancov_nodes {
+            for node in nodes {
+                ensure!(
+                    spec["nodes"]
+                        .as_array()
+                        .is_some_and(|ns| ns.iter().any(|n| n["name"] == *node)),
+                    "unknown sanitizer node {node}"
+                );
+            }
+        }
         options["minimize"] = json!(!options["minimize_max_trials"].is_null());
         options["mode"] = json!("guided");
         options["warm_ms"] = json!(0);
@@ -157,10 +312,19 @@ impl Suite {
             use std::os::unix::fs::PermissionsExt;
             temp.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let dir = temp.prefix("falsim-explore-").tempdir()?;
-        let result = if remote {
-            hotbed::search(spec, options, dir.path()).await
+        temp.prefix("falsim-explore-");
+        let dir = if let Some(parent) = &search.artifacts {
+            std::fs::create_dir_all(parent)?;
+            temp.tempdir_in(std::path::absolute(parent)?)?
         } else {
+            temp.tempdir()?
+        };
+        let result = if remote {
+            hotbed::search(spec, options, dir.path(), self.test_node.is_some()).await
+        } else {
+            if search.artifacts.is_some() {
+                spec["report_html"] = json!(dir.path().join("report.html"));
+            }
             local_search(
                 server.context("missing local server")?,
                 spec,
@@ -169,11 +333,18 @@ impl Suite {
             )
             .await
         };
-        finish_search(
-            dir,
-            remote,
-            result.and_then(|report| check_report(&report, name, seed)),
-        )
+        let result = result.and_then(|report| {
+            check_report(&report, name, seed)?;
+            if let Some(check) = search.check {
+                check(&serde_json::from_value(report)?)?;
+            }
+            Ok(())
+        });
+        if search.artifacts.is_some() && result.is_ok() {
+            eprintln!("Falsim artifacts: {}", dir.keep().display());
+            return Ok(());
+        }
+        finish_search(dir, remote, result)
     }
 }
 
@@ -192,6 +363,11 @@ async fn local_search(
     spec["repro_out"] = json!(dir.join("repro.json"));
     spec["report_out"] = json!(dir.join("report.json"));
 
+    let driver = spec["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|n| n["role"] == "driver"))
+        .and_then(|n| n["name"].as_str())
+        .context("missing test driver")?;
     let report = server
         .json(
             "Explore",
@@ -201,8 +377,8 @@ async fn local_search(
         )
         .await?;
     if let Some(id) = report["recorded_run_id"].as_str() {
-        match server.logs("falsim-test", id).await {
-            Ok(lines) => eprintln!("falsim-test ({id})\n{lines}"),
+        match server.logs(driver, id).await {
+            Ok(lines) => eprintln!("{driver} ({id})\n{lines}"),
             Err(e) => eprintln!("reading driver logs for {id}: {e:#}"),
         }
     }
@@ -256,6 +432,11 @@ fn check_report(report: &Value, name: &str, seed: u64) -> Result<()> {
         report["first_failure"],
         report["first_error"],
         report["unmet_properties"]
+    );
+    ensure!(
+        report["aborted_reason"].is_null(),
+        "exploration aborted: {}",
+        report["aborted_reason"]
     );
     ensure!(total > 0, "no branches completed within the search budget");
     ensure!(
@@ -320,6 +501,19 @@ mod tests {
             suite.clone().branches(&[]),
             suite.clone().explore(Explore::new(0)),
             suite.clone().explore(Explore::new(1).minimize(0)),
+            suite.clone().explore(Explore::new(1).sample_ms(0)),
+            suite
+                .clone()
+                .explore(Explore::new(1).warm_until_signal(" ")),
+            suite
+                .clone()
+                .explore(Explore::new(1).adaptive_edge_pauses(1_000_001)),
+            suite
+                .clone()
+                .explore(Explore::new(1).disk_faults(DiskFaults {
+                    io_error_ppm: 1_000_001,
+                    ..Default::default()
+                })),
         ] {
             assert!(invalid.validate_search(false).is_err());
         }

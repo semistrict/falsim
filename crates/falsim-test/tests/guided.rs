@@ -119,3 +119,22 @@ fn selected_failure_exports_a_replayable_lineage() -> falsim_test::Result<()> {
     }
     Ok(())
 }
+
+#[falsim_test::test(Suite::default().explore(
+    Explore::new(2).from_checkpoint().check_coverage(|report| {
+        assert_eq!(report.passed, 2);
+        assert!(report.probes.iter().any(|name| name == "after-checkpoint"));
+        Ok(())
+    })
+))]
+#[ignore = "requires Falsim guest images and virtualization"]
+async fn resume_after_setup() -> falsim_test::Result<()> {
+    let before = falsim_test::sim::meta_async().await?;
+    falsim_test::sim::checkpoint_async().await?;
+    sdk::probe!("after-checkpoint");
+    assert_eq!(
+        falsim_test::sim::meta_async().await?["node"],
+        before["node"]
+    );
+    Ok(())
+}

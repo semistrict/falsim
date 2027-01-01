@@ -83,17 +83,73 @@ pub(super) fn check_completion(
     Ok(())
 }
 
-pub(super) async fn append(spec: &mut Value, name: &str, explore: bool) -> Result<()> {
+pub(super) async fn install(
+    spec: &mut Value,
+    name: &str,
+    explore: bool,
+    target: Option<&(String, std::path::PathBuf)>,
+) -> Result<()> {
     let nodes = spec["nodes"]
         .as_array_mut()
         .context("missing workload nodes")?;
+    let filter = name.split_once("::").context("missing Rust crate name")?.1;
+    let mut env = vec![format!("{CASE}={name}")];
+    if explore {
+        env.push("FALSIM_RUST_EXPLORE=1".into());
+    }
+    let command = |program: &str| {
+        json!([
+            program,
+            "--exact",
+            filter,
+            "--include-ignored",
+            "--nocapture",
+            "--test-threads=1"
+        ])
+    };
+    if let Some((node, program)) = target {
+        let program = program.to_str().context("non-UTF8 test path")?;
+        ensure!(program.starts_with('/'), "guest test path must be absolute");
+        ensure!(
+            nodes.iter().filter(|n| n["name"] == *node).count() == 1,
+            "expected one test node named {node}"
+        );
+        ensure!(
+            nodes
+                .iter()
+                .all(|n| n["name"] == *node || n["role"] != "driver"),
+            "another node already supplies a driver"
+        );
+        let driver = nodes
+            .iter_mut()
+            .find(|n| n["name"] == *node)
+            .context("missing test node")?;
+        ensure!(
+            driver["command"].as_array().is_some_and(Vec::is_empty)
+                && driver["entrypoint"].is_null(),
+            "test node must have no command or entrypoint"
+        );
+        let vars = driver["env"]
+            .as_array_mut()
+            .context("missing test node environment")?;
+        ensure!(
+            !vars.iter().filter_map(Value::as_str).any(
+                |s| s.starts_with("FALSIM_RUST_TEST=") || s.starts_with("FALSIM_RUST_EXPLORE=")
+            ),
+            "test node reserves the Rust harness environment"
+        );
+        vars.extend(env.into_iter().map(Value::String));
+        driver["role"] = json!("driver");
+        driver["command"] = command(program);
+        spec["stop_when"] = json!("driver");
+        return Ok(());
+    }
     ensure!(
         nodes
             .iter()
             .all(|n| n["role"] != "driver" && n["name"] != DRIVER),
         "a Rust test provides its own driver. Use Suite::run for a workload with an existing driver"
     );
-    let filter = name.split_once("::").context("missing Rust crate name")?.1;
     let mut mounts = Vec::new();
     let override_bin = std::env::var_os("FALSIM_TEST_BINARY");
     let exe = match override_bin {
@@ -114,13 +170,9 @@ pub(super) async fn append(spec: &mut Value, name: &str, explore: bool) -> Resul
         }
     };
     mounts.push(json!({"source": exe, "target": PROGRAM, "read_only": true}));
-    let mut env = vec![format!("{CASE}={name}")];
-    if explore {
-        env.push("FALSIM_RUST_EXPLORE=1".into());
-    }
     nodes.push(json!({
         "name": DRIVER, "role": "driver", "mounts": mounts,
-        "command": [PROGRAM, "--exact", filter, "--include-ignored", "--nocapture", "--test-threads=1"],
+        "command": command(PROGRAM),
         "env": env,
     }));
     spec["stop_when"] = json!("driver");
@@ -168,6 +220,53 @@ async fn libraries(exe: &Path) -> Result<Vec<String>> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn prepared_node_preserves_topology_and_rejects_conflicts() -> Result<()> {
+        let original = json!({"nodes":[{"name":"peer","role":"service"},
+            {"name":"client","command":[],"env":["PORT=42"],"disk_mib":64,
+             "ip":"10.0.0.3","root":"disk.erofs","nested_kvm":true}]});
+        let target = ("client".into(), "/bin/driver".into());
+        let mut spec = original.clone();
+        install(&mut spec, "tests::module::one", true, Some(&target)).await?;
+        assert_eq!(spec["nodes"].as_array().unwrap().len(), 2);
+        let client = &spec["nodes"][1];
+        for field in ["disk_mib", "ip", "root", "nested_kvm"] {
+            assert_eq!(client[field], original["nodes"][1][field]);
+        }
+        assert_eq!(client["command"][0], "/bin/driver");
+        assert_eq!(client["command"][2], "module::one");
+        assert_eq!(
+            client["env"],
+            json!([
+                "PORT=42",
+                "FALSIM_RUST_TEST=tests::module::one",
+                "FALSIM_RUST_EXPLORE=1"
+            ])
+        );
+        assert_eq!(client["role"], "driver");
+        assert_eq!(spec["stop_when"], "driver");
+        for (idx, key, value) in [
+            (0, "name", json!("client")),
+            (0, "role", json!("driver")),
+            (1, "name", json!("other")),
+            (1, "command", json!(["busybox"])),
+            (1, "entrypoint", json!(["sh"])),
+            (1, "env", json!(["FALSIM_RUST_TEST=wrong"])),
+            (1, "env", json!(["FALSIM_RUST_EXPLORE=0"])),
+        ] {
+            let mut invalid = original.clone();
+            invalid["nodes"][idx][key] = value;
+            let before = invalid.clone();
+            assert!(
+                install(&mut invalid, "tests::one", true, Some(&target))
+                    .await
+                    .is_err()
+            );
+            assert_eq!(invalid, before);
+        }
+        Ok(())
+    }
+
     fn branch(children: Vec<Value>, reports: Vec<Value>) -> Value {
         json!({
             "index": 0, "depth": 1, "branch": "input", "verdict": "passed",
@@ -201,7 +300,11 @@ mod tests {
         for node in [json!({"role":"driver"}), json!({"name":DRIVER})] {
             let mut spec = json!({"nodes":[node]});
             let original = spec.clone();
-            assert!(append(&mut spec, "crate::case", false).await.is_err());
+            assert!(
+                install(&mut spec, "crate::case", false, None)
+                    .await
+                    .is_err()
+            );
             assert_eq!(spec, original);
         }
     }

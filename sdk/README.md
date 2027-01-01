@@ -503,8 +503,35 @@ Use ordinary tests for explicit guest forks, branch lists, snapshot cache
 keys, fixed schedules and replay of every leaf. Guided tests reject
 incompatible suite options and enabled `FALSIM_VERIFY_REPLAY`. They also
 reject shared `corpus_out` paths. This adapter covers one search per case.
-Use the full exploration interfaces for sharding, disk fault tuning,
-warmup signals and HTML reports.
+Use `Explore::corpus(path)` to reuse a local corpus dedicated to one test.
+Use `Explore::artifacts(dir)` to retain each attempt under its own directory, including successful reports.
+
+#### Start exploration after setup
+
+Use a checkpoint when every branch should begin with the same initialized services.
+
+```rust
+use falsim_test::{Explore, Result, Suite, sim};
+
+#[falsim_test::test(Suite::default().explore(Explore::new(10).from_checkpoint()))]
+fn initialized() -> Result<()> {
+    let node = sim::meta()?["node"].clone();
+    sim::checkpoint()?;
+    assert_eq!(sim::meta()?["node"], node);
+    Ok(())
+}
+```
+
+Wait for services and prepare state before the checkpoint.
+Use `sim::checkpoint_async().await?` in an async test or `Explore::warm_until_signal(name)` if a service already signals readiness.
+Enable fault injection with `buggify()`, `nemesis()` and `disk_faults(DiskFaults { .. })`.
+Select instrumented nodes with `sanitizer_nodes` and watch application probes with `trigger_probes`.
+Use `check_coverage` to assert on aggregate probe names and BUGGIFY site counts after all branches pass.
+
+For a prebuilt guest image containing the matching Linux test binary, use `Suite::new(spec).test_node("client", "/bin/tests")`.
+Leave the client command and entrypoint empty.
+The runner selects the exact test on that node and keeps its image, environment, network, disk and virtualization settings.
+The default remains a separate driver with the test binary mounted automatically.
 
 #### Native Hotbed execution
 
@@ -531,6 +558,11 @@ Use whole seconds for both wall budgets. Services can use
 immutable `cladefs-snap://fsnap-...` roots. Host mounts, local disk images,
 build contexts, local OCI archives, Docker daemon references, packages and local corpora are
 unsupported. A remote error fails the test.
+
+Inside a Hotbed workspace, use a prepared test node with immutable snapshots.
+With `FALSIM_BACKEND=hotbed`, the runner submits it through `HOTBED_FALSIM_URL` without credentials or a local CLI.
+Set `FALSIM_HOTBED_SHARDS` for parallel shards or `FALSIM_HOTBED_NODE` for worker placement.
+Both transports accept per-run `FALSIM_OVERRIDE_FALSIM`, `FALSIM_OVERRIDE_KERNEL` and `FALSIM_OVERRIDE_INITRD` as `URL#SHA256`.
 
 ### Cluster tests and replay
 

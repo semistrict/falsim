@@ -28,10 +28,11 @@ pub use spec::{ClusterSpecFile, ForkBranchResult};
 /// The server keeps the root recording on disk. Its ID appears in the report.
 pub type Report = spec::ForkRunReport;
 
+mod bridge;
 mod driver;
 mod explore;
 mod hotbed;
-pub use explore::Explore;
+pub use explore::{Coverage, DiskFaults, Explore};
 mod server;
 pub mod sim;
 
@@ -104,6 +105,7 @@ struct NodeOverrides {
 #[must_use]
 pub struct Suite {
     workload: Option<Workload>,
+    test_node: Option<(String, PathBuf)>,
     overrides: BTreeMap<String, NodeOverrides>,
     entry_point: Option<PathBuf>,
     seed: Option<u64>,
@@ -129,6 +131,14 @@ impl Suite {
             workload: Some(Workload::Inline(Box::new(spec))),
             ..Self::default()
         }
+    }
+
+    /// Run the annotated case on an existing node whose image contains this
+    /// test executable. The node keeps its identity, disk, files and network.
+    /// Leave its command empty. Other nodes must be services.
+    pub fn test_node(mut self, node: impl Into<String>, program: impl Into<PathBuf>) -> Self {
+        self.test_node = Some((node.into(), program.into()));
+        self
     }
 
     /// Replace a service's command while keeping its image and mounts.
@@ -335,7 +345,18 @@ impl Suite {
         }
         let mut spec = serde_json::to_value(workload)?;
         if let Some(name) = test {
-            driver::append(&mut spec, name, self.explore.is_some()).await?;
+            driver::install(
+                &mut spec,
+                name,
+                self.explore.is_some(),
+                self.test_node.as_ref(),
+            )
+            .await?;
+        } else {
+            ensure!(
+                self.test_node.is_none(),
+                "test_node requires #[falsim_test::test]"
+            );
         }
         spec["entry_point"] = serde_json::to_value(&self.entry_point)?;
         spec["wall_timeout_ms"] = json!(self.request.wall_timeout_ms);

@@ -3,7 +3,7 @@ use std::path::{Component, Path};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::{fs, process::Command};
 
 use crate::ClusterSpecFile;
@@ -42,14 +42,14 @@ fn validate(spec: &ClusterSpecFile) -> Result<()> {
     Ok(())
 }
 
-pub(super) async fn search(spec: Value, options: Value, dir: &Path) -> Result<Value> {
-    let project =
-        std::env::var("HOTBED_PROJECT").context("set HOTBED_PROJECT for Rust test snapshots")?;
-    ensure!(!project.trim().is_empty(), "empty HOTBED_PROJECT");
-    let mut spec: ClusterSpecFile = serde_json::from_value(spec)?;
+async fn stage_driver(
+    spec: &mut ClusterSpecFile,
+    project: &str,
+    arch: &str,
+    dir: &Path,
+) -> Result<()> {
     let mut driver = spec.nodes.pop().context("missing Rust driver")?;
-    validate(&spec)?;
-    let arch = arch()?;
+    validate(spec)?;
     let root = dir.join("root");
     for mount in driver.mounts.drain(..) {
         let relative = Path::new(&mount.target).strip_prefix("/")?;
@@ -74,7 +74,7 @@ pub(super) async fn search(spec: Value, options: Value, dir: &Path) -> Result<Va
             "sync",
             "--json",
             "--project",
-            &project,
+            project,
             "--arch",
             arch,
             "--name",
@@ -103,6 +103,91 @@ pub(super) async fn search(spec: Value, options: Value, dir: &Path) -> Result<Va
     driver.root = Some(reference.into());
     spec.nodes.push(driver);
     fs::remove_dir_all(root).await?;
+    Ok(())
+}
+
+pub(super) struct Placement {
+    pub shards: u32,
+    pub node: Option<String>,
+    pub memory: u64,
+    pub overrides: Value,
+}
+
+impl Placement {
+    fn new(spec: &ClusterSpecFile, jobs: u64) -> Result<Self> {
+        let shards = std::env::var("FALSIM_HOTBED_SHARDS")
+            .unwrap_or_else(|_| "1".into())
+            .parse()?;
+        ensure!(shards > 0, "Hotbed needs at least one shard");
+        let node = std::env::var("FALSIM_HOTBED_NODE")
+            .ok()
+            .filter(|n| !n.is_empty());
+        let mut overrides = json!({});
+        for name in ["falsim", "kernel", "initrd"] {
+            let key = format!("FALSIM_OVERRIDE_{}", name.to_ascii_uppercase());
+            if let Ok(raw) = std::env::var(&key)
+                && !raw.is_empty()
+            {
+                let value = if raw.trim().starts_with('{') {
+                    serde_json::from_str(&raw)?
+                } else {
+                    let (url, sha) = raw.rsplit_once('#').context("expected URL#SHA256")?;
+                    json!({"url":url, "sha256":sha})
+                };
+                ensure!(
+                    value["url"].as_str().is_some_and(|url| !url.is_empty())
+                        && value["sha256"].as_str().is_some_and(
+                            |sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
+                        ),
+                    "invalid {key}"
+                );
+                overrides[name] = value;
+            }
+        }
+        // Account for RAM-backed disks, snapshot and copy-on-write memory.
+        let mib = spec.nodes.iter().fold(0u64, |sum, node| {
+            sum.saturating_add(node.mem_mib.or(spec.mem_mib).unwrap_or(256))
+                .saturating_add(node.disk_mib.unwrap_or_default())
+        });
+        let memory =
+            (mib.saturating_mul(jobs).saturating_mul(3) / 2 + 1024).clamp(4096, 32768) << 20;
+        Ok(Self {
+            shards,
+            node,
+            memory,
+            overrides,
+        })
+    }
+}
+
+pub(super) async fn search(
+    spec: Value,
+    mut options: Value,
+    dir: &Path,
+    staged: bool,
+) -> Result<Value> {
+    let mut spec: ClusterSpecFile = serde_json::from_value(spec)?;
+    let arch = arch()?;
+    let placement = Placement::new(&spec, options["jobs"].as_u64().unwrap_or(1))?;
+    options["sched_fuzz_ppm"] = json!(spec.sched_fuzz_ppm);
+    if let Ok(url) = std::env::var("HOTBED_FALSIM_URL")
+        && !url.is_empty()
+    {
+        ensure!(
+            staged,
+            "Hotbed workspace exploration requires a prepared test_node snapshot"
+        );
+        validate(&spec)?;
+        return crate::bridge::search(&url, &spec, &options, dir, &placement);
+    }
+    let project =
+        std::env::var("HOTBED_PROJECT").context("set HOTBED_PROJECT for Rust test snapshots")?;
+    ensure!(!project.trim().is_empty(), "empty HOTBED_PROJECT");
+    if staged {
+        validate(&spec)?;
+    } else {
+        stage_driver(&mut spec, &project, arch, dir).await?;
+    }
     let spec_path = dir.join("spec.json");
     // Bound the worker even if the harness is killed before it can cancel.
     let timeout = std::env::var_os("FALSIM_HOTBED_TIMEOUT").unwrap_or_else(|| {
@@ -110,10 +195,40 @@ pub(super) async fn search(spec: Value, options: Value, dir: &Path) -> Result<Va
         format!("{}s", (seconds + 600).max(3600)).into()
     });
     fs::write(&spec_path, serde_json::to_vec(&spec)?).await?;
-    let output = Command::new("hotbed")
+    let mut cmd = Command::new("hotbed");
+    cmd.args([
+        "falsim",
+        "explore",
+        "--shards",
+        &placement.shards.to_string(),
+        "--mem",
+        &format!("{}M", placement.memory >> 20),
+        "--cpus",
+        &options["jobs"].to_string(),
+    ]);
+    if let Some(node) = placement.node {
+        cmd.args(["--node", &node]);
+    }
+    for (name, value) in placement
+        .overrides
+        .as_object()
+        .context("missing overrides")?
+    {
+        let url = value["url"].as_str().context("missing override URL")?;
+        let sha = value["sha256"]
+            .as_str()
+            .context("missing override checksum")?;
+        let version = value["version"]
+            .as_str()
+            .map(|v| format!("{v},"))
+            .unwrap_or_default();
+        cmd.args([
+            format!("--{name}-override"),
+            format!("{version}{url},{sha}"),
+        ]);
+    }
+    let output = cmd
         .args([
-            "falsim",
-            "explore",
             "--no-wait",
             "--jq",
             ".id",
