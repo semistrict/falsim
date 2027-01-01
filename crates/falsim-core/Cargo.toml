@@ -14,10 +14,10 @@ workspace = true
 [dependencies]
 tempfile = "3"
 rustix = { version = "1", features = ["fs"] }
-falsim-init = { version = "0.11.1", path = "../falsim-init" }
-falsim-trace = { version = "0.11.1", path = "../falsim-trace", features = ["release-fetch"] }
-falsim-store = { version = "0.11.1", path = "../falsim-store" }
-falsim-vmm = { version = "0.11.1", path = "../falsim-vmm" }
+falsim-init = { version = "0.11.2", path = "../falsim-init" }
+falsim-trace = { version = "0.11.2", path = "../falsim-trace", features = ["release-fetch"] }
+falsim-store = { version = "0.11.2", path = "../falsim-store" }
+falsim-vmm = { version = "0.11.2", path = "../falsim-vmm" }
 # Keyframes and per-session synchronous SQLite metadata store via Diesel.
 bincode = "1"
 diesel = { version = "2", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
