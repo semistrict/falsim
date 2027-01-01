@@ -50,7 +50,19 @@ trap cleanup EXIT
 
 mkdir -p "$LLVM_PREFIX/lib"
 shopt -s nullglob
-llvm_libs=("$SYSROOT"/lib/libLLVM*.so* "$SYSROOT"/lib/libLLVM*.dylib)
+case "$(uname -s)" in
+  Darwin)
+    llvm_libs=("$SYSROOT"/lib/libLLVM*.dylib)
+    ;;
+  *)
+    # Prefer the real shared library (`libLLVM.so.*-rust-*`) over the
+    # `libLLVM-*-rust-*.so` linker script stub (`INPUT(libLLVM.so.*)`).
+    llvm_libs=("$SYSROOT"/lib/libLLVM.so.*-rust-*)
+    if [[ ${#llvm_libs[@]} -eq 0 ]]; then
+      llvm_libs=("$SYSROOT"/lib/libLLVM.so.*)
+    fi
+    ;;
+esac
 shopt -u nullglob
 if [[ ${#llvm_libs[@]} -eq 0 ]]; then
   echo "could not locate libLLVM in $SYSROOT/lib" >&2
@@ -81,6 +93,9 @@ if [[ "$have_linker" -eq 0 ]]; then
 fi
 
 if [[ -n "$VENDOR_DIR" ]]; then
+  # Resolve relative destination paths before changing directory into STAGE_DIR.
+  mkdir -p "$VENDOR_DIR"
+  VENDOR_DIR="$(cd "$VENDOR_DIR" && pwd)"
   STAGE_DIR="${TMPDIR:-/tmp}/falsim-bpf-stage-$$"
   mkdir -p "$STAGE_DIR/src" "$STAGE_DIR/falsim-ebpf/src"
   cp "$REPO_ROOT/crates/falsim-core/bpf/Cargo.toml.in" "$STAGE_DIR/Cargo.toml"
@@ -88,7 +103,6 @@ if [[ -n "$VENDOR_DIR" ]]; then
   cp "$REPO_ROOT/crates/falsim-core/bpf/src/inline.rs" "$STAGE_DIR/src/inline.rs"
   cp "$REPO_ROOT/crates/falsim-core/bpf/falsim-ebpf/Cargo.toml.in" "$STAGE_DIR/falsim-ebpf/Cargo.toml"
   cp "$REPO_ROOT/crates/falsim-ebpf/src/lib.rs" "$STAGE_DIR/falsim-ebpf/src/lib.rs"
-  mkdir -p "$VENDOR_DIR"
   SYSROOT_MANIFEST="$SYSROOT/lib/rustlib/src/rust/library/Cargo.toml"
   vendor_args=(--locked)
   if [[ -f "$SYSROOT_MANIFEST" ]]; then

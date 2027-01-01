@@ -92,24 +92,49 @@ fn build_guest_binary(root: &Path) -> bool {
     let sdk_c = repo_root().join("sdk/c");
     let bin = root.join("cladefsd");
 
-    for extra in [&["-O2", "-static", "-pthread"][..], &["-O2", "-pthread"][..]] {
-        let out = Command::new("cc")
-            .args(extra)
-            .arg("-I")
-            .arg(&sdk_c)
-            .arg(&guest_src)
-            .arg("-o")
-            .arg(&bin)
-            .output();
-        if let Ok(o) = out
-            && o.status.success()
-        {
-            break;
+    let in_ci = std::env::var_os("CI").is_some();
+    let static_out = Command::new("cc")
+        .args(["-O2", "-static", "-pthread", "-I"])
+        .arg(&sdk_c)
+        .arg(&guest_src)
+        .arg("-o")
+        .arg(&bin)
+        .output();
+    match static_out {
+        Ok(o) if o.status.success() => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !in_ci => {
+            eprintln!("skipping Aya eBPF KVM test: cc unavailable: {e}");
+            return false;
         }
-    }
-    if !bin.is_file() {
-        eprintln!("skipping Aya eBPF KVM test: cc unavailable or failed");
-        return false;
+        Err(e) => {
+            panic!("failed to invoke cc for {}: {e}", guest_src.display());
+        }
+        Ok(_) => {
+            let dyn_out = Command::new("cc")
+                .args(["-O2", "-pthread", "-I"])
+                .arg(&sdk_c)
+                .arg(&guest_src)
+                .arg("-o")
+                .arg(&bin)
+                .output();
+            match dyn_out {
+                Ok(o) if o.status.success() => {}
+                Ok(o) => {
+                    panic!(
+                        "cc failed compiling {}: {}",
+                        guest_src.display(),
+                        String::from_utf8_lossy(&o.stderr)
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !in_ci => {
+                    eprintln!("skipping Aya eBPF KVM test: cc unavailable: {e}");
+                    return false;
+                }
+                Err(e) => {
+                    panic!("failed to invoke cc for {}: {e}", guest_src.display());
+                }
+            }
+        }
     }
 
     for d in ["bin", "dev", "proc", "sys", "tmp", "data", "falsim/tools/bin"] {
@@ -308,9 +333,17 @@ fn aya_rust_source_compiles_deterministically_and_runs_end_to_end_with_replay() 
 
     let source = aya_detector_source();
 
-    // 1. Verify content-hash caching and bit-for-bit deterministic output across caches.
+    // 1. Verify content-hash caching, isolation from ancestor `.cargo/config.toml`,
+    //    and bit-for-bit deterministic output across separate cache directories.
     let cache_a = tmp.0.join("cache-a");
-    let cache_b = tmp.0.join("cache-b");
+    let poisoned_ancestor = tmp.0.join("poisoned-home");
+    fs::create_dir_all(poisoned_ancestor.join(".cargo")).expect("mkdir poisoned .cargo");
+    fs::write(
+        poisoned_ancestor.join(".cargo/config.toml"),
+        "[build]\nrustc-wrapper = \"/nonexistent/falsim-poison-wrapper\"\n",
+    )
+    .expect("write poisoned ancestor config");
+    let cache_b = poisoned_ancestor.join("cache-b");
     let elf_a1 = match compile_rust_source(&source, &cache_a) {
         Ok(b) => b,
         Err(err) => {

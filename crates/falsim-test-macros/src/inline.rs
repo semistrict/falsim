@@ -1,5 +1,6 @@
 //! Validation and dual-mode preparation (`RustSource` default, `Object` eager)
 //! for `#[falsim_test::ebpf]` inline Aya modules.
+use std::collections::HashMap;
 use std::env;
 use std::fs::{self, File};
 use std::io::{self, Error};
@@ -238,11 +239,33 @@ fn is_standard_fn_attr(name: &str) -> bool {
     )
 }
 
+fn collect_use_tree_aliases(tree: &syn::UseTree, aliases: &mut HashMap<String, String>) {
+    match tree {
+        syn::UseTree::Path(p) => collect_use_tree_aliases(&p.tree, aliases),
+        syn::UseTree::Group(g) => {
+            for item in &g.items {
+                collect_use_tree_aliases(item, aliases);
+            }
+        }
+        syn::UseTree::Rename(r) => {
+            aliases.insert(r.rename.to_string(), r.ident.to_string());
+        }
+        syn::UseTree::Name(_) | syn::UseTree::Glob(_) => {}
+    }
+}
+
 fn check_items_hooks(
     items: &[Item],
     found_hook: &mut bool,
     has_deferred_hook: &mut bool,
 ) -> io::Result<()> {
+    let mut aliases = HashMap::new();
+    for item in items {
+        if let Item::Use(u) = item {
+            collect_use_tree_aliases(&u.tree, &mut aliases);
+        }
+    }
+
     for item in items {
         match item {
             Item::Fn(func) => {
@@ -250,7 +273,12 @@ fn check_items_hooks(
                     let Some(seg) = attr.path().segments.last() else {
                         continue;
                     };
-                    let attr_name = seg.ident.to_string();
+                    let raw_name = seg.ident.to_string();
+                    let attr_name = if attr.path().segments.len() == 1 {
+                        aliases.get(&raw_name).cloned().unwrap_or(raw_name)
+                    } else {
+                        raw_name
+                    };
                     match attr_name.as_str() {
                         "fentry" | "fexit" => {
                             validate_hook_attr_args(attr, &attr_name, "function")?;
@@ -288,8 +316,8 @@ fn check_items_hooks(
                         }
                         other if !is_standard_fn_attr(other) => {
                             // Could be a renamed/aliased Aya hook macro (e.g.
-                            // `use aya_ebpf::macros::fentry as enter; #[enter(...)]`);
-                            // defer final hook validation to host ELF inspection.
+                            // imported via glob or wrapper macro); defer final
+                            // hook validation to host ELF inspection.
                             *has_deferred_hook = true;
                         }
                         _ => {}
@@ -596,9 +624,11 @@ mod tests {
 
         let aliased_mod: syn::ItemMod = syn::parse2(quote! {
             mod aliased {
-                use aya_ebpf::macros::fentry as enter;
+                use aya_ebpf::macros::{fentry as enter, raw_tracepoint as tracepoint};
                 #[enter(function = "ksys_sync")]
                 pub fn on_sync() -> u32 { 0 }
+                #[tracepoint(tracepoint = "sys_enter")]
+                pub fn on_enter() -> u32 { 0 }
             }
         })
         .unwrap();
@@ -607,6 +637,7 @@ mod tests {
         for bad in [
             quote!(mod empty { #[inline(never)] fn helper() {} }),
             quote!(mod bad { #[kprobe(function = "ksys_sync")] fn a() -> u32 { 0 } }),
+            quote!(mod bad { use aya_ebpf::macros::kprobe as enter; #[enter(function = "ksys_sync")] fn a() -> u32 { 0 } }),
             quote!(mod bad { #[fentry(function = "ksys_sync", sleepable)] fn a() -> u32 { 0 } }),
             quote!(mod bad { #[fentry(function = "bad/name")] fn a() -> u32 { 0 } }),
             quote!(mod bad { #[fentry] fn a() -> u32 { 0 } }),

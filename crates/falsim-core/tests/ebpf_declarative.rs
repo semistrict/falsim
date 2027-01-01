@@ -93,9 +93,17 @@ fn build_declarative_guest(root: &Path) -> bool {
         .arg("-o")
         .arg(&bin)
         .output();
+    let in_ci = std::env::var_os("CI").is_some();
     match cc_out {
         Ok(o) if o.status.success() => {}
-        _ => {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !in_ci => {
+            eprintln!("skipping declarative eBPF test: cc unavailable: {e}");
+            return false;
+        }
+        Err(e) => {
+            panic!("failed to invoke cc for {}: {e}", guest_src.display());
+        }
+        Ok(_) => {
             let dyn_out = Command::new("cc")
                 .args(["-O2", "-pthread", "-I"])
                 .arg(&sdk_c)
@@ -106,15 +114,18 @@ fn build_declarative_guest(root: &Path) -> bool {
             match dyn_out {
                 Ok(o) if o.status.success() => {}
                 Ok(o) => {
-                    eprintln!(
-                        "skipping declarative eBPF test: cc failed: {}",
+                    panic!(
+                        "cc failed compiling {}: {}",
+                        guest_src.display(),
                         String::from_utf8_lossy(&o.stderr)
                     );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && !in_ci => {
+                    eprintln!("skipping declarative eBPF test: cc unavailable: {e}");
                     return false;
                 }
                 Err(e) => {
-                    eprintln!("skipping declarative eBPF test: cc unavailable: {e}");
-                    return false;
+                    panic!("failed to invoke cc for {}: {e}", guest_src.display());
                 }
             }
         }
@@ -711,6 +722,7 @@ fn declarative_ebpf_end_to_end() {
         let bpf_src = manifest_dir.join("tests/guest/ebpf_cov.bpf.c");
         let sdk_c = repo_root.join("sdk/c");
         let bpf_obj = dir.0.join("raw_escape.bpf.o");
+        let in_ci = std::env::var_os("CI").is_some();
         let clang = Command::new("clang")
             .args(["-O2", "-target", "bpf", "-I"])
             .arg(&sdk_c)
@@ -719,9 +731,24 @@ fn declarative_ebpf_end_to_end() {
             .arg("-o")
             .arg(&bpf_obj)
             .output();
-        if let Ok(o) = clang
-            && o.status.success()
-        {
+        let clang_ok = match clang {
+            Ok(o) if o.status.success() => true,
+            Ok(o) => {
+                panic!(
+                    "clang failed compiling {}: {}",
+                    bpf_src.display(),
+                    String::from_utf8_lossy(&o.stderr)
+                );
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && !in_ci => {
+                eprintln!("skipping raw clang BPF object sub-check: clang unavailable: {e}");
+                false
+            }
+            Err(e) => {
+                panic!("failed to invoke clang for {}: {e}", bpf_src.display());
+            }
+        };
+        if clang_ok {
             let obj_bytes = fs::read(&bpf_obj).expect("read raw bpf.o");
             // Note: ebpf_cov.bpf.c initializes cfg.target_pid = 1, wait: when loaded directly
             // without modifying cfg, target_pid == 1 skips non-PID-1 calls, so instead let's

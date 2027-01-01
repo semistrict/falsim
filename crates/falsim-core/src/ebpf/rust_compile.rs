@@ -15,6 +15,7 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
@@ -718,12 +719,69 @@ fn compute_cache_key(source: &str, fingerprint: &str, target_arch: &str) -> Stri
     h.finalize().to_hex().to_string()
 }
 
-/// Builds an isolated Cargo invocation with an explicit allowlisted
-/// environment, pinned `AYA_BPF_TARGET_ARCH`, exact `-Clinker=...`, and
-/// (when offline vendoring is enabled) a private empty `CARGO_HOME`.
+fn has_ancestor_cargo_config(dir: &Path) -> bool {
+    for anc in dir.ancestors() {
+        let dot_cargo = anc.join(".cargo");
+        if dot_cargo.join("config.toml").is_file() || dot_cargo.join("config").is_file() {
+            return true;
+        }
+    }
+    false
+}
+
+/// Private per-build working directory placed outside any ancestor tree
+/// containing `.cargo/config` or `.cargo/config.toml` so Cargo's hierarchical
+/// config discovery cannot inherit ambient host wrappers or `[env]` overrides.
+struct IsolatedWorkDir {
+    path: PathBuf,
+}
+
+impl IsolatedWorkDir {
+    fn create() -> Result<Self> {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
+        let mut candidates = vec![env::temp_dir()];
+        #[cfg(unix)]
+        {
+            let tmp = PathBuf::from("/tmp");
+            if !candidates.contains(&tmp) {
+                candidates.push(tmp);
+            }
+        }
+        let parent = candidates
+            .into_iter()
+            .filter_map(|p| resolve_abs_path(p).ok())
+            .find(|p| p.is_dir() && !has_ancestor_cargo_config(p))
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "cannot create isolated Cargo build directory: every temp root has an ancestor .cargo/config.toml"
+                )
+            })?;
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = parent.join(format!("falsim-ebpf-work-{}-{seq}", std::process::id()));
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("creating isolated eBPF work dir {}", dir.display()))?;
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for IsolatedWorkDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Builds an isolated Cargo invocation running in `work_dir/project` (with no
+/// ancestor `.cargo/config.toml`), an explicit allowlisted environment, pinned
+/// `AYA_BPF_TARGET_ARCH`, exact `-Clinker=...`, and (when offline vendoring is
+/// enabled) a private empty `CARGO_HOME`.
 fn build_cargo_command(
     tc: &ResolvedToolchain,
     cache_dir: &Path,
+    work_dir: &Path,
     project_dir: &Path,
     target_dir: &Path,
     src_file: &Path,
@@ -741,6 +799,14 @@ fn build_cargo_command(
         "build",
         "--locked",
         "--release",
+        "--manifest-path",
+    ])
+    .arg(project_dir.join("Cargo.toml"))
+    .args([
+        "--config",
+        "build.rustc-wrapper=\"\"",
+        "--config",
+        "build.rustc-workspace-wrapper=\"\"",
         "-Z",
         "build-std=core",
         "--target",
@@ -767,7 +833,7 @@ fn build_cargo_command(
     if tc.vendor_dir.is_some() {
         // Private empty CARGO_HOME prevents user ~/.cargo/config.toml or
         // ~/.cargo/registry from influencing offline vendored builds.
-        let isolated_cargo_home = cache_dir.join("cargo-home");
+        let isolated_cargo_home = work_dir.join("cargo-home");
         fs::create_dir_all(&isolated_cargo_home)
             .with_context(|| format!("creating {}", isolated_cargo_home.display()))?;
         cmd.env("CARGO_HOME", &isolated_cargo_home);
@@ -782,6 +848,7 @@ fn build_cargo_command(
 
     let linker_flag = format!("-Clinker={}", tc.bpf_linker.display());
     let remap_cache = format!("--remap-path-prefix={}=/falsim-bpf", cache_dir.display());
+    let remap_work = format!("--remap-path-prefix={}=/falsim-bpf-work", work_dir.display());
     let remap_sysroot = format!(
         "--remap-path-prefix={}=/rustc-sysroot",
         tc.sysroot_lib
@@ -789,7 +856,7 @@ fn build_cargo_command(
             .unwrap_or(&tc.sysroot_lib)
             .display()
     );
-    let encoded_rustflags = format!("{linker_flag}\x1f{remap_cache}\x1f{remap_sysroot}");
+    let encoded_rustflags = format!("{linker_flag}\x1f{remap_cache}\x1f{remap_work}\x1f{remap_sysroot}");
 
     cmd.env("FALSIM_INLINE_MODULE", src_file)
         .env("AYA_BPF_TARGET_ARCH", &tc.target_arch)
@@ -851,7 +918,8 @@ pub fn compile_rust_source(source: &str, cache_dir: &Path) -> Result<Vec<u8>> {
         return Ok(bytes);
     }
 
-    let project_dir = cache_dir.join("project");
+    let work_dir = IsolatedWorkDir::create()?;
+    let project_dir = work_dir.path().join("project");
     let sources_dir = cache_dir.join("sources");
     let target_dir = cache_dir.join("target");
     materialize_template_project(&project_dir, tc.vendor_dir.as_deref())?;
@@ -859,7 +927,14 @@ pub fn compile_rust_source(source: &str, cache_dir: &Path) -> Result<Vec<u8>> {
     let src_file = sources_dir.join(format!("{key}.rs"));
     write_if_changed(&src_file, source)?;
 
-    let mut cmd = build_cargo_command(&tc, &cache_dir, &project_dir, &target_dir, &src_file)?;
+    let mut cmd = build_cargo_command(
+        &tc,
+        &cache_dir,
+        work_dir.path(),
+        &project_dir,
+        &target_dir,
+        &src_file,
+    )?;
 
     let output = cmd
         .output()
@@ -999,12 +1074,30 @@ mod tests {
             target_arch: "aarch64".into(),
             fingerprint: "fp".into(),
         };
+        let work = IsolatedWorkDir::create().unwrap();
+        assert!(
+            !has_ancestor_cargo_config(work.path()),
+            "isolated work dir must have no ancestor .cargo/config.toml"
+        );
+        // Simulate a poisoned ancestor .cargo/config.toml above cache_dir.
+        let poisoned_root = tmp.join("fake-home");
+        fs::create_dir_all(poisoned_root.join(".cargo")).unwrap();
+        fs::write(
+            poisoned_root.join(".cargo/config.toml"),
+            "[build]\nrustc-wrapper = \"/nonexistent/wrapper\"\n",
+        )
+        .unwrap();
+        let poisoned_cache = poisoned_root.join(".local/share/falsim/ebpf");
+        fs::create_dir_all(&poisoned_cache).unwrap();
+        assert!(has_ancestor_cargo_config(&poisoned_cache));
+
         let cmd = build_cargo_command(
             &tc,
-            &tmp,
-            &tmp.join("project"),
-            &tmp.join("target"),
-            &tmp.join("sources/test.rs"),
+            &poisoned_cache,
+            work.path(),
+            &work.path().join("project"),
+            &poisoned_cache.join("target"),
+            &poisoned_cache.join("sources/test.rs"),
         )
         .unwrap();
 
@@ -1021,7 +1114,11 @@ mod tests {
         assert_eq!(envs.get("CARGO_NET_OFFLINE").map(String::as_str), Some("true"));
         assert_eq!(
             envs.get("CARGO_HOME").map(PathBuf::from),
-            Some(tmp.join("cargo-home"))
+            Some(work.path().join("cargo-home"))
+        );
+        assert_eq!(
+            cmd.get_current_dir(),
+            Some(work.path().join("project").as_path())
         );
         let flags = envs.get("CARGO_ENCODED_RUSTFLAGS").expect("rustflags");
         assert!(
