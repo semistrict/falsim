@@ -4251,6 +4251,11 @@ impl ClusterRun {
     /// Evaluates native Rust LTL properties offline over this recorded cluster
     /// run by merge-sorting every node's trace and `network.bin` events into
     /// the shared streaming [`falsim_trace::ltl::LtlMonitor`].
+    ///
+    /// Recorded guest events carry the node's own clock. Fails if that differs
+    /// from cluster time, because events of different nodes then have no known
+    /// order. That happens when a node has clock skew or drift, or was restarted,
+    /// replaced or had its clock adjusted. Check such runs with a guest monitor.
     pub fn evaluate_ltl(
         &self,
         properties: Vec<falsim_trace::ltl::LtlProperty>,
@@ -4265,6 +4270,11 @@ impl ClusterRun {
             node_traces.push((name.clone(), run.trace()?));
         }
         let net_events = self.net_events()?;
+        if let Some(node) = node_off_cluster_time(&self.manifest.nodes, &net_events) {
+            bail!(
+                "cannot evaluate LTL properties offline: the clock of node {node:?} did not follow cluster time (skew, drift, clock fault, restart or replacement)"
+            );
+        }
         Ok(falsim_trace::ltl::LtlMonitor::offline_evaluate(
             properties,
             &node_traces,
@@ -5922,6 +5932,24 @@ pub(crate) struct ReplayCapture {
     pub keyframe: Option<u64>,
 }
 
+/// A node whose recorded event times are not cluster times.
+fn node_off_cluster_time<'a>(
+    nodes: &'a [ClusterNodeManifest],
+    net_events: &[NetEvent],
+) -> Option<&'a str> {
+    let configured = nodes
+        .iter()
+        .find(|n| n.clock_skew_ns != 0 || n.clock_drift_ppm != 0);
+    let changed = net_events.iter().find_map(|event| match event {
+        NetEvent::ClockStep { node, .. }
+        | NetEvent::ClockDrift { node, .. }
+        | NetEvent::NodeRestart { node, .. }
+        | NetEvent::NodeReplace { node, .. } => nodes.get(*node),
+        _ => None,
+    });
+    configured.or(changed).map(|n| n.name.as_str())
+}
+
 struct ReplayObserver<'a> {
     trace: Option<&'a mut crate::tracing::Collector>,
     actual_nodes: Vec<Vec<(u64, Vec<u8>)>>,
@@ -7212,6 +7240,17 @@ impl InMemoryJudgeObserver {
             });
     }
 
+    fn keep_signal(&mut self, signal: falsim_vmm::control::ControlSignal) {
+        if self
+            .stop_on_signal
+            .as_deref()
+            .is_some_and(|name| crate::explore::matches_warm_signal(name, &signal))
+        {
+            self.signal_matched = true;
+        }
+        self.signals.push(signal);
+    }
+
     pub(crate) fn sim_observe(&mut self, obs: crate::guest_ltl::Observation) {
         let (node, key, value) = (obs.node.clone(), obs.key.clone(), obs.value.clone());
         let (ns, step) = (obs.asked_ns, obs.step);
@@ -7499,7 +7538,6 @@ impl ClusterObserver for InMemoryJudgeObserver {
             self.pending_guest_fork.push(signal.clone());
             return;
         }
-        self.signals.push(signal.clone());
         let node_name = self
             .node_names
             .get(signal.node)
@@ -7515,13 +7553,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
         if let Some(mon) = &mut self.ltl {
             mon.on_control_signal(signal.node, &signal.name, &signal.payload, signal.ns);
         }
-        if self
-            .stop_on_signal
-            .as_deref()
-            .is_some_and(|name| crate::explore::matches_warm_signal(name, signal))
-        {
-            self.signal_matched = true;
-        }
+        self.keep_signal(signal.clone());
     }
 
     fn on_quiescent(
@@ -7564,6 +7596,9 @@ impl ClusterObserver for InMemoryJudgeObserver {
         if let Some(slot) = self.node_slice_ns.get_mut(node) {
             *slot = (*slot).max(cluster_ns);
         }
+        if let Some(mon) = &mut self.ltl {
+            mon.note_activity();
+        }
     }
 
     fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
@@ -7601,25 +7636,10 @@ impl ClusterObserver for InMemoryJudgeObserver {
                     tr.push_bytes(node, at_ns, text.as_bytes());
                 }
             }
-            EventKind::Mark { text } => {
-                if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(text)
-                    && let Some(serde_json::Value::Object(obs_map)) = map.get("falsim_obs")
-                {
-                    let node_name = self
-                        .node_names
-                        .get(node)
-                        .cloned()
-                        .unwrap_or_else(|| format!("node{node}"));
-                    for (k, v) in obs_map {
-                        self.sim_events.push_observation(
-                            at_ns,
-                            node_name.clone(),
-                            Some(step),
-                            k.clone(),
-                            v.clone(),
-                        );
-                    }
-                }
+            EventKind::Mark { .. } => {
+                let node_name = self.node_names.get(node).cloned();
+                let node_name = node_name.unwrap_or_else(|| format!("node{node}"));
+                self.sim_events.push_mark(at_ns, &node_name, &event);
                 if let Some(falsim_init::Mark::Exit { status }) =
                     self.init_marks[node].mark(&event)
                 {
@@ -7706,7 +7726,8 @@ impl ClusterObserver for InMemoryJudgeObserver {
                         barrier: false,
                         conn_id: None,
                     };
-                    self.control_signal(&sig);
+                    // The feed and properties already have it from the mark.
+                    self.keep_signal(sig);
                 }
             }
             _ => {}

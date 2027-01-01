@@ -11,7 +11,9 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::hash::{Hash, Hasher};
 
+use falsim_trace::ltl::snapshot::decode_guest_event;
 use falsim_trace::ltl::{
+    SnapshotEvent,
     LtlFact, LtlPropertyResult, LtlPropertyStatus, LtlViolation, ObligationFrontier,
 };
 use falsim_trace::net_log::NetEvent;
@@ -29,6 +31,10 @@ pub(crate) const DEFAULT_MAX_EVENTS_BATCH: usize = 256;
 /// Hard upper bound on a single `POST /sim/feed` batch to keep HTTP responses
 /// bounded.
 pub(crate) const MAX_EVENTS_BATCH: usize = 2048;
+
+/// Encoded event bytes after which a page ends. Guest clients read at most
+/// 32 MiB, and one event is limited by the 64 KiB request that carried it.
+const MAX_BATCH_BYTES: usize = 4 << 20;
 
 /// Deepest nesting the feed stores in one value. JSON readers stop at 128
 /// levels, and a snapshot, a feed page and a report each wrap values further.
@@ -132,7 +138,8 @@ struct RecentObservation {
     cluster_ns: u64,
 }
 
-/// Named observations remembered for a caller that lost the reply.
+/// Named observations remembered for a caller that lost the reply. A retry
+/// after this many others counts as new.
 const MAX_RECENT_OBSERVATIONS: usize = 256;
 
 /// Response for a parked feed or observe request.
@@ -498,6 +505,23 @@ impl SimEventLog {
         }
     }
 
+    /// Adds the signal or observations in a guest mark, decoded exactly as
+    /// in-process properties see them.
+    pub(crate) fn push_mark(&mut self, cluster_ns: u64, node: &str, event: &falsim_trace::Event) {
+        for decoded in decode_guest_event(event, false) {
+            let (node, step) = (node.to_string(), Some(event.step));
+            match decoded {
+                SnapshotEvent::Signal { name, payload } => {
+                    self.push_signal(cluster_ns, node, step, &name, &payload);
+                }
+                SnapshotEvent::ObsUpdate { key, value } => {
+                    self.push_observation(cluster_ns, node, step, key, value);
+                }
+                _ => {}
+            }
+        }
+    }
+
     /// Appends a guest/driver control signal into the ordered event feed.
     pub(crate) fn push_signal(
         &mut self,
@@ -612,17 +636,20 @@ impl SimEventLog {
         let has_events = self.latest_seq() > since_seq;
         let cap = max_events.clamp(1, MAX_EVENTS_BATCH);
         let mut batch = Vec::new();
+        let mut bytes = 0;
         for ev in &self.events {
             if ev.seq > since_seq {
-                batch.push(ev.clone());
-                if batch.len() >= cap {
+                let event = json!(ev);
+                bytes += event.to_string().len();
+                batch.push((ev.seq, event));
+                if batch.len() >= cap || bytes >= MAX_BATCH_BYTES {
                     break;
                 }
             }
         }
         let next_seq = batch
             .last()
-            .map(|e| e.seq)
+            .map(|(seq, _)| *seq)
             .unwrap_or_else(|| since_seq.max(self.first_available_seq.saturating_sub(1)));
         let woke_reason = if gap.is_some() {
             "gap"
@@ -637,7 +664,7 @@ impl SimEventLog {
             "next_seq": next_seq,
             "latest_seq": self.latest_seq(),
             "woke_reason": woke_reason,
-            "events": batch,
+            "events": batch.into_iter().map(|(_, event)| event).collect::<Vec<_>>(),
         });
         if let Some(g) = gap {
             out["gap"] = json!(g);
@@ -1004,6 +1031,14 @@ impl GuestLtlTracker {
                     .ok_or_else(|| {
                         format!("{action}: unregistered property {:?}", violation.property_id)
                     })?;
+                if let Some(sent) = monitor.verdicts.get(&violation.property_id)
+                    && sent.status != LtlPropertyStatus::Fail
+                {
+                    return Err(format!(
+                        "violation: {:?} was already reported as {:?}",
+                        sent.id, sent.status
+                    ));
+                }
                 monitor.violated.insert(violation.property_id.clone());
                 let end_ns = violation.violation_ns.max(cluster_ns);
                 let result = prop.result(LtlPropertyStatus::Fail, end_ns, vec![violation]);
@@ -1685,5 +1720,76 @@ mod tests {
         let res = t.finalize(900, false, false, &feed, &nodes());
         assert_eq!(res.len(), 1);
         assert_eq!(res[0].id, "driver_liveness");
+    }
+
+    #[test]
+    fn marks_reach_the_feed_as_properties_see_them() {
+        let mark = |step: u64, text: &str| falsim_trace::Event {
+            step,
+            ns: 1,
+            pid: 1,
+            tid: 1,
+            kind: falsim_trace::EventKind::Mark { text: text.into() },
+        };
+        let mut log = SimEventLog::default();
+        log.note_clock(10);
+        for (step, text) in [
+            r#"{"falsim_obs":{"key":"term","value":7}}"#,
+            r#"{"falsim_obs":{"a":1,"b":2}}"#,
+            r#"{"ready":{"n":1}}"#,
+            "plain text",
+        ]
+        .iter()
+        .enumerate()
+        {
+            log.push_mark(10, "n", &mark(step as u64, text));
+        }
+        let seen: Vec<(&str, &Value)> = log
+            .events
+            .iter()
+            .map(|e| (e.kind.as_str(), &e.payload))
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("observe", &json!({ "key": "term", "value": 7 })),
+                ("observe", &json!({ "key": "a", "value": 1 })),
+                ("observe", &json!({ "key": "b", "value": 2 })),
+                ("signal", &json!({ "name": "ready", "payload": { "n": 1 } })),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_page_ends_before_it_outgrows_a_client() {
+        let mut log = SimEventLog::default();
+        log.note_clock(1);
+        for _ in 0..1_280 {
+            let value = json!("x".repeat(32 * 1024));
+            log.push_observation(1, "n".into(), None, "k".into(), value);
+        }
+        let (mut since, mut pages) = (0, 0);
+        while since < log.latest_seq() {
+            let page = log.build_response(since, MAX_EVENTS_BATCH);
+            assert!(page.to_string().len() < 2 * MAX_BATCH_BYTES);
+            assert!(page["next_seq"].as_u64().unwrap() > since);
+            since = page["next_seq"].as_u64().unwrap();
+            pages += 1;
+        }
+        assert!(pages > 1);
+    }
+
+    #[test]
+    fn a_violation_cannot_contradict_a_verdict_already_sent() {
+        let mut t = GuestLtlTracker::default();
+        register(&mut t, 0, &["p", "q"]);
+        let part = json!({ "action": "verdicts", "results": [passed("p")] });
+        send(&mut t, 0, 20, &part).unwrap();
+        let report = json!({ "action": "violation", "violation": violation("p") });
+        assert!(send(&mut t, 0, 20, &report).is_err());
+        assert!(t.validate(1, &SimEventLog::default()).is_ok());
+        let other = json!({ "action": "violation", "violation": violation("q") });
+        send(&mut t, 0, 20, &other).unwrap();
+        assert!(t.validate(1, &SimEventLog::default()).is_ok());
     }
 }

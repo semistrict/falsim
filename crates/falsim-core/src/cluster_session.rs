@@ -269,6 +269,9 @@ impl SessionRecorder {
         if let Some(slot) = self.node_slice_ns.get_mut(node) {
             *slot = (*slot).max(cluster_ns);
         }
+        if let Some(mon) = &mut self.ltl {
+            mon.note_activity();
+        }
     }
 
     fn rebuild_init_marks(node_records: &[Vec<(u64, Vec<u8>)>]) -> Vec<falsim_trace::InitMarks> {
@@ -308,25 +311,9 @@ impl SessionRecorder {
         if let Some(mon) = &mut self.ltl {
             mon.on_guest_event(node, &event, at_ns);
         }
-        if let EventKind::Mark { text } = &event.kind
-            && let Ok(serde_json::Value::Object(map)) =
-                serde_json::from_str::<serde_json::Value>(text)
-            && let Some(serde_json::Value::Object(obs_map)) = map.get("falsim_obs")
-        {
-            let node_name = self
-                .node_names
-                .get(node)
-                .cloned()
-                .unwrap_or_else(|| format!("node{node}"));
-            for (k, v) in obs_map {
-                self.sim_events.push_observation(
-                    at_ns,
-                    node_name.clone(),
-                    Some(step),
-                    k.clone(),
-                    v.clone(),
-                );
-            }
+        if matches!(event.kind, EventKind::Mark { .. }) {
+            self.sim_events
+                .push_mark(at_ns, &self.node_names[node], &event);
         }
         match &event.kind {
             EventKind::Output { fd, bytes } => {
@@ -365,7 +352,8 @@ impl SessionRecorder {
                     let seq = self.next_mark_signal_seq;
                     self.next_mark_signal_seq = seq.saturating_add(1);
                     let ns = self.node_slice_ns.get(node).copied().unwrap_or(0);
-                    self.record_signal(&ControlSignal {
+                    // The feed and properties already have it from the mark.
+                    self.keep_signal(ControlSignal {
                         seq,
                         ns,
                         node,
@@ -409,11 +397,6 @@ impl SessionRecorder {
             self.pending_guest_fork.push_back(signal.clone());
             return;
         }
-        if let Some(warmup) = &mut self.warmup
-            && crate::explore::matches_warm_signal(&warmup.signal, signal)
-        {
-            warmup.matched = true;
-        }
         let node_name = self
             .node_names
             .get(signal.node)
@@ -429,7 +412,16 @@ impl SessionRecorder {
         if let Some(mon) = &mut self.ltl {
             mon.on_control_signal(signal.node, &signal.name, &signal.payload, signal.ns);
         }
-        self.signals.push(signal.clone());
+        self.keep_signal(signal.clone());
+    }
+
+    fn keep_signal(&mut self, signal: ControlSignal) {
+        if let Some(warmup) = &mut self.warmup
+            && crate::explore::matches_warm_signal(&warmup.signal, &signal)
+        {
+            warmup.matched = true;
+        }
+        self.signals.push(signal);
     }
 }
 
@@ -4679,6 +4671,11 @@ impl ClusterSession {
     /// compacted standalone keyframe without growing `self.keyframes` or
     /// persisting keyframes when `--no-keyframes` (`Keyframes::Skip`) is set.
     pub(crate) fn callback_snapshot(&mut self) -> Result<DecodedSavedSnapshot> {
+        if self.recorder.ltl.is_some() {
+            bail!(
+                "callback forks cannot check in-process LTL properties; use a guest monitor or remove them"
+            );
+        }
         let step = self.cluster.cluster_step();
         let ns = self.cluster.cluster_ns();
         let compacted = if let Some(cb) = self.callback_keyframe.as_mut()
@@ -7572,6 +7569,50 @@ mod saved_snapshot_tests {
     }
 
     #[test]
+    fn one_signal_mark_is_one_event_at_its_own_time() {
+        use falsim_trace::ltl::{LtlProperty, SnapshotView, eventually, named, next};
+        let twice = LtlProperty::new(
+            "twice",
+            eventually(|s: &SnapshotView<'_>| {
+                named("first", s.signal("n0", "ready")).and(next(eventually(
+                    |s: &SnapshotView<'_>| named("second", s.signal("n0", "ready")),
+                )))
+            }),
+        );
+        let mut rec = SessionRecorder::new(vec!["n0".into()], false);
+        rec.set_ltl(vec![twice]);
+        let text = br#"{"ready":1}"#;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&((28 + text.len()) as u32).to_le_bytes());
+        raw.extend_from_slice(&10u16.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&4_950u64.to_le_bytes());
+        raw.extend_from_slice(text);
+        let event = Event::decode(1, &raw).unwrap();
+        rec.note_slice_time(0, 5_100);
+        rec.trace_event(0, 1, 4_950, &event);
+        rec.record_event(0, 1, &raw);
+        rec.note_clock(6_000);
+        assert_eq!(rec.signals.len(), 1);
+        assert_eq!(rec.sim_events.latest_seq(), 1);
+        rec.sim_events.park_waiter(crate::guest_ltl::ParkedEventWaiter {
+            barrier_name: "w".into(),
+            node: 0,
+            asked_ns: 0,
+            since_seq: 0,
+            wait_until_ns: None,
+            max_events: 9,
+        });
+        let page = rec.sim_events.drain_ready_waiters(6_000).remove(0).body;
+        assert_eq!(page["events"][0]["cluster_ns"], 4_950);
+        let res = rec.ltl.as_mut().unwrap().finalize(6_000, false);
+        assert_eq!(res[0].status, falsim_trace::ltl::LtlPropertyStatus::Fail);
+    }
+
+    #[test]
     fn saved_session_state_keeps_the_guest_feed_and_rejects_damage() {
         let legacy = test_encode_saved_session_state(1, "[]");
         let (state, feed) = decode_session_state(&legacy).expect("legacy state");
@@ -7882,10 +7923,15 @@ mod saved_snapshot_tests {
         .expect("write recording");
         drop(db);
 
-        let cluster_run = ClusterRun::open(tmp.path()).expect("open cluster run");
+        let mut cluster_run = ClusterRun::open(tmp.path()).expect("open cluster run");
         let offline = cluster_run
             .evaluate_ltl(props(), true)
             .expect("evaluate ltl offline");
         assert_eq!(offline, online);
+
+        // A node on its own clock has no known order against the others.
+        cluster_run.manifest.nodes[0].clock_drift_ppm = 5;
+        let err = cluster_run.evaluate_ltl(props(), true).unwrap_err();
+        assert!(err.to_string().contains("did not follow cluster time"), "{err}");
     }
 }

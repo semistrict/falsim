@@ -994,4 +994,62 @@ mod tests {
         let encoded = serde_json::to_string(&res[0].violations[0]).unwrap();
         assert!(encoded.len() < 8 * 1024, "{}", encoded.len());
     }
+
+    #[test]
+    fn verdicts_do_not_depend_on_when_time_is_advanced() {
+        let ms = Duration::from_millis;
+        let props = || {
+            vec![
+                LtlProperty::new("next_is_heal", always(|s: &SnapshotView<'_>| {
+                    named("cut", s.net_partition())
+                        .implies(next(|s: &SnapshotView<'_>| named("heal", s.net_heal())))
+                })),
+                LtlProperty::new("timer", always_within(ms(9), pure(true))),
+                LtlProperty::new("short", eventually_within(ms(3), pure(false))),
+            ]
+        };
+        let run = |ticks: &[u64]| {
+            let mut live = LiveMonitor::new(monitor(props()));
+            live.on_net_event(&NetEvent::Partition {
+                ns: 0,
+                blocked_pairs: 1,
+                asymmetric: false,
+            });
+            live.on_net_event(&NetEvent::Heal { ns: 10_000_000 });
+            for tick in ticks {
+                live.advance(*tick);
+            }
+            let res = live.finalize(11_000_000, false);
+            res.into_iter().map(|r| r.status).collect::<Vec<_>>()
+        };
+        use LtlPropertyStatus::{Fail, Pass};
+        let every_ms: Vec<u64> = (0..12).map(|i| i * 1_000_000).collect();
+        for ticks in [&[][..], &[10_000_000], &[11_000_000], &every_ms] {
+            assert_eq!(run(ticks), [Pass, Pass, Fail], "{ticks:?}");
+        }
+    }
+
+    #[test]
+    fn an_idle_cluster_runs_out_of_deadlines() {
+        let quiet = LtlProperty::new("quiet", always(|s: &SnapshotView<'_>| {
+            named("idle", s.quiescent())
+                .implies(always_within(Duration::from_secs(1), pure(true)))
+        }));
+        let mut live = LiveMonitor::new(monitor(vec![quiet]));
+        let mut now = 5;
+        live.on_quiescent(now);
+        let mut jumps = 0;
+        while let Some(wake) = live.next_wake_ns() {
+            assert!(wake > now);
+            now = wake;
+            live.advance(now);
+            live.on_quiescent(now);
+            jumps += 1;
+            assert!(jumps < 5, "the monitor keeps an idle cluster running");
+        }
+        // Once a node has run, being idle again is news.
+        live.note_activity();
+        live.on_quiescent(now + 1);
+        assert!(live.next_wake_ns().is_some());
+    }
 }

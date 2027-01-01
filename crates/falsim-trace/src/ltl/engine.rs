@@ -404,6 +404,17 @@ pub enum Derived<D: Domain> {
 }
 
 impl<D: Domain> Derived<D> {
+    /// Whether this operator's own bound lies before `time`.
+    fn expired(&self, time: D::Time) -> bool {
+        match self {
+            Derived::Once { .. } => false,
+            Derived::Always { end, .. }
+            | Derived::Eventually { end, .. }
+            | Derived::Until { end, .. }
+            | Derived::Release { end, .. } => end.is_some_and(|end| end < time),
+        }
+    }
+
     fn state_mut(&mut self) -> &mut D::State {
         match self {
             Derived::Once { state, .. }
@@ -651,6 +662,8 @@ pub struct Evaluator<'a, D: Domain, Error> {
     max_pending_residuals: Option<usize>,
     /// Antecedents the formula stopped needing before they were decided.
     undecided: Vec<Residual<D>>,
+    /// Time passed but nothing happened: see [`Self::expire`].
+    expiring: bool,
 }
 
 impl<D: Domain, Error> Debug for Evaluator<'_, D, Error> {
@@ -669,7 +682,16 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
             antecedent_hits: 0,
             max_pending_residuals: DEFAULT_MAX_PENDING_RESIDUALS,
             undecided: Vec::new(),
+            expiring: false,
         }
+    }
+
+    /// Resolves only the bounds that `time` has passed. Nothing happened, so
+    /// this is not a step of the trace: `Next` keeps waiting and no predicate is
+    /// evaluated. Applies to every `step` call on this evaluator.
+    pub fn expire(mut self) -> Self {
+        self.expiring = true;
+        self
     }
 
     /// Steps antecedents left undecided by earlier calls, counting those that
@@ -969,6 +991,9 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 }
                 let right_val = self.step_inner(right, time)?;
                 self.evaluate_implies(left_formula, *onset, &left_val, &right_val)
+            }
+            Residual::Derived(derived, _) if self.expiring && !derived.expired(time) => {
+                Value::Residual(residual.clone())
             }
             Residual::Derived(derived, _) => match derived {
                 Derived::Once {

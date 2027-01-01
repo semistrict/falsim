@@ -13182,6 +13182,8 @@ impl Cluster {
                     }
                 }
 
+                // Hearing about quiescence can change what the observer awaits.
+                let next_obs_wake = obs.next_wake_ns();
                 let next_wake = [
                     next_timer,
                     next_rx,

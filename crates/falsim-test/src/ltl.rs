@@ -57,6 +57,9 @@ pub struct FeedBatch {
 
 /// Verdict bytes put in one report, well under the 64 KiB request limit.
 const MAX_VERDICT_BYTES: usize = 32 * 1024;
+/// Id, description and scenario of one property, which share a report with up
+/// to about 20 KiB of evidence.
+const MAX_METADATA_BYTES: usize = 16 * 1024;
 
 /// Guest-side streaming LTL driver wired to `http://falsim/sim/feed`,
 /// `http://falsim/sim/observe`, and `http://falsim/sim/ltl`.
@@ -92,8 +95,11 @@ pub struct GuestMonitor {
     queued_violations: Vec<usize>,
     /// Reports the host has not acknowledged yet, oldest first.
     outbox: VecDeque<Value>,
-    /// Observation whose `observe` call has not succeeded yet, and its number.
-    unconfirmed: Option<Value>,
+    /// Names this object's observations. Unlike `registration`, a monitor that
+    /// takes over another's registration does not share it.
+    instance: String,
+    /// Observation whose `observe` call has not succeeded yet.
+    unconfirmed: Option<Unconfirmed>,
     observations: u64,
     /// Last cursor queued as an acknowledgement.
     acked_seq: u64,
@@ -129,10 +135,11 @@ impl GuestMonitor {
             queued_violations: vec![0; properties.len()],
             monitor: LtlMonitor::new(node_names, properties, true),
             registered_meta,
-            registration: new_registration(),
+            registration: unique_name(),
             cursor_seq: 0,
             last_ns: 0,
             outbox: VecDeque::new(),
+            instance: unique_name(),
             unconfirmed: None,
             observations: 0,
             acked_seq: 0,
@@ -201,6 +208,7 @@ impl GuestMonitor {
     /// Registers this driver and its properties with `POST /sim/ltl`.
     pub fn register(&mut self) -> Result<()> {
         if self.host_id.is_none() {
+            self.check_metadata()?;
             let resp = crate::sim::ltl(self.registration())?;
             self.accept_registration(&resp)?;
         }
@@ -210,6 +218,7 @@ impl GuestMonitor {
     /// Async version of [`GuestMonitor::register`].
     pub async fn register_async(&mut self) -> Result<()> {
         if self.host_id.is_none() {
+            self.check_metadata()?;
             let resp = crate::sim::ltl_async(self.registration()).await?;
             self.accept_registration(&resp)?;
         }
@@ -227,9 +236,12 @@ impl GuestMonitor {
         value: impl Serialize,
     ) -> Result<u64> {
         let request = self.observation(node, key, serde_json::to_value(value)?);
-        let resp = crate::sim::call("observe", request)?;
+        if let Some(request) = request {
+            let resp = crate::sim::call("observe", request)?;
+            self.accept_observation(&resp)?;
+        }
         self.poll()?;
-        self.ensure_consumed(&resp)
+        self.ensure_consumed()
     }
 
     /// Async version of [`GuestMonitor::observe`].
@@ -240,9 +252,12 @@ impl GuestMonitor {
         value: impl Serialize,
     ) -> Result<u64> {
         let request = self.observation(node, key, serde_json::to_value(value)?);
-        let resp = crate::sim::call_async("observe", request).await?;
+        if let Some(request) = request {
+            let resp = crate::sim::call_async("observe", request).await?;
+            self.accept_observation(&resp)?;
+        }
         self.poll_async().await?;
-        self.ensure_consumed(&resp)
+        self.ensure_consumed()
     }
 
     /// Non-blocking drain of every ordered event available from
@@ -353,6 +368,21 @@ impl GuestMonitor {
         &self.monitor
     }
 
+    /// Every later report repeats a property's metadata next to its evidence, so
+    /// refuse now what could not be reported then.
+    fn check_metadata(&self) -> Result<()> {
+        for meta in &self.registered_meta {
+            let size = meta.to_string().len();
+            if size > MAX_METADATA_BYTES {
+                let id: String = meta["id"].as_str().unwrap_or("").chars().take(40).collect();
+                bail!(
+                    "LTL property {id:?} has {size} bytes of id, description and scenario; the limit is {MAX_METADATA_BYTES}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn registration(&self) -> Value {
         json!({
             "action": "register",
@@ -416,17 +446,33 @@ impl GuestMonitor {
         })
     }
 
-    /// Numbers an observation. An identical one that has not succeeded yet keeps
-    /// its number, which is how the host recognizes the retry.
-    fn observation(&mut self, node: Option<&str>, key: &str, value: Value) -> Value {
+    /// Request for an observation, or `None` if the host already has it and only
+    /// reading it back failed. An identical one that has not succeeded yet keeps
+    /// its id, which is how the host recognizes the retry.
+    fn observation(&mut self, node: Option<&str>, key: &str, value: Value) -> Option<Value> {
         let request = json!({ "node": node, "key": key, "value": value });
-        if self.unconfirmed.as_ref() != Some(&request) {
-            self.observations += 1;
-            self.unconfirmed = Some(request.clone());
+        let pending = match self.unconfirmed.take() {
+            Some(pending) if pending.request == request => pending,
+            _ => {
+                self.observations += 1;
+                Unconfirmed { request, seq: None }
+            }
+        };
+        let pending = self.unconfirmed.insert(pending);
+        pending.seq.is_none().then(|| {
+            let mut request = pending.request.clone();
+            request["id"] = json!(format!("{}#{}", self.instance, self.observations));
+            request
+        })
+    }
+
+    fn accept_observation(&mut self, resp: &Value) -> Result<()> {
+        let seq = resp.get("seq").and_then(Value::as_u64);
+        let seq = seq.context("/sim/observe returned no sequence number")?;
+        if let Some(pending) = &mut self.unconfirmed {
+            pending.seq = Some(seq);
         }
-        let mut request = request;
-        request["id"] = json!(format!("{}#{}", self.registration, self.observations));
-        request
+        Ok(())
     }
 
     /// Reads pages through the newest event at the time of the first response.
@@ -515,12 +561,10 @@ impl GuestMonitor {
         Ok(complete)
     }
 
-    fn ensure_consumed(&mut self, observed: &Value) -> Result<u64> {
-        let seq = observed
-            .get("seq")
-            .and_then(Value::as_u64)
-            .context("/sim/observe returned no sequence number")?;
-        if self.cursor_seq < seq {
+    fn ensure_consumed(&mut self) -> Result<u64> {
+        if let Some(seq) = self.unconfirmed.as_ref().and_then(|p| p.seq)
+            && self.cursor_seq < seq
+        {
             bail!(
                 "LTL event feed ended at seq {} before observation {seq}",
                 self.cursor_seq
@@ -602,6 +646,14 @@ impl GuestMonitor {
     }
 }
 
+/// An observation in progress.
+#[derive(Clone, Debug)]
+struct Unconfirmed {
+    request: Value,
+    /// Its place in the feed, once the host has it.
+    seq: Option<u64>,
+}
+
 /// Pages read by one call, through the newest event of its first response.
 #[derive(Debug)]
 struct Drained {
@@ -611,7 +663,7 @@ struct Drained {
 
 /// Distinct for every monitor a node creates, including after a reboot that
 /// repeats process ids.
-fn new_registration() -> String {
+fn unique_name() -> String {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1036,18 +1088,37 @@ mod tests {
     }
 
     #[test]
-    fn a_repeated_observation_keeps_its_id_until_it_succeeds() {
+    fn a_repeated_observation_is_sent_until_the_host_has_it() {
         let mut mon = GuestMonitor::new(vec!["n".into()], vec![]).named("m");
-        let first = mon.observation(None, "k", json!(1));
-        assert_eq!(first["id"], "m#1");
-        assert_eq!(mon.observation(None, "k", json!(1)), first);
-        assert!(mon.ensure_consumed(&json!({ "seq": 1 })).is_err());
-        assert_eq!(mon.observation(None, "k", json!(1)), first);
+        let first = mon.observation(None, "k", json!(1)).unwrap();
+        // The reply was lost, so the same request goes out again.
+        assert_eq!(mon.observation(None, "k", json!(1)).unwrap(), first);
+        mon.accept_observation(&json!({ "seq": 1 })).unwrap();
+        // Reading it back failed. The host must not get it a second time.
+        assert!(mon.ensure_consumed().is_err());
+        assert!(mon.observation(None, "k", json!(1)).is_none());
         mon.cursor_seq = 1;
-        mon.ensure_consumed(&json!({ "seq": 1 })).unwrap();
+        mon.ensure_consumed().unwrap();
         // Confirmed, so the same value again is a new observation.
-        assert_eq!(mon.observation(None, "k", json!(1))["id"], "m#2");
-        assert_eq!(mon.observation(None, "k", json!(2))["id"], "m#3");
+        let second = mon.observation(None, "k", json!(1)).unwrap();
+        assert_ne!(second["id"], first["id"]);
+
+        // A monitor that takes over the registration observes on its own.
+        let mut next = GuestMonitor::new(vec!["n".into()], vec![]).named("m");
+        assert_eq!(next.registration, mon.registration);
+        assert_ne!(next.observation(None, "k", json!(0)).unwrap()["id"], first["id"]);
+    }
+
+    #[test]
+    fn metadata_that_could_not_be_reported_later_is_refused_at_once() {
+        let with = |id: usize, description: usize| {
+            let prop = LtlProperty::new("i".repeat(id), pure(true));
+            let prop = prop.description("d".repeat(description));
+            GuestMonitor::new(vec!["n".into()], vec![prop]).check_metadata()
+        };
+        assert!(with(100, 10_000).is_ok());
+        assert!(with(64_850, 0).is_err());
+        assert!(with(1, 62 * 1024).is_err());
     }
 
     #[test]

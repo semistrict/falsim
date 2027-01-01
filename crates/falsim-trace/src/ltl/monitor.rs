@@ -252,9 +252,9 @@ impl LtlMonitor {
         self.step_all(VirtualTime(self.snapshot.now_ns));
     }
 
-    /// Event-driven timer advancement: if cluster virtual time has crossed any
-    /// active `within` deadline, step the monitor once at `cluster_ns` so timed
-    /// obligations expire promptly without stepping on every slice.
+    /// Expires every bound that `cluster_ns` has passed. This is not an event:
+    /// `next` still waits for one and predicates are not evaluated, so verdicts
+    /// do not depend on when or how often time is advanced.
     pub fn advance_time(&mut self, cluster_ns: u64) {
         if self.finalized {
             return;
@@ -263,7 +263,7 @@ impl LtlMonitor {
             && cluster_ns > deadline
         {
             self.snapshot.apply_time_tick(cluster_ns);
-            self.step_all(VirtualTime(cluster_ns));
+            self.step(VirtualTime(cluster_ns), true);
         }
     }
 
@@ -451,7 +451,8 @@ impl LtlMonitor {
             .collect()
     }
 
-    /// Offline evaluation: merge-sort recorded per-node traces and `network.bin`
+    /// Offline evaluation. Guest events must carry cluster time, which a node's
+    /// own clock only is while nothing has reset or adjusted it. Merge-sort recorded per-node traces and `network.bin`
     /// events by `(cluster_ns, node_idx, step)` and drive the exact same
     /// streaming [`LtlMonitor`].
     pub fn offline_evaluate(
@@ -533,11 +534,16 @@ impl LtlMonitor {
     }
 
     fn step_all(&mut self, time: VirtualTime) {
+        self.step(time, false);
+    }
+
+    fn step(&mut self, time: VirtualTime, expiring: bool) {
         let snapshot = &self.snapshot;
         let stop_on_first = self.stop_on_first_violation;
 
         for prop in &mut self.properties {
-            if prop.terminated && prop.undecided.is_empty() {
+            let started = prop.residual.is_some() || !prop.undecided.is_empty();
+            if (prop.terminated || expiring) && !started {
                 continue;
             }
 
@@ -550,12 +556,16 @@ impl LtlMonitor {
 
             let mut evaluator = Evaluator::new(&mut thunk)
                 .with_max_pending_residuals(prop.max_pending_residuals);
+            if expiring {
+                evaluator = evaluator.expire();
+            }
             let undecided = std::mem::take(&mut prop.undecided);
             let eval_res = evaluator.step_undecided(undecided, time).and_then(|()| {
                 if prop.terminated {
                     return Ok(None);
                 }
                 match &prop.residual {
+                    None if expiring => return Ok(None),
                     None => evaluator.evaluate(&prop.formula, time),
                     Some(res) => evaluator.step(res, time),
                 }
@@ -596,7 +606,7 @@ impl LtlMonitor {
                 Err(EvalError::Thunk(never)) => match never {},
             };
 
-            prop.steps_evaluated = prop.steps_evaluated.saturating_add(1);
+            prop.steps_evaluated = prop.steps_evaluated.saturating_add(usize::from(!expiring));
             match value {
                 Value::True(_) => {
                     close_all_obligations(prop, time);

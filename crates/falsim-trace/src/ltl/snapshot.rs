@@ -836,11 +836,8 @@ pub fn decode_guest_event(ev: &Event, include_full: bool) -> Vec<SnapshotEvent> 
     let mut out = Vec::new();
     match &ev.kind {
         EventKind::Mark { text } => {
-            if let Some(sig) = extract_signal_name(text) {
-                out.push(SnapshotEvent::Signal {
-                    name: sig,
-                    payload: String::new(),
-                });
+            if let Some((name, payload)) = extract_signal(text) {
+                out.push(SnapshotEvent::Signal { name, payload });
             }
             if let Some(mark) = SdkMark::parse(text) {
                 match mark {
@@ -1041,20 +1038,20 @@ pub fn decode_net_event(event: &NetEvent, node_names: &[String]) -> Option<(u64,
     }
 }
 
-fn extract_signal_name(text: &str) -> Option<String> {
+fn extract_signal(text: &str) -> Option<(String, String)> {
     let trimmed = text.trim();
     if trimmed.starts_with('{')
         && let Ok(val) = serde_json::from_str::<Value>(trimmed)
         && let Some(map) = val.as_object()
     {
         if let Some(sig) = map.get("falsim_signal").and_then(Value::as_str) {
-            return Some(sig.to_string());
+            return Some((sig.to_string(), String::new()));
         }
         if map.contains_key("falsim_obs") || map.contains_key("falsim_ebpf") {
             return None;
         }
     }
-    parse_antithesis_signal(text).map(|(name, _)| name)
+    parse_antithesis_signal(text)
 }
 
 /// Extract structured guest observations (`{"falsim_obs": {"k": v, ...}}` or

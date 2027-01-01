@@ -30,6 +30,8 @@ type Key = (u64, u8, usize, u64);
 pub struct LiveMonitor {
     monitor: LtlMonitor,
     waiting: VecDeque<(Key, LiveEvent)>,
+    /// The cluster has been idle since quiescence was last reported.
+    quiet: bool,
 }
 
 impl LiveMonitor {
@@ -37,6 +39,7 @@ impl LiveMonitor {
         Self {
             monitor,
             waiting: VecDeque::new(),
+            quiet: false,
         }
     }
 
@@ -53,10 +56,17 @@ impl LiveMonitor {
         Self {
             monitor: self.monitor.clone_for_branch(),
             waiting: self.waiting.clone(),
+            quiet: self.quiet,
         }
     }
 
+    /// Notes that some node ran.
+    pub fn note_activity(&mut self) {
+        self.quiet = false;
+    }
+
     fn wait(&mut self, key: Key, event: LiveEvent) {
+        self.quiet = false;
         let at = self.waiting.partition_point(|(k, _)| *k <= key);
         self.waiting.insert(at, (key, event));
     }
@@ -90,9 +100,14 @@ impl LiveMonitor {
         self.monitor.advance_time(cluster_ns);
     }
 
+    /// Reports quiescence once per quiet period. A jump to one of this
+    /// monitor's own deadlines changes nothing in the cluster, and repeating the
+    /// event there could open a new deadline each time, forever.
     pub fn on_quiescent(&mut self, cluster_ns: u64) {
         self.apply_while(|ns| ns <= cluster_ns);
-        self.monitor.on_quiescent(cluster_ns);
+        if !std::mem::replace(&mut self.quiet, true) {
+            self.monitor.on_quiescent(cluster_ns);
+        }
     }
 
     /// First instant at which [`Self::advance`] has something to do.

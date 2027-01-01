@@ -472,6 +472,10 @@ pub fn parse_property_event(text: &str) -> Option<SdkPropertyEvent> {
 ///   works across all Antithesis SDKs.
 /// - Single-key custom events (`{"<event_name>": ...}` where the key does not
 ///   start with `"antithesis_"`) map to `(sanitized_name, payload)`.
+///
+/// Each one advances the counter that names control barriers, and recorded
+/// replies refer to those names. Accepting more or fewer marks here breaks
+/// replay of existing recordings.
 pub fn parse_antithesis_signal(text: &str) -> Option<(String, String)> {
     let trimmed = text.trim();
     if !trimmed.starts_with('{') {
@@ -488,7 +492,7 @@ pub fn parse_antithesis_signal(text: &str) -> Option<(String, String)> {
     }
     if map.len() == 1 {
         let (key, val) = map.iter().next()?;
-        if key.starts_with("antithesis_") || key.starts_with("falsim_") {
+        if key.starts_with("antithesis_") {
             return None;
         }
         let name = sanitize_antithesis_id(key, "");
@@ -907,6 +911,10 @@ mod tests {
             None
         );
         assert_eq!(parse_antithesis_signal(r#"{"a":1,"b":2}"#), None);
+        // Recordings made before structured observations count these.
+        for mark in [r#"{"falsim_ready":true}"#, r#"{"falsim_obs":{"k":1}}"#] {
+            assert!(parse_antithesis_signal(mark).is_some(), "{mark}");
+        }
         assert_eq!(parse_antithesis_signal("falsim-sdk 1 always pass x"), None);
     }
 
