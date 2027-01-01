@@ -13,7 +13,7 @@ workspace = true
 
 [dependencies]
 # The marks the guest's init writes into every trace.
-falsim-init = { version = "0.10.0", path = "../falsim-init", default-features = false }
+falsim-init = { version = "0.11.0", path = "../falsim-init", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # Manifests, read by their version first.
 serde_json = "1"
