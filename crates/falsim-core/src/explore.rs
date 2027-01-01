@@ -3559,8 +3559,11 @@ impl WarmCluster {
             }
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
+        if let Some(prefix) = trial.plan.recovery_prefix {
+            prefix.confirm(observer.signals())?;
+        }
         if let Some(at) = self.cluster.switch_config().recovery_at_ns {
-            crate::recovery::check_prefix(
+            trial.observed.recovery_prefix = crate::recovery::check_prefix(
                 at,
                 &outcome,
                 observer.signals(),
@@ -5312,6 +5315,9 @@ fn compute_unmet_properties(properties: &BTreeMap<String, PropertySummary>) -> V
 /// What a search found.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchResult {
+    // Used only when completing the first witness for a cutoff signature.
+    #[serde(skip)]
+    recovery_prefixes: HashMap<String, crate::recovery::Prefix>,
     pub alternatives: Vec<AlternativeReport>,
     pub outcomes: Vec<BranchOutcome>,
     pub corpus: Vec<CorpusEntry>,
@@ -6655,6 +6661,7 @@ struct Burst {
 /// The state every worker thread shares: the virgin map, the corpus, and
 /// what to run next.
 struct Search<'a> {
+    recovery_prefixes: HashMap<String, crate::recovery::Prefix>,
     alternatives: alternatives::Frontier,
     operation_seed: usize,
     operations: Option<&'a operations::Seeds>,
@@ -6801,6 +6808,7 @@ impl<'a> Search<'a> {
             .filter_map(|lin| lin.first().map(|s| (s.seed, s.schedule)))
             .collect();
         Search {
+            recovery_prefixes: HashMap::new(),
             alternatives: Default::default(),
             operation_seed: 0,
             operations,
@@ -8700,6 +8708,11 @@ impl<'a> Search<'a> {
             first.alternatives = alternatives.choices;
         }
         let executed_lineage = apply_executed_lineage(&mut outcome, &job.lineage, executed_steps);
+        if let Some(prefix) = alternatives.recovery_prefix {
+            self.recovery_prefixes
+                .entry(failure_signature(&outcome))
+                .or_insert(prefix);
+        }
         if job.is_seed {
             if executed_lineage.is_empty() {
                 self.corpus_dropped += 1;
@@ -9809,6 +9822,7 @@ impl<'a> Search<'a> {
         persisted_entries.truncate(MAX_PERSISTED_CORPUS_ENTRIES);
 
         SearchResult {
+            recovery_prefixes: self.recovery_prefixes,
             alternatives: self.alternatives.reports,
             outcomes: self.outcomes,
             corpus: self.corpus.into_iter().map(|e| e.report).collect(),
@@ -10453,6 +10467,7 @@ impl ExplorePool {
         wall_timeout: Option<Duration>,
         deadline: Option<Instant>,
         requested: ChoiceMode,
+        recovery_prefix: Option<crate::recovery::Prefix>,
     ) -> BatchEval {
         let mode = self.mode.controls(requested);
         let timeout_ms = wall_timeout.map(|d| d.as_millis().max(1) as u64);
@@ -10497,7 +10512,10 @@ impl ExplorePool {
                         let res = worker
                             .run_with_budget(
                                 &steps,
-                                ChoicePlan::new(mode, lineage),
+                                ChoicePlan {
+                                    recovery_prefix,
+                                    ..ChoicePlan::new(mode, lineage)
+                                },
                                 None,
                                 false,
                                 timeout_ms,
@@ -10613,7 +10631,7 @@ impl ExplorePool {
             0,
             on_progress,
             &mut |batch| {
-                self.run_lineages(batch, template, wall_timeout, deadline, ChoiceMode::Reduce)
+                self.run_lineages(batch, template, wall_timeout, deadline, ChoiceMode::Reduce, None)
             },
         );
         if summary.error.is_none()
@@ -10654,6 +10672,7 @@ impl ExplorePool {
                                 wall_timeout,
                                 deadline,
                                 ChoiceMode::Reduce,
+                                None,
                             )
                         },
                     );
@@ -10977,14 +10996,13 @@ impl MinimizedReproducer {
     /// Single authority validating schema version and required immutable replay
     /// identity fields on both load and replay (#1584).
     pub fn validate(&self) -> Result<()> {
+        let structured = self.warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER);
         anyhow::ensure!(
-            self.mode == ExploreMode::Guided || (alternatives::path(&self.lineage).is_empty()),
+            self.mode == ExploreMode::Guided
+                || (!structured && alternatives::path(&self.lineage).is_empty()),
             "flat reproducer contains guided guest controls"
         );
-        operations::validate_lineage(
-            &self.lineage,
-            self.warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER),
-        )?;
+        operations::validate_lineage(&self.lineage, structured)?;
         if self.format_version != MINIMIZED_REPRODUCER_VERSION {
             bail!(
                 "unsupported minimized reproducer format_version {} (expected {})",
@@ -11610,6 +11628,7 @@ pub fn minimize_reproducer_artifact_with_progress(
         effective_timeout,
         None,
         ChoiceMode::Replay,
+        None,
     );
     if let Some(err) = initial_eval.transport_error {
         bail!("verifying reproducer before minimization: {err}");
@@ -11955,11 +11974,30 @@ fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) ->
 
 // A cutoff is evidence of an observed failure, but not a portable stop.
 // Complete the same prefix before asking the reducer or recorder to use it.
-fn completes_cutoff(candidate: &BranchOutcome, prefix: &BranchOutcome) -> bool {
+fn completes_cutoff(
+    candidate: &BranchOutcome,
+    prefix: &BranchOutcome,
+    confirmed: Option<crate::recovery::Prefix>,
+) -> bool {
+    let mut reasons = prefix.failure_reasons.clone();
+    if confirmed.is_some() {
+        // The worker has verified all recovery events through the cutoff.
+        // A rejected write may have shifted the conflicting group's start.
+        for reason in &mut reasons {
+            if let Some(key) = crate::recovery::conflict_key(reason)
+                && let Some(full) = candidate
+                    .failure_reasons
+                    .iter()
+                    .find(|r| crate::recovery::conflict_key(r) == Some(key))
+            {
+                reason.clone_from(full);
+            }
+        }
+    }
     candidate.failed()
         && !candidate.budget_cutoff
         && candidate.stop != ClusterStop::TimedOut
-        && reasons_match_budget_cutoff(&candidate.failure_reasons, &prefix.failure_reasons)
+        && reasons_match_budget_cutoff(&candidate.failure_reasons, &reasons)
         && alternatives::path(&candidate.lineage).starts_with(alternatives::path(&prefix.lineage))
 }
 
@@ -13567,6 +13605,35 @@ pub struct ExploreReport {
     pub outcomes: Vec<BranchOutcome>,
 }
 
+const NO_BRANCH_COMPLETED: &str = "no branch completed before exploration stopped";
+
+impl ExploreReport {
+    // Local and merged results start without a verdict. An older bridge may
+    // omit it too. Keep explicit failures even if newer details are absent.
+    pub(crate) fn finalize_verdict(&mut self) {
+        if self.total_branches == 0 {
+            self.aborted_reason.get_or_insert_with(|| NO_BRANCH_COMPLETED.into());
+        }
+        self.properties_failed |= self.strict_properties && !self.unmet_properties.is_empty();
+        self.verdict = if self.verdict == "failed"
+            || self.failed > 0
+            || self.aborted_reason.is_some()
+            || self.properties_failed
+            || self.alternatives.iter().any(|a| !a.missing.is_empty())
+        {
+            "failed"
+        } else if self.errors > 0
+            || !matches!(self.verdict.as_str(), "" | "passed")
+            || self.passed != self.total_branches
+        {
+            "error"
+        } else {
+            "passed"
+        }
+        .into();
+    }
+}
+
 /// Builds the exact [`BranchConfig`] for one [`LineageStep`] from `template`,
 /// shared by [`SearchState::branch`] and `--record-failure` lineage replay.
 fn lineage_step_branch(template: &BranchConfig, step: &LineageStep) -> BranchConfig {
@@ -14055,10 +14122,10 @@ pub fn explore_cluster_spec(
     };
     let started = Instant::now();
     let mut found = pool.search(&cfg, on_outcome)?;
-    if found.outcomes.is_empty() && effective_max_branches > 0 {
+    if found.outcomes.is_empty() {
         found
             .aborted_reason
-            .get_or_insert_with(|| "no branch completed before exploration stopped".into());
+            .get_or_insert_with(|| NO_BRANCH_COMPLETED.into());
     }
     let elapsed = started.elapsed();
 
@@ -14092,19 +14159,21 @@ pub fn explore_cluster_spec(
         .filter(|_| minimize_only)
         .map(|b| completion_started + b);
     let needs_witness = usize::from(do_minimize || opts.repro_out.is_some()).max(record_limit);
-    for (_, representative) in grouped.iter_mut().take(needs_witness) {
+    for (group, representative) in grouped.iter_mut().take(needs_witness) {
         if !representative.budget_cutoff {
             continue;
         }
+        let recovery_prefix = found.recovery_prefixes.get(&group.signature).copied();
         let mut replay = pool.run_lineages(
             std::slice::from_ref(&representative.lineage),
             &branch_template,
             opts.wall_timeout,
             completion_deadline,
             ChoiceMode::Guided,
+            recovery_prefix,
         );
         if let Some(Some(full)) = replay.outcomes.pop()
-            && completes_cutoff(&full, representative)
+            && completes_cutoff(&full, representative, recovery_prefix)
         {
             *representative = full;
         }
@@ -14333,18 +14402,6 @@ pub fn explore_cluster_spec(
     let failed = total_branches - passed - errors;
     let unmet_properties = compute_unmet_properties(&found.properties);
     let properties_failed = opts.strict_properties && !unmet_properties.is_empty();
-    let verdict = if failed > 0
-        || found.aborted_reason.is_some()
-        || properties_failed
-        || found.alternatives.iter().any(|a| !a.missing.is_empty())
-    {
-        "failed".to_string()
-    } else if errors > 0 {
-        "error".to_string()
-    } else {
-        "passed".to_string()
-    };
-
     let coverage_digest_path = if let Some(cov_path) = opts.coverage_out.as_ref() {
         let digest = found.coverage_digest.clone().unwrap_or(ExploreCoverageDigest {
             format_version: COVERAGE_DIGEST_VERSION,
@@ -14404,7 +14461,7 @@ pub fn explore_cluster_spec(
         properties: found.properties,
         strict_properties: opts.strict_properties,
         properties_failed,
-        verdict,
+        verdict: String::new(),
         edge_pauses: found.edge_pauses,
         sched_fuzz_events: found.sched_fuzz_events,
         buggify_sites: found.buggify_sites,
@@ -14442,6 +14499,7 @@ pub fn explore_cluster_spec(
         corpus: found.corpus,
         outcomes: found.outcomes,
     };
+    report.finalize_verdict();
     if let Some(ref html_path) = opts.report_html {
         match crate::scorecard::write_campaign_scorecard_html_atomic(html_path, &report) {
             Ok(()) => {
@@ -14748,8 +14806,12 @@ pub fn merge_explore_reports(
         if recorded_run_id.is_none() && r.recorded_run_id.is_some() {
             recorded_run_id = r.recorded_run_id.clone();
         }
-        if aborted_reason.is_none() && r.aborted_reason.is_some() {
-            aborted_reason = r.aborted_reason.clone();
+        // Legacy reports may have no explicit abort. Preserve it at the
+        // shard boundary before summing counts or re-evaluating properties.
+        if aborted_reason.is_none() {
+            aborted_reason = r.aborted_reason.clone().or_else(|| {
+                (r.total_branches == 0).then(|| NO_BRANCH_COMPLETED.into())
+            });
         }
 
         max_features = max_features.max(r.features);
@@ -14867,19 +14929,6 @@ pub fn merge_explore_reports(
         .iter()
         .flat_map(|&i| reports[i].alternatives.clone())
         .collect();
-    let verdict = if failed > 0
-        || total_branches == 0
-        || aborted_reason.is_some()
-        || properties_failed
-        || alternatives.iter().any(|a| !a.missing.is_empty())
-    {
-        "failed".to_string()
-    } else if errors > 0 {
-        "error".to_string()
-    } else {
-        "passed".to_string()
-    };
-
     // Copy the winning shard's reproducer artifact when `--repro-out` is requested.
     let mut reproducer_path: Option<String> = None;
     if let Some(dst) = repro_out {
@@ -14934,7 +14983,7 @@ pub fn merge_explore_reports(
         unmet_properties,
         strict_properties,
         properties_failed,
-        verdict,
+        verdict: String::new(),
         edge_pauses,
         sched_fuzz_events,
         buggify_sites,
@@ -14978,6 +15027,7 @@ pub fn merge_explore_reports(
         corpus,
         outcomes,
     };
+    merged.finalize_verdict();
 
     if let Some(html_path) = report_html {
         match crate::scorecard::write_campaign_scorecard_html_atomic(html_path, &merged) {
@@ -18349,6 +18399,15 @@ mod tests {
         structured.lineage[0].operations = Some(seeds.sequences[0].clone());
         write_reproducer_atomic(&out_path, &structured).unwrap();
         let reloaded = MinimizedReproducer::load(&out_path).unwrap();
+        let mut flat = reloaded.clone();
+        flat.mode = ExploreMode::Flat;
+        assert!(flat.validate().unwrap_err().to_string().contains("flat reproducer"));
+        flat.lineage[0].operations = Some(Vec::new());
+        assert!(flat.validate().is_err());
+        flat.warm_until_signal = None;
+        assert!(flat.validate().is_err());
+        flat.lineage[0].operations = None;
+        flat.validate().unwrap();
         for r in [&structured, &reloaded] {
             let branch = lineage_step_branch(&r.branch_template, &r.lineage[0]);
             let FaultKind::ControlRelease { body, .. } = &branch.faults[0] else {
@@ -18465,8 +18524,24 @@ mod tests {
             ..with_assertion.clone()
         };
         assert!(outcome_matches_failure(&completed_rerun, &with_assertion));
-        assert!(completes_cutoff(&completed_rerun, &with_assertion));
-        assert!(!completes_cutoff(&with_assertion, &with_assertion));
+        assert!(completes_cutoff(&completed_rerun, &with_assertion, None));
+        assert!(!completes_cutoff(&with_assertion, &with_assertion, None));
+
+        // Only cutoff completion can use worker-confirmed prefix evidence.
+        let mut partial = with_assertion.clone();
+        partial.failure_reasons.push("recovery: k: no linearizable register history at 1 ns".into());
+        let mut full = completed_rerun.clone();
+        full.failure_reasons.push("recovery: k: no linearizable register history at 2 ns".into());
+        let confirmed = Some(crate::recovery::Prefix::capture(&[], 0));
+        assert!(!completes_cutoff(&full, &partial, None));
+        assert!(completes_cutoff(&full, &partial, confirmed));
+        let mut changed = full.clone();
+        changed.failure_reasons[1] = "recovery: k: no linearizable register history at 3 ns".into();
+        assert!(!outcome_matches_failure(&changed, &full));
+        changed.failure_reasons[1] = "recovery: other: no linearizable register history at 2 ns".into();
+        assert!(!completes_cutoff(&changed, &partial, confirmed));
+        full.failure_reasons.remove(0);
+        assert!(!completes_cutoff(&full, &partial, confirmed));
         assert!(matches!(
             ExploreMode::Flat.controls(ChoiceMode::Replay),
             ChoiceMode::Off
@@ -20553,21 +20628,46 @@ mod tests {
             }
         };
 
-        let mut empty = make_report(0, 0, 0, &[], &[]);
-        empty.strict_properties = false;
-        let merged =
-            merge_explore_reports(std::slice::from_ref(&empty), &[], None, None, &[]).unwrap();
-        assert_eq!(merged.verdict, "failed");
-        empty.aborted_reason = Some("no branch completed".into());
-        let merged = merge_explore_reports(
-            &[empty, make_report(1, 2, 0, &[], &[])],
-            &[],
-            None,
-            None,
-            &[],
-        )
-        .unwrap();
-        assert_eq!(merged.verdict, "failed");
+        let mut empty = make_report(1, 0, 0, &[], &[]);
+        empty.verdict.clear();
+        let passing = make_report(1, 2, 0, &[], &[]);
+        for (input, expected) in [
+            ("", "passed"),
+            ("passed", "passed"),
+            ("failed", "failed"),
+            ("error", "error"),
+            ("unknown", "error"),
+        ] {
+            let mut remote = passing.clone();
+            remote.verdict = input.into();
+            remote.finalize_verdict();
+            assert_eq!(remote.verdict, expected);
+        }
+        let mut partial = passing.clone();
+        partial.passed -= 1;
+        partial.finalize_verdict();
+        assert_eq!(partial.verdict, "error");
+        let mut strict = make_report(0, 1, 0, &[], &[]);
+        strict.properties_failed = false;
+        strict.verdict.clear();
+        strict.finalize_verdict();
+        assert_eq!(strict.verdict, "failed");
+        let merge = |reports: &[ExploreReport]| {
+            merge_explore_reports(reports, &[], None, None, &[]).unwrap()
+        };
+        let once = merge(std::slice::from_ref(&empty));
+        for input in [empty, once] {
+            let mixed = merge(&[passing.clone(), input]);
+            assert_eq!(mixed.verdict, "failed");
+            assert_eq!(mixed.aborted_reason.as_deref(), Some(NO_BRANCH_COMPLETED));
+            assert_eq!(merge(&[mixed, passing.clone()]).verdict, "failed");
+        }
+        let mut explicit = passing.clone();
+        explicit.aborted_reason = Some("stopped".into());
+        assert_eq!(merge(&[explicit]).aborted_reason.as_deref(), Some("stopped"));
+        // Strict coverage is established by the union of the shards.
+        let missing_property = make_report(0, 1, 0, &[], &[]);
+        assert_eq!(merge(&[missing_property, passing]).verdict, "passed");
 
         let r0_path = dir.join("r0.json");
         let r1_path = dir.join("r1.json");
