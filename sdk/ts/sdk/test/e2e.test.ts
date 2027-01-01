@@ -68,6 +68,49 @@ const liveEnv = process.env.FALSIM_SKIP_E2E === "1" ? null : findLiveFalsimEnv()
 
 describe("live E2E: TypeScript host SDK + TypeScript in-guest SDK", () => {
   test(
+    "verifies one representative of duplicate exploration failures only when recorded",
+    { skip: !liveEnv || process.env.FALSIM_RUN_TS_E2E !== "1" },
+    async () => {
+      assert.ok(liveEnv);
+      const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-verify-"));
+      try {
+        const entryPoint = path.join(tmp, "verify.test.ts");
+        fs.writeFileSync(entryPoint, "");
+        await using cluster = new Cluster({
+          entryPoint,
+          name: "verify",
+          falsimBin: liveEnv.bin,
+          memMib: 128,
+          cores: 1,
+        });
+        cluster.addNode("driver", ["/bin/sh", "-c", "exit 7"], { role: "driver" });
+        const options = { warmMs: 0, branches: 2, jobs: 1, all: true };
+        const skippedPath = path.join(tmp, "skipped.json");
+        const recordedPath = path.join(tmp, "recorded.json");
+        const skipped = await cluster.explore({ ...options, reportOut: skippedPath });
+        assert.equal(skipped.failure_groups?.[0].verification?.status, "unverified");
+        assert.equal(skipped.recorded_run_id, null);
+        const report = await cluster.explore({
+          ...options,
+          recordFailure: true,
+          reportOut: recordedPath,
+        });
+        assert.equal(report.verdict, "failed");
+        assert.equal(report.failure_groups?.length, 1);
+        const group = report.failure_groups[0];
+        assert.equal(group.count, 2);
+        assert.ok(group.recorded_run_id);
+        assert.equal(group.verification?.status, "verified");
+        assert.ok(group.verification.keyframes_compared > 0);
+        const merged = await cluster.mergeReports([skippedPath, recordedPath]);
+        assert.equal(merged.failure_groups?.[0].recorded_run_id, group.recorded_run_id);
+        assert.deepEqual(merged.failure_groups?.[0].verification, group.verification);
+      } finally {
+        fs.rmSync(tmp, { recursive: true, force: true });
+      }
+    },
+  );
+  test(
     "enforces recovery after a signal-triggered fault",
     { skip: !liveEnv || process.env.FALSIM_RUN_TS_E2E !== "1" },
     async () => {

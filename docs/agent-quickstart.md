@@ -43,8 +43,10 @@ pnpm dlx falsim explore examples/fragile-rpc/compose.yaml \
 A failing verdict produces a nonzero exit status. Let the agent inspect the report even if the command fails. An empty or unreadable report means the investigation is incomplete.
 
 ```sh
-jq '{verdict, total_branches, failed, recorded_run_id}' "$report"
+jq '{verdict, total_branches, failed, recorded_run_id, failure_groups}' "$report"
 ```
+
+Check each group's `verification.status`. With `--record-failure`, Falsim records the first failure and replays it once from boot. A `verified` replay matched the node traces, network and fault events, and machine state at every recorded keyframe. The workload still failed. A `diverged` replay shows where the executions differed. It cannot tell you why. See [replay results](../sdk/README.md#exploration-replay-results) for other statuses and recording limits.
 
 ## Inspect the evidence
 

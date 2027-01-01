@@ -27,7 +27,7 @@ import { FieldLabel, Input, Select } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { formatMs, formatNs, notifyStatusChanged, pluralize, shortHash } from "@/lib/utils";
-import type { CampaignJob, ExploreConfig, WorkspaceSpecEntry } from "@/lib/types";
+import type { CampaignJob, ExploreConfig, FailureGroup, WorkspaceSpecEntry } from "@/lib/types";
 import {
   cancelCampaignFn,
   deleteCampaignFn,
@@ -47,6 +47,52 @@ export const Route = createFileRoute("/explore")({
   }),
   component: ExploreCampaignsPage,
 });
+
+function ReplayEvidence({
+  recorded_run_id: id,
+  verification: check,
+}: Pick<FailureGroup, "recorded_run_id" | "verification">) {
+  let result = "Unverified (no verification result in report)";
+  switch (check?.status) {
+    case "verified":
+      result = check.keyframes_compared > 0
+        ? `Verified (${pluralize(check.keyframes_compared, "keyframe", "keyframes")} compared)`
+        : "Unverified (no machine keyframes compared)";
+      break;
+    case "diverged":
+      result = [
+        `Diverged (${pluralize(check.keyframes_compared, "keyframe", "keyframes")} compared)`,
+        ...check.node_diffs,
+        check.net_diff,
+        check.machine_diff,
+      ].filter(Boolean).join("\n");
+      break;
+    case "did_not_reproduce":
+      result = "Failure did not reproduce while recording";
+      break;
+    case "error":
+      result = `Verification error: ${check.message}`;
+      break;
+    case "unverified":
+      result = `Unverified (${check.reason})`;
+  }
+  return (
+    <div className="flex flex-wrap items-start justify-between gap-2 border-t border-border pt-2">
+      <span className="min-w-0 flex-1 whitespace-pre-wrap break-words font-mono text-xs">
+        Replay: {result}
+      </span>
+      {id ? (
+        <Link
+          to="/forensics/$clusterId"
+          params={{ clusterId: id }}
+          className={buttonVariants({ variant: "default", size: "xs" })}
+        >
+          Inspect Recorded Run {shortHash(id, 10)} -&gt;
+        </Link>
+      ) : null}
+    </div>
+  );
+}
 
 const DEFAULT_CONFIG: ExploreConfig = {
   label: "antithesis-fault-lab",
@@ -718,7 +764,7 @@ function ExploreCampaignsPage() {
                   <Switch
                     checked={config.recordFailure}
                     onCheckedChange={(v) => setConfig({ ...config, recordFailure: v })}
-                    label="Record Failures"
+                    label="Record and Verify Failures"
                   />
                   <Switch
                     checked={config.minimize}
@@ -1324,15 +1370,6 @@ function ExploreCampaignsPage() {
                                     {grp.first_depth} @ {formatNs(grp.first_cluster_ns)}
                                   </span>
                                 </div>
-                                {grp.recorded_run_id ? (
-                                  <Link
-                                    to="/forensics/$clusterId"
-                                    params={{ clusterId: grp.recorded_run_id }}
-                                    className={buttonVariants({ variant: "default", size: "xs" })}
-                                  >
-                                    Inspect Recorded Run {shortHash(grp.recorded_run_id, 10)} -&gt;
-                                  </Link>
-                                ) : null}
                               </div>
                               <div className="font-mono text-xs font-semibold text-red-200 break-words">
                                 {grp.signature}
@@ -1344,6 +1381,10 @@ function ExploreCampaignsPage() {
                                   ))}
                                 </ul>
                               ) : null}
+                              <ReplayEvidence {...grp} />
+                              {grp.additional_verifications?.map((entry, i) => (
+                                <ReplayEvidence key={i} {...entry} />
+                              ))}
                             </div>
                           ))
                         )}

@@ -1,3 +1,5 @@
+import type { ExploreFailureGroup } from "../../../sdk/ts/sdk/src/types";
+
 export interface DoctorFinding {
   level: "ok" | "warn" | "fail";
   topic: string;
@@ -415,16 +417,7 @@ export interface PropertySummary {
   branches_false: number;
 }
 
-export interface FailureGroup {
-  signature: string;
-  count: number;
-  first_seed: number;
-  first_schedule: number;
-  first_depth: number;
-  first_cluster_ns: number;
-  failure_reasons: string[];
-  recorded_run_id?: string | null;
-}
+export type FailureGroup = ExploreFailureGroup;
 
 export interface DivergenceDiff {
   fork_at_ns: number;
