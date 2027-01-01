@@ -2222,7 +2222,7 @@ impl Sampler {
                             });
                     if matched {
                         let at_ns = probe_trace
-                            .and_then(|t| t.committed_end(node16, ev.hash, ev.bucket))
+                            .and_then(|t| t.committed_end(node16, ev.hash, ev.time_ns))
                             .unwrap_or(ev.time_ns);
                         trigger_candidates.push((node16, ev.hash, ev.bucket, at_ns));
                     }
@@ -10803,10 +10803,6 @@ pub(crate) fn schedule_recovery(cfg: &mut ClusterConfig, quiesce_at_ns: u64) {
                 adaptive: false,
             },
         );
-        push(
-            &mut cfg.network.faults,
-            FaultKind::SetProbePoints { hashes: Vec::new() },
-        );
     }
     push(&mut cfg.network.faults, FaultKind::Heal);
     push(&mut cfg.network.faults, FaultKind::UnclogAll);
@@ -15053,23 +15049,29 @@ mod tests {
         trace.record(
             0,
             0,
-            50,
             60,
-            &[falsim_vmm::coverage::Event {
-                hash: 11,
-                bucket: 1,
-                time_ns: 60,
+            &[falsim_vmm::cluster::ObservedSliceProbe {
+                event: falsim_vmm::coverage::Event {
+                    hash: 11,
+                    bucket: 1,
+                    time_ns: 60,
+                },
+                start_ns: 50,
+                delayed: false,
             }],
         );
         trace.record(
             1,
             0,
-            70,
             80,
-            &[falsim_vmm::coverage::Event {
-                hash: 22,
-                bucket: 1,
-                time_ns: 80,
+            &[falsim_vmm::cluster::ObservedSliceProbe {
+                event: falsim_vmm::coverage::Event {
+                    hash: 22,
+                    bucket: 1,
+                    time_ns: 80,
+                },
+                start_ns: 70,
+                delayed: false,
             }],
         );
         run.coverage.probe_pairs = trace.pairs(&[]);
@@ -22638,23 +22640,29 @@ mod tests {
         trace.record(
             0,
             0,
-            10_000_000,
             12_000_000,
-            &[falsim_vmm::coverage::Event {
-                hash: 101,
-                bucket: 1,
-                time_ns: 12_000_000,
+            &[falsim_vmm::cluster::ObservedSliceProbe {
+                event: falsim_vmm::coverage::Event {
+                    hash: 101,
+                    bucket: 1,
+                    time_ns: 12_000_000,
+                },
+                start_ns: 10_000_000,
+                delayed: false,
             }],
         );
         trace.record(
             1,
             0,
-            15_000_000,
             17_000_000,
-            &[falsim_vmm::coverage::Event {
-                hash: 202,
-                bucket: 1,
-                time_ns: 17_000_000,
+            &[falsim_vmm::cluster::ObservedSliceProbe {
+                event: falsim_vmm::coverage::Event {
+                    hash: 202,
+                    bucket: 1,
+                    time_ns: 17_000_000,
+                },
+                start_ns: 15_000_000,
+                delayed: false,
             }],
         );
         r0.coverage.probe_pairs = trace.pairs(&[]);
@@ -22698,18 +22706,25 @@ mod tests {
         t_same.record(
             0,
             0,
-            10_000_000,
             12_000_000,
             &[
-                falsim_vmm::coverage::Event {
-                    hash: 301,
-                    bucket: 1,
-                    time_ns: 12_000_000,
+                falsim_vmm::cluster::ObservedSliceProbe {
+                    event: falsim_vmm::coverage::Event {
+                        hash: 301,
+                        bucket: 1,
+                        time_ns: 12_000_000,
+                    },
+                    start_ns: 10_000_000,
+                    delayed: false,
                 },
-                falsim_vmm::coverage::Event {
-                    hash: 302,
-                    bucket: 1,
-                    time_ns: 12_000_000,
+                falsim_vmm::cluster::ObservedSliceProbe {
+                    event: falsim_vmm::coverage::Event {
+                        hash: 302,
+                        bucket: 1,
+                        time_ns: 12_000_000,
+                    },
+                    start_ns: 10_000_000,
+                    delayed: false,
                 },
             ],
         );

@@ -250,9 +250,8 @@ pub trait ClusterObserver {
         &mut self,
         _node: usize,
         _boot: u32,
-        _start_ns: u64,
         _end_ns: u64,
-        _events: &[crate::coverage::Event],
+        _probes: &[ObservedSliceProbe],
     ) {}
 
     /// Whether this observer inspects per-node guest syscall coverage after
@@ -418,13 +417,29 @@ struct SliceEvents {
     serial: Vec<(u64, u8)>,
 }
 
+/// A probe event observed during a committed slice, paired with its
+/// conservative cluster-time claim lower bound and whether its publication
+/// crossed a slice boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ObservedSliceProbe {
+    pub event: crate::coverage::Event,
+    pub start_ns: u64,
+    pub delayed: bool,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ProbeWatch {
+    pending_slots: Vec<usize>,
+    seed_pending: bool,
+}
+
 struct BufferingObserver {
-    probes: Vec<crate::coverage::Event>,
+    probes: crate::coverage::SliceProbes,
     command: bool,
     at_mark: bool,
     step_base: u64,
     wants_trace_records: bool,
-    watch_probes: bool,
+    probe_watch: Option<ProbeWatch>,
     events: SliceEvents,
 }
 
@@ -437,7 +452,15 @@ impl BufferingObserver {
         idle: bool,
         points: Option<&crate::tracepoint::Tracepoints>,
     ) -> Result<Outcome> {
-        let cursor = self.watch_probes.then(|| m.probe_cursor());
+        let probe_pre = self.probe_watch.as_ref().map(|watch| {
+            let start = m.probe_cursor();
+            let prev_pending = if watch.seed_pending {
+                m.unfinished_probe_slots(start)
+            } else {
+                watch.pending_slots.clone()
+            };
+            (start, prev_pending)
+        });
         let outcome = if let Some(points) = points {
             let mut hits = Vec::new();
             let outcome = points.run(m, horizon, steps, idle, self, &mut hits)?;
@@ -446,8 +469,8 @@ impl BufferingObserver {
         } else {
             m.run_cluster_slice(horizon, steps, idle, self)?
         };
-        if let Some(start) = cursor {
-            self.probes = m.slice_probes(start);
+        if let Some((start, prev_pending)) = probe_pre {
+            self.probes = m.slice_probes(start, &prev_pending);
         }
         Ok(outcome)
     }
@@ -480,7 +503,7 @@ impl Observer for BufferingObserver {
 
 #[derive(Serialize, Deserialize)]
 struct SliceReply {
-    probes: Vec<crate::coverage::Event>,
+    probes: crate::coverage::SliceProbes,
     outcome: SliceOutcome,
     meta: NodeMeta,
     events: SliceEvents,
@@ -956,6 +979,7 @@ struct PostBootState {
     buggify: BuggifyConfig,
     edge_pause_ppm: u32,
     edge_pause_adaptive: bool,
+    point_probes: Vec<u64>,
     incarnation: u32,
     coverage_carry: Option<Box<Coverage>>,
 }
@@ -1023,7 +1047,7 @@ enum WorkerReq {
         step_base: u64,
         allow_idle_skip: bool,
         wants_trace_records: bool,
-        watch_probes: bool,
+        probe_watch: Option<ProbeWatch>,
         points: Option<Box<crate::tracepoint::Tracepoints>>,
     },
     DeliverRx {
@@ -1145,6 +1169,7 @@ enum WorkerReq {
         buggify: BuggifyConfig,
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
+        point_probes: Vec<u64>,
         incarnation: u32,
         coverage_carry: Option<Box<Coverage>>,
         deadline: Option<Instant>,
@@ -1166,6 +1191,7 @@ enum WorkerReq {
         buggify: BuggifyConfig,
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
+        point_probes: Vec<u64>,
         incarnation: u32,
         coverage_carry: Option<Box<Coverage>>,
         clear_disk: bool,
@@ -1388,6 +1414,7 @@ fn apply_post_restart_coverage_state(
     buggify: &BuggifyConfig,
     edge_pause_ppm: u32,
     edge_pause_adaptive: bool,
+    point_probes: &[u64],
     incarnation: u32,
     coverage_carry: Option<&Coverage>,
 ) -> Result<Option<Box<Coverage>>> {
@@ -1404,6 +1431,10 @@ fn apply_post_restart_coverage_state(
                 crate::coverage::HDR_EDGE_PAUSE_MODE,
                 &mode.to_le_bytes(),
             )?;
+        }
+        if !point_probes.is_empty() {
+            let encoded = crate::coverage::encode_point_probes(point_probes);
+            m.write_coverage_region(crate::coverage::HDR_POINT_PROBES_COUNT, &encoded)?;
         }
         if incarnation > 0 {
             m.write_coverage_region(
@@ -1643,6 +1674,7 @@ impl RestartTemplate {
         buggify: &BuggifyConfig,
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
+        point_probes: &[u64],
         incarnation: u32,
         coverage_carry: Option<&Coverage>,
         deadline: Option<Instant>,
@@ -1738,6 +1770,7 @@ impl RestartTemplate {
                 buggify,
                 edge_pause_ppm,
                 edge_pause_adaptive,
+                point_probes,
                 incarnation,
                 coverage_carry,
             )?;
@@ -1822,6 +1855,7 @@ fn worker_loop(
                             &pb.buggify,
                             pb.edge_pause_ppm,
                             pb.edge_pause_adaptive,
+                            &pb.point_probes,
                             pb.incarnation,
                             pb.coverage_carry.as_deref(),
                         )?
@@ -1866,6 +1900,7 @@ fn worker_loop(
                 buggify,
                 edge_pause_ppm,
                 edge_pause_adaptive,
+                point_probes,
                 incarnation,
                 coverage_carry,
                 deadline,
@@ -1883,6 +1918,7 @@ fn worker_loop(
                             &buggify,
                             edge_pause_ppm,
                             edge_pause_adaptive,
+                            &point_probes,
                             incarnation,
                             coverage_carry.as_deref(),
                             deadline,
@@ -2068,7 +2104,7 @@ fn worker_loop(
                 step_base,
                 allow_idle_skip,
                 wants_trace_records,
-                watch_probes,
+                probe_watch,
                 points,
             } => {
                 let res = match machine.as_mut() {
@@ -2078,8 +2114,8 @@ fn worker_loop(
                             at_mark: false,
                             step_base,
                             wants_trace_records,
-                            watch_probes,
-                            probes: Vec::new(),
+                            probe_watch,
+                            probes: crate::coverage::SliceProbes::default(),
                             events: SliceEvents::default(),
                         };
                         let should_run = shared_intr
@@ -2882,7 +2918,7 @@ mod proc_worker {
             step_base: u64,
             allow_idle_skip: bool,
             wants_trace_records: bool,
-            watch_probes: bool,
+            probe_watch: Option<ProbeWatch>,
             points: Option<Box<crate::tracepoint::Tracepoints>>,
         },
         DeliverRx {
@@ -2997,6 +3033,7 @@ mod proc_worker {
             buggify: BuggifyConfig,
             edge_pause_ppm: u32,
             edge_pause_adaptive: bool,
+            point_probes: Vec<u64>,
             incarnation: u32,
             coverage_carry: Option<Box<Coverage>>,
             clear_disk: bool,
@@ -3332,7 +3369,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
-                    watch_probes,
+                    probe_watch,
                     points,
                 } => WireReq::RunSlice {
                     slice_id,
@@ -3342,7 +3379,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
-                    watch_probes,
+                    probe_watch,
                     points,
                 },
                 WorkerReq::DeliverRx { frame } => WireReq::DeliverRx { frame },
@@ -3468,6 +3505,7 @@ mod proc_worker {
                     buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    point_probes,
                     incarnation,
                     coverage_carry,
                     clear_disk,
@@ -3481,6 +3519,7 @@ mod proc_worker {
                     buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    point_probes,
                     incarnation,
                     coverage_carry,
                     clear_disk,
@@ -3697,6 +3736,7 @@ mod proc_worker {
                                 &pb.buggify,
                                 pb.edge_pause_ppm,
                                 pb.edge_pause_adaptive,
+                                &pb.point_probes,
                                 pb.incarnation,
                                 pb.coverage_carry.as_deref(),
                             )?
@@ -3838,7 +3878,7 @@ mod proc_worker {
                     step_base,
                     allow_idle_skip,
                     wants_trace_records,
-                    watch_probes,
+                    probe_watch,
                     points,
                 } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -3848,8 +3888,8 @@ mod proc_worker {
                                 at_mark: false,
                                 step_base,
                                 wants_trace_records,
-                                watch_probes,
-                                probes: Vec::new(),
+                                probe_watch,
+                                probes: crate::coverage::SliceProbes::default(),
                                 events: SliceEvents::default(),
                             };
                             let should_run = shared_intr
@@ -4485,6 +4525,7 @@ mod proc_worker {
                     buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    point_probes,
                     incarnation,
                     coverage_carry,
                     clear_disk,
@@ -4511,6 +4552,7 @@ mod proc_worker {
                                 &buggify,
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
+                                &point_probes,
                                 incarnation,
                                 coverage_carry.as_deref(),
                             )?;
@@ -4785,6 +4827,8 @@ struct NodeCheckpointState {
     last_stop: Option<Stop>,
     pending_rx: VecDeque<InFlightFrame>,
     pending_vsock_responses: VecDeque<(u64, Vec<u8>)>,
+    pending_probe_slots: Vec<(usize, u64)>,
+    probe_watch_synced: bool,
     coverage_carry: Option<Box<Coverage>>,
     sched_fuzz_carry: u64,
     sched_fuzz_boot_base: u64,
@@ -4903,6 +4947,12 @@ struct LiveNode {
     pending_rx: VecDeque<InFlightFrame>,
     /// Deferred `virtio-vsock` control responses queued while this node is paused.
     pending_vsock_responses: VecDeque<(u64, Vec<u8>)>,
+    /// Event-ring slots claimed in an earlier slice (`HDR_EVENTS_USED` advanced
+    /// before `EV_HASH` was stored), paired with the claiming slice's start time.
+    pending_probe_slots: Vec<(usize, u64)>,
+    /// True once `pending_probe_slots` is synchronized with guest RAM for the
+    /// current boot (false after snapshot restore or an unwatched slice).
+    probe_watch_synced: bool,
     /// Coverage of the node's earlier boots: a crash takes the node's RAM,
     /// coverage region included, so its counts are kept here and added to
     /// what the next boot counts.
@@ -5297,6 +5347,8 @@ impl LiveNode {
         self.paused = false;
         self.pending_rx.clear();
         self.pending_vsock_responses.clear();
+        self.pending_probe_slots.clear();
+        self.probe_watch_synced = true;
         Ok(power_loss)
     }
 
@@ -5984,6 +6036,7 @@ impl LiveNode {
                     &post_boot.buggify,
                     post_boot.edge_pause_ppm,
                     post_boot.edge_pause_adaptive,
+                    &post_boot.point_probes,
                     post_boot.incarnation,
                     post_boot.coverage_carry.as_deref(),
                 )?
@@ -6204,6 +6257,8 @@ impl LiveNode {
         self.last_stop = None;
         self.pending_rx.clear();
         self.pending_vsock_responses.clear();
+        self.pending_probe_slots.clear();
+        self.probe_watch_synced = true;
         self.sched_fuzz_carry = sched_fuzz_carry;
         self.sched_fuzz_boot_base = sched_fuzz_boot_base;
         if let Some(next_carry) = updated_carry {
@@ -6478,6 +6533,7 @@ impl LiveNode {
         buggify: &BuggifyConfig,
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
+        point_probes: &[u64],
         deadline: Option<Instant>,
         has_cluster_checkpoints: bool,
         carry_override: Option<Box<Coverage>>,
@@ -6497,6 +6553,7 @@ impl LiveNode {
                     buggify: *buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    point_probes: point_probes.to_vec(),
                     incarnation: next_incarnation,
                     coverage_carry: effective_carry,
                 },
@@ -6565,6 +6622,7 @@ impl LiveNode {
                     buggify: *buggify,
                     edge_pause_ppm,
                     edge_pause_adaptive,
+                    point_probes: point_probes.to_vec(),
                     incarnation: next_incarnation,
                     coverage_carry: effective_carry.clone(),
                     clear_disk,
@@ -6622,6 +6680,7 @@ impl LiveNode {
                                 buggify,
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
+                                point_probes,
                                 next_incarnation,
                                 effective_carry.as_deref(),
                                 deadline,
@@ -6668,6 +6727,7 @@ impl LiveNode {
                             buggify,
                             edge_pause_ppm,
                             edge_pause_adaptive,
+                            point_probes,
                             next_incarnation,
                             effective_carry.as_deref(),
                             deadline,
@@ -6716,6 +6776,7 @@ impl LiveNode {
                         buggify: *buggify,
                         edge_pause_ppm,
                         edge_pause_adaptive,
+                        point_probes: point_probes.to_vec(),
                         incarnation: next_incarnation,
                         coverage_carry: effective_carry.clone(),
                         deadline,
@@ -6793,6 +6854,7 @@ impl LiveNode {
                                 buggify: *buggify,
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
+                                point_probes: point_probes.to_vec(),
                                 incarnation: next_incarnation,
                                 coverage_carry: effective_carry.clone(),
                                 clear_disk: disk_cap.is_none(),
@@ -6963,6 +7025,7 @@ impl LiveNode {
                                     buggify: *buggify,
                                     edge_pause_ppm,
                                     edge_pause_adaptive,
+                                    point_probes: point_probes.to_vec(),
                                     incarnation: next_incarnation,
                                     coverage_carry: effective_carry.clone(),
                                     clear_disk,
@@ -7038,6 +7101,7 @@ impl LiveNode {
                         buggify: *buggify,
                         edge_pause_ppm,
                         edge_pause_adaptive,
+                        point_probes: point_probes.to_vec(),
                         incarnation: next_incarnation,
                         coverage_carry: effective_carry,
                     },
@@ -7600,13 +7664,11 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             &buggify,
             self.edge_pause_ppm,
             self.edge_pause_adaptive,
+            &self.point_probes,
             self.deadline,
             self.has_cluster_checkpoints,
             None,
         )?;
-        if !self.point_probes.is_empty() && node.read_coverage_region()?.is_some() {
-            node.set_point_probes(&self.point_probes)?;
-        }
         Ok(node.boot_count)
     }
 
@@ -7710,6 +7772,7 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             &buggify,
             self.edge_pause_ppm,
             self.edge_pause_adaptive,
+            &self.point_probes,
             self.deadline,
             self.has_cluster_checkpoints,
             live_carry,
@@ -7718,9 +7781,6 @@ impl FaultHooks for ClusterFaultHooks<'_> {
             return Err(err);
         }
         node.commit_staged_wipe(wipe_rollback);
-        if !self.point_probes.is_empty() && node.read_coverage_region()?.is_some() {
-            node.set_point_probes(&self.point_probes)?;
-        }
         if was_live {
             node.step_base = node.step_base.saturating_add(prev_steps).saturating_add(1);
         }
@@ -7972,6 +8032,8 @@ impl Cluster {
                     last_stop: None,
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
+                    pending_probe_slots: Vec::new(),
+                    probe_watch_synced: true,
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
@@ -8052,6 +8114,8 @@ impl Cluster {
                     last_stop: None,
                     pending_rx: VecDeque::new(),
                     pending_vsock_responses: VecDeque::new(),
+                    pending_probe_slots: Vec::new(),
+                    probe_watch_synced: true,
                     coverage_carry: None,
                     carry_gen: 0,
                     syscall_clear_gen: 0,
@@ -8078,6 +8142,7 @@ impl Cluster {
         };
         cluster.push_buggify()?;
         cluster.push_edge_pause_ppm()?;
+        cluster.push_point_probes()?;
         Ok(cluster)
     }
 
@@ -8249,6 +8314,8 @@ impl Cluster {
                         .iter()
                         .cloned()
                         .collect(),
+                    pending_probe_slots: Vec::new(),
+                    probe_watch_synced: false,
                     coverage_carry: last_nk.coverage_carry.clone(),
                     carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                     syscall_clear_gen: 0,
@@ -8434,6 +8501,8 @@ impl Cluster {
                 last_stop: None,
                 pending_rx: last_nk.pending_rx.iter().cloned().collect(),
                 pending_vsock_responses: last_nk.pending_vsock_responses.iter().cloned().collect(),
+                pending_probe_slots: Vec::new(),
+                probe_watch_synced: false,
                 coverage_carry: last_nk.coverage_carry.clone(),
                 carry_gen: u64::from(last_nk.coverage_carry.is_some()),
                 syscall_clear_gen: 0,
@@ -8803,6 +8872,8 @@ impl Cluster {
                 last_stop: node.last_stop,
                 pending_rx: node.pending_rx.clone(),
                 pending_vsock_responses: node.pending_vsock_responses.clone(),
+                pending_probe_slots: node.pending_probe_slots.clone(),
+                probe_watch_synced: node.probe_watch_synced,
                 coverage_carry: node.coverage_carry.clone(),
                 sched_fuzz_carry: node.sched_fuzz_carry,
                 sched_fuzz_boot_base: node.sched_fuzz_boot_base,
@@ -9771,6 +9842,8 @@ impl Cluster {
             node.last_stop = ncp.last_stop;
             node.pending_rx = ncp.pending_rx.clone();
             node.pending_vsock_responses = ncp.pending_vsock_responses.clone();
+            node.pending_probe_slots = ncp.pending_probe_slots.clone();
+            node.probe_watch_synced = ncp.probe_watch_synced;
             node.coverage_carry = ncp.coverage_carry.clone();
             node.carry_gen = node.carry_gen.wrapping_add(1);
             node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
@@ -9992,6 +10065,7 @@ impl Cluster {
                 None
             },
         );
+        let had_point_probes = !self.switch.config().point_probes.is_empty();
         self.switch.reconfigure_for_branch(
             self.cluster_ns,
             switch_seed,
@@ -10016,7 +10090,11 @@ impl Cluster {
         }
         self.push_buggify()?;
         self.push_edge_pause_ppm()?;
-        self.push_point_probes()?;
+        if had_point_probes {
+            self.push_point_probes_always()?;
+        } else {
+            self.push_point_probes()?;
+        }
         self.push_sched_fuzz_for_branch(b)?;
         self.bump_active_lease_generations()?;
         for &(hash, active) in &b.force_buggify {
@@ -11293,6 +11371,8 @@ impl Cluster {
             node.pending_rx = last_nk.pending_rx.iter().cloned().collect();
             node.pending_vsock_responses =
                 last_nk.pending_vsock_responses.iter().cloned().collect();
+            node.pending_probe_slots.clear();
+            node.probe_watch_synced = false;
             node.coverage_carry = last_nk.coverage_carry.clone();
             node.carry_gen = node.carry_gen.wrapping_add(1);
             node.syscall_clear_gen = node.syscall_clear_gen.wrapping_add(1);
@@ -12291,6 +12371,8 @@ impl Cluster {
                 n.sched_fuzz_boot_base,
                 n.pending_rx.clone(),
                 n.pending_vsock_responses.clone(),
+                n.pending_probe_slots.clone(),
+                n.probe_watch_synced,
                 n.vm_gen,
                 n.next_vm_gen,
             )
@@ -12373,6 +12455,8 @@ impl Cluster {
                 saved_sf_base,
                 saved_rx,
                 saved_vsock,
+                saved_pending_probes,
+                saved_probe_synced,
                 saved_vm_gen,
                 saved_next_vm_gen,
             ) = saved_node_fields;
@@ -12390,6 +12474,8 @@ impl Cluster {
                 n.sched_fuzz_boot_base = saved_sf_base;
                 n.pending_rx = saved_rx;
                 n.pending_vsock_responses = saved_vsock;
+                n.pending_probe_slots = saved_pending_probes;
+                n.probe_watch_synced = saved_probe_synced;
                 if let RestartTemplate::Ready { active_vm_gen, .. } = &mut n.restart_template {
                     *active_vm_gen = saved_active_template_gen;
                 }
@@ -12454,7 +12540,7 @@ impl Cluster {
                     }
                 }
                 if let Some((cp_id, disk_cp)) = worker_rollback_cp.take() {
-                    let saved_vm_gen = saved_node_fields.9;
+                    let saved_vm_gen = saved_node_fields.11;
                     let n = &mut self.nodes[idx];
                     #[cfg(target_os = "macos")]
                     {
@@ -12510,6 +12596,8 @@ impl Cluster {
                     saved_sf_base,
                     saved_rx,
                     saved_vsock,
+                    saved_pending_probes,
+                    saved_probe_synced,
                     saved_vm_gen,
                     saved_next_vm_gen,
                 ) = saved_node_fields;
@@ -12533,6 +12621,8 @@ impl Cluster {
                         n.sched_fuzz_boot_base = saved_sf_base;
                         n.pending_rx = saved_rx;
                         n.pending_vsock_responses = saved_vsock;
+                        n.pending_probe_slots = saved_pending_probes;
+                        n.probe_watch_synced = saved_probe_synced;
                         if let RestartTemplate::Ready { active_vm_gen, .. } =
                             &mut n.restart_template
                         {
@@ -12582,6 +12672,8 @@ impl Cluster {
                             n.sched_fuzz_boot_base = saved_sf_base;
                             n.pending_rx = saved_rx;
                             n.pending_vsock_responses = saved_vsock;
+                            n.pending_probe_slots = saved_pending_probes;
+                            n.probe_watch_synced = saved_probe_synced;
                             fully_restored = true;
                         }
                     }
@@ -13375,6 +13467,8 @@ impl Cluster {
             let mut all_tx: Vec<(u64, usize, usize, Vec<u8>)> = Vec::new();
             let mut all_vsock: Vec<(u64, usize, usize, u64, Vec<u8>)> = Vec::new();
             let mut made_progress = false;
+            let watch_probes =
+                obs.wants_slice_probes() || !self.switch.config().probe_faults.is_empty();
 
             for (idx, reply) in replies {
                 let prev_steps = self.nodes[idx].total_steps();
@@ -13383,10 +13477,55 @@ impl Cluster {
                 let slice_cns = self.nodes[idx]
                     .cluster_ns
                     .max(self.nodes[idx].local_to_cluster_ns(reply.meta.now));
-                if !reply.probes.is_empty() {
-                    let node = &self.nodes[idx];
-                    obs.slice_probes(idx, node.boot_count, node.cluster_ns, slice_cns, &reply.probes);
-                    self.switch.schedule_probe_faults(slice_cns, &reply.probes);
+                if watch_probes {
+                    let prev_pending = std::mem::take(&mut self.nodes[idx].pending_probe_slots);
+                    let slice_start_ns = self.nodes[idx].cluster_ns;
+                    let boot_start_ns = self.nodes[idx].boot_cluster_ns;
+                    let boot_count = self.nodes[idx].boot_count;
+                    if !reply.probes.published.is_empty() {
+                        let mut observed = Vec::with_capacity(reply.probes.published.len());
+                        let mut fault_events = Vec::with_capacity(reply.probes.published.len());
+                        for sp in &reply.probes.published {
+                            let (start_ns, delayed) = match sp.from_pending_slot {
+                                Some(slot) => {
+                                    let claim_start = prev_pending
+                                        .iter()
+                                        .find(|&&(s, _)| s == slot)
+                                        .map_or(boot_start_ns, |&(_, t)| t);
+                                    (claim_start, true)
+                                }
+                                None => (slice_start_ns, false),
+                            };
+                            observed.push(ObservedSliceProbe {
+                                event: sp.event,
+                                start_ns,
+                                delayed,
+                            });
+                            fault_events.push(sp.event);
+                        }
+                        obs.slice_probes(idx, boot_count, slice_cns, &observed);
+                        self.switch.schedule_probe_faults(slice_cns, &fault_events);
+                    }
+                    self.nodes[idx].pending_probe_slots = reply
+                        .probes
+                        .pending_slots
+                        .into_iter()
+                        .map(|(slot, from_prior)| {
+                            let claim_start = if from_prior {
+                                prev_pending
+                                    .iter()
+                                    .find(|&&(s, _)| s == slot)
+                                    .map_or(boot_start_ns, |&(_, t)| t)
+                            } else {
+                                slice_start_ns
+                            };
+                            (slot, claim_start)
+                        })
+                        .collect();
+                    self.nodes[idx].probe_watch_synced = true;
+                } else {
+                    self.nodes[idx].pending_probe_slots.clear();
+                    self.nodes[idx].probe_watch_synced = false;
                 }
                 obs.node_slice_time(idx, slice_cns);
                 let node = &self.nodes[idx];
@@ -13543,7 +13682,7 @@ impl Cluster {
         allow_idle_skip: bool,
         deadline_expired: Option<&std::sync::atomic::AtomicBool>,
         wants_trace_records: bool,
-        watch_probes: bool,
+        probe_watch: Option<ProbeWatch>,
         points: Option<&crate::tracepoint::Tracepoints>,
     ) -> Result<SliceReply> {
         let mut buf = BufferingObserver {
@@ -13551,8 +13690,8 @@ impl Cluster {
             at_mark: false,
             step_base,
             wants_trace_records,
-            watch_probes,
-            probes: Vec::new(),
+            probe_watch,
+            probes: crate::coverage::SliceProbes::default(),
             events: SliceEvents::default(),
         };
         let outcome = if deadline_expired
@@ -13595,6 +13734,14 @@ impl Cluster {
             let mut dispatched_workers: Vec<(usize, u64)> = Vec::new();
             for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
+                let probe_watch = watch_probes.then(|| ProbeWatch {
+                    pending_slots: self.nodes[idx]
+                        .pending_probe_slots
+                        .iter()
+                        .map(|&(slot, _)| slot)
+                        .collect(),
+                    seed_pending: !self.nodes[idx].probe_watch_synced,
+                });
                 if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
                     let slice_id = w.next_slice_id();
                     w.send(WorkerReq::RunSlice {
@@ -13605,7 +13752,7 @@ impl Cluster {
                         step_base,
                         allow_idle_skip,
                         wants_trace_records,
-                        watch_probes,
+                        probe_watch,
                         points: obs.tracepoints(idx).cloned().map(Box::new),
                     })?;
                     dispatched_workers.push((idx, slice_id));
@@ -13617,6 +13764,14 @@ impl Cluster {
             // spawning an OS thread per slice).
             for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
+                let probe_watch = watch_probes.then(|| ProbeWatch {
+                    pending_slots: self.nodes[idx]
+                        .pending_probe_slots
+                        .iter()
+                        .map(|&(slot, _)| slot)
+                        .collect(),
+                    seed_pending: !self.nodes[idx].probe_watch_synced,
+                });
                 if let NodeBackend::Local(opt) = &mut self.nodes[idx].backend {
                     let m = opt.as_mut().expect("runnable node has a live Machine");
                     let reply = Self::run_local_node_slice(
@@ -13628,7 +13783,7 @@ impl Cluster {
                         allow_idle_skip,
                         deadline_expired,
                         wants_trace_records,
-                        watch_probes,
+                        probe_watch,
                         obs.tracepoints(idx),
                     )?;
                     results.insert(idx, reply);
@@ -13725,6 +13880,14 @@ impl Cluster {
             const INTERRUPT_RETRY: Duration = Duration::from_millis(50);
             for &(idx, horizon_local, horizon_cluster_ns, max_steps, allow_idle_skip) in batch {
                 let step_base = self.nodes[idx].step_base;
+                let probe_watch = watch_probes.then(|| ProbeWatch {
+                    pending_slots: self.nodes[idx]
+                        .pending_probe_slots
+                        .iter()
+                        .map(|&(slot, _)| slot)
+                        .collect(),
+                    seed_pending: !self.nodes[idx].probe_watch_synced,
+                });
                 let reply = match &mut self.nodes[idx].backend {
                     NodeBackend::Local(opt) => {
                         let m = opt.as_mut().expect("runnable node has a live Machine");
@@ -13737,7 +13900,7 @@ impl Cluster {
                             allow_idle_skip,
                             deadline_expired,
                             wants_trace_records,
-                            watch_probes,
+                            probe_watch,
                             obs.tracepoints(idx),
                         )?
                     }
@@ -13751,7 +13914,7 @@ impl Cluster {
                             step_base,
                             allow_idle_skip,
                             wants_trace_records,
-                            watch_probes,
+                            probe_watch,
                             points: obs.tracepoints(idx).cloned().map(Box::new),
                         })?;
                         let resp = if let Some(d) = deadline {
@@ -14561,6 +14724,8 @@ mod tests {
             last_stop: None,
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
+            pending_probe_slots: Vec::new(),
+            probe_watch_synced: true,
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
@@ -15005,6 +15170,8 @@ mod tests {
             last_stop: None,
             pending_rx: VecDeque::new(),
             pending_vsock_responses: VecDeque::new(),
+            pending_probe_slots: Vec::new(),
+            probe_watch_synced: true,
             coverage_carry: None,
             carry_gen: 0,
             syscall_clear_gen: 0,
@@ -16786,5 +16953,146 @@ mod tests {
             cluster.nodes[0].restart_template,
             RestartTemplate::Uninit
         ));
+    }
+
+    #[test]
+    fn replace_node_rolls_back_staged_disk_wipe_when_point_probe_staging_fails() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let saw_point_probes = Arc::new(AtomicBool::new(false));
+        let wiped = Arc::new(AtomicBool::new(false));
+        let rolled_back = Arc::new(AtomicBool::new(false));
+        let committed = Arc::new(AtomicBool::new(false));
+        let post_commit_write = Arc::new(AtomicBool::new(false));
+
+        let sp = saw_point_probes.clone();
+        let wp = wiped.clone();
+        let rb = rolled_back.clone();
+        let cm = committed.clone();
+        let pw = post_commit_write.clone();
+
+        let worker = {
+            #[cfg(target_os = "macos")]
+            {
+                NodeWorker::mock_for_test("n0", move |req| match req {
+                    proc_worker::WireReq::DiskStats => Some(WorkerResp::DiskStats(Some(
+                        crate::disk::DiskStats {
+                            capacity_bytes: 4096,
+                            ..Default::default()
+                        },
+                    ))),
+                    proc_worker::WireReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
+                    proc_worker::WireReq::BeginWipeDisk => {
+                        wp.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::ResultUnit(Ok(())))
+                    }
+                    proc_worker::WireReq::RollbackWipeDisk => {
+                        rb.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::ResultUnit(Ok(())))
+                    }
+                    proc_worker::WireReq::CommitWipeDisk => {
+                        cm.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::ResultUnit(Ok(())))
+                    }
+                    proc_worker::WireReq::Boot { post_boot, .. } => {
+                        if let Some(pb) = post_boot
+                            && pb.point_probes == vec![42]
+                        {
+                            sp.store(true, Ordering::SeqCst);
+                        }
+                        Some(WorkerResp::Booted(Err(anyhow!(
+                            "injected point_probes coverage write failure"
+                        ))))
+                    }
+                    proc_worker::WireReq::WriteCoverage { .. } => {
+                        pw.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::CoverageWritten(Ok(())))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                NodeWorker::mock_for_test("n0", move |req| match req {
+                    WorkerReq::DiskStats => Some(WorkerResp::DiskStats(Some(
+                        crate::disk::DiskStats {
+                            capacity_bytes: 4096,
+                            ..Default::default()
+                        },
+                    ))),
+                    WorkerReq::PrewarmRestartTemplate { .. } => {
+                        Some(WorkerResp::ResultBool(Ok(true)))
+                    }
+                    WorkerReq::SchedFuzzEvents => Some(WorkerResp::ResultU64(Ok(0))),
+                    WorkerReq::BeginWipeDisk => {
+                        wp.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::ResultUnit(Ok(())))
+                    }
+                    WorkerReq::RollbackWipeDisk => {
+                        rb.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::ResultUnit(Ok(())))
+                    }
+                    WorkerReq::CommitWipeDisk => {
+                        cm.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::ResultUnit(Ok(())))
+                    }
+                    WorkerReq::FastRestart { point_probes, .. } => {
+                        if point_probes == vec![42] {
+                            sp.store(true, Ordering::SeqCst);
+                        }
+                        Some(WorkerResp::FastRestarted(Err(anyhow!(
+                            "injected point_probes coverage write failure"
+                        ))))
+                    }
+                    WorkerReq::Boot { post_boot, .. } => {
+                        if let Some(pb) = post_boot
+                            && pb.point_probes == vec![42]
+                        {
+                            sp.store(true, Ordering::SeqCst);
+                        }
+                        Some(WorkerResp::Booted(Err(anyhow!(
+                            "injected point_probes coverage write failure"
+                        ))))
+                    }
+                    WorkerReq::WriteCoverage { .. } => {
+                        pw.store(true, Ordering::SeqCst);
+                        Some(WorkerResp::CoverageWritten(Ok(())))
+                    }
+                    _ => Some(WorkerResp::Unit),
+                })
+            }
+        };
+
+        let mut n0 = dummy_live_node(0, "n0", NodeBackend::Worker(worker));
+        n0.cfg.config.fast_restart = false;
+        n0.boot_count = 3;
+        n0.incarnation = 1;
+        n0.step_base = 77;
+        let n1 = dummy_live_node(1, "n1", NodeBackend::Local(None));
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+        let mut hooks = ClusterFaultHooks {
+            nodes: &mut cluster.nodes,
+            poisoned: &mut cluster.poisoned,
+            cluster_ns: 1_000,
+            min_skew_ns: 0,
+            dirty_log: DirtyLog::Off,
+            edge_pause_ppm: 0,
+            edge_pause_adaptive: false,
+            point_probes: vec![42],
+            deadline: None,
+            has_cluster_checkpoints: false,
+        };
+        let err = hooks
+            .on_replace_node(1_000, 0, BuggifyConfig::default())
+            .expect_err("staged point_probes failure must abort replacement");
+        assert!(format!("{err:#}").contains("injected point_probes"));
+        assert!(saw_point_probes.load(Ordering::SeqCst));
+        assert!(wiped.load(Ordering::SeqCst));
+        assert!(rolled_back.load(Ordering::SeqCst));
+        assert!(!committed.load(Ordering::SeqCst));
+        assert!(!post_commit_write.load(Ordering::SeqCst));
+        assert_eq!(cluster.nodes[0].boot_count, 3);
+        assert_eq!(cluster.nodes[0].incarnation, 1);
+        assert_eq!(cluster.nodes[0].step_base, 77);
     }
 }

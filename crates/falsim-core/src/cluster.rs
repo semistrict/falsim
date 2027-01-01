@@ -7278,12 +7278,11 @@ impl ClusterObserver for InMemoryJudgeObserver {
         &mut self,
         node: usize,
         boot: u32,
-        start_ns: u64,
         end_ns: u64,
-        events: &[falsim_vmm::coverage::Event],
+        probes: &[falsim_vmm::cluster::ObservedSliceProbe],
     ) {
         if let Some(trace) = &mut self.probe_trace {
-            trace.record(node, boot, start_ns, end_ns, events);
+            trace.record(node, boot, end_ns, probes);
         }
     }
 
@@ -11750,6 +11749,30 @@ mod keyframe_file_tests {
             50_000,
         );
         assert_ne!(base_id, pt_id);
+
+        // Recovery must not inject SetProbePoints into scripted faults, keeping
+        // legacy recovery cluster IDs unchanged when probes are unused.
+        let mut rec_cfg = ClusterConfig {
+            nodes: Vec::new(),
+            network: NetSwitchConfig {
+                node_count: 1,
+                ..NetSwitchConfig::default()
+            },
+            max_virtual_ns: Some(200_000_000),
+            stop_at_step: None,
+            stop_when: StopWhen::All,
+            slice_ns: 1_000_000,
+            parallel: false,
+        };
+        crate::explore::schedule_recovery(&mut rec_cfg, 100_000_000);
+        assert!(
+            !rec_cfg
+                .network
+                .faults
+                .iter()
+                .any(|f| matches!(f.kind, FaultKind::SetProbePoints { .. })),
+            "schedule_recovery must not add SetProbePoints to scripted faults"
+        );
 
         // Spec validation rejects ambiguous, empty, or recovery `after_probe` faults
         // independently of host KVM/CPU availability.

@@ -9,7 +9,7 @@
 //! per-node publication ordinals to order nearby probes within a single node.
 
 use super::{BranchFault, CONCURRENT_PAIR_WINDOW_NS, Job, LifecycleResetKind, Search};
-use falsim_vmm::coverage::Event;
+use falsim_vmm::cluster::ObservedSliceProbe;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -37,6 +37,14 @@ pub(super) struct Hit {
     pub(super) site: Crossing,
     pub(super) start: u64,
     pub(super) end: u64,
+    /// Raw `Event::time_ns` stamped by the guest from `HDR_NOW_NS` (preserved
+    /// verbatim by `Coverage::absorb_control` across reboot rebucketing).
+    pub(super) ev_time_ns: u64,
+    /// True when the event-ring slot was claimed in an earlier slice than the
+    /// one that observed a non-zero `EV_HASH`. Such hits use a conservative
+    /// `[claim_start_ns, publish_end_ns]` interval and require disjoint
+    /// intervals even on the same node.
+    pub(super) delayed: bool,
     pub(super) seq: u32,
 }
 
@@ -55,36 +63,40 @@ impl Trace {
         &mut self,
         node: usize,
         boot: u32,
-        start: u64,
         end: u64,
-        events: &[Event],
+        probes: &[ObservedSliceProbe],
     ) {
         let Ok(node) = u16::try_from(node) else {
             return;
         };
         let room = MAX_EVENTS.saturating_sub(self.hits.len());
-        for ev in events.iter().take(room) {
+        for probe in probes.iter().take(room) {
             let seq = self.next_seq;
             self.next_seq = self.next_seq.saturating_add(1);
             self.hits.push(Hit {
                 site: Crossing {
                     node,
                     boot,
-                    hash: ev.hash,
-                    bucket: ev.bucket,
+                    hash: probe.event.hash,
+                    bucket: probe.event.bucket,
                 },
-                start,
+                start: probe.start_ns,
                 end,
+                ev_time_ns: probe.event.time_ns,
+                delayed: probe.delayed,
                 seq,
             });
         }
     }
 
-    /// Earliest committed slice end time observed for `(node, hash, bucket)`.
-    pub(super) fn committed_end(&self, node: u16, hash: u64, bucket: u8) -> Option<u64> {
+    /// Earliest committed slice end time observed for `(node, hash)` whose
+    /// guest-stamped `HDR_NOW_NS` matches `ev_time_ns`. Matching on
+    /// `ev_time_ns` stays accurate even when `Coverage::absorb_control`
+    /// rebuckets cumulative hits across crashes and restarts.
+    pub(super) fn committed_end(&self, node: u16, hash: u64, ev_time_ns: u64) -> Option<u64> {
         self.hits
             .iter()
-            .filter(|h| h.site.node == node && h.site.hash == hash && h.site.bucket == bucket)
+            .filter(|h| h.site.node == node && h.site.hash == hash && h.ev_time_ns == ev_time_ns)
             .map(|h| h.end)
             .min()
     }
@@ -101,22 +113,25 @@ impl Trace {
 
         for hit in self.hits {
             for (&other_node, list) in &mut recent {
-                let window = if other_node == hit.site.node {
+                // Always prune using the widest window and monotonic `start`
+                // times so an intervening same-node hit cannot evict a valid
+                // cross-node partner within `CONCURRENT_PAIR_WINDOW_NS`.
+                list.retain(|prev| hit.start.saturating_sub(prev.start) <= CONCURRENT_PAIR_WINDOW_NS);
+                let pair_window = if other_node == hit.site.node {
                     SAME_NODE_PAIR_WINDOW_NS
                 } else {
                     CONCURRENT_PAIR_WINDOW_NS
                 };
-                list.retain(|prev| hit.end.saturating_sub(prev.start) <= window);
                 for &prev in list.iter() {
                     let span_end = hit.end.max(prev.end);
-                    if span_end.saturating_sub(prev.start) > window {
+                    if span_end.saturating_sub(prev.start) > pair_window {
                         continue;
                     }
                     let same_node = prev.site.node == hit.site.node;
                     if same_node
                         && (prev.site.boot != hit.site.boot
                             || prev.site.hash == hit.site.hash
-                            || prev.seq >= hit.seq)
+                            || (!prev.delayed && !hit.delayed && prev.seq >= hit.seq))
                     {
                         continue;
                     }
@@ -173,11 +188,14 @@ fn hash_order_u64(order: Order) -> u64 {
 
 impl Pair {
     /// True iff `self.0` provably executed strictly before `self.1`:
-    /// disjoint committed slice intervals across distinct nodes, or exact
+    /// disjoint committed slice intervals across distinct nodes (or when
+    /// either probe's publication crossed a slice boundary), or exact
     /// event-log publication order within the same node boot.
     pub(super) fn ordered(self) -> bool {
         if self.0.site.node != self.1.site.node {
             self.0.end < self.1.start
+        } else if self.0.delayed || self.1.delayed {
+            self.0.site.boot == self.1.site.boot && self.0.end < self.1.start
         } else {
             self.0.site.boot == self.1.site.boot && self.0.seq < self.1.seq
         }
@@ -365,20 +383,37 @@ impl Search<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use falsim_vmm::coverage::Event;
 
-    fn ev(hash: u64, bucket: u8, time_ns: u64) -> Event {
-        Event {
-            hash,
-            bucket,
-            time_ns,
+    fn obs(hash: u64, bucket: u8, time_ns: u64, start_ns: u64) -> ObservedSliceProbe {
+        ObservedSliceProbe {
+            event: Event {
+                hash,
+                bucket,
+                time_ns,
+            },
+            start_ns,
+            delayed: false,
+        }
+    }
+
+    fn delayed_obs(hash: u64, bucket: u8, time_ns: u64, start_ns: u64) -> ObservedSliceProbe {
+        ObservedSliceProbe {
+            event: Event {
+                hash,
+                bucket,
+                time_ns,
+            },
+            start_ns,
+            delayed: true,
         }
     }
 
     #[test]
     fn disjoint_slices_record_direction_and_overlaps_stay_ambiguous() {
         let mut disjoint = Trace::default();
-        disjoint.record(0, 0, 10 * MS, 12 * MS, &[ev(11, 1, 15 * MS)]);
-        disjoint.record(1, 0, 13 * MS, 15 * MS, &[ev(22, 1, 15 * MS)]);
+        disjoint.record(0, 0, 12 * MS, &[obs(11, 1, 15 * MS, 10 * MS)]);
+        disjoint.record(1, 0, 15 * MS, &[obs(22, 1, 15 * MS, 13 * MS)]);
         let pairs = disjoint.pairs(&[]);
         assert_eq!(pairs.len(), 1);
         assert!(pairs[0].ordered());
@@ -394,8 +429,8 @@ mod tests {
         // Overlapping slices emit no directed coverage even when EV_TIME differs,
         // and enqueue both directions to break the tie.
         let mut overlap = Trace::default();
-        overlap.record(0, 0, 10 * MS, 14 * MS, &[ev(33, 1, 12 * MS)]);
-        overlap.record(1, 0, 12 * MS, 16 * MS, &[ev(44, 1, 20 * MS)]);
+        overlap.record(0, 0, 14 * MS, &[obs(33, 1, 12 * MS, 10 * MS)]);
+        overlap.record(1, 0, 16 * MS, &[obs(44, 1, 20 * MS, 12 * MS)]);
         let ov_pairs = overlap.pairs(&[]);
         assert_eq!(ov_pairs.len(), 1);
         assert!(!ov_pairs[0].ordered());
@@ -408,9 +443,9 @@ mod tests {
     #[test]
     fn chatty_probe_does_not_mask_nearby_cross_node_partner() {
         let mut trace = Trace::default();
-        trace.record(0, 0, 10 * MS, 11 * MS, &[ev(100, 1, 11 * MS)]);
-        trace.record(0, 0, 12 * MS, 13 * MS, &[ev(101, 1, 13 * MS)]);
-        trace.record(1, 0, 14 * MS, 15 * MS, &[ev(200, 1, 15 * MS)]);
+        trace.record(0, 0, 11 * MS, &[obs(100, 1, 11 * MS, 10 * MS)]);
+        trace.record(0, 0, 13 * MS, &[obs(101, 1, 13 * MS, 12 * MS)]);
+        trace.record(1, 0, 15 * MS, &[obs(200, 1, 15 * MS, 14 * MS)]);
         let pairs = trace.pairs(&[]);
         assert!(
             pairs
@@ -427,10 +462,74 @@ mod tests {
     }
 
     #[test]
+    fn intervening_same_node_hit_does_not_evict_cross_node_partner() {
+        let mut trace = Trace::default();
+        // A on node 0 at 0..1ms, C on node 0 at 15..16ms (beyond 10ms same-node
+        // window), B on node 1 at 20..21ms (within 50ms cross-node window).
+        trace.record(0, 0, MS, &[obs(100, 1, MS, 0)]);
+        trace.record(0, 0, 16 * MS, &[obs(101, 1, 16 * MS, 15 * MS)]);
+        trace.record(1, 0, 21 * MS, &[obs(200, 1, 21 * MS, 20 * MS)]);
+        let pairs = trace.pairs(&[]);
+        assert!(
+            pairs
+                .iter()
+                .any(|p| p.0.site.hash == 100 && p.1.site.hash == 200 && p.ordered()),
+            "expected A -> B across intervening same-node hit C: {pairs:?}"
+        );
+        assert!(
+            pairs
+                .iter()
+                .any(|p| p.0.site.hash == 101 && p.1.site.hash == 200 && p.ordered()),
+            "expected C -> B: {pairs:?}"
+        );
+        assert!(
+            !pairs
+                .iter()
+                .any(|p| p.0.site.hash == 100 && p.1.site.hash == 101),
+            "same-node pair outside 10ms window must not be emitted: {pairs:?}"
+        );
+    }
+
+    #[test]
+    fn committed_end_matches_guest_timestamp_across_reboot_rebucketing() {
+        let mut trace = Trace::default();
+        let hash = 777;
+        // Boot 1: 1 hit (local bucket 1).
+        trace.record(0, 1, 11 * MS, &[obs(hash, 1, 10 * MS, 10 * MS)]);
+        // Boot 2: 1st hit (local bucket 1, becomes cumulative bucket 2 after
+        // Coverage::absorb_control) and 2nd hit (local bucket 2).
+        trace.record(0, 2, 26 * MS, &[obs(hash, 1, 25 * MS, 25 * MS)]);
+        trace.record(0, 2, 41 * MS, &[obs(hash, 2, 40 * MS, 40 * MS)]);
+        // Cumulative bucket 2 carries the 1st post-restart hit's EV_TIME (25ms).
+        assert_eq!(trace.committed_end(0, hash, 25 * MS), Some(26 * MS));
+        assert_eq!(trace.committed_end(0, hash, 40 * MS), Some(41 * MS));
+    }
+
+    #[test]
+    fn delayed_cross_slice_publication_stays_conservative() {
+        let mut trace = Trace::default();
+        // Node 0 published slot 6 in slice [0, 1ms], and finished publishing
+        // an earlier slot 5 (claimed in [0, 1ms]) during slice [1ms, 2ms].
+        trace.record(0, 0, MS, &[obs(2, 1, MS, 0)]);
+        trace.record(0, 0, 2 * MS, &[delayed_obs(1, 1, MS, 0)]);
+        // Node 1 ran in [1ms, 2ms], overlapping [0, 2ms].
+        trace.record(1, 0, 2 * MS, &[obs(3, 1, 2 * MS, MS)]);
+        let pairs = trace.pairs(&[]);
+        for p in &pairs {
+            if p.0.site.hash == 1 || p.1.site.hash == 1 {
+                assert!(
+                    !p.ordered(),
+                    "overlapping delayed publication must not claim strict order: {p:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn lifecycle_reset_invalidates_crossing_interval_and_buckets_stay_distinct() {
         let mut trace = Trace::default();
-        trace.record(0, 0, 10 * MS, 11 * MS, &[ev(10, 1, 11 * MS)]);
-        trace.record(1, 0, 15 * MS, 16 * MS, &[ev(20, 1, 16 * MS)]);
+        trace.record(0, 0, 11 * MS, &[obs(10, 1, 11 * MS, 10 * MS)]);
+        trace.record(1, 0, 16 * MS, &[obs(20, 1, 16 * MS, 15 * MS)]);
         assert!(
             trace
                 .pairs(&[(13 * MS, 0, LifecycleResetKind::Crash)])
@@ -438,20 +537,33 @@ mod tests {
         );
 
         let mut repeated = Trace::default();
-        repeated.record(0, 0, 10 * MS, 11 * MS, &[ev(10, 1, 11 * MS)]);
-        repeated.record(1, 0, 12 * MS, 13 * MS, &[ev(20, 1, 13 * MS)]);
-        repeated.record(0, 0, 14 * MS, 15 * MS, &[ev(10, 2, 15 * MS)]);
+        repeated.record(0, 0, 11 * MS, &[obs(10, 1, 11 * MS, 10 * MS)]);
+        repeated.record(1, 0, 13 * MS, &[obs(20, 1, 13 * MS, 12 * MS)]);
+        repeated.record(0, 0, 15 * MS, &[obs(10, 2, 15 * MS, 14 * MS)]);
         let pairs = repeated.pairs(&[]);
         let mut frontier = Frontier::default();
         let observed = frontier.observe(&pairs);
-        assert!(observed.iter().any(|p| p.0.site.hash == 10 && p.0.site.bucket == 1 && p.1.site.hash == 20));
-        assert!(observed.iter().any(|p| p.0.site.hash == 20 && p.1.site.hash == 10 && p.1.site.bucket == 2));
+        assert!(
+            observed
+                .iter()
+                .any(|p| p.0.site.hash == 10 && p.0.site.bucket == 1 && p.1.site.hash == 20)
+        );
+        assert!(
+            observed
+                .iter()
+                .any(|p| p.0.site.hash == 20 && p.1.site.hash == 10 && p.1.site.bucket == 2)
+        );
     }
 
     #[test]
     fn same_node_probes_use_log_order_within_boot() {
         let mut trace = Trace::default();
-        trace.record(0, 0, 10 * MS, 12 * MS, &[ev(1, 1, 12 * MS), ev(2, 1, 12 * MS)]);
+        trace.record(
+            0,
+            0,
+            12 * MS,
+            &[obs(1, 1, 12 * MS, 10 * MS), obs(2, 1, 12 * MS, 10 * MS)],
+        );
         let pairs = trace.pairs(&[]);
         assert_eq!(pairs.len(), 1);
         assert!(pairs[0].ordered());

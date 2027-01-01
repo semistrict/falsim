@@ -75,6 +75,7 @@ export interface NetworkSpecFile {
 
 export interface FaultSpecFile {
   after_signal?: string;
+  after_probe?: string;
   until_ms?: number;
   io_error_ppm?: number;
   at_ms: number;
@@ -461,6 +462,7 @@ export interface CorpusEntry {
   found_ms: number;
   new_features: number;
   new_probes: string[];
+  new_probe_orders?: string[];
   new_edges: [number, number, number][];
   new_syscalls?: [number, string][];
   picks: number;
@@ -494,6 +496,8 @@ export interface ExploreReport {
   properties_failed?: boolean;
   verdict?: string;
   edge_pauses?: number;
+  probe_orders?: number;
+  order_forks?: number;
   cross_node_pairs?: number;
   switch_features?: number;
   syscall_features?: number;
