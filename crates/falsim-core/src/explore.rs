@@ -5802,6 +5802,7 @@ impl PersistedCorpus {
             &[],
             template,
             edge_pause_adaptive,
+            None,
         )
     }
 
@@ -5812,6 +5813,7 @@ impl PersistedCorpus {
         disk_nodes: &[bool],
         template: &BranchConfig,
         edge_pause_adaptive: bool,
+        operations: Option<&operations::Seeds>,
     ) -> LoadedSeedCorpus {
         let bytes = match std::fs::read(path) {
             Ok(b) => b,
@@ -5860,6 +5862,11 @@ impl PersistedCorpus {
                 dropped += 1;
                 continue;
             };
+            // Reject stale inputs before the global cap and shard selection.
+            if !operations::compatible(&norm, operations) {
+                dropped += 1;
+                continue;
+            }
             if seen.insert(norm.clone()) {
                 lineages.push(norm);
                 if lineages.len() >= MAX_PERSISTED_CORPUS_ENTRIES {
@@ -6439,7 +6446,7 @@ struct Burst {
 /// The state every worker thread shares: the virgin map, the corpus, and
 /// what to run next.
 struct Search<'a> {
-    operations: Option<operations::Seeds>,
+    operations: Option<&'a operations::Seeds>,
     cfg: &'a SearchConfig,
     root_ns: u64,
     node_count: usize,
@@ -6552,7 +6559,7 @@ impl<'a> Search<'a> {
         first_wave: usize,
         node_count: usize,
     ) -> Search<'a> {
-        Self::new_with_disks(cfg, root_ns, first_wave, node_count, Vec::new())
+        Self::new_with_disks(cfg, root_ns, first_wave, node_count, Vec::new(), None)
     }
 
     fn new_with_disks(
@@ -6561,9 +6568,26 @@ impl<'a> Search<'a> {
         first_wave: usize,
         node_count: usize,
         disk_nodes: Vec<bool>,
+        operations: Option<&'a operations::Seeds>,
     ) -> Search<'a> {
+        // Pool callers may also supply lineages directly without a corpus file.
+        let mut pending_seeds = VecDeque::new();
+        let mut corpus_dropped = cfg.seed_dropped;
+        if cfg.mode == ExploreMode::Guided {
+            for lineage in &cfg.seed_lineages {
+                if operations::compatible(lineage, operations) {
+                    pending_seeds.push_back(lineage.clone());
+                } else {
+                    corpus_dropped += 1;
+                }
+            }
+        }
+        let reserved_roots = pending_seeds
+            .iter()
+            .filter_map(|lin| lin.first().map(|s| (s.seed, s.schedule)))
+            .collect();
         Search {
-            operations: None,
+            operations,
             cfg,
             root_ns,
             node_count,
@@ -6611,21 +6635,10 @@ impl<'a> Search<'a> {
             buggify_site_hashes: BTreeSet::new(),
             syscall_arches: BTreeMap::new(),
             syscalls_dropped: 0,
-            pending_seeds: if cfg.mode == ExploreMode::Guided {
-                cfg.seed_lineages.iter().cloned().collect()
-            } else {
-                VecDeque::new()
-            },
-            reserved_roots: if cfg.mode == ExploreMode::Guided {
-                cfg.seed_lineages
-                    .iter()
-                    .filter_map(|lin| lin.first().map(|s| (s.seed, s.schedule)))
-                    .collect()
-            } else {
-                HashSet::new()
-            },
+            pending_seeds,
+            reserved_roots,
             corpus_loaded: 0,
-            corpus_dropped: cfg.seed_dropped,
+            corpus_dropped,
             outcomes: Vec::new(),
             growth: Vec::new(),
             sancov: RegionStats::default(),
@@ -9534,6 +9547,7 @@ impl Drop for EphemeralWarmDir {
 }
 
 pub struct ExplorePool {
+    operations: Option<operations::Seeds>,
     workers: Vec<WorkerHandle>,
     node_count: usize,
     disk_nodes: Vec<bool>,
@@ -9828,7 +9842,7 @@ impl ExplorePool {
             )
         };
 
-        if warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER) {
+        let operations = if warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER) {
             let seeds = workers[0]
                 .operation_seeds
                 .as_deref()
@@ -9838,8 +9852,12 @@ impl ExplorePool {
             }) {
                 bail!("workers reached different operation checkpoints");
             }
-        }
+            Some(operations::Seeds::parse(seeds)?)
+        } else {
+            None
+        };
         Ok(Self {
+            operations,
             workers,
             node_count: base_config.nodes.len(),
             disk_nodes: base_config.nodes.iter().map(node_has_disk).collect(),
@@ -9961,15 +9979,19 @@ impl ExplorePool {
             root_ns.max(cfg.template.fault_window.start),
             cfg.template.fault_window.end,
         ));
+        anyhow::ensure!(
+            self.operations.is_none() || cfg.mode == ExploreMode::Guided,
+            "operation sequences require guided exploration"
+        );
         let mut search_state = Search::new_with_disks(
             cfg,
             root_ns,
             first_wave,
             self.node_count,
             self.disk_nodes.clone(),
+            self.operations.as_ref(),
         );
         if let Some(w0) = self.workers.first() {
-            search_state.configure_operations(w0.operation_seeds.as_deref())?;
             search_state.seed_warm_root(
                 &w0.root_guidance,
                 &w0.root_properties,
@@ -13510,6 +13532,7 @@ pub fn explore_cluster_spec(
             &disk_nodes,
             &branch_template,
             opts.edge_pause_mode.is_adaptive(),
+            pool.operations.as_ref(),
         ),
         None => LoadedSeedCorpus::default(),
     };
@@ -14759,8 +14782,8 @@ mod tests {
     #[test]
     fn operation_input_is_part_of_the_cached_prefix() {
         let cfg = config(ExploreMode::Guided);
-        let mut s = Search::new(&cfg, 50, 1, 1);
-        s.configure_operations(Some("[[1,2]]")).unwrap();
+        let seeds = operations::Seeds::parse("[[1,2]]").unwrap();
+        let mut s = Search::new_with_disks(&cfg, 50, 1, 1, vec![], Some(&seeds));
         let mut lineage = s.next_job().unwrap().lineage;
         lineage.push(s.fresh_step(100));
         lineage[0].faults.push(BranchFault::Heal);
@@ -14794,9 +14817,8 @@ mod tests {
     #[test]
     fn operations_follow_protocol_feedback_and_survive_corpus_reload() {
         let mut cfg = config(ExploreMode::Guided);
-        let mut s = Search::new(&cfg, 50, 1, 1);
-        let seeds = Some(r#"[[{"Put":42},"Read"]]"#);
-        s.configure_operations(seeds).unwrap();
+        let seeds = operations::Seeds::parse(r#"[[{"Put":42},"Read"]]"#).unwrap();
+        let mut s = Search::new_with_disks(&cfg, 50, 1, 1, vec![], Some(&seeds));
         let root = s.next_job().unwrap();
         let state = Feature {
             point: Point::State { slot: 1, value: 7 },
@@ -14825,7 +14847,7 @@ mod tests {
         }
         assert!(changed && inherited);
         let entries = s.finish().persisted_entries;
-        let corpus = PersistedCorpus {
+        let mut corpus = PersistedCorpus {
             format_version: PERSISTED_CORPUS_VERSION,
             root_ns: 50,
             node_count: 1,
@@ -14836,28 +14858,86 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("corpus.json");
+        // Stale, higher-ranked roots must neither take the two import slots
+        // nor reserve the fresh schedule (10, 1).
+        let mut stale_entry = corpus.entries[0].clone();
+        stale_entry.depth += 1;
+        stale_entry.lineage[0].operations = Some(vec![serde_json::json!("Removed")]);
+        corpus.entries.push(stale_entry.clone());
+        stale_entry.lineage[0].operations = None;
+        corpus.entries.push(stale_entry);
+        corpus.entries[0].lineage[0].seed = 99;
         corpus.write_atomic(&file).unwrap();
-        let loaded = PersistedCorpus::load_for_explore(&file, 90, 1, &cfg.template, false);
-        let saved = loaded.lineages[0].clone();
+        let loaded = PersistedCorpus::load_for_explore_with_disks(
+            &file,
+            90,
+            1,
+            &[],
+            &cfg.template,
+            false,
+            Some(&seeds),
+        );
+        assert_eq!(loaded.dropped, 2);
+        let selected = select_seeds_for_shard(loaded.lineages, None, 4);
+        assert_eq!(selected.len(), 1);
+        let saved = selected[0].clone();
+        assert_eq!(saved[0].seed, 99);
         assert_eq!(saved[0].from_ns, 90);
         assert_eq!(saved[0].operations, input);
         let mut missing = saved.clone();
         missing[0].operations = None;
+        missing[0].seed = 10;
         cfg.seed_lineages = vec![
             saved.clone(),
             missing,
             vec![saved[0].clone(), saved[0].clone()],
         ];
-        let mut resumed = Search::new(&cfg, 90, 1, 1);
-        resumed.configure_operations(seeds).unwrap();
+        let mut resumed = Search::new_with_disks(&cfg, 90, 1, 1, vec![], Some(&seeds));
         assert_eq!(resumed.corpus_dropped, 2);
-        assert!(!resumed.next_job().unwrap().is_seed);
+        let fresh = resumed.next_job().unwrap();
+        assert!(!fresh.is_seed);
+        assert_eq!((fresh.lineage[0].seed, fresh.lineage[0].schedule), (10, 1));
         let imported = resumed.next_job().unwrap();
         assert!(imported.is_seed);
         assert_eq!(imported.lineage, saved);
-        let mut stale = Search::new(&cfg, 90, 1, 1);
-        stale.configure_operations(Some("[[42]]")).unwrap();
+        let changed = operations::Seeds::parse("[[42]]").unwrap();
+        let stale = Search::new_with_disks(&cfg, 90, 1, 1, vec![], Some(&changed));
         assert_eq!(stale.corpus_dropped, 3);
+        assert!(stale.reserved_roots.is_empty());
+        let ordinary = Search::new(&cfg, 90, 1, 1);
+        assert_eq!(ordinary.corpus_dropped, 2);
+        assert_eq!(ordinary.reserved_roots, HashSet::from([(10, 1)]));
+    }
+
+    #[test]
+    fn trigger_shots_reuse_the_observed_operations_even_at_the_root() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.base_seed = 2;
+        cfg.template.nemesis = Some(NemesisConfig {
+            crash_prob_ppm: 1,
+            max_crashed: 1,
+            eligible_nodes: vec![0],
+            ..NemesisConfig::default()
+        });
+        let seeds = operations::Seeds::parse(r#"[["Commit"]]"#).unwrap();
+        let mut s = Search::new_with_disks(&cfg, 50, 1, 1, vec![], Some(&seeds));
+        let root = s.next_job().unwrap();
+        let mut run = result(&[(feature(1), 50)], 100);
+        run.coverage.trigger_hits.push((0, 42, 1, 50));
+        s.take(root, run);
+        for at in [51, 50] {
+            let shot = s.next_job().unwrap();
+            assert!(matches!(shot.target, Some(Target::Trigger(_))));
+            assert_eq!(shot.parent, Some(0));
+            assert_eq!(
+                shot.lineage[0].operations.as_ref(),
+                Some(&seeds.sequences[0])
+            );
+            let step = shot.lineage.last().unwrap();
+            assert_eq!(step.from_ns, at);
+            assert_eq!(step.faults, [BranchFault::Crash { node: 0 }]);
+            operations::validate_lineage(&shot.lineage, true).unwrap();
+        }
     }
 
     /// The first wave branches the root as a flat sweep does; a run joins
@@ -17488,6 +17568,24 @@ mod tests {
         assert_eq!(decoded.branch_template.jitter_ns, Some(250_000));
         assert_eq!(decoded.mem_mib_override, Some(256));
         assert_eq!(decoded.lineage.len(), 2);
+
+        // Without exact parsing this value alternates between adjacent f64s
+        // on each JSON decode. Check both the original and replay releases.
+        let mut structured = decoded.clone();
+        structured.warm_until_signal = Some(RUST_OPERATIONS_BARRIER.into());
+        let seeds = operations::Seeds::parse("[[1.79088e-28]]").unwrap();
+        structured.lineage[0].operations = Some(seeds.sequences[0].clone());
+        write_reproducer_atomic(&out_path, &structured).unwrap();
+        let reloaded = MinimizedReproducer::load(&out_path).unwrap();
+        for r in [&structured, &reloaded] {
+            let branch = lineage_step_branch(&r.branch_template, &r.lineage[0]);
+            let FaultKind::ControlRelease { body, .. } = &branch.faults[0] else {
+                panic!("missing operation release");
+            };
+            assert_eq!(body, b"[1.79088e-28]");
+            let input: Vec<f64> = serde_json::from_slice(body).unwrap();
+            assert_eq!(input[0].to_bits(), 1.79088e-28_f64.to_bits());
+        }
 
         // Missing base_cluster_id must fail closed on load (#1584).
         let mut missing_id = decoded;
@@ -21137,7 +21235,7 @@ mod tests {
             ..NemesisConfig::default()
         });
         // Node 0 diskless, node 1 has disk.
-        let s_mixed = Search::new_with_disks(&cfg, 10_000_000, 1, 2, vec![false, true]);
+        let s_mixed = Search::new_with_disks(&cfg, 10_000_000, 1, 2, vec![false, true], None);
         assert!(s_mixed.enabled_ops(true, false).contains(&MutOp::StallDisk));
         assert!(s_mixed.enabled_ops(true, false).contains(&MutOp::DiskError));
         let shots = s_mixed.build_trigger_shots(0, 50_000_000);
@@ -21156,7 +21254,7 @@ mod tests {
                 .any(|f| matches!(f, BranchFault::StallDisk { node: 1, .. }))
         }));
         // All nodes diskless: disk MutOps disabled completely.
-        let s_none = Search::new_with_disks(&cfg, 10_000_000, 1, 2, vec![false, false]);
+        let s_none = Search::new_with_disks(&cfg, 10_000_000, 1, 2, vec![false, false], None);
         assert!(!s_none.enabled_ops(true, false).contains(&MutOp::StallDisk));
         assert!(!s_none.enabled_ops(true, false).contains(&MutOp::DiskError));
 
@@ -21250,7 +21348,7 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
         ]];
-        let mut s_multi = Search::new_with_disks(&multi_cfg, 10_000_000, 1, 1, vec![true]);
+        let mut s_multi = Search::new_with_disks(&multi_cfg, 10_000_000, 1, 1, vec![true], None);
         let seed_job = s_multi.next_job().expect("seed job");
         let mut seed_res = result(&[(feature(1), 50_000_000)], 250_000_000);
         seed_res.coverage.trigger_hits = vec![(0, 0xCAFE, 1, 50_000_000)];

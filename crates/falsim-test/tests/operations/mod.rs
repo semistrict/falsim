@@ -76,9 +76,16 @@ fn credits() -> Result<()> {
 #[falsim_test::test(campaign(4).max_workers(2))]
 #[ignore = "requires Falsim guest images and virtualization"]
 async fn async_operations() -> Result<()> {
-    let seeds = [vec![1_u32, 2], vec![3]];
+    let seeds = [vec![1.79088e-28_f64, 2.0], vec![3.0]];
     let operations = sim::operations_async(&seeds).await?;
-    assert!(operations.iter().all(|x| (1..=3).contains(x)));
+    for value in operations {
+        assert!(
+            seeds
+                .iter()
+                .flatten()
+                .any(|x| x.to_bits() == value.to_bits())
+        );
+    }
     assert!(sim::operations(&seeds).is_err());
     Ok(())
 }

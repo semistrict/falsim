@@ -6,7 +6,7 @@ use falsim_vmm::control::ControlSignal;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
-use super::{ExploreMode, Job, LineageStep, RUST_OPERATIONS_BARRIER, Search};
+use super::{Job, LineageStep, RUST_OPERATIONS_BARRIER, Search, Target};
 
 const MAX_OPS: usize = 128;
 const MAX_BYTES: usize = 16 * 1024;
@@ -61,7 +61,7 @@ pub(super) struct Seeds {
 }
 
 impl Seeds {
-    fn parse(payload: &str) -> Result<Self> {
+    pub(super) fn parse(payload: &str) -> Result<Self> {
         let sequences: Vec<Vec<Value>> =
             serde_json::from_str(payload).context("decoding operation seeds")?;
         ensure!(
@@ -78,26 +78,21 @@ impl Seeds {
     }
 }
 
-impl Search<'_> {
-    pub(super) fn configure_operations(&mut self, payload: Option<&str>) -> Result<()> {
-        let seeds = payload.map(Seeds::parse).transpose()?;
-        ensure!(
-            seeds.is_none() || self.cfg.mode == ExploreMode::Guided,
-            "operation sequences require guided exploration"
-        );
-        let before = self.pending_seeds.len();
-        self.pending_seeds.retain(|lineage| {
-            validate_lineage(lineage, seeds.is_some()).is_ok()
-                && seeds.as_ref().is_none_or(|s| {
-                    s.accepts(lineage[0].operations.as_deref().expect("validated input"))
-                })
-        });
-        self.corpus_dropped += before - self.pending_seeds.len();
-        self.operations = seeds;
-        Ok(())
-    }
+pub(super) fn compatible(lineage: &[LineageStep], seeds: Option<&Seeds>) -> bool {
+    validate_lineage(lineage, seeds.is_some()).is_ok()
+        && seeds
+            .is_none_or(|s| s.accepts(lineage[0].operations.as_deref().expect("validated input")))
+}
 
+impl Search<'_> {
     pub(super) fn choose_operations(&mut self, job: &mut Job) {
+        // Each trigger shot spends a finite attempt at a time observed with
+        // this input. A shot at the root replaces even the release step.
+        if matches!(job.target, Some(Target::Trigger(_))) {
+            let parent = job.parent.expect("trigger parent");
+            job.lineage[0].operations = self.corpus[parent].report.lineage[0].operations.clone();
+            return;
+        }
         let mutate = job.parent.is_none() || self.chance(2);
         let donor = self.next_u64() as usize;
         let draws = [self.next_u64(), self.next_u64(), self.next_u64()];
@@ -116,7 +111,7 @@ impl Search<'_> {
                     .expect("operation parent")
             })
             .unwrap_or(seed);
-        // A sibling or a targeted fault can replace even the root step.
+        // A sibling can replace even the root step.
         let root = &mut job.lineage[0];
         root.operations = Some(parent.clone());
         if mutate {
