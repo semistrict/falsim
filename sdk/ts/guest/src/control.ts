@@ -753,6 +753,17 @@ export class GuestSimClient {
     return parsed as T;
   }
 
+  /** Run each value from the same live checkpoint in guided exploration. */
+  async exploreAlternatives<T>(values: readonly T[]): Promise<T> {
+    const choices = [...values];
+    if (choices.length < 1 || choices.length > 256)
+      throw new GuestError("expected 1 to 256 alternatives");
+    const { index } = await this.call<{ index: number }>("explore-alternatives", { choices });
+    if (!Number.isInteger(index) || index < 0 || index >= choices.length)
+      throw new GuestError("invalid alternative index");
+    return choices[index]!;
+  }
+
   /** Returns a scoped control handle for a specific cluster node. */
   node(name: string): GuestNodeControl {
     return new GuestNodeControl(this, name);

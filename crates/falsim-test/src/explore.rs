@@ -19,9 +19,31 @@ pub struct DiskFaults {
     pub fail_writes_only: bool,
 }
 
+/// Outcomes at a single explicit guest checkpoint.
+#[derive(Debug, Deserialize)]
+pub struct Alternatives {
+    pub checkpoint: String,
+    pub seed: u64,
+    pub node: usize,
+    pub at_ns: u64,
+    pub path: Vec<usize>,
+    pub choices: Vec<Alternative>,
+    pub missing: Vec<usize>,
+}
+
+/// Branch counts for one choice, including guided descendants.
+#[derive(Debug, Deserialize)]
+pub struct Alternative {
+    pub value: Value,
+    pub passed: usize,
+    pub failed: usize,
+}
+
 /// Coverage reached across all branches of a single test.
 #[derive(Debug, Deserialize)]
 pub struct Coverage {
+    #[serde(default)]
+    pub alternatives: Vec<Alternatives>,
     #[serde(default)]
     pub probes: Vec<String>,
     #[serde(default)]
@@ -403,7 +425,9 @@ async fn local_search(
         .context("missing workload")?
         .extend(fields);
     spec["repro_out"] = json!(dir.join("repro.json"));
-    spec["report_out"] = json!(dir.join("report.json"));
+    let path = dir.join("report.json");
+    spec["report_out"] = json!(path);
+    spec["report_transfer_path"] = json!(path);
 
     let driver = spec["nodes"]
         .as_array()
@@ -418,6 +442,11 @@ async fn local_search(
             },
         )
         .await?;
+    let report = if report["report_written"] == true {
+        serde_json::from_slice(&std::fs::read(path)?)?
+    } else {
+        report
+    };
     if let Some(id) = report["recorded_run_id"].as_str() {
         match server.logs(driver, id).await {
             Ok(lines) => eprintln!("{driver} ({id})\n{lines}"),
@@ -482,6 +511,24 @@ fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: b
         report["features"], report["corpus_size"]
     );
     ensure!(report["mode"] == "guided", "expected guided exploration");
+    let mut missing = Vec::new();
+    for point in report["alternatives"].as_array().into_iter().flatten() {
+        let point: Alternatives = serde_json::from_value(point.clone())?;
+        for (index, choice) in point.choices.iter().enumerate() {
+            eprintln!(
+                "  {}ns #{index} {} passed={} failed={}",
+                point.at_ns, choice.value, choice.passed, choice.failed
+            );
+            if point.missing.contains(&index) {
+                missing.push(format!("{}ns #{index} {}", point.at_ns, choice.value));
+            }
+        }
+    }
+    ensure!(
+        missing.is_empty(),
+        "missing exploration alternatives: {}",
+        missing.join(", ")
+    );
     let passed =
         report["verdict"] == "passed" && report["passed"] == total && report["failed"] == 0;
     let only_deadlines = inconclusive > 0

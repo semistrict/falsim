@@ -1109,7 +1109,7 @@ enum WorkerReq {
     SetTransientDiskError(Option<u32>),
     EnableDirtyLog,
     DisableDirtyLog,
-    Checkpoint,
+    Checkpoint(bool),
     RollbackCheckpoint {
         id: Option<CheckpointId>,
         vm_gen: u64,
@@ -2389,12 +2389,12 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
-            WorkerReq::Checkpoint => {
+            WorkerReq::Checkpoint(continuation) => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                     let cp_id = match machine.as_mut() {
                         Some(m) => {
                             m.enable_dirty_log()?;
-                            Some(m.checkpoint()?)
+                            Some(m.checkpoint_with_counters(continuation)?)
                         }
                         None => None,
                     };
@@ -2979,7 +2979,7 @@ mod proc_worker {
         SetTransientDiskError(Option<u32>),
         EnableDirtyLog,
         DisableDirtyLog,
-        Checkpoint,
+        Checkpoint(bool),
         RollbackCheckpoint {
             id: Option<CheckpointId>,
             vm_gen: u64,
@@ -3430,7 +3430,7 @@ mod proc_worker {
                 WorkerReq::SetTransientDiskError(ppm) => WireReq::SetTransientDiskError(ppm),
                 WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
                 WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
-                WorkerReq::Checkpoint => WireReq::Checkpoint,
+                WorkerReq::Checkpoint(continuation) => WireReq::Checkpoint(continuation),
                 WorkerReq::RollbackCheckpoint {
                     id,
                     vm_gen,
@@ -4205,13 +4205,13 @@ mod proc_worker {
                     };
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
                 }
-                WireReq::Checkpoint => {
+                WireReq::Checkpoint(continuation) => {
                     let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                         let cp_id = if vm_live
                             && let Some(m) = machine.as_mut()
                         {
                             m.enable_dirty_log()?;
-                            Some(m.checkpoint()?)
+                            Some(m.checkpoint_with_counters(continuation)?)
                         } else {
                             None
                         };
@@ -8679,6 +8679,16 @@ impl Cluster {
     ///
     /// Requires the cluster to have been booted with [`DirtyLog::On`].
     pub fn checkpoint(&mut self) -> Result<ClusterCheckpointId> {
+        self.checkpoint_inner(false)
+    }
+
+    /// Capture the entire prefix, including write-only SanCov counts. Use
+    /// this when a rewind continues an in-flight coverage measurement.
+    pub fn continuation_checkpoint(&mut self) -> Result<ClusterCheckpointId> {
+        self.checkpoint_inner(true)
+    }
+
+    fn checkpoint_inner(&mut self, continuation: bool) -> Result<ClusterCheckpointId> {
         self.ensure_not_poisoned()?;
         if self.dirty_log != DirtyLog::On {
             bail!("Cluster::checkpoint requires DirtyLog::On");
@@ -8698,7 +8708,7 @@ impl Cluster {
         let mut dispatched: Vec<usize> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if let NodeBackend::Worker(w) = &node.backend {
-                match w.send(WorkerReq::Checkpoint) {
+                match w.send(WorkerReq::Checkpoint(continuation)) {
                     Ok(()) => dispatched.push(idx),
                     Err(e) => {
                         if first_err.is_none() {
@@ -8719,7 +8729,7 @@ impl Cluster {
                         let cp = match opt.as_mut() {
                             Some(m) => {
                                 m.enable_dirty_log()?;
-                                Some(m.checkpoint()?)
+                                Some(m.checkpoint_with_counters(continuation)?)
                             }
                             None => None,
                         };
@@ -12414,7 +12424,7 @@ impl Cluster {
                 held_machine = Some((saved_vm_gen, m));
             }
         } else if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-            w.send(WorkerReq::Checkpoint)?;
+            w.send(WorkerReq::Checkpoint(false))?;
             match w.recv()? {
                 WorkerResp::Checkpointed(res) => {
                     worker_rollback_cp = Some(res?);
@@ -15205,7 +15215,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -15219,7 +15229,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -15265,7 +15275,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(9)),
                         Some(3),
                     )))),
@@ -15283,7 +15293,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(9)),
                         Some(3),
                     )))),
@@ -15332,7 +15342,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(11)),
                         Some(4),
                     )))),
@@ -15360,7 +15370,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(11)),
                         Some(4),
                     )))),
@@ -15421,7 +15431,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(7)),
                         Some(42),
                     )))),
@@ -15444,7 +15454,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(7)),
                         Some(42),
                     )))),
@@ -15511,7 +15521,7 @@ mod tests {
     #[test]
     fn dead_parked_worker_is_dropped_on_release() {
         let active_w = NodeWorker::mock_for_test("n0", |req| match req {
-            proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+            proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                 Some(CheckpointId::from_raw_for_test(3)),
                 None,
             )))),
@@ -15550,7 +15560,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n0", move |req| match req {
-                    proc_worker::WireReq::Checkpoint => {
+                    proc_worker::WireReq::Checkpoint(_) => {
                         Some(WorkerResp::Checkpointed(Ok((Some(cp_id), Some(99)))))
                     }
                     proc_worker::WireReq::RollbackCheckpoint {
@@ -15567,7 +15577,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n0", move |req| match req {
-                    WorkerReq::Checkpoint => {
+                    WorkerReq::Checkpoint(_) => {
                         Some(WorkerResp::Checkpointed(Ok((Some(cp_id), Some(99)))))
                     }
                     WorkerReq::RollbackCheckpoint {
@@ -15586,7 +15596,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Err(
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Err(
                         anyhow!("injected sibling checkpoint failure"),
                     ))),
                     _ => Some(WorkerResp::Unit),
@@ -15595,7 +15605,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Err(anyhow!(
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Err(anyhow!(
                         "injected sibling checkpoint failure"
                     )))),
                     _ => Some(WorkerResp::Unit),
@@ -15627,7 +15637,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n0", |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -15638,7 +15648,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n0", |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -15734,7 +15744,7 @@ mod tests {
         let next_cp_c = next_cp.clone();
         #[cfg(target_os = "macos")]
         let worker = NodeWorker::mock_for_test("bucket", move |req| match req {
-            proc_worker::WireReq::Checkpoint => {
+            proc_worker::WireReq::Checkpoint(_) => {
                 let id = next_cp_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Some(WorkerResp::Checkpointed(Ok((
                     Some(CheckpointId::from_raw_for_test(id)),
@@ -15759,7 +15769,7 @@ mod tests {
         });
         #[cfg(not(target_os = "macos"))]
         let worker = NodeWorker::mock_for_test("bucket", move |req| match req {
-            WorkerReq::Checkpoint => {
+            WorkerReq::Checkpoint(_) => {
                 let id = next_cp_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Some(WorkerResp::Checkpointed(Ok((
                     Some(CheckpointId::from_raw_for_test(id)),
@@ -16700,7 +16710,7 @@ mod tests {
                         Some(WorkerResp::Coverage(Box::new(Ok(None))))
                     }
                     proc_worker::WireReq::Crash => Some(WorkerResp::Crashed(Ok((1, None)))),
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -16723,7 +16733,7 @@ mod tests {
                         Some(WorkerResp::Coverage(Box::new(Ok(None))))
                     }
                     WorkerReq::Crash => Some(WorkerResp::Crashed(Ok((1, None)))),
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),

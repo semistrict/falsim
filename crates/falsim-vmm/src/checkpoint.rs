@@ -1138,8 +1138,12 @@ impl Machine {
     /// completed, to rewind to later. The memory a debugger's int3 holds
     /// is kept as the guest wrote it.
     pub fn checkpoint(&mut self) -> Result<CheckpointId> {
+        self.checkpoint_with_counters(false)
+    }
+
+    pub(crate) fn checkpoint_with_counters(&mut self, continuation: bool) -> Result<CheckpointId> {
         self.settle_for_checkpoint()?;
-        self.keep_checkpoint(None)
+        self.keep_checkpoint(None, continuation)
     }
 
     /// As [`Machine::checkpoint`], but a forked child process holds the
@@ -1166,8 +1170,8 @@ impl Machine {
     pub fn checkpoint_forked(&mut self) -> Result<(CheckpointId, Held)> {
         self.settle_for_checkpoint()?;
         match Holder::fork(self.dev.ram.host_addr() as usize) {
-            Ok(holder) => Ok((self.keep_checkpoint(Some(holder))?, Held::InChild)),
-            Err(why) => Ok((self.keep_checkpoint(None)?, Held::Copied(why))),
+            Ok(holder) => Ok((self.keep_checkpoint(Some(holder), false)?, Held::InChild)),
+            Err(why) => Ok((self.keep_checkpoint(None, false)?, Held::Copied(why))),
         }
     }
 
@@ -1197,7 +1201,11 @@ impl Machine {
     /// Takes the checkpoint of a machine settled for one, with the pages
     /// written since the last checkpoint held by `holder`, or copied when
     /// there is none.
-    fn keep_checkpoint(&mut self, holder: Option<Holder>) -> Result<CheckpointId> {
+    fn keep_checkpoint(
+        &mut self,
+        holder: Option<Holder>,
+        continuation: bool,
+    ) -> Result<CheckpointId> {
         let prof = crate::profile_stats::enabled();
         // Stage `written` from `checkpoints.since` without mutating it yet so
         // any error while reading pages or vCPU state leaves `checkpoints.since`
@@ -1348,7 +1356,7 @@ impl Machine {
                 t.elapsed().as_nanos() as u64,
             );
         }
-        let saved_counters = self.snapshot_coverage_counters_if_needed();
+        let saved_counters = self.snapshot_coverage_counters(continuation);
         let parent = self.checkpoints.anchor;
         let id = self.checkpoints.tree.add(parent, written);
         self.checkpoints.since.clear();

@@ -699,6 +699,17 @@ class GuestSimClient:
             raise ClusterError(f"POST /sim/{op} failed ({status}): {err_msg}")
         return parsed
 
+    async def explore_alternatives(self, values: Iterable[_T]) -> _T:
+        """Explore every value from the same guided checkpoint."""
+        choices = list(values)
+        if not 1 <= len(choices) <= 256:
+            raise ValueError("expected 1 to 256 alternatives")
+        reply = await self.call("explore-alternatives", {"choices": choices})
+        index = reply.get("index")
+        if type(index) is not int or not 0 <= index < len(choices):
+            raise ClusterError("invalid alternative index")
+        return choices[index]
+
     async def compare_recovery(
         self, observe: Callable[[], Awaitable[_T]],
         variants: Mapping[str, Callable[[], Awaitable[Any]]],

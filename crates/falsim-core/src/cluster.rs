@@ -7024,7 +7024,8 @@ pub(crate) struct InMemoryJudgeObserver {
     /// Optional per-round watcher for `syscall:<name>` trigger patterns.
     syscall_trigger_watch: Option<SyscallTriggerWatch>,
     /// Pending `http://falsim/sim/<op>` control barrier requests.
-    pending_guest_control: Vec<falsim_vmm::control::ControlSignal>,
+    pub(crate) pending_guest_control:
+        std::collections::VecDeque<falsim_vmm::control::ControlSignal>,
     /// Pending `POST http://falsim/fork` requests (rejected cleanly in explore).
     pending_guest_fork: Vec<falsim_vmm::control::ControlSignal>,
     /// Non-internal guest control signals (and synthetic Antithesis lifecycle
@@ -7058,7 +7059,7 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
-            pending_guest_control: Vec::new(),
+            pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
             next_mark_signal_seq: crate::guest_control::SYNTHETIC_MARK_SEQ_BASE,
@@ -7093,7 +7094,7 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
-            pending_guest_control: Vec::new(),
+            pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals,
             next_mark_signal_seq,
@@ -7165,6 +7166,17 @@ impl InMemoryJudgeObserver {
         Ok(())
     }
 
+    // Keep coverage and syscall baselines, but give the continuation its
+    // own sample of order pairs and first crossings after the last choice.
+    pub(crate) fn begin_continuation(&mut self, at_ns: u64) {
+        if let Some(trace) = &mut self.probe_trace {
+            trace.begin_continuation(at_ns);
+        }
+        if let Some(watch) = &mut self.syscall_trigger_watch {
+            watch.hits.clear();
+        }
+    }
+
     pub(crate) fn syscall_trigger_hits(&self) -> Vec<(u16, u64, u8, u64)> {
         let Some(watch) = self.syscall_trigger_watch.as_ref() else {
             return Vec::new();
@@ -7219,12 +7231,6 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn signal_matched(&self) -> bool {
         self.signal_matched
-    }
-
-    pub(crate) fn drain_pending_guest_control(
-        &mut self,
-    ) -> Vec<falsim_vmm::control::ControlSignal> {
-        std::mem::take(&mut self.pending_guest_control)
     }
 
     pub(crate) fn drain_pending_guest_fork(&mut self) -> Vec<falsim_vmm::control::ControlSignal> {
@@ -7294,7 +7300,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
 
     fn control_signal(&mut self, signal: &falsim_vmm::control::ControlSignal) {
         if crate::guest_control::is_internal_guest_control_signal(signal) {
-            self.pending_guest_control.push(signal.clone());
+            self.pending_guest_control.push_back(signal.clone());
             return;
         }
         if crate::guest_control::is_guest_fork_signal(signal) {

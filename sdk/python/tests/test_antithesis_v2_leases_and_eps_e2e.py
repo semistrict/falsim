@@ -134,11 +134,14 @@ class AntithesisV2LeasesUnitTest(unittest.TestCase):
         async def _fake_invoke(fn):
             return await fn(fake_stub)
 
-        cluster._grpc = type("Grpc", (), {"invoke": AsyncMock(side_effect=_fake_invoke)})()
+        cluster._grpc = type(
+            "Grpc", (), {"is_local_target": False, "invoke": AsyncMock(side_effect=_fake_invoke)}
+        )()
 
         res = asyncio.run(
             cluster.explore(branches=2, edge_pause_ppm=50000, edge_pause_mode="adaptive")
         )
+        self.assertNotIn("report_transfer_path", captured["params"])
         self.assertEqual(captured["params"]["edge_pause_ppm"], 50000)
         self.assertEqual(captured["params"]["edge_pause_mode"], "adaptive")
         self.assertEqual(res["edge_pauses"], 42)

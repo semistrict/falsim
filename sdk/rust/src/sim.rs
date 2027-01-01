@@ -331,6 +331,23 @@ impl SimClient {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    /// Select one of the guided continuations from a common checkpoint.
+    pub fn explore_alternatives(&self, values: &[Value]) -> io::Result<Value> {
+        if !(1..=256).contains(&values.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected 1 to 256 alternatives",
+            ));
+        }
+        let reply = self.call("explore-alternatives", json!({"choices": values}))?;
+        reply["index"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| values.get(i))
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid alternative index"))
+    }
+
     /// Forks the whole cluster into parallel CoW child branches via `POST /fork`.
     pub fn fork(
         &self,

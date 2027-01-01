@@ -950,6 +950,14 @@ export type ExploreBranchFault =
 
 /** One step of an exploration branch's lineage (`LineageStep`). */
 export interface ExploreLineageStep {
+  alternatives?: {
+    node: number;
+    at_ns: number;
+    index: number;
+    value: unknown;
+    menu_hash: string;
+    checkpoint: string;
+  }[];
   operations?: unknown[] | null;
   from_ns: number;
   seed: number;
@@ -1132,6 +1140,15 @@ export interface ExploreMinimizedFailure {
 
 /** Structured campaign result returned by `Cluster.explore()` and `HotbedBackend.explore()` (`ExploreReport`). */
 export interface ExploreReport {
+  alternatives?: {
+    checkpoint: string;
+    seed: number;
+    node: number;
+    at_ns: number;
+    path: number[];
+    choices: { value: unknown; passed: number; failed: number }[];
+    missing: number[];
+  }[];
   name: string;
   mode: string;
   workers: number;

@@ -371,6 +371,46 @@ class HotbedBackendTests(unittest.TestCase):
 
         asyncio.run(_run())
 
+    def test_reports_use_private_transfer_files_even_when_outputs_collide(self) -> None:
+        from falsim._proto import cluster_pb2
+
+        paths = []
+
+        def respond(path, output):
+            paths.append(path)
+            Path(path).write_text(json.dumps({"verdict": "failed"}))
+            if output:
+                Path(output).write_text(json.dumps({"verdict": "passed"}))
+            return cluster_pb2.JsonResponse(json=json.dumps({"report_written": True}))
+
+        class Stub:
+            async def Explore(self, req):
+                params = json.loads(req.params_json)
+                return respond(params["report_transfer_path"], params.get("report_out"))
+
+            async def MergeReports(self, req):
+                return respond(req.report_transfer_path, req.out_path)
+
+        class Local:
+            is_local_target = True
+
+            async def invoke(self, fn):
+                return await fn(Stub())
+
+        async def run():
+            c = Cluster("reports", entry_point=__file__)
+            c._grpc = Local()
+            with tempfile.TemporaryDirectory() as tmp:
+                for output in (None, Path(tmp) / "shared.json"):
+                    report = await c.explore(spec_path="spec.json", branches=1, report_out=output)
+                    self.assertEqual(report["verdict"], "failed")
+                    merged = await c.merge_reports(["a.json"], out_path=output)
+                    self.assertEqual(merged["verdict"], "failed")
+
+        asyncio.run(run())
+        self.assertEqual(len(set(paths)), 4)
+        self.assertFalse(any(Path(p).exists() for p in paths))
+
     def test_local_grpc_forwards_sharding_coverage_and_merge_reports(self) -> None:
         from falsim._proto import cluster_pb2
 

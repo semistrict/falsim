@@ -318,7 +318,29 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
         &report.failure_groups.len().to_string(),
     );
 
-    let properties_section = render_properties_section(&report.properties);
+    let mut properties_section = render_properties_section(&report.properties);
+    for point in &report.alternatives {
+        let _ = write!(
+            properties_section,
+            "<section><h2>Alternatives on node {} at {}ns</h2><table>",
+            point.node, point.at_ns
+        );
+        for (index, choice) in point.choices.iter().enumerate() {
+            let status = if point.missing.contains(&index) {
+                "MISSING"
+            } else {
+                ""
+            };
+            let _ = write!(
+                properties_section,
+                "<tr><td>#{index} <code>{}</code></td><td>{} passed / {} failed {status}</td></tr>",
+                escape_html(choice.value.as_json()),
+                choice.passed,
+                choice.failed
+            );
+        }
+        properties_section.push_str("</table></section>");
+    }
     let guidance_section = render_guidance_section(report);
     let failures_section = render_failures_section(report);
     let escaped_title = escape_html(&report.name);
@@ -596,6 +618,7 @@ mod tests {
         );
 
         let report = ExploreReport {
+            alternatives: Vec::new(),
             name: "demo <cluster>".to_string(),
             mode: "guided".to_string(),
             workers: 2,

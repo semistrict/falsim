@@ -458,6 +458,10 @@ describe("in-guest http://falsim control-plane client", () => {
         const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
         received.push({ url: req.url ?? "", body: parsed });
 
+        if (req.url === "/sim/explore-alternatives") {
+          res.end(JSON.stringify({ index: 1 }));
+          return;
+        }
         if (req.url === "/sim/partition") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true, blocked_links: 2 }));
@@ -549,6 +553,11 @@ describe("in-guest http://falsim control-plane client", () => {
     const sim = new GuestSimClient(`http://127.0.0.1:${addr.port}`);
 
     try {
+      const choices = [{ move: 1 }, { move: 2 }];
+      assert.equal(await sim.exploreAlternatives(choices), choices[1]);
+      assert.deepEqual(received.at(-1), { url: "/sim/explore-alternatives", body: { choices } });
+      await assert.rejects(() => sim.exploreAlternatives([1]), /invalid alternative/);
+      await assert.rejects(() => sim.exploreAlternatives([]), /expected 1 to 256/);
       const part = await sim.network.partition(["db"], ["app", "browser"]);
       assert.equal(part.blocked_links, 2);
 

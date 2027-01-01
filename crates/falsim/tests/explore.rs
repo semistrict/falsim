@@ -597,25 +597,28 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         falsim_core::explore::PersistedCorpus::load(&corpus_path).expect("load persisted corpus");
     assert!(!persisted.entries.is_empty());
     persisted.base_cluster_id = "stale-binary-id".into();
-    persisted.entries.push(falsim_core::explore::PersistedCorpusEntry {
-        lineage: vec![falsim_core::explore::LineageStep {
-            operations: None,
-            from_ns: persisted.root_ns,
-            seed: 999,
-            schedule: 999,
-            buggify: false,
-            nemesis: false,
-            force_buggify: Vec::new(),
-            faults: vec![falsim_core::explore::BranchFault::Crash { node: 9 }],
-            delayed_faults: Vec::new(),
-        }],
-        depth: 5,
-        features: 99,
-        new_features: 99,
-        feature_hashes: vec![1],
-        buggify_sites: Vec::new(),
-        end_ns: 100_000_000,
-    });
+    persisted
+        .entries
+        .push(falsim_core::explore::PersistedCorpusEntry {
+            lineage: vec![falsim_core::explore::LineageStep {
+                alternatives: Vec::new(),
+                operations: None,
+                from_ns: persisted.root_ns,
+                seed: 999,
+                schedule: 999,
+                buggify: false,
+                nemesis: false,
+                force_buggify: Vec::new(),
+                faults: vec![falsim_core::explore::BranchFault::Crash { node: 9 }],
+                delayed_faults: Vec::new(),
+            }],
+            depth: 5,
+            features: 99,
+            new_features: 99,
+            feature_hashes: vec![1],
+            buggify_sites: Vec::new(),
+            end_ns: 100_000_000,
+        });
     let stale_corpus_path = home_dir.0.join("stale_corpus.json");
     persisted
         .write_atomic(&stale_corpus_path)

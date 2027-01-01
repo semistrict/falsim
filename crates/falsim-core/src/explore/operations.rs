@@ -20,8 +20,7 @@ pub(crate) fn matches_warm_signal(name: &str, signal: &ControlSignal) -> bool {
 /// A compact JSON operation. Compare the bytes released to the guest, since
 /// JSON value equality treats even nested -0.0 and 0.0 as interchangeable.
 /// Decode through Value first so report indentation never affects identity.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(from = "Value")]
+#[derive(Clone, Debug)]
 pub struct Operation(Box<RawValue>);
 
 impl From<Value> for Operation {
@@ -51,31 +50,25 @@ impl Hash for Operation {
     }
 }
 
-// Keep operations readable in reports and reproducers. Worker IPC uses
-// positional bincode, which cannot deserialize a dynamically typed JSON value.
-pub(super) fn serialize<S: Serializer>(
-    input: &Option<Vec<Operation>>,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    if serializer.is_human_readable() {
-        input.serialize(serializer)
-    } else {
-        input
-            .as_ref()
-            .map(|ops| serde_json::to_string(ops).expect("JSON operations serialize"))
-            .serialize(serializer)
+// IPC is positional bincode. Share the same canonical JSON encoding for
+// operations, alternative menus and selected values.
+impl Serialize for Operation {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if serializer.is_human_readable() {
+            self.0.serialize(serializer)
+        } else {
+            serializer.serialize_str(self.as_json())
+        }
     }
 }
 
-pub(super) fn deserialize<'de, D: Deserializer<'de>>(
-    d: D,
-) -> Result<Option<Vec<Operation>>, D::Error> {
-    if d.is_human_readable() {
-        Option::deserialize(d)
-    } else {
-        Option::<String>::deserialize(d)?
-            .map(|s| serde_json::from_str(&s).map_err(serde::de::Error::custom))
-            .transpose()
+impl<'de> Deserialize<'de> for Operation {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        if d.is_human_readable() {
+            Value::deserialize(d).map(Into::into)
+        } else {
+            serde_json::from_str(&String::deserialize(d)?).map_err(serde::de::Error::custom)
+        }
     }
 }
 
@@ -84,6 +77,7 @@ fn fits(ops: &[Operation]) -> bool {
 }
 
 pub(super) fn validate_lineage(lineage: &[LineageStep], structured: bool) -> Result<()> {
+    super::alternatives::validate(lineage)?;
     let input = lineage.first().and_then(|s| s.operations.as_deref());
     ensure!(
         input.is_some() == structured && lineage.iter().skip(1).all(|s| s.operations.is_none()),

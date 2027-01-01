@@ -368,6 +368,7 @@ export interface GrowthPoint {
 }
 
 export interface LineageStep {
+  alternatives?: { node:number; at_ns:number; index:number; value:unknown; menu_hash:string; checkpoint:string }[];
   operations?: unknown[] | null;
   from_ns: number;
   seed: number;
@@ -469,6 +470,7 @@ export interface CorpusEntry {
 }
 
 export interface ExploreReport {
+  alternatives?: { checkpoint:string; seed:number; node:number; at_ns:number; path:number[]; choices:{value:unknown;passed:number;failed:number}[]; missing:number[] }[];
   name: string;
   mode: string;
   workers: number;
