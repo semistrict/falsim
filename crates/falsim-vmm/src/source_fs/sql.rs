@@ -259,11 +259,11 @@ impl Listing {
         }
         anyhow::bail!("missing source listing")
     }
-    pub(super) fn matches(&self, db: &Layer, path: &Path) -> Result<bool> {
+    pub(super) fn matches(&self, db: &Layer, path: &Path, pinned: bool) -> Result<bool> {
         if self.count == 0 && !self.eof {
             return Ok(true);
         }
-        let mut cursor = HostCursor::open(self.id, open_file(path)?)?;
+        let mut cursor = HostCursor::open(self.id, open_file(path)?, pinned)?;
         for cookie in 1..=self.count {
             let (name, kind, _) = self.entry(db, cookie)?;
             if cursor.next_host()? != Some((name, kind)) {

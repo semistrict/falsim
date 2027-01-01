@@ -109,6 +109,20 @@ pub async fn meta_async() -> Result<Value> {
     request_async("/meta", None).await
 }
 
+pub(crate) const CHECKPOINT: &str = "falsim-rust-checkpoint";
+
+/// End setup for a search configured with `Explore::from_checkpoint`.
+/// The simulated switch observes this signal before the guest receives its
+/// acknowledgement, so work following this call belongs to the branch.
+pub fn checkpoint() -> Result<()> {
+    signal(CHECKPOINT, json!({})).map(drop)
+}
+
+/// Asynchronous variant of [`checkpoint`].
+pub async fn checkpoint_async() -> Result<()> {
+    signal_async(CHECKPOINT, json!({})).await.map(drop)
+}
+
 fn signal_path(name: &str) -> String {
     format!("/signal/{}", utf8_percent_encode(name, NON_ALPHANUMERIC))
 }

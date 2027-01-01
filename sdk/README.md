@@ -524,8 +524,11 @@ When the engine exports a reproducer, run the printed replay command
 in the same environment. Keep local binaries, libraries and guest images
 unchanged. A seed alone cannot describe a guided lineage. Each attempt
 uses a separate temporary directory. Successful attempts clean it up.
-A passing result requires at least one branch and a completion marker
-from the selected guest case in every branch. The driver reserves its
+By default, a passing result requires at least one branch and a completion marker from the selected guest case in every branch.
+For workloads with intentionally bounded virtual time, `Explore::allow_virtual_timeouts()` reports a branch as inconclusive if it started the selected case and its only failure was exhausting virtual time.
+At least one branch must still complete successfully.
+Guest failures, host timeouts, errors and aborted searches still fail the test.
+The original report and reproducer are retained when using `artifacts(dir)`. The driver reserves its
 `__falsim_test/` probe before running the body. Keep application probes
 outside that namespace. If recording fails after export, the runner
 keeps the reproducer and prints the original error.
@@ -534,8 +537,43 @@ Use ordinary tests for explicit guest forks, branch lists, snapshot cache
 keys, fixed schedules and replay of every leaf. Guided tests reject
 incompatible suite options and enabled `FALSIM_VERIFY_REPLAY`. They also
 reject shared `corpus_out` paths. This adapter covers one search per case.
-Use the full exploration interfaces for sharding, disk fault tuning,
-warmup signals and HTML reports.
+Use `Explore::corpus(path)` to reuse a local corpus dedicated to one test.
+Use `Explore::artifacts(dir)` to retain each attempt under its own directory, including successful reports.
+
+#### Start exploration after setup
+
+Use a checkpoint when every branch should begin with the same initialized services.
+
+```rust
+use falsim_test::{Explore, Result, Suite, sim};
+
+#[falsim_test::test(Suite::default().explore(Explore::new(10).from_checkpoint()))]
+fn initialized() -> Result<()> {
+    let node = sim::meta()?["node"].clone();
+    sim::checkpoint()?;
+    assert_eq!(sim::meta()?["node"], node);
+    Ok(())
+}
+```
+
+Wait for services and prepare state before the checkpoint.
+Use `sim::checkpoint_async().await?` in an async test or `Explore::warm_until_signal(name)` if a service already signals readiness.
+Enable fault injection with `buggify()`, `nemesis()` and `disk_faults(DiskFaults { .. })`.
+Select instrumented nodes with `sanitizer_nodes` and watch application probes with `trigger_probes`.
+Use `check_coverage` to assert on aggregate probe names and BUGGIFY site counts after all branches pass.
+
+To run the test inside an existing node from the topology (keeping its image,
+environment, network, disk, and nested virtualization settings), use
+`Suite::new(spec).test_node("client")` and leave that node's command and
+entrypoint empty. The default remains a separate driver node.
+
+To ship application binaries and supporting files alongside the test executable
+without repacking the guest OS image, attach a directory with
+`Suite::runtime_dir(dir)` (or set `FALSIM_RUNTIME_DIR`). The runner bundles the
+directory and test executable once as a deterministic archive (keeping safe
+internal relative symlinks and materializing external symlinks such as Bazel
+runfiles trees) and mounts it read-only at `/app`. For additional read-only or
+writable file and directory mounts, use `Suite::mount` or `Suite::mount_on`.
 
 #### Explore typed operations
 
@@ -620,23 +658,28 @@ With a signed-in Hotbed CLI, select a project and run the same test.
 HOTBED_PROJECT=my-project FALSIM_BACKEND=hotbed cargo test --test search deposits -- --exact
 ```
 
-The wrapper uploads the Linux test executable and its shared libraries
-with `hotbed falsim rootfs sync`. It pins the immutable snapshot in the
-driver and runs `hotbed falsim explore` on bare metal of the host's
-architecture. Inline and JSON topologies need no local Falsim server.
-Compose conversion uses the local CLI. Keep the same project selected
-for `hotbed falsim replay-repro`. Hotbed retains snapshots and run
-artifacts. The wrapper prints the run ID on submission and requests
-cancellation if it loses contact. If the harness is killed, the worker
-timeout still applies. It defaults to the longer of one hour or the
-search budget plus ten minutes. Set `FALSIM_HOTBED_TIMEOUT=15m` to override
-it or use `hotbed falsim cancel <id>` to stop a run. The wrapper checks
-download sizes and JSON before printing replay instructions.
+The wrapper publishes each mounted directory or file (including `/app` with the
+test executable) as a content-addressed archive via `hotbed falsim mount --tar`
+on a workstation or `POST $HOTBED_FALSIM_URL/mounts` inside a Hotbed workspace.
+The base OS snapshot stays independent of application binaries and test edits,
+and replay pins the exact mount references. Inline and JSON topologies need no
+local Falsim server. Compose conversion uses the local CLI. Keep the same
+project selected for `hotbed falsim replay-repro`. Hotbed retains snapshots and
+run artifacts. The wrapper prints the run ID on submission and requests
+cancellation if it loses contact. If the harness is killed, the worker timeout
+still applies. It defaults to the longer of one hour or the search budget plus
+ten minutes. Set `FALSIM_HOTBED_TIMEOUT=15m` to override it or use `hotbed
+falsim cancel <id>` to stop a run. The wrapper checks download sizes and JSON
+before printing replay instructions.
 
-Use whole seconds for both wall budgets. Services can use
-immutable `cladefs-snap://fsnap-...` roots. Host mounts, local disk images,
-build contexts, local OCI archives, Docker daemon references, packages and local corpora are
+Use whole seconds for both wall budgets. Services can use immutable
+`cladefs-snap://fsnap-...` roots, and mounted files, directories, and disk
+images are uploaded automatically as immutable snapshots. Build contexts, local
+OCI archives, Docker daemon references, packages, and local corpora are
 unsupported. A remote error fails the test.
+With `FALSIM_BACKEND=hotbed`, the runner submits it through `HOTBED_FALSIM_URL` without credentials or a local CLI.
+Set `FALSIM_HOTBED_SHARDS` for parallel shards or `FALSIM_HOTBED_NODE` for worker placement.
+Both transports accept per-run `FALSIM_OVERRIDE_FALSIM`, `FALSIM_OVERRIDE_KERNEL` and `FALSIM_OVERRIDE_INITRD` as `URL#SHA256`.
 
 ### Cluster tests and replay
 

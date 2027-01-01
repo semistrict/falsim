@@ -24,6 +24,8 @@ percent-encoding = "2"
 prost = "0.14"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["float_roundtrip"] }
+sha2 = "0.10"
+tar = "0.4"
 tempfile = "3"
 tokio = { version = "1", features = ["fs", "macros", "rt", "sync", "net", "time", "io-util", "process"] }
 tonic = "0.14"

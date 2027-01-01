@@ -9742,8 +9742,16 @@ impl ExplorePool {
             .iter()
             .any(|n| n.config.cpu == CpuModel::Host)
             || falsim_vmm::host_cpu_fingerprint().is_ok();
+        // The warm-root cache stores VM state without VirtioFS observed input
+        // roots; when any node mounts host sources, warm each worker from its
+        // own branch so every worker has the input inodes its guest observed.
+        let has_sources = base_config
+            .nodes
+            .iter()
+            .any(|n| n.config.sources.is_some());
         let cache_plan = if (root_until_ns > 0 || warm_until_signal.is_some())
             && can_key_host_cpu
+            && !has_sources
             && (warm_cache_dir.is_some() || count > 1)
         {
             let scratch_parent = base_config

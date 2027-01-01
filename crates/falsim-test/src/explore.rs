@@ -1,15 +1,44 @@
 //! Guided search for a single libtest driver.
 use anyhow::{Context, Result, ensure};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::{Replay, Suite, Workload, hotbed, proto::ExploreRequest, server::Server};
 
+/// Faults applied to simulated disks, with latencies in virtual microseconds.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct DiskFaults {
+    pub read_latency_us: u64,
+    pub write_latency_us: u64,
+    pub flush_latency_us: u64,
+    pub jitter_us: u64,
+    pub partial_flush_on_crash_ppm: u32,
+    pub torn_write_on_crash_ppm: u32,
+    pub io_error_ppm: u32,
+    pub arm_after_mount: bool,
+    pub fail_writes_only: bool,
+}
+
+/// Coverage reached across all branches of a single test.
+#[derive(Debug, Deserialize)]
+pub struct Coverage {
+    #[serde(default)]
+    pub probes: Vec<String>,
+    #[serde(default)]
+    pub buggify_sites: usize,
+    pub total_branches: usize,
+    pub passed: usize,
+}
+
 /// Guided search budget and perturbations for [`Suite::explore`].
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Default, Serialize)]
 #[must_use]
 pub struct Explore {
     branches: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sample_ms: Option<u64>,
+    #[serde(skip)]
+    corpus: Option<std::path::PathBuf>,
     time_budget_ms: Option<u64>,
     buggify: bool,
     nemesis_enabled: bool,
@@ -17,6 +46,22 @@ pub struct Explore {
     minimize_max_trials: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     warm_until_signal: Option<String>,
+    disk_faults: Option<DiskFaults>,
+    sancov: Option<String>,
+    sancov_nodes: Option<Vec<String>>,
+    trigger_probes: Vec<String>,
+    epoch: Option<u64>,
+    edge_pause_ppm: u32,
+    edge_pause_mode: Option<String>,
+    all: bool,
+    max_failure_groups: Option<usize>,
+    minimize_budget_ms: Option<u64>,
+    #[serde(skip)]
+    allow_virtual_timeouts: bool,
+    #[serde(skip)]
+    check: Option<fn(&Coverage) -> Result<()>>,
+    #[serde(skip)]
+    artifacts: Option<std::path::PathBuf>,
 }
 
 impl Explore {
@@ -24,19 +69,98 @@ impl Explore {
     pub fn new(branches: usize) -> Self {
         Self {
             branches,
-            time_budget_ms: None,
-            buggify: false,
-            nemesis_enabled: false,
-            jitter_us: None,
-            minimize_max_trials: None,
-            warm_until_signal: None,
+            ..Self::default()
         }
+    }
+
+    /// Interval between coverage samples in virtual milliseconds.
+    pub fn sample_ms(mut self, ms: u64) -> Self {
+        self.sample_ms = Some(ms);
+        self
+    }
+
+    /// Load an existing local corpus if present and save the updated corpus.
+    /// Give each independently scheduled test its own file.
+    pub fn corpus(mut self, file: impl Into<std::path::PathBuf>) -> Self {
+        self.corpus = Some(file.into());
+        self
+    }
+
+    /// Fork the whole cluster when the guest calls [`crate::sim::checkpoint`].
+    pub fn from_checkpoint(self) -> Self {
+        self.warm_until_signal(crate::sim::CHECKPOINT)
     }
 
     /// Checkpoint at [`crate::sim::operations`] and explore its input together
     /// with schedules, BUGGIFY decisions and enabled faults.
     pub fn operations(mut self) -> Self {
         self.warm_until_signal = Some(crate::spec::RUST_OPERATIONS_BARRIER.into());
+        self
+    }
+
+    /// Wait for an existing program's setup signal before injecting faults.
+    pub fn warm_until_signal(mut self, name: impl Into<String>) -> Self {
+        self.warm_until_signal = Some(name.into());
+        self
+    }
+
+    /// Count an incomplete branch as inconclusive only when the selected guest
+    /// started and its sole failure was exhausting the virtual time limit.
+    /// At least one other branch must pass. The engine report stays unchanged.
+    pub fn allow_virtual_timeouts(mut self) -> Self {
+        self.allow_virtual_timeouts = true;
+        self
+    }
+
+    /// Additional host-side assertions. These cannot override guest failures.
+    pub fn check_coverage(mut self, check: fn(&Coverage) -> Result<()>) -> Self {
+        self.check = Some(check);
+        self
+    }
+
+    /// Preserve reports and reproducers in a separate directory per attempt.
+    pub fn artifacts(mut self, parent: impl Into<std::path::PathBuf>) -> Self {
+        self.artifacts = Some(parent.into());
+        self
+    }
+
+    pub fn disk_faults(mut self, config: DiskFaults) -> Self {
+        self.disk_faults = Some(config);
+        self
+    }
+
+    /// Restrict sanitizer edge guidance to named nodes. Empty disables it.
+    pub fn sanitizer_nodes(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        let nodes: Vec<_> = names.into_iter().map(Into::into).collect();
+        self.sancov = Some(if nodes.is_empty() { "none" } else { "all" }.into());
+        self.sancov_nodes = (!nodes.is_empty()).then_some(nodes);
+        self
+    }
+
+    pub fn trigger_probes(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        self.trigger_probes = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    pub fn epoch(mut self, seconds: u64) -> Self {
+        self.epoch = Some(seconds);
+        self
+    }
+
+    pub fn adaptive_edge_pauses(mut self, ppm: u32) -> Self {
+        self.edge_pause_ppm = ppm;
+        self.edge_pause_mode = Some("adaptive".into());
+        self
+    }
+
+    pub fn collect_failures(mut self, groups: usize) -> Self {
+        self.all = true;
+        self.max_failure_groups = Some(groups);
+        self
+    }
+
+    pub fn minimize_budget_ms(mut self, ms: u64) -> Self {
+        self.minimize_budget_ms = Some(ms);
         self
     }
 
@@ -119,10 +243,30 @@ impl Suite {
             options.branches > 0
                 && options.time_budget_ms != Some(0)
                 && options.minimize_max_trials != Some(0)
-                && self.request.max_workers != Some(0),
+                && options.sample_ms != Some(0)
+                && options.minimize_budget_ms != Some(0)
+                && options.max_failure_groups != Some(0)
+                && self.request.max_workers != Some(0)
+                && self.request.wall_timeout_ms != Some(0),
             "search budgets and worker count must be positive"
         );
+        if let Some(name) = &options.warm_until_signal {
+            ensure!(!name.trim().is_empty(), "empty setup signal");
+        }
+        if let Some(faults) = &options.disk_faults {
+            ensure!(
+                faults.io_error_ppm <= 1_000_000
+                    && faults.partial_flush_on_crash_ppm <= 1_000_000
+                    && faults.torn_write_on_crash_ppm <= 1_000_000,
+                "disk fault probability exceeds one million ppm"
+            );
+        }
+        ensure!(
+            options.edge_pause_ppm <= 1_000_000,
+            "invalid edge pause probability"
+        );
         if remote {
+            ensure!(options.corpus.is_none(), "Hotbed cannot load a host corpus");
             for ms in [options.time_budget_ms, self.request.wall_timeout_ms]
                 .into_iter()
                 .flatten()
@@ -143,14 +287,23 @@ impl Suite {
         mut server: Option<&mut Server>,
     ) -> Result<()> {
         let mut spec = self
-            .workload_spec(server.as_deref_mut(), Some(name))
+            .workload_spec(server.as_deref_mut(), Some(name), remote)
             .await?;
         ensure!(
             spec["corpus_out"].is_null(),
             "remove corpus_out to keep test outputs isolated"
         );
         let seed = self.seed.unwrap_or(0);
-        let mut options = serde_json::to_value(self.explore)?;
+        let search = self.explore.context("missing exploration options")?;
+        if let Some(file) = &search.corpus {
+            ensure!(spec["corpus_in"].is_null(), "conflicting corpus inputs");
+            let file = std::path::absolute(file)?;
+            if file.try_exists()? {
+                spec["corpus_in"] = json!(file);
+            }
+            spec["corpus_out"] = json!(file);
+        }
+        let mut options = serde_json::to_value(&search)?;
         if options["warm_until_signal"] == crate::spec::RUST_OPERATIONS_BARRIER {
             let driver = spec["nodes"]
                 .as_array_mut()
@@ -160,6 +313,28 @@ impl Suite {
                 .as_array_mut()
                 .context("missing driver environment")?
                 .push(json!("FALSIM_RUST_OPERATIONS=1"));
+        }
+        let mut probes = Vec::new();
+        for probe in spec["trigger_probes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(options["trigger_probes"].as_array().into_iter().flatten())
+        {
+            if !probes.contains(probe) {
+                probes.push(probe.clone());
+            }
+        }
+        options["trigger_probes"] = Value::Array(probes);
+        if let Some(nodes) = &search.sancov_nodes {
+            for node in nodes {
+                ensure!(
+                    spec["nodes"]
+                        .as_array()
+                        .is_some_and(|ns| ns.iter().any(|n| n["name"] == *node)),
+                    "unknown sanitizer node {node}"
+                );
+            }
         }
         options["minimize"] = json!(!options["minimize_max_trials"].is_null());
         options["mode"] = json!("guided");
@@ -177,10 +352,19 @@ impl Suite {
             use std::os::unix::fs::PermissionsExt;
             temp.permissions(std::fs::Permissions::from_mode(0o700));
         }
-        let dir = temp.prefix("falsim-explore-").tempdir()?;
+        temp.prefix("falsim-explore-");
+        let dir = if let Some(parent) = &search.artifacts {
+            std::fs::create_dir_all(parent)?;
+            temp.tempdir_in(std::path::absolute(parent)?)?
+        } else {
+            temp.tempdir()?
+        };
         let result = if remote {
             hotbed::search(spec, options, dir.path()).await
         } else {
+            if search.artifacts.is_some() {
+                spec["report_html"] = json!(dir.path().join("report.html"));
+            }
             local_search(
                 server.context("missing local server")?,
                 spec,
@@ -189,11 +373,20 @@ impl Suite {
             )
             .await
         };
-        finish_search(
-            dir,
-            remote,
-            result.and_then(|report| check_report(&report, name, seed)),
-        )
+        let result = result.and_then(|report| {
+            check_report(&report, name, seed, search.allow_virtual_timeouts)?;
+            if let Some(check) = search.check {
+                let coverage = serde_json::from_value(report)?;
+                std::panic::catch_unwind(|| check(&coverage))
+                    .map_err(|_| anyhow::anyhow!("coverage assertion panicked"))??;
+            }
+            Ok(())
+        });
+        if search.artifacts.is_some() && result.is_ok() {
+            eprintln!("Falsim artifacts: {}", dir.keep().display());
+            return Ok(());
+        }
+        finish_search(dir, remote, result)
     }
 }
 
@@ -212,6 +405,11 @@ async fn local_search(
     spec["repro_out"] = json!(dir.join("repro.json"));
     spec["report_out"] = json!(dir.join("report.json"));
 
+    let driver = spec["nodes"]
+        .as_array()
+        .and_then(|nodes| nodes.iter().find(|n| n["role"] == "driver"))
+        .and_then(|n| n["name"].as_str())
+        .context("missing test driver")?;
     let report = server
         .json(
             "Explore",
@@ -221,8 +419,8 @@ async fn local_search(
         )
         .await?;
     if let Some(id) = report["recorded_run_id"].as_str() {
-        match server.logs("falsim-test", id).await {
-            Ok(lines) => eprintln!("falsim-test ({id})\n{lines}"),
+        match server.logs(driver, id).await {
+            Ok(lines) => eprintln!("{driver} ({id})\n{lines}"),
             Err(e) => eprintln!("reading driver logs for {id}: {e:#}"),
         }
     }
@@ -254,7 +452,7 @@ fn finish_search(dir: tempfile::TempDir, remote: bool, result: Result<()>) -> Re
     result
 }
 
-fn check_report(report: &Value, name: &str, seed: u64) -> Result<()> {
+fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: bool) -> Result<()> {
     let total = report["total_branches"]
         .as_u64()
         .context("missing branch count")?;
@@ -264,22 +462,57 @@ fn check_report(report: &Value, name: &str, seed: u64) -> Result<()> {
         .iter()
         .filter(|branch| branch["max_probes"][&marker] == 1)
         .count() as u64;
+    // Match only the engine's sole virtual deadline reason. An assertion can
+    // fail in the same time slice, and must still fail the whole test.
+    let deadline = json!(["cluster reached max_virtual_ms before driver completed"]);
+    let inconclusive = outcomes
+        .iter()
+        .filter(|branch| {
+            allow_virtual_timeouts
+                && branch["stop"] == "max_virtual_time"
+                && branch["passed"] == false
+                && branch["error"].is_null()
+                && branch["budget_cutoff"] == false
+                && branch["max_probes"][&marker] == 0
+                && branch["failure_reasons"] == deadline
+        })
+        .count() as u64;
     eprintln!(
-        "{name}: guided seed={seed} branches={total} completed={completed} features={} corpus={}",
+        "{name}: guided seed={seed} branches={total} completed={completed} inconclusive={inconclusive} features={} corpus={}",
         report["features"], report["corpus_size"]
     );
     ensure!(report["mode"] == "guided", "expected guided exploration");
+    let passed =
+        report["verdict"] == "passed" && report["passed"] == total && report["failed"] == 0;
+    let only_deadlines = inconclusive > 0
+        && report["verdict"] == "failed"
+        && report["failed"] == inconclusive
+        && report["passed"] == completed
+        && report["errors"] == 0
+        && report["first_error"].is_null()
+        && (report["unmet_properties"].is_null() || report["unmet_properties"] == json!([]))
+        && outcomes
+            .iter()
+            .filter(|b| b["max_probes"][&marker] == 1)
+            .all(|b| {
+                b["passed"] == true && b["error"].is_null() && b["failure_reasons"] == json!([])
+            });
     ensure!(
-        report["verdict"] == "passed" && report["passed"] == total && report["failed"] == 0,
+        passed || only_deadlines,
         "guided verdict={} first_failure={} first_error={} unmet_properties={}",
         report["verdict"],
         report["first_failure"],
         report["first_error"],
         report["unmet_properties"]
     );
+    ensure!(
+        report["aborted_reason"].is_null(),
+        "exploration aborted: {}",
+        report["aborted_reason"]
+    );
     ensure!(total > 0, "no branches completed within the search budget");
     ensure!(
-        completed == total && outcomes.len() as u64 == total,
+        completed > 0 && completed + inconclusive == total && outcomes.len() as u64 == total,
         "guest did not complete {name} in every branch. Check the guest binary and filter"
     );
     Ok(())
@@ -292,7 +525,7 @@ mod tests {
     #[test]
     fn require_completion_on_every_branch() {
         let mut report = json!({"mode":"guided", "verdict":"passed", "total_branches":0, "passed":0, "failed":0});
-        let check = |r: &Value| check_report(r, "case", 0);
+        let check = |r: &Value| check_report(r, "case", 0, false);
         assert!(check(&report).is_err());
         report["total_branches"] = json!(2);
         report["passed"] = json!(2);
@@ -305,11 +538,45 @@ mod tests {
         report["outcomes"][0]["max_probes"][&marker] = json!(1);
         report["outcomes"][1] = report["outcomes"][0].clone();
         check(&report).unwrap();
-        assert!(check_report(&report, "other", 0).is_err());
+        assert!(check_report(&report, "other", 0, false).is_err());
         report["verdict"] = json!("error");
         report["first_error"] = json!({"seed":73,"error":"worker stopped"});
         let error = check(&report).unwrap_err().to_string();
         assert!(error.contains("worker stopped") && error.contains("73"));
+    }
+
+    #[test]
+    fn a_deadline_never_hides_another_failure_or_an_empty_search() {
+        let marker = crate::driver::completion_site("case");
+        let complete = json!({"passed":true, "max_probes":{&marker:1}, "failure_reasons":[]});
+        let timeout = json!({"passed":false, "stop":"max_virtual_time", "budget_cutoff":false,
+            "max_probes":{&marker:0}, "failure_reasons":["cluster reached max_virtual_ms before driver completed"]});
+        let mut report = json!({"mode":"guided", "verdict":"failed", "errors":0, "total_branches":2,
+            "passed":1, "failed":1, "outcomes":[complete, timeout]});
+        let check = |r: &Value| check_report(r, "case", 0, true);
+        assert!(check_report(&report, "case", 0, false).is_err());
+        check(&report).unwrap();
+        for (key, bad) in [
+            ("stop", json!("timed_out")),
+            ("max_probes", json!({})),
+            ("budget_cutoff", json!(true)),
+            ("error", json!("worker lost")),
+            (
+                "failure_reasons",
+                json!([
+                    "cluster reached max_virtual_ms before driver completed",
+                    "node assertion failed"
+                ]),
+            ),
+        ] {
+            let mut broken = report.clone();
+            broken["outcomes"][1][key] = bad;
+            assert!(check(&broken).is_err());
+        }
+        report["outcomes"][0] = timeout;
+        report["passed"] = json!(0);
+        report["failed"] = json!(2);
+        assert!(check(&report).is_err());
     }
 
     #[test]
@@ -340,6 +607,19 @@ mod tests {
             suite.clone().branches(&[]),
             suite.clone().explore(Explore::new(0)),
             suite.clone().explore(Explore::new(1).minimize(0)),
+            suite.clone().explore(Explore::new(1).sample_ms(0)),
+            suite
+                .clone()
+                .explore(Explore::new(1).warm_until_signal(" ")),
+            suite
+                .clone()
+                .explore(Explore::new(1).adaptive_edge_pauses(1_000_001)),
+            suite
+                .clone()
+                .explore(Explore::new(1).disk_faults(DiskFaults {
+                    io_error_ppm: 1_000_001,
+                    ..Default::default()
+                })),
         ] {
             assert!(invalid.validate_search(false).is_err());
         }

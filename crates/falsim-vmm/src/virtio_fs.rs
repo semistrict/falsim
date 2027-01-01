@@ -244,7 +244,13 @@ impl VirtioFs {
 
     pub(crate) fn restore_from(&mut self, saved: &Self) {
         // A saved device can select a root, but never a database path.
+        // Drop cached SQLite layers so a rewound or fast-restarted VM re-reads
+        // the latest shared input branch state instead of reusing stale
+        // next_inode / next_blob counters across crash-restarts.
         let sources = self.sources.take();
+        if let Some(fs) = &sources {
+            fs.reset();
+        }
         *self = saved.clone();
         self.sources = sources;
     }

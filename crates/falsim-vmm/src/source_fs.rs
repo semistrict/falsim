@@ -418,10 +418,23 @@ fn open_file(path: &Path) -> Result<fs::File> {
         let std::path::Component::Normal(name) = part else {
             anyhow::bail!("invalid source component");
         };
-        let mut flags = OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK;
-        if parts.peek().is_some() {
-            flags |= OFlags::DIRECTORY;
-        }
+        let is_intermediate = parts.peek().is_some();
+        let flags = if is_intermediate {
+            #[cfg(target_os = "linux")]
+            {
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                OFlags::RDONLY
+                    | OFlags::DIRECTORY
+                    | OFlags::CLOEXEC
+                    | OFlags::NOFOLLOW
+                    | OFlags::NONBLOCK
+            }
+        } else {
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK
+        };
         file = at::openat(&file, name, flags, at::Mode::empty())?.into();
     }
     Ok(file)
@@ -457,6 +470,7 @@ struct HostCursor {
     stamp: Hash,
     file: fs::File,
     stream: at::Dir,
+    sorted: Option<std::vec::IntoIter<(String, u32)>>,
     pending: Option<(String, u32)>,
     after: String,
 }
@@ -467,20 +481,30 @@ thread_local! {
 }
 
 impl HostCursor {
-    fn open(id: u64, file: fs::File) -> Result<Self> {
+    fn open(id: u64, file: fs::File, pinned: bool) -> Result<Self> {
         #[cfg(test)]
         CURSOR_OPENS.set(CURSOR_OPENS.get() + 1);
-        Ok(Self {
+        let mut cursor = Self {
             id,
             stamp: stamp(&file.metadata()?),
             stream: at::Dir::read_from(&file)?,
             file,
+            sorted: None,
             pending: None,
             after: String::new(),
-        })
+        };
+        if pinned {
+            let mut entries = Vec::new();
+            while let Some(entry) = cursor.next_host_raw()? {
+                entries.push(entry);
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            cursor.sorted = Some(entries.into_iter());
+        }
+        Ok(cursor)
     }
 
-    fn next_host(&mut self) -> Result<Option<(String, u32)>> {
+    fn next_host_raw(&mut self) -> Result<Option<(String, u32)>> {
         for item in &mut self.stream {
             let item = item?;
             let name = item.file_name().to_str().context("non-UTF-8 source name")?;
@@ -502,6 +526,13 @@ impl HostCursor {
             return Ok(Some((name.to_owned(), mode >> 12)));
         }
         Ok(None)
+    }
+
+    fn next_host(&mut self) -> Result<Option<(String, u32)>> {
+        if let Some(entries) = &mut self.sorted {
+            return Ok(entries.next());
+        }
+        self.next_host_raw()
     }
 
     fn next_name(&mut self, db: &Layer, dir: &Directory) -> Result<Option<(String, u32)>> {
@@ -540,6 +571,69 @@ impl HostCursor {
     }
 }
 
+fn parse_source_digests(text: &str) -> Result<BTreeMap<Vec<u8>, String>> {
+    let parsed: BTreeMap<String, String> =
+        serde_json::from_str(text).context("parsing FALSIM_SOURCE_DIGESTS JSON object")?;
+    let mut out = BTreeMap::new();
+    for (raw_path, digest) in parsed {
+        ensure!(
+            Path::new(&raw_path).is_absolute(),
+            "FALSIM_SOURCE_DIGESTS path must be absolute: {raw_path:?}"
+        );
+        let (hex, sub) = match digest.split_once('/') {
+            Some((hex, sub)) => (hex, Some(sub)),
+            None => (digest.as_str(), None),
+        };
+        ensure!(
+            hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "FALSIM_SOURCE_DIGESTS entry for {raw_path:?} must start with 64 lowercase hex chars"
+        );
+        if let Some(sub) = sub {
+            ensure!(
+                !sub.is_empty() && valid_relative(sub),
+                "FALSIM_SOURCE_DIGESTS entry for {raw_path:?} has invalid subpath {sub:?}"
+            );
+        }
+        if let Ok(canon) = fs::canonicalize(&raw_path) {
+            out.insert(canon.as_os_str().as_bytes().to_vec(), digest.clone());
+        }
+        out.insert(raw_path.into_bytes(), digest);
+    }
+    Ok(out)
+}
+
+fn pinned_source_digests() -> Result<BTreeMap<Vec<u8>, String>> {
+    let Some(raw) = std::env::var_os("FALSIM_SOURCE_DIGESTS") else {
+        return Ok(BTreeMap::new());
+    };
+    if raw.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let text = raw
+        .into_string()
+        .map_err(|_| anyhow::anyhow!("FALSIM_SOURCE_DIGESTS must be valid UTF-8"))?;
+    parse_source_digests(&text)
+}
+
+fn pinned_mount_digest(store: &Objects, root: &Hash, mount: u64) -> Result<Option<String>> {
+    let digests = pinned_source_digests()?;
+    if digests.is_empty() {
+        return Ok(None);
+    }
+    Ok(store
+        .path(root, mount + 2)?
+        .and_then(|path| digests.get(&path).cloned()))
+}
+
+fn mount_root_mode(meta: &fs::Metadata, ro: bool, pinned: Option<&str>) -> u32 {
+    let raw = if meta.is_dir() && pinned.is_some_and(|d| !d.contains('/')) {
+        DIR | 0o755
+    } else {
+        meta.mode()
+    };
+    raw & if ro { 0o170555 } else { 0o170777 }
+}
+
 fn host_child(
     path: &Path,
     name: &str,
@@ -547,6 +641,7 @@ fn host_child(
     source: &Inode,
     id: u64,
     listed: Option<u32>,
+    pinned: bool,
 ) -> Result<Option<Inode>> {
     let fd =
         open_file(path).with_context(|| format!("opening source directory {}", path.display()))?;
@@ -585,7 +680,11 @@ fn host_child(
         ),
     };
     let child = Inode {
-        times: Times::child(&meta),
+        times: if pinned {
+            Times::default()
+        } else {
+            Times::child(&meta)
+        },
         origin: Some(Origin {
             input: id,
             relative,
@@ -645,6 +744,7 @@ impl SourceConfig {
         let mut paths = Vec::new();
         let mut entries = BTreeMap::new();
         let mut bindings = blake3::Hasher::new();
+        let digests = pinned_source_digests()?;
         for (index, (path, ro)) in mounts.iter().enumerate() {
             let meta =
                 fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
@@ -655,13 +755,21 @@ impl SourceConfig {
             let path = path.canonicalize()?;
             let id = index as u64 + 3;
             ensure!(id < LOCAL_COOKIE, "too many source mounts");
-            bindings.update(blake3::hash(path.as_os_str().as_bytes()).as_bytes());
+            let pinned = digests
+                .get(path.as_os_str().as_bytes())
+                .map(String::as_str);
+            if let Some(digest) = pinned {
+                bindings.update(b"falsim-pinned-source-v1\0");
+                bindings.update(blake3::hash(digest.as_bytes()).as_bytes());
+            } else {
+                bindings.update(blake3::hash(path.as_os_str().as_bytes()).as_bytes());
+            }
             paths.push((id, path.as_os_str().as_bytes().to_vec()));
             entries.insert(format!("src{index}"), id);
             tree.insert(
                 id,
                 Inode {
-                    times: if meta.is_dir() {
+                    times: if meta.is_dir() && pinned.is_none() {
                         Times::host(&meta)
                     } else {
                         Times::default()
@@ -673,7 +781,7 @@ impl SourceConfig {
                     }),
                     mount: index as u64 + 1,
                     read_only: *ro,
-                    mode: meta.mode() & if *ro { 0o170555 } else { 0o170777 },
+                    mode: mount_root_mode(&meta, *ro, pinned),
                     uid,
                     gid,
                     data: if meta.is_dir() {
@@ -773,12 +881,17 @@ impl SourceConfig {
         if boot.state.next != mounts.len() as u64 + 3 {
             return Ok(false);
         }
+        let digests = pinned_source_digests()?;
         for (index, (path, read_only)) in mounts.iter().enumerate() {
             let id = index as u64 + 3;
-            if catalog.path(&self.root, id)?.as_deref()
-                != Some(path.canonicalize()?.as_os_str().as_bytes())
-                || read_inode(&boot, id)?.read_only != *read_only
-            {
+            let canon = path.canonicalize()?;
+            let canon_bytes = canon.as_os_str().as_bytes();
+            let registered = catalog.path(&self.root, id)?;
+            let same_path = registered.as_deref() == Some(canon_bytes);
+            let same_digest = digests
+                .get(canon_bytes)
+                .is_some_and(|d| registered.as_deref().and_then(|p| digests.get(p)) == Some(d));
+            if (!same_path && !same_digest) || read_inode(&boot, id)?.read_only != *read_only {
                 return Ok(false);
             }
         }
@@ -787,6 +900,7 @@ impl SourceConfig {
 
     fn matches_inputs(&self, catalog: &Objects, inputs: Hash) -> Result<bool> {
         let store = Layer::child(&self.database, inputs, true)?;
+        let digests = pinned_source_digests()?;
         for id in 1..store.state.next {
             if id == 2 {
                 continue;
@@ -800,8 +914,23 @@ impl SourceConfig {
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 return Ok(false);
             };
-            let mode = meta.mode() & if node.read_only { 0o170555 } else { 0o170777 };
-            let times = Times::host(&meta);
+            let pinned = if digests.is_empty() {
+                None
+            } else {
+                catalog
+                    .path(&self.root, node.mount + 2)?
+                    .and_then(|p| digests.get(&p).map(String::as_str))
+            };
+            let mode = if origin.relative.is_empty() {
+                mount_root_mode(&meta, node.read_only, pinned)
+            } else {
+                meta.mode() & if node.read_only { 0o170555 } else { 0o170777 }
+            };
+            let times = if pinned.is_some() {
+                Times::default()
+            } else {
+                Times::host(&meta)
+            };
             let known = !matches!(&node.data, Data::File(file) if !file.observed);
             if mode != node.mode
                 || (known
@@ -812,7 +941,7 @@ impl SourceConfig {
             }
             match node.data {
                 Data::Directory(dir) => {
-                    if !dir.listing.matches(&store, &path)? {
+                    if !dir.listing.matches(&store, &path, pinned.is_some())? {
                         return Ok(false);
                     }
                     let mut after = String::new();
@@ -915,7 +1044,8 @@ impl SourceConfig {
                 }
             } else {
                 let path = self.input_path(&device.catalog, &source)?;
-                host_child(&path, name, origin, &source, id, listed)?
+                let pinned = pinned_mount_digest(&device.catalog, &self.root, source.mount)?.is_some();
+                host_child(&path, name, origin, &source, id, listed, pinned)?
             };
             let inputs = device.inputs(self)?;
             let Data::Directory(saved) = &mut source.data else {
@@ -1025,9 +1155,11 @@ impl SourceConfig {
                         .position(|c| c.id == origin.input)
                         .and_then(|index| device.cursors.remove(index))
                         .filter(|c| c.stamp == fingerprint);
+                    let pinned =
+                        pinned_mount_digest(&device.catalog, &self.root, source.mount)?.is_some();
                     let mut active = match cached {
                         Some(c) => c,
-                        None => HostCursor::open(origin.input, file)?,
+                        None => HostCursor::open(origin.input, file, pinned)?,
                     };
                     let inputs = device.inputs(self)?;
                     let mut page = BTreeSet::new();
@@ -1133,7 +1265,14 @@ impl SourceConfig {
                     "expected regular file at {}",
                     path.display()
                 );
-                (Times::host(&meta), meta.len())
+                let pinned =
+                    pinned_mount_digest(&device.catalog, &self.root, input.mount)?.is_some();
+                let times = if pinned {
+                    Times::default()
+                } else {
+                    Times::host(&meta)
+                };
+                (times, meta.len())
             };
             input.times = times;
             inode.times = times;
@@ -1363,6 +1502,12 @@ fn opened(id: u64) -> [u8; 16] {
 }
 
 impl SourceConfig {
+    pub(crate) fn reset(&self) {
+        if let Ok(mut guard) = self.requests.0.lock() {
+            *guard = None;
+        }
+    }
+
     pub(crate) fn flush(&self, current: &Hash) -> Result<()> {
         if self.branch.is_none() {
             return Ok(());
@@ -1810,6 +1955,17 @@ mod tests {
         assert!(open_file(&dir.join("parent/input")).is_err());
         assert!(open_file(&dir.join("file")).is_err());
         assert!(open_file(&dir.join("real/input")).is_ok());
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let traverse = dir.join("traverse-only");
+            fs::create_dir_all(traverse.join("child")).unwrap();
+            fs::write(traverse.join("child/data"), "ok").unwrap();
+            fs::set_permissions(&traverse, fs::Permissions::from_mode(0o111)).unwrap();
+            let opened = open_file(&traverse.join("child/data"));
+            fs::set_permissions(&traverse, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(opened.is_ok(), "O_PATH must traverse execute-only parent dirs");
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1916,5 +2072,160 @@ mod tests {
         assert_eq!(child.extents.len(), 2);
         assert_eq!(child.extents[&(BLOCK - 1)].len, 1);
         assert_eq!(parent.extents.len(), 3);
+    }
+
+    fn lookup(config: &SourceConfig, root: &mut Hash, parent: u64, name: &str) -> Result<u64> {
+        let mut req = vec![0; 40];
+        req[4..8].copy_from_slice(&1u32.to_le_bytes());
+        req[16..24].copy_from_slice(&parent.to_le_bytes());
+        req.extend_from_slice(name.as_bytes());
+        req.push(0);
+        let resp = config.request(root, &req, Timestamp::default())?.unwrap();
+        assert_eq!(&resp[4..8], &[0; 4], "lookup {name} failed");
+        Ok(le_u64(&resp[16..24]))
+    }
+
+    fn read_inode_bytes(
+        config: &SourceConfig,
+        root: &mut Hash,
+        inode: u64,
+        offset: u64,
+        size: u32,
+    ) -> Result<Vec<u8>> {
+        let mut req = vec![0; 80];
+        req[4..8].copy_from_slice(&15u32.to_le_bytes());
+        req[16..24].copy_from_slice(&inode.to_le_bytes());
+        req[48..56].copy_from_slice(&offset.to_le_bytes());
+        req[56..60].copy_from_slice(&size.to_le_bytes());
+        let resp = config.request(root, &req, Timestamp::default())?.unwrap();
+        assert_eq!(&resp[4..8], &[0; 4], "read inode {inode} failed");
+        Ok(resp[16..].to_vec())
+    }
+
+    #[test]
+    fn fast_restart_reset_avoids_stale_input_inode_reuse() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("falsim-source-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mount = dir.join("app");
+        fs::create_dir_all(&mount)?;
+        fs::write(mount.join("alpha"), b"ALPHA_BYTES_0001")?;
+        fs::write(mount.join("beta"), b"BETA_BYTES_0002")?;
+        fs::write(mount.join("common"), b"COMMON")?;
+        let db = dir.join(falsim_store::DATABASE);
+        use diesel::connection::SimpleConnection;
+        falsim_store::connect_sqlite(&db, "rwc")?.batch_execute(include_str!(
+            "../../falsim-core/migrations/0005_source_objects/up.sql"
+        ))?;
+
+        let boot1 = SourceConfig::prepare(db.clone(), &[(mount.clone(), true)], 0, 0)?;
+        let boot2 = boot1.clone();
+        let mut root1 = boot1.root;
+        let mut root2 = boot2.root;
+
+        // Pre-warm boot2's cached Observations.input connection (simulating a parked
+        // fast-restart template VM before boot1 allocates further input inodes).
+        let common2 = lookup(&boot2, &mut root2, 3, "common")?;
+        assert_eq!(read_inode_bytes(&boot2, &mut root2, common2, 0, 6)?, b"COMMON");
+
+        // Boot1 discovers and reads `alpha`, advancing shared next_inode on disk.
+        let alpha1 = lookup(&boot1, &mut root1, 3, "alpha")?;
+        assert_eq!(
+            read_inode_bytes(&boot1, &mut root1, alpha1, 0, 16)?,
+            b"ALPHA_BYTES_0001"
+        );
+
+        // Fast-restart rewinds boot2 (which resets cached SQLite input layers).
+        boot2.reset();
+        root2 = boot2.root;
+
+        // Boot2 discovers `beta` and MUST allocate a distinct input inode, never
+        // colliding with `alpha`'s inode or reading `alpha`'s recorded bytes.
+        let beta2 = lookup(&boot2, &mut root2, 3, "beta")?;
+        assert_eq!(
+            read_inode_bytes(&boot2, &mut root2, beta2, 0, 15)?,
+            b"BETA_BYTES_0002"
+        );
+        let alpha2 = lookup(&boot2, &mut root2, 3, "alpha")?;
+        assert_ne!(alpha2, beta2);
+        assert_eq!(
+            read_inode_bytes(&boot2, &mut root2, alpha2, 0, 16)?,
+            b"ALPHA_BYTES_0001"
+        );
+
+        drop((boot1, boot2));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_source_digests_normalize_root_identity_and_reject_invalid() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        assert!(parse_source_digests("not-json").is_err());
+        assert!(parse_source_digests(r#"{"relative/path":"0000000000000000000000000000000000000000000000000000000000000000"}"#).is_err());
+        assert!(parse_source_digests(r#"{"/abs/path":"sha256:0000000000000000000000000000000000000000000000000000000000000000"}"#).is_err());
+        assert!(parse_source_digests(r#"{"/abs/path":"0000000000000000000000000000000000000000000000000000000000000000/../escape"}"#).is_err());
+
+        static ENV_LOCK: Mutex<()> = Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        struct EnvGuard;
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                // SAFETY: serialized by ENV_LOCK in this unit test.
+                unsafe { std::env::remove_var("FALSIM_SOURCE_DIGESTS") };
+            }
+        }
+        let _env = EnvGuard;
+
+        let base = std::env::temp_dir().join(format!("falsim-source-pinned-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let dir_a = base.join("worker-a/mounts/app");
+        let dir_b = base.join("worker-b/different/place");
+        fs::create_dir_all(&dir_a)?;
+        fs::create_dir_all(&dir_b)?;
+        fs::set_permissions(&dir_a, fs::Permissions::from_mode(0o700))?;
+        fs::set_permissions(&dir_b, fs::Permissions::from_mode(0o755))?;
+        fs::write(dir_a.join("z_file"), b"hello")?;
+        fs::write(dir_a.join("a_file"), b"world")?;
+        fs::write(dir_b.join("a_file"), b"world")?;
+        fs::write(dir_b.join("z_file"), b"hello")?;
+
+        let canon_a = dir_a.canonicalize()?;
+        let canon_b = dir_b.canonicalize()?;
+        let digest = "a".repeat(64);
+        let map = serde_json::json!({
+            canon_a.to_str().unwrap(): digest,
+            canon_b.to_str().unwrap(): digest,
+        });
+        // SAFETY: serialized by ENV_LOCK in this unit test.
+        unsafe { std::env::set_var("FALSIM_SOURCE_DIGESTS", map.to_string()) };
+
+        let db_a = base.join("a").join(falsim_store::DATABASE);
+        let db_b = base.join("b").join(falsim_store::DATABASE);
+        fs::create_dir_all(db_a.parent().unwrap())?;
+        fs::create_dir_all(db_b.parent().unwrap())?;
+        use diesel::connection::SimpleConnection;
+        for db in [&db_a, &db_b] {
+            falsim_store::connect_sqlite(db, "rwc")?.batch_execute(include_str!(
+                "../../falsim-core/migrations/0005_source_objects/up.sql"
+            ))?;
+        }
+
+        let cfg_a = SourceConfig::prepare(db_a.clone(), &[(dir_a.clone(), true)], 0, 0)?;
+        let cfg_b = SourceConfig::prepare(db_b.clone(), &[(dir_b.clone(), true)], 0, 0)?;
+        assert_eq!(cfg_a.root, cfg_b.root, "pinned root hash must match across worker paths and root modes");
+
+        let mut root_a = cfg_a.root;
+        let mut root_b = cfg_b.root;
+        let id_a = lookup(&cfg_a, &mut root_a, 3, "a_file")?;
+        let id_b = lookup(&cfg_b, &mut root_b, 3, "a_file")?;
+        assert_eq!(id_a, id_b);
+        assert_eq!(cfg_a.inputs()?, cfg_b.inputs()?, "pinned child lookup inputs must match across workers");
+        assert!(cfg_a.matches_mounts(&[(dir_a.clone(), true)])?);
+
+        drop((cfg_a, cfg_b));
+        fs::remove_dir_all(base)?;
+        Ok(())
     }
 }
