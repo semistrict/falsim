@@ -147,14 +147,11 @@ impl Audit {
 
 pub(super) fn validate(lineage: &[LineageStep]) -> Result<()> {
     let calls = path(lineage);
+    // A restarted driver can issue a request behind its previous boot's
+    // clock. Replay compares the exact ordered calls, including timestamps.
     ensure!(
         lineage.iter().skip(1).all(|s| s.audits.is_empty())
-            && calls.iter().map(|c| c.variants.len()).sum::<usize>() <= MAX_CHILDREN
-            && calls.iter().enumerate().all(|(i, call)| {
-                calls[..i]
-                    .iter()
-                    .all(|prev| prev.node != call.node || prev.at_ns <= call.at_ns)
-            }),
+            && calls.iter().map(|c| c.variants.len()).sum::<usize>() <= MAX_CHILDREN,
         "invalid audit path"
     );
     for (idx, call) in calls.iter().enumerate() {
@@ -335,7 +332,15 @@ fn check_wall(parent: &Parent<'_>, wall: Instant) -> Result<bool> {
     Ok(true)
 }
 
-fn check_child(observer: &InMemoryJudgeObserver, parent: &Parent<'_>) -> Result<()> {
+// The switch may commit a return and assertion marks in the last round
+// before the watchdog fires. Collect all their evidence before checking time.
+fn check_child(
+    observer: &mut InMemoryJudgeObserver,
+    parent: &Parent<'_>,
+    request: &ControlSignal,
+    until: u64,
+) -> Result<Option<(Observation, u64)>> {
+    let returned = child_return(observer, request, until);
     let mut failures = Vec::new();
     for (idx, assertions) in observer.failed_assertions.iter().enumerate() {
         for failure in assertions {
@@ -353,12 +358,19 @@ fn check_child(observer: &InMemoryJudgeObserver, parent: &Parent<'_>) -> Result<
             parent.names[idx]
         ));
     }
+    match &returned {
+        Ok(Some(_)) => observer
+            .interventions
+            .check_since(&parent.observer.interventions, &mut failures),
+        Err(error) if !failures.is_empty() => failures.push(error.to_string()),
+        _ => {}
+    }
     if !failures.is_empty() {
-        // JSON preserves assertion boundaries, order and multiplicity. The
-        // bounded error writer hashes the full list if it exceeds MAX_VALUE.
+        // Retain boundaries, order and multiplicity. The bounded error
+        // writer hashes the entire list if it exceeds MAX_VALUE.
         anyhow::bail!("{}", serde_json::to_string(&failures)?);
     }
-    Ok(())
+    returned
 }
 
 // A timeout can accompany a round whose signals were already committed.
@@ -440,8 +452,7 @@ fn child(
         let out = cluster
             .run(&mut observer, Some(until), Some(deadline))
             .context(Engine)?;
-        check_child(&observer, parent)?;
-        let returned = child_return(&mut observer, sig, until)?;
+        let returned = check_child(&mut observer, parent, sig, until)?;
         if !check_wall(parent, wall)? {
             return Ok(None);
         }
@@ -453,11 +464,6 @@ fn child(
             "driver stopped without returning"
         );
         if let Some(result) = returned {
-            let mut failures = Vec::new();
-            observer
-                .interventions
-                .check_since(&parent.observer.interventions, &mut failures);
-            ensure!(failures.is_empty(), "{}", failures.join("; "));
             return Ok(Some(result));
         }
         ensure!(
@@ -632,12 +638,15 @@ mod tests {
         assert!(!check_wall(&parent, wall).unwrap());
         parent.bounded_by_budget = false;
         assert!(check_wall(&parent, wall).is_err());
+        let request = signal(json!({}));
         let mut observer = parent.observer.clone();
         parent.observer.statuses[1] = Some(7 << 8);
         observer.statuses[1] = Some(7 << 8);
-        check_child(&observer, &parent).unwrap();
+        check_child(&mut observer, &parent, &request, 14).unwrap();
         observer.audits.exits = Some(vec![(1, 7 << 8)]);
-        let exit = check_child(&observer, &parent).unwrap_err().to_string();
+        let exit = check_child(&mut observer, &parent, &request, 14)
+            .unwrap_err()
+            .to_string();
         assert!(exit.contains("backup") && exit.contains("exited:7"));
         observer.failed_assertions[0].push(falsim_trace::verdict::FailedAssertion {
             step: 12,
@@ -645,16 +654,77 @@ mod tests {
             tid: 11,
             text: r#"always "lost value" failed: input=5"#.into(),
         });
-        let error = check_child(&observer, &parent).unwrap_err().to_string();
+        let error = check_child(&mut observer, &parent, &request, 14)
+            .unwrap_err()
+            .to_string();
         assert!(error.contains("writer") && error.contains("lost value"));
         assert!(!error.contains("input=5"));
         assert!(error.contains("exited:7"));
         let second = observer.failed_assertions[0][0].clone();
         observer.failed_assertions[0].push(second);
         assert_ne!(
-            check_child(&observer, &parent).unwrap_err().to_string(),
+            check_child(&mut observer, &parent, &request, 14)
+                .unwrap_err()
+                .to_string(),
             error
         );
+    }
+
+    #[test]
+    fn completed_child_evidence_precedes_cutoff() {
+        let mut parent = Parent {
+            names: &["writer".into(), "backup".into()],
+            meta: &[],
+            observer: InMemoryJudgeObserver::new(2),
+            deadline: Some(Instant::now()),
+            bounded_by_budget: true,
+        };
+        let request = signal(json!({}));
+        let mut reply = signal(json!({"evidence":"read","value":42}));
+        reply.name = format!(
+            "{}1:audit-return",
+            falsim_vmm::control::GUEST_CONTROL_BARRIER_PREFIX
+        );
+        reply.ns = 12;
+        let mut observer = parent.observer.clone();
+        observer.interventions = crate::intervention::Controller::with_unmatched_arm();
+        assert!(!check_wall(&parent, Instant::now() + Duration::from_secs(1)).unwrap());
+        // An unfinished child can still resolve its own arm.
+        assert!(
+            check_child(&mut observer, &parent, &request, 14)
+                .unwrap()
+                .is_none()
+        );
+        observer.pending_guest_control.push_back(reply);
+        assert!(
+            check_child(&mut observer, &parent, &request, 14)
+                .unwrap_err()
+                .to_string()
+                .contains("never matched")
+        );
+        parent.observer.interventions = observer.interventions.clone();
+        assert!(
+            check_child(&mut observer, &parent, &request, 14)
+                .unwrap()
+                .is_some()
+        );
+
+        observer.failed_assertions[0].push(falsim_trace::verdict::FailedAssertion {
+            step: 12,
+            pid: 10,
+            tid: 11,
+            text: r#"always "sanity" failed"#.into(),
+        });
+        for error in ["lost committed value", "missing fixture"] {
+            observer.pending_guest_control[0].payload = json!({"error":error}).to_string();
+            let reason = check_child(&mut observer, &parent, &request, 14)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                reason.contains("sanity") && reason.contains(error),
+                "{reason}"
+            );
+        }
     }
 
     #[test]
@@ -688,7 +758,7 @@ mod tests {
     }
 
     #[test]
-    fn request_times_advance_per_driver_in_dispatch_order() {
+    fn restarted_driver_can_rejoin_at_an_earlier_cluster_time() {
         let mut lineage: Vec<LineageStep> =
             serde_json::from_value(json!([{"from_ns":0,"seed":1,"schedule":1}])).unwrap();
         let mut call = prepare(
@@ -703,7 +773,10 @@ mod tests {
         lineage[0].audits.push(call);
         validate(&lineage).unwrap();
         lineage[0].audits[1].node = 0;
-        assert!(validate(&lineage).is_err());
+        validate(&lineage).unwrap();
+        let saved = path(&lineage).to_vec();
+        lineage[0].audits[1].at_ns += 1;
+        assert_ne!(path(&lineage), saved);
     }
 
     #[test]

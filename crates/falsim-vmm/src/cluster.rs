@@ -3059,7 +3059,7 @@ mod proc_worker {
 
     #[derive(Serialize, Deserialize)]
     pub(super) enum WireResp {
-        Meta(std::result::Result<NodeMeta, String>),
+        Meta(std::result::Result<NodeMeta, MetaError>),
         Booted(std::result::Result<(NodeMeta, Option<Box<Coverage>>), String>),
         MetaResult(
             Option<NodeMeta>,
@@ -3186,7 +3186,7 @@ mod proc_worker {
                             Ok(Some(wire)) => {
                                 let resp = match wire {
                                     WireResp::Meta(r) => {
-                                        WorkerResp::Meta(r.map_err(|e| anyhow!(e)))
+                                        WorkerResp::Meta(r.map_err(MetaError::unpack))
                                     }
                                     WireResp::Booted(r) => {
                                         WorkerResp::Booted(r.map_err(|e| anyhow!(e)))
@@ -3794,7 +3794,7 @@ mod proc_worker {
                         current_vm_gen = vm_gen;
                         restart_cp = None;
                     }
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Meta(res.map_err(MetaError::pack))
                 }
                 WireReq::NeededInPlaceHashes { chain } => {
                     let chain: Vec<Keyframe> =
@@ -3968,7 +3968,7 @@ mod proc_worker {
                             .map(|()| NodeMeta::from_machine(m)),
                         None => Err(anyhow!("worker has no live Machine for AdvanceIdleTo")),
                     };
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Meta(res.map_err(MetaError::pack))
                 }
                 WireReq::SendInput { data } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -3977,7 +3977,7 @@ mod proc_worker {
                             .map(|()| NodeMeta::from_machine(m)),
                         None => Err(anyhow!("worker has no live Machine for SendInput")),
                     };
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Meta(res.map_err(MetaError::pack))
                 }
                 WireReq::SendHid { events } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -3986,7 +3986,7 @@ mod proc_worker {
                             .map(|()| NodeMeta::from_machine(m)),
                         None => Err(anyhow!("worker has no live Machine for SendHid")),
                     };
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Meta(res.map_err(MetaError::pack))
                 }
                 WireReq::ReadFramebuffer => {
                     let res = match if vm_live { machine.as_ref() } else { None } {
@@ -7597,10 +7597,11 @@ pub struct Cluster {
 }
 
 /// An invalid guest request can be answered without failing the worker.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum FaultRejection {
     DuringRecovery,
     NoDisk(String),
+    ConsoleFull { buffered: usize, incoming: usize },
 }
 
 impl std::fmt::Display for FaultRejection {
@@ -7608,11 +7609,57 @@ impl std::fmt::Display for FaultRejection {
         match self {
             Self::DuringRecovery => f.write_str("cannot inject faults during recovery"),
             Self::NoDisk(name) => write!(f, "node {name} does not have a virtual disk attached"),
+            Self::ConsoleFull { buffered, incoming } => write!(
+                f,
+                "virtio-console input buffer full ({buffered} + {incoming} > {} bytes)",
+                crate::virtio_console::MAX_RX_QUEUE_BYTES
+            ),
         }
     }
 }
 
 impl std::error::Error for FaultRejection {}
+
+// The HVF process worker must preserve the same typed rejection as the
+// in-process and thread backends. Other failures stay infrastructure errors.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Serialize, Deserialize)]
+enum MetaError {
+    Rejected(FaultRejection),
+    Worker(String),
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MetaError {
+    fn pack(error: anyhow::Error) -> Self {
+        match error.downcast::<FaultRejection>() {
+            Ok(rejected) => Self::Rejected(rejected),
+            Err(error) => Self::Worker(format!("{error:#}")),
+        }
+    }
+
+    fn unpack(self) -> anyhow::Error {
+        match self {
+            Self::Rejected(rejected) => anyhow!(rejected),
+            Self::Worker(message) => anyhow!(message),
+        }
+    }
+}
+
+#[test]
+fn console_rejection_survives_worker_serialization() {
+    let roundtrip = |error| {
+        let bytes = bincode::serialize(&MetaError::pack(error)).unwrap();
+        bincode::deserialize::<MetaError>(&bytes).unwrap().unpack()
+    };
+    let full = FaultRejection::ConsoleFull { buffered: 65536, incoming: 1 };
+    let error = roundtrip(anyhow!(full));
+    assert!(error.is::<FaultRejection>());
+    // Text alone must never turn an engine error into a guest rejection.
+    let worker = roundtrip(anyhow!(error.to_string()));
+    assert!(!worker.is::<FaultRejection>());
+    assert_eq!(worker.to_string(), error.to_string());
+}
 
 struct ClusterFaultHooks<'a> {
     nodes: &'a mut [LiveNode],

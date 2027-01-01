@@ -37,8 +37,38 @@ fn check_signals() -> Result<()> {
     Ok(())
 }
 
+// Keep the cluster floor close to the peer while the driver runs ahead.
+#[test]
+#[ignore = "service entry point in the guest"]
+fn ticking_peer() {
+    if std::env::var_os("TICKING_PEER").is_some() {
+        loop {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+}
+
 fn campaign() -> Suite {
     let mode = std::env::var("AUDIT_CASE").unwrap_or_else(|_| "healthy".into());
+    if mode == "restart" {
+        let spec = serde_json::from_value(json!({
+            "name":"restart",
+            "network":{"latency_us":10,"links":[
+                {"from":"peer","to":"reader","latency_ms":10000},
+                {"from":"reader","to":"peer","latency_ms":10000}
+            ]},
+            "nodes":[
+                {"name":"reader","command":[],"env":["AUDIT_CASE=restart"]},
+                {"name":"peer","env":["TICKING_PEER=1"],"entrypoint":["/app/.falsim-test"],
+                 "command":["--exact","ticking_peer","--ignored","--nocapture","--test-threads=1"]}
+            ]
+        }))
+        .expect("restart workload");
+        return Suite::new(spec)
+            .test_node("reader")
+            .runtime_dir("tests/fixtures")
+            .explore(Explore::new(1).from_checkpoint());
+    }
     let spec = serde_json::from_value(json!({"name":"compare",
         "faults":[{"after_signal":"audit-start", "at_ms":60,"kind":"crash","node":"peer"}],
         "nodes":[
@@ -50,7 +80,7 @@ fn campaign() -> Suite {
         Explore::new(1)
             .operations()
             .minimize(
-                if matches!(mode.as_str(), "defect" | "assertion" | "panicked") {
+                if matches!(mode.as_str(), "defect" | "assertion" | "panicked" | "mixed") {
                     48
                 } else {
                     1
@@ -69,6 +99,23 @@ fn campaign() -> Suite {
 fn compare_cleanup() -> Result<()> {
     use Op::*;
     let mode = std::env::var("AUDIT_CASE")?;
+    if mode == "restart" {
+        let boot = sim::call("status", json!({}))?["nodes"][0]["boot_count"]
+            .as_u64()
+            .unwrap();
+        if boot == 1 {
+            sim::checkpoint()?;
+            std::thread::sleep(Duration::from_secs(5));
+        }
+        let result = sim::audit("read", || Ok(Observation::new("sample", boot)))?;
+        assert_eq!(result.value, boot);
+        if boot == 1 {
+            sim::call("restart", json!({"node":"reader"}))?;
+            anyhow::bail!("old driver resumed");
+        }
+        sdk::always!(false, "restarted-reader");
+        return Ok(());
+    }
     let mut model = Vec::new();
     for op in sim::operations(&[vec![7, 42, 9]])? {
         if op == 42 {
@@ -77,6 +124,21 @@ fn compare_cleanup() -> Result<()> {
             fs::write("/tmp/noise", [op])?;
         }
         model.push(op);
+    }
+    if mode == "healthy" {
+        let pressure = sim::audit("console", || {
+            sim::call("pause", json!({"node":"peer"}))?;
+            let chunk = "x".repeat(8192);
+            for _ in 0..128 {
+                if let Err(error) = sim::call("send-input", json!({"node":"peer","data":chunk})) {
+                    assert!(error.to_string().contains("input buffer full"), "{error:#}");
+                    sim::call("resume", json!({"node":"peer"}))?;
+                    return Ok(Observation::new("recovered", true));
+                }
+            }
+            anyhow::bail!("paused peer kept accepting input")
+        })?;
+        assert!(pressure.value);
     }
     if mode == "invalid" {
         let duplicate = json!({"name":"read","operations":[],"timeout_ms":1000});
@@ -126,6 +188,11 @@ fn compare_cleanup() -> Result<()> {
                 }
                 Read => {
                     if name == "after-cleanup" {
+                        if mode == "mixed" {
+                            sdk::always!(false, "sanity");
+                            anyhow::ensure!(collected, "missing fixture");
+                            anyhow::bail!("lost committed value");
+                        }
                         if mode == "assertion" {
                             sdk::always!(false, "sanity");
                             if !collected {
@@ -240,7 +307,9 @@ fn verify_audits() -> Result<()> {
         ("missing", "driver stopped without returning"),
         ("panicked", "audit callback panicked"),
         ("assertion", "child-assertion"),
+        ("mixed", "lost committed value"),
         ("invalid", "distinct"),
+        ("restart", "restarted-reader"),
     ] {
         let output = Command::new(std::env::current_exe()?)
             .args(["--exact", "compare_cleanup", "--ignored", "--nocapture"])
@@ -260,6 +329,25 @@ fn verify_audits() -> Result<()> {
             outcome["failure_reasons"].to_string().contains(reason),
             "{case}: {stderr}"
         );
+        if case == "restart" {
+            assert_eq!(
+                outcome["failure_reasons"].as_array().unwrap().len(),
+                1,
+                "{stderr}"
+            );
+            let calls = &outcome["lineage"][0]["audits"];
+            assert_eq!(calls[0]["variants"][0]["result"]["value"], 1);
+            assert_eq!(calls[1]["variants"][0]["result"]["value"], 2);
+            assert!(
+                calls[1]["at_ns"].as_u64().unwrap() < calls[0]["at_ns"].as_u64().unwrap(),
+                "{calls}"
+            );
+            assert_eq!(
+                report["failure_groups"][0]["verification"]["status"], "verified",
+                "{stderr}"
+            );
+            continue;
+        }
         assert!(!report["probes"].to_string().contains("audit-only"));
         assert!(report["probes"].to_string().contains("parent-continued"));
         assert_eq!(
@@ -290,19 +378,18 @@ fn verify_audits() -> Result<()> {
                     .contains("never matched")
             );
         }
-        if matches!(case, "assertion" | "panicked") {
+        if matches!(case, "assertion" | "panicked" | "mixed") {
             let failed =
                 &report["minimized_failure"]["outcome"]["lineage"][0]["audits"][0]["variants"][1];
             assert!(
-                failed["error"]
-                    .as_str()
-                    .is_some_and(|e| if case == "panicked" {
-                        e.contains("audit panic")
-                    } else {
+                failed["error"].as_str().is_some_and(|e| match case {
+                    "panicked" => e.contains("audit panic"),
+                    "mixed" => e.contains("sanity") && e.contains("lost committed value"),
+                    _ =>
                         e.contains("reader")
                             && e.contains("sanity")
-                            && e.contains("child-assertion")
-                    }),
+                            && e.contains("child-assertion"),
+                }),
                 "{failed}"
             );
             assert!(
@@ -394,6 +481,14 @@ fn verify_audits() -> Result<()> {
             assert!(
                 String::from_utf8_lossy(&rejected.stderr).contains("cannot replay a rejection")
             );
+            let altered_time = repro.with_file_name("wrong-time.json");
+            let mut wrong = data.clone();
+            let at = &mut wrong["lineage"][0]["audits"][0]["at_ns"];
+            *at = json!(at.as_u64().unwrap() + 1);
+            fs::write(&altered_time, serde_json::to_vec(&wrong)?)?;
+            let rejected = replay(&altered_time)?;
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("audit evidence differs"));
             let altered_steps = repro.with_file_name("wrong-steps.json");
             let mut wrong = data.clone();
             let steps = &mut wrong["lineage"][0]["audits"][0]["variants"][0]["steps"];
