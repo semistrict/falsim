@@ -1434,7 +1434,11 @@ pub(crate) fn cmd_explore(
             print_explore_summary(home, &report, args.buggify, args.edge_pause_ppm, None);
         }
         return Ok(explore_exit_code(
-            report.failed + usize::from(report.properties_failed),
+            report.failed
+                + usize::from(
+                    report.properties_failed
+                        || report.alternatives.iter().any(|a| !a.missing.is_empty()),
+                ),
             report.errors,
         ));
     }
@@ -1659,7 +1663,11 @@ pub(crate) fn cmd_explore(
     }
 
     Ok(explore_exit_code(
-        report.failed + usize::from(report.properties_failed),
+        report.failed
+            + usize::from(
+                report.properties_failed
+                    || report.alternatives.iter().any(|a| !a.missing.is_empty()),
+            ),
         report.errors,
     ))
 }
@@ -1714,12 +1722,35 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
         }
     }
     Ok(explore_exit_code(
-        report.failed + usize::from(report.properties_failed),
+        report.failed
+            + usize::from(
+                report.properties_failed
+                    || report.alternatives.iter().any(|a| !a.missing.is_empty()),
+            ),
         report.errors,
     ))
 }
 
 fn print_failure_groups(report: &falsim_core::explore::ExploreReport) {
+    for point in &report.alternatives {
+        println!(
+            "  alternatives on node {} at {}ns ({})",
+            point.node, point.at_ns, point.checkpoint
+        );
+        for (index, choice) in point.choices.iter().enumerate() {
+            let status = if point.missing.contains(&index) {
+                "MISSING"
+            } else {
+                ""
+            };
+            println!(
+                "    #{index} {} {} passed, {} failed {status}",
+                choice.value.as_json(),
+                choice.passed,
+                choice.failed
+            );
+        }
+    }
     if report.failure_groups.is_empty() {
         return;
     }

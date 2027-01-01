@@ -323,6 +323,11 @@ impl Search<'_> {
             .saturating_sub(at)
             .min(CONCURRENT_PAIR_WINDOW_NS + 15 * MS);
         let mut lineage = self.corpus[parent].report.lineage.clone();
+        let at = at.max(
+            super::alternatives::path(&lineage)
+                .last()
+                .map_or(0, |c| c.at_ns.saturating_add(1)),
+        );
         lineage.retain(|s| s.from_ns < at);
         let mut step = self.fresh_step(at);
 
@@ -375,6 +380,7 @@ impl Search<'_> {
             parent: Some(parent),
             target: Some(super::Target::Order),
             op: None,
+            resume: false,
             is_seed: false,
         })
     }

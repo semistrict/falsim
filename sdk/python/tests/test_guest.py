@@ -17,6 +17,18 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
                 await guest.sim.network.heal()
             connect.assert_awaited_once_with("falsim", 80)
 
+    async def test_explore_alternatives(self) -> None:
+        choices = [{"move": 1}, {"move": 2}]
+        with mock.patch.object(guest.sim, "call", return_value={"index": 1}) as call:
+            self.assertIs(await guest.sim.explore_alternatives(choices), choices[1])
+            call.assert_awaited_once_with("explore-alternatives", {"choices": choices})
+            for invalid in [-1, 2, True, None]:
+                call.return_value = {"index": invalid}
+                with self.assertRaises(guest.ClusterError):
+                    await guest.sim.explore_alternatives(choices)
+            with self.assertRaises(ValueError):
+                await guest.sim.explore_alternatives([])
+
     async def test_unsupported_scheme_never_connects(self) -> None:
         with mock.patch.object(asyncio, "open_connection") as connect:
             with self.assertRaisesRegex(guest.ClusterError, "http://falsim"):

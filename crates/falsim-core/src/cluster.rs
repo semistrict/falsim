@@ -7024,7 +7024,8 @@ pub(crate) struct InMemoryJudgeObserver {
     /// Optional per-round watcher for `syscall:<name>` trigger patterns.
     syscall_trigger_watch: Option<SyscallTriggerWatch>,
     /// Pending `http://falsim/sim/<op>` control barrier requests.
-    pending_guest_control: Vec<falsim_vmm::control::ControlSignal>,
+    pub(crate) pending_guest_control:
+        std::collections::VecDeque<falsim_vmm::control::ControlSignal>,
     /// Pending `POST http://falsim/fork` requests (rejected cleanly in explore).
     pending_guest_fork: Vec<falsim_vmm::control::ControlSignal>,
     /// Non-internal guest control signals (and synthetic Antithesis lifecycle
@@ -7058,7 +7059,7 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
-            pending_guest_control: Vec::new(),
+            pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
             next_mark_signal_seq: crate::guest_control::SYNTHETIC_MARK_SEQ_BASE,
@@ -7093,7 +7094,7 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
-            pending_guest_control: Vec::new(),
+            pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals,
             next_mark_signal_seq,
@@ -7221,12 +7222,6 @@ impl InMemoryJudgeObserver {
         self.signal_matched
     }
 
-    pub(crate) fn drain_pending_guest_control(
-        &mut self,
-    ) -> Vec<falsim_vmm::control::ControlSignal> {
-        std::mem::take(&mut self.pending_guest_control)
-    }
-
     pub(crate) fn drain_pending_guest_fork(&mut self) -> Vec<falsim_vmm::control::ControlSignal> {
         std::mem::take(&mut self.pending_guest_fork)
     }
@@ -7294,7 +7289,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
 
     fn control_signal(&mut self, signal: &falsim_vmm::control::ControlSignal) {
         if crate::guest_control::is_internal_guest_control_signal(signal) {
-            self.pending_guest_control.push(signal.clone());
+            self.pending_guest_control.push_back(signal.clone());
             return;
         }
         if crate::guest_control::is_guest_fork_signal(signal) {

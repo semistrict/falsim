@@ -33,7 +33,7 @@ mod driver;
 mod explore;
 mod hotbed;
 mod inputs;
-pub use explore::{Coverage, DiskFaults, Explore};
+pub use explore::{Alternative, Alternatives, Coverage, DiskFaults, Explore};
 mod server;
 pub mod sim;
 

@@ -1489,6 +1489,7 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         node_inputs,
         branch_template,
         lineage: vec![LineageStep {
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 10_000_000,
             seed: 42,

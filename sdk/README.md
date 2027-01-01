@@ -650,6 +650,69 @@ occurs in the current seeds. Replay uses the exported sequence directly.
 Hotbed requires a worker build with operation support and the same
 immutable guest inputs. Keep the downloaded reproducer for remote replay.
 
+#### Explore explicit alternatives
+
+Use `sim::explore_alternatives` in a guided test when several actions must
+start at exactly the same point. Call it after setup, including after
+`sim::operations` or `sim::checkpoint` if configured. For example, once a
+writer has acknowledged a commit and the bucket is unavailable, choose
+the next action before changing the cluster.
+
+```rust
+#[derive(Clone, serde::Serialize)]
+enum Action { Healthy, KillWriter, KillBackup, DrainBackup, PartitionPeers }
+
+use Action::*;
+let action = sim::explore_alternatives(&[
+    Healthy, KillWriter, KillBackup, DrainBackup, PartitionPeers,
+])?;
+```
+
+Match on the returned value, perform the action and check each acknowledged
+commit against the driver's model. A permanent loss test should leave the
+lost node unavailable throughout verification. Use `explore_alternatives_async`
+in Tokio. Both functions accept 1 to 256 serializable, cloneable values.
+The HTTP request must fit the usual guest control limit. Python has
+`await sim.explore_alternatives(values)`, TypeScript has
+`await sim.exploreAlternatives(values)`, and Rust's `SimClient` accepts JSON
+values. They use `POST /sim/explore-alternatives` with a `choices` array
+and receive a zero-based `index`. Ordinary runs and setup reject this
+request. Guided runs still reject `/fork`.
+
+The worker parks the HTTP request and checkpoints the whole cluster,
+including in-flight traffic, the driver's heap and pending assertions.
+It releases the first index immediately and visits siblings in list order
+by rewinding that same checkpoint. Calls can nest to depth 16 and run
+depth first. Every completed continuation enters the corpus even with
+zero new features. Follow-up mutations can change the schedule and enabled
+faults after the choice. They preserve prior operations and choices.
+
+Each leaf costs one branch. Five actions need at least five branches per
+prefix. Two successive lists of sizes five and three need fifteen. Allow
+extra branches for mutations. Independent workers, shards and operation
+seeds can reach separate checkpoints. Use one worker and one seed to spend
+a small budget on one prefix. A deadline, failure limit or the default
+stop on first failure can leave choices missing. Use `collect_failures`
+with enough groups to continue after failures.
+
+The report and `check_coverage` expose `alternatives` per checkpoint, with
+the parent index path, ordered values, pass and fail counts including
+descendants, and `missing` indices. A missing choice fails the campaign.
+A call the driver never reaches cannot be counted. Assert the expected
+checkpoint count in `check_coverage` when reaching it is a requirement.
+The first lineage step carries the ordered selections. Shrinking may move
+the request in virtual time, but must reproduce the same node, menu,
+selection and failure. Replay checks the recorded prefix and timing.
+Use matching worker and replay binaries, including on Hotbed.
+
+Run the [two-node example and replay tests](../crates/falsim-test/tests/alternatives.rs)
+from the repository root with matching guest images.
+
+```sh
+cargo build --locked -p falsim
+FALSIM_BIN="$PWD/target/debug/falsim" cargo test --locked -p falsim-test --test alternatives -- --ignored --nocapture --test-threads=1
+```
+
 #### Native Hotbed execution
 
 With a signed-in Hotbed CLI, select a project and run the same test.
