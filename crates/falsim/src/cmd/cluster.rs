@@ -1434,11 +1434,7 @@ pub(crate) fn cmd_explore(
             print_explore_summary(home, &report, args.buggify, args.edge_pause_ppm, None);
         }
         return Ok(explore_exit_code(
-            report.failed
-                + usize::from(
-                    report.properties_failed
-                        || report.alternatives.iter().any(|a| !a.missing.is_empty()),
-                ),
+            usize::from(report.verdict == "failed"),
             report.errors,
         ));
     }
@@ -1663,11 +1659,7 @@ pub(crate) fn cmd_explore(
     }
 
     Ok(explore_exit_code(
-        report.failed
-            + usize::from(
-                report.properties_failed
-                    || report.alternatives.iter().any(|a| !a.missing.is_empty()),
-            ),
+        usize::from(report.verdict == "failed"),
         report.errors,
     ))
 }
@@ -1722,11 +1714,7 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
         }
     }
     Ok(explore_exit_code(
-        report.failed
-            + usize::from(
-                report.properties_failed
-                    || report.alternatives.iter().any(|a| !a.missing.is_empty()),
-            ),
+        usize::from(report.verdict == "failed"),
         report.errors,
     ))
 }
