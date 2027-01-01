@@ -427,7 +427,7 @@ async fn local_search(
     spec["repro_out"] = json!(dir.join("repro.json"));
     let path = dir.join("report.json");
     spec["report_out"] = json!(path);
-    spec["report_file_only"] = json!(true);
+    spec["report_transfer_path"] = json!(path);
 
     let driver = spec["nodes"]
         .as_array()

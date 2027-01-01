@@ -702,6 +702,13 @@ with enough groups to continue after failures.
 The report and `check_coverage` expose `alternatives` per checkpoint, with
 the parent index path, ordered values, pass and fail counts including
 descendants, and `missing` indices. A missing choice fails the campaign.
+The virtual horizon counts as an endpoint with `stop_when = "all"`, even
+for a failing branch. A campaign cutoff leaves unfinished choices missing.
+If an assertion already failed, the report retains it. To record, export
+or shrink that failure, Falsim runs the same prefix to completion outside
+the search budget, using the per-branch wall timeout. If the failure or
+selection cannot be confirmed, the failure remains unverified and has no
+reproducer. Set a per-branch wall timeout to bound this extra run.
 A call the driver never reaches cannot be counted. Assert the expected
 checkpoint count in `check_coverage` when reaching it is a requirement.
 The first lineage step carries the ordered selections. Shrinking may move
