@@ -113,6 +113,7 @@ pub(super) enum Mode {
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(super) struct Plan {
+    pub recovery_prefix: Option<crate::recovery::Prefix>,
     pub audits: Option<Vec<super::audit::Audit>>,
     pub mode: Mode,
     pub choices: Vec<Choice>,
@@ -124,6 +125,7 @@ impl Plan {
             audits: matches!(mode, Mode::Reduce | Mode::Replay)
                 .then(|| super::audit::path(lineage).to_vec()),
             mode,
+            recovery_prefix: None,
             choices: path(lineage).to_vec(),
         }
     }
@@ -131,6 +133,7 @@ impl Plan {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Observed {
+    pub recovery_prefix: Option<crate::recovery::Prefix>,
     pub interrupted_audit: Option<super::audit::Interrupted>,
     pub audits: Vec<super::audit::Audit>,
     pub choices: Vec<Choice>,
