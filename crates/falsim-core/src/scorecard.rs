@@ -319,6 +319,15 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
     );
 
     let mut properties_section = render_properties_section(&report.properties);
+    for audit in &report.interrupted_audits {
+        let _ = write!(
+            properties_section,
+            "<p>Interrupted by time budget: audit {} variant {} on node {}</p>",
+            escape_html(&audit.observation),
+            escape_html(&audit.variant),
+            audit.node
+        );
+    }
     for gate in &report.interrupted_interventions {
         let _ = write!(
             properties_section,
@@ -335,6 +344,9 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
                 call.node,
                 call.at_ns
             );
+            if let Some(reason) = &call.rejection {
+                let _ = write!(properties_section, "<p>{}</p>", escape_html(reason));
+            }
             for variant in &call.variants {
                 let _ = write!(
                     properties_section,
@@ -651,6 +663,7 @@ mod tests {
         );
 
         let report = ExploreReport {
+            interrupted_audits: Vec::new(),
             interrupted_interventions: Vec::new(),
             alternatives: Vec::new(),
             name: "demo <cluster>".to_string(),

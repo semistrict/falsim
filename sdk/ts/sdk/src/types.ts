@@ -950,6 +950,7 @@ export type ExploreBranchFault =
 
 /** One checkpoint and its ordered disposable computations. */
 export interface ExploreAudit {
+  rejection?: string | null;
   observation: string;
   node: number;
   at_ns: number;
@@ -1176,6 +1177,7 @@ export interface ExploreMinimizedFailure {
 
 /** Structured campaign result returned by `Cluster.explore()` and `HotbedBackend.explore()` (`ExploreReport`). */
 export interface ExploreReport {
+  interrupted_audits?: (Omit<ExploreAudit, "variants" | "rejection"> & { variant: string })[];
   interrupted_interventions?: ResponseIntervention[];
   alternatives?: {
     checkpoint: string;

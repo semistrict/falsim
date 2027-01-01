@@ -900,12 +900,20 @@ extra guided branches. Child virtual time stays local to each copy.
 | 30 wall seconds | Per child or the remaining branch or campaign deadline, whichever comes first |
 | 128 UTF-8 bytes each | Nonblank observation name, variant name, and evidence |
 
+Virtual time starts at the request timestamp. The child must return before
+its deadline. A campaign cutoff lists the interrupted observation and
+variant in `interrupted_audits` and fails the campaign without counting a
+guest failure. Worker errors stay separate from failed observations.
+
 A callback error, failed child assertion, missing return, invalid evidence
-or timeout fails the branch even if the parent catches the error. The
+or child timeout fails the branch even if the parent catches the error. The
 first failure stops the batch. Remaining variants show as unrun. Nested
 audits, alternative points, and ordinary forks inside a child are unsupported.
 Inspect `outcomes[].lineage[0].audits` for programs, named results, errors,
-virtual elapsed nanoseconds and cluster step counts. A returned JSON
+virtual elapsed nanoseconds and cluster step counts. A malformed request
+records one terminal `rejection` with its input hash. Later requests on
+that branch receive the same error without running more children.
+A returned JSON
 `null` is a valid value and is distinct from an absent result.
 
 Shrinking tries whole-operation deletions from the shared history and

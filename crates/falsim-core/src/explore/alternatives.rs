@@ -131,6 +131,7 @@ impl Plan {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Observed {
+    pub interrupted_audit: Option<super::audit::Interrupted>,
     pub audits: Vec<super::audit::Audit>,
     pub choices: Vec<Choice>,
     // Only newly encountered calls need to transmit the other possible values.
@@ -150,6 +151,7 @@ pub(super) struct Parked {
 }
 
 pub(super) struct Trial<'a> {
+    pub bounded_by_budget: bool,
     pub deadline: Option<std::time::Instant>,
     pub plan: Plan,
     pub observed: &'a mut Observed,

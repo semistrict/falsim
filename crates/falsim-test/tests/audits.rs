@@ -49,7 +49,11 @@ fn campaign() -> Suite {
     Suite::new(spec).test_node("reader").seed(36).explore(
         Explore::new(1)
             .operations()
-            .minimize(if mode == "defect" { 48 } else { 1 })
+            .minimize(if matches!(mode.as_str(), "defect" | "assertion") {
+                48
+            } else {
+                1
+            })
             .check_coverage(|report| {
                 assert!(!report.probes.iter().any(|p| p.contains("audit-only")));
                 assert!(report.probes.iter().any(|p| p.contains("parent-continued")));
@@ -71,6 +75,14 @@ fn compare_cleanup() -> Result<()> {
             fs::write("/tmp/noise", [op])?;
         }
         model.push(op);
+    }
+    if mode == "invalid" {
+        let duplicate = json!({"name":"read","operations":[],"timeout_ms":1000});
+        let bad = json!({"observation":"lookup","variants":[duplicate,duplicate]});
+        assert!(sim::call("audit", bad.clone()).is_err());
+        assert!(sim::call("audit", bad).is_err());
+        sdk::probe!("parent-continued");
+        return Ok(());
     }
     let original = model.clone();
     let live = read_live()?;
@@ -106,6 +118,9 @@ fn compare_cleanup() -> Result<()> {
                 }
                 Read => {
                     if name == "after-cleanup" {
+                        if mode == "assertion" && !collected {
+                            sdk::always!(false, "missing-fixture");
+                        }
                         anyhow::ensure!(collected, "collector skipped");
                         match mode.as_str() {
                             "error" => anyhow::bail!("reader failed"),
@@ -205,7 +220,8 @@ fn verify_audits() -> Result<()> {
         ("timeout", "virtual timeout"),
         ("missing", "driver stopped without returning"),
         ("panicked", "audit callback panicked"),
-        ("assertion", "child assertion failed"),
+        ("assertion", "child-assertion"),
+        ("invalid", "distinct"),
     ] {
         let output = Command::new(std::env::current_exe()?)
             .args(["--exact", "compare_cleanup", "--ignored", "--nocapture"])
@@ -233,6 +249,32 @@ fn verify_audits() -> Result<()> {
         );
         let original = &outcome["lineage"][0];
         assert_eq!(original["operations"], json!([7, 42, 9]));
+        if case == "invalid" {
+            let calls = original["audits"].as_array().unwrap();
+            assert_eq!(calls.len(), 1);
+            assert!(calls[0]["rejection"].as_str().unwrap().contains("distinct"));
+            assert_eq!(
+                report["failure_groups"][0]["verification"]["status"], "verified",
+                "{stderr}"
+            );
+            continue;
+        }
+        if case == "assertion" {
+            let failed =
+                &report["minimized_failure"]["outcome"]["lineage"][0]["audits"][0]["variants"][1];
+            assert!(
+                failed["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("reader") && e.contains("child-assertion")),
+                "{failed}"
+            );
+            assert!(
+                failed["operations"]
+                    .as_array()
+                    .unwrap()
+                    .contains(&json!("Cleanup"))
+            );
+        }
         let variants = &original["audits"][0]["variants"];
         assert_eq!(variants[0]["operations"], json!(["Noise", "Read", "Noise"]));
         assert!(variants[0]["elapsed_ns"].as_u64().unwrap() >= 100_000_000);
@@ -302,6 +344,18 @@ fn verify_audits() -> Result<()> {
             let replayed: Value = serde_json::from_slice(&out.stdout)?;
             assert_eq!(replayed["reproduced"], true);
             assert!(replayed["failure_reasons"].to_string().contains(reason));
+            let altered_steps = repro.with_file_name("wrong-steps.json");
+            let mut wrong = data.clone();
+            let steps = &mut wrong["lineage"][0]["audits"][0]["variants"][0]["steps"];
+            *steps = json!(steps.as_u64().unwrap() + 1);
+            fs::write(&altered_steps, serde_json::to_vec(&wrong)?)?;
+            let rejected =
+                Command::new(std::env::var_os("FALSIM_BIN").unwrap_or_else(|| "falsim".into()))
+                    .args(["minimize", "-j1", "--max-trials", "1"])
+                    .arg(&altered_steps)
+                    .output()?;
+            assert!(!rejected.status.success());
+            assert!(String::from_utf8_lossy(&rejected.stderr).contains("before minimization"));
             // Removing cleanup invalidates this witness even if the driver
             // catches the callback error and finishes normally.
             data["lineage"][0]["audits"][0]["variants"][1]["operations"] = json!(["Read"]);

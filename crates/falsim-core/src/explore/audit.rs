@@ -40,6 +40,8 @@ pub struct Variant {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Audit {
+    #[serde(default)]
+    pub rejection: Option<String>,
     pub observation: String,
     pub node: usize,
     pub at_ns: u64,
@@ -83,11 +85,20 @@ impl Audit {
             .iter()
             .map(|v| (&v.name, &v.result, &v.error))
             .collect();
-        serde_json::to_string(&(self.node, &self.observation, &self.request_hash, results))
-            .expect("serializable observations")
+        serde_json::to_string(&(
+            self.node,
+            &self.observation,
+            &self.request_hash,
+            &self.rejection,
+            results,
+        ))
+        .expect("serializable observations")
     }
 
     fn failure(&self) -> Option<String> {
+        if let Some(reason) = &self.rejection {
+            return Some(reason.clone());
+        }
         let v = self.variants.iter().find(|v| v.result.is_none())?;
         Some(format!(
             "audit {} variant {}: {}",
@@ -98,6 +109,9 @@ impl Audit {
     }
 
     fn response(&self) -> GuestControlResponse {
+        if let Some(reason) = &self.rejection {
+            return GuestControlResponse::json(400, json!({"error":reason}));
+        }
         if let Some(error) = self.failure() {
             return GuestControlResponse::json(409, json!({"error":error}));
         }
@@ -114,11 +128,18 @@ pub(super) fn validate(lineage: &[LineageStep]) -> Result<()> {
             && calls.windows(2).all(|pair| pair[0].at_ns <= pair[1].at_ns),
         "invalid audit path"
     );
-    for call in calls {
+    for (idx, call) in calls.iter().enumerate() {
         ensure!(
             named(&call.observation)
                 && blake3::Hash::from_hex(&call.request_hash).is_ok()
-                && (1..=MAX_VARIANTS).contains(&call.variants.len()),
+                && match &call.rejection {
+                    None => (1..=MAX_VARIANTS).contains(&call.variants.len()),
+                    Some(reason) =>
+                        call.variants.is_empty()
+                            && idx + 1 == calls.len()
+                            && reason.starts_with("invalid audit: ")
+                            && reason.len() <= MAX_VALUE,
+                },
             "invalid audit batch"
         );
         let mut failed = false;
@@ -230,6 +251,7 @@ fn prepare(
         });
     }
     Ok(Audit {
+        rejection: None,
         observation: req.observation,
         node: sig.node,
         at_ns,
@@ -245,7 +267,8 @@ enum Return {
     Failed { error: String },
 }
 
-fn finish(sig: &ControlSignal, node: usize) -> Result<Observation> {
+fn finish(sig: &ControlSignal, node: usize, until: u64) -> Result<Observation> {
+    ensure!(sig.ns < until, "virtual timeout");
     ensure!(sig.node == node, "wrong audit return node");
     let result: Return = serde_json::from_str(&sig.payload)?;
     match result {
@@ -270,6 +293,71 @@ pub(crate) struct Parent<'a> {
     pub meta: &'a [(String, NodeRole)],
     pub observer: InMemoryJudgeObserver,
     pub deadline: Option<Instant>,
+    pub bounded_by_budget: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Interrupted {
+    pub node: usize,
+    pub at_ns: u64,
+    pub observation: String,
+    pub variant: String,
+    pub request_hash: String,
+}
+
+// Preserve typed causes across rewind. A failed rewind or release invalidates
+// the worker, whereas an ordinary engine error only invalidates the job.
+#[derive(Debug)]
+pub(super) struct Cleanup;
+impl std::fmt::Display for Cleanup {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("could not restore the audit parent")
+    }
+}
+
+#[derive(Debug)]
+struct Engine;
+impl std::fmt::Display for Engine {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("running audit child")
+    }
+}
+
+fn check_wall(parent: &Parent<'_>, wall: Instant) -> Result<bool> {
+    let now = Instant::now();
+    if parent.deadline.is_some_and(|d| d <= wall && d <= now) && parent.bounded_by_budget {
+        return Ok(false);
+    }
+    ensure!(
+        now < wall && parent.deadline.is_none_or(|d| now < d),
+        "wall timeout"
+    );
+    Ok(true)
+}
+
+fn check_child(observer: &InMemoryJudgeObserver, parent: &Parent<'_>) -> Result<()> {
+    for (idx, assertions) in observer.failed_assertions.iter().enumerate() {
+        if let Some(failure) = assertions.first() {
+            let reason = super::canonicalize_failure_reason(&failure.text);
+            anyhow::bail!(
+                "child assertion failed on node {}: {reason}",
+                parent.names[idx]
+            );
+        }
+    }
+    for (idx, status) in observer.statuses.iter().enumerate() {
+        if let Some(code) = status
+            && *code != 0
+            && status != &parent.observer.statuses[idx]
+        {
+            let exit = falsim_trace::ending::ExitStatus::from_wait(*code);
+            anyhow::bail!(
+                "child exited unsuccessfully on node {} ({exit})",
+                parent.names[idx]
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A private judge receives child marks and signals. No parent sampler,
@@ -280,7 +368,7 @@ fn child(
     sig: &ControlSignal,
     index: usize,
     program: &Variant,
-) -> Result<Observation> {
+) -> Result<Option<Observation>> {
     let mut observer = parent.observer.clone();
     ensure!(
         !observer
@@ -289,21 +377,24 @@ fn child(
             .any(guest_control::is_audit_return),
         "premature audit result"
     );
-    let until = cluster
-        .cluster_ns()
-        .saturating_add(program.timeout_ms * 1_000_000);
+    let until = sig.ns.saturating_add(program.timeout_ms * 1_000_000);
     let wall = Instant::now() + Duration::from_secs(30);
     let deadline = parent.deadline.map_or(wall, |d| d.min(wall));
-    cluster.apply_fault_now(
-        &FaultKind::ControlRelease {
-            name: sig.name.clone(),
-            node: Some(sig.node),
-            status: 200,
-            content_type: Some("application/json".into()),
-            body: serde_json::to_vec(&json!({"index":index,"operations":program.operations}))?,
-        },
-        &mut observer,
-    )?;
+    if !check_wall(parent, wall)? {
+        return Ok(None);
+    }
+    cluster
+        .apply_fault_now(
+            &FaultKind::ControlRelease {
+                name: sig.name.clone(),
+                node: Some(sig.node),
+                status: 200,
+                content_type: Some("application/json".into()),
+                body: serde_json::to_vec(&json!({"index":index,"operations":program.operations}))?,
+            },
+            &mut observer,
+        )
+        .context(Engine)?;
     let boot = cluster.node_boot_count(sig.node);
     loop {
         ensure!(
@@ -318,11 +409,11 @@ fn child(
             );
             if guest_control::is_audit_return(pending) {
                 ensure!(returned.is_none(), "duplicate audit result");
-                returned = Some(finish(pending, sig.node)?);
+                returned = Some(finish(pending, sig.node, until)?);
             }
         }
         if let Some(result) = returned {
-            return Ok(result);
+            return Ok(Some(result));
         }
         service_warm_guest_control(
             cluster,
@@ -330,28 +421,23 @@ fn child(
             parent.names,
             parent.meta,
             None,
-            true,
-        )?;
-        let out = cluster.run(&mut observer, Some(until), Some(deadline))?;
-        ensure!(
-            out.stop != ClusterStop::TimedOut && Instant::now() < deadline,
-            "wall timeout"
-        );
+            Some(deadline),
+        )
+        .context(Engine)?;
+        if !check_wall(parent, wall)? {
+            return Ok(None);
+        }
+        let out = cluster
+            .run(&mut observer, Some(until), Some(deadline))
+            .context(Engine)?;
+        check_child(&observer, parent)?;
+        if !check_wall(parent, wall)? {
+            return Ok(None);
+        }
+        ensure!(out.stop != ClusterStop::TimedOut, "wall timeout");
         ensure!(
             cluster.cluster_ns() < until && out.stop != ClusterStop::MaxVirtualTime,
             "virtual timeout"
-        );
-        ensure!(
-            observer.failed_assertions.iter().all(Vec::is_empty),
-            "child assertion failed"
-        );
-        ensure!(
-            observer
-                .statuses
-                .iter()
-                .zip(&parent.observer.statuses)
-                .all(|(now, before)| now == before || now.is_none_or(|s| s == 0)),
-            "child exited unsuccessfully"
         );
         ensure!(
             boot == cluster.node_boot_count(sig.node)
@@ -370,13 +456,12 @@ fn child(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Log {
     pub calls: Vec<Audit>,
-    pub rejected: Option<String>,
+    pub interrupted: Option<Interrupted>,
 }
 
 impl Log {
     pub(crate) fn check(&self, reasons: &mut Vec<String>) {
         reasons.extend(self.calls.iter().filter_map(Audit::failure));
-        reasons.extend(self.rejected.iter().cloned());
     }
 
     pub(crate) fn run(
@@ -386,49 +471,102 @@ impl Log {
         sig: &ControlSignal,
         expected: Option<&[Audit]>,
     ) -> Result<GuestControlResponse> {
+        // A rejected request terminates this log. Repeating it cannot
+        // accumulate unbounded records or execute additional children.
+        if let Some(previous) = self.calls.last().filter(|c| c.rejection.is_some()) {
+            return Ok(previous.response());
+        }
+        let used = self.calls.iter().map(|c| c.variants.len()).sum();
         let call = (|| {
             ensure!(
                 parent.meta[sig.node].1 == NodeRole::Driver,
                 "only drivers may run audits"
             );
-            let plan = expected
-                .map(|calls| calls.get(self.calls.len()).context("unexpected audit"))
-                .transpose()?;
-            prepare(
-                sig,
-                self.calls.iter().map(|c| c.variants.len()).sum(),
-                plan,
-                cluster.cluster_ns(),
-            )
+            // Validate the actual request before applying a replay program.
+            let saved = expected
+                .and_then(|calls| calls.get(self.calls.len()))
+                .filter(|call| call.rejection.is_none());
+            let input = prepare(sig, used, saved, sig.ns)?;
+            ensure!(expected.is_none() || saved.is_some(), "unexpected audit");
+            Ok(input)
         })();
         let mut call = match call {
             Ok(call) => call,
             Err(error) => {
-                let reason = format!("invalid audit: {error}");
-                self.rejected.get_or_insert_with(|| reason.clone());
-                return Ok(GuestControlResponse::json(400, json!({"error":reason})));
+                let rejected = Audit {
+                    observation: "rejected".into(),
+                    node: sig.node,
+                    at_ns: sig.ns,
+                    request_hash: blake3::hash(sig.payload.as_bytes()).to_hex().to_string(),
+                    variants: Vec::new(),
+                    rejection: Some(
+                        format!("invalid audit: {error}")
+                            .chars()
+                            .take(512)
+                            .collect(),
+                    ),
+                };
+                let reply = rejected.response();
+                self.calls.push(rejected);
+                return Ok(reply);
             }
         };
         let start = cluster.cluster_step();
         let encoders = cluster.node_encoders();
-        let checkpoint = cluster.checkpoint()?;
+        let checkpoint = cluster.continuation_checkpoint()?;
+        let trace = cluster.take_nemesis_trace();
+        let mut execution_error = None;
         for (index, variant) in call.variants.iter_mut().enumerate() {
             let result = child(cluster, &parent, sig, index, variant);
             variant.elapsed_ns = cluster.cluster_ns().saturating_sub(call.at_ns);
             variant.steps = cluster.cluster_step().saturating_sub(start);
-            // Even a failed callback must leave the parent at the original
-            // request. Never continue with a partially restored machine.
-            cluster.rewind(checkpoint)?;
+            cluster.rewind(checkpoint).context(Cleanup)?;
             cluster.set_node_encoders(&encoders);
             match result {
-                Ok(value) => variant.result = Some(value),
+                Ok(Some(value)) => variant.result = Some(value),
+                Ok(None) => {
+                    self.interrupted = Some(Interrupted {
+                        node: sig.node,
+                        at_ns: sig.ns,
+                        observation: call.observation.clone(),
+                        variant: variant.name.clone(),
+                        request_hash: call.request_hash.clone(),
+                    });
+                    break;
+                }
+                Err(error) if error.is::<Engine>() => {
+                    execution_error = Some(error);
+                    break;
+                }
                 Err(error) => {
-                    variant.error = Some(error.to_string().chars().take(512).collect());
+                    let message = error.to_string();
+                    variant.error = Some(if message.len() <= MAX_VALUE {
+                        message
+                    } else {
+                        format!(
+                            "{} [{}]",
+                            message.chars().take(512).collect::<String>(),
+                            blake3::hash(message.as_bytes())
+                        )
+                    });
                     break;
                 }
             }
         }
-        cluster.discard_leaf_checkpoint(checkpoint)?;
+        cluster.restore_nemesis_trace(trace);
+        cluster
+            .discard_leaf_checkpoint(checkpoint)
+            .context(Cleanup)?;
+        if let Some(error) = execution_error {
+            return Err(error);
+        }
+        if self.interrupted.is_some() {
+            // The caller stops without sending this response to the guest.
+            return Ok(GuestControlResponse::json(
+                409,
+                json!({"error":"campaign cutoff"}),
+            ));
+        }
         let reply = call.response();
         self.calls.push(call);
         Ok(reply)
@@ -454,6 +592,34 @@ mod tests {
 
     fn batch(programs: Vec<Value>) -> ControlSignal {
         signal(json!({"observation":"live","variants":programs}))
+    }
+
+    #[test]
+    fn deadline_source_and_child_failure_identity() {
+        let mut parent = Parent {
+            names: &["writer".into(), "backup".into()],
+            meta: &[],
+            observer: InMemoryJudgeObserver::new(2),
+            deadline: Some(Instant::now()),
+            bounded_by_budget: true,
+        };
+        let wall = Instant::now() + Duration::from_secs(10);
+        assert!(!check_wall(&parent, wall).unwrap());
+        parent.bounded_by_budget = false;
+        assert!(check_wall(&parent, wall).is_err());
+        let mut observer = parent.observer.clone();
+        observer.statuses[1] = Some(7 << 8);
+        let exit = check_child(&observer, &parent).unwrap_err().to_string();
+        assert!(exit.contains("backup") && exit.contains("exited:7"));
+        observer.failed_assertions[0].push(falsim_trace::verdict::FailedAssertion {
+            step: 12,
+            pid: 10,
+            tid: 11,
+            text: r#"always "lost value" failed: input=5"#.into(),
+        });
+        let error = check_child(&observer, &parent).unwrap_err().to_string();
+        assert!(error.contains("writer") && error.contains("lost value"));
+        assert!(!error.contains("input=5"));
     }
 
     #[test]
@@ -505,9 +671,11 @@ mod tests {
     #[test]
     fn require_one_bounded_observation_from_the_driver() {
         let payload = json!({"evidence":"read","value":null});
-        let read = finish(&signal(payload.clone()), 0).unwrap();
+        let read = finish(&signal(payload.clone()), 0, 10).unwrap();
         assert_eq!(read.value.as_json(), "null");
-        assert!(finish(&signal(payload), 1).is_err());
+        assert!(finish(&signal(payload.clone()), 0, 9).is_err());
+        assert!(finish(&signal(payload.clone()), 0, 8).is_err());
+        assert!(finish(&signal(payload), 1, 10).is_err());
         for invalid in [
             json!({"evidence":"","value":5}),
             json!({"evidence":"read","value":"x".repeat(MAX_VALUE)}),
@@ -515,7 +683,7 @@ mod tests {
             json!({"evidence":"read"}),
             json!({"error":"failed"}),
         ] {
-            assert!(finish(&signal(invalid), 0).is_err());
+            assert!(finish(&signal(invalid), 0, 10).is_err());
         }
     }
 

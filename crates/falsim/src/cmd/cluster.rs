@@ -1437,6 +1437,7 @@ pub(crate) fn cmd_explore(
             report.failed
                 + usize::from(
                     report.properties_failed
+                        || !report.interrupted_audits.is_empty()
                         || !report.interrupted_interventions.is_empty()
                         || report.alternatives.iter().any(|a| !a.missing.is_empty()),
                 ),
@@ -1667,6 +1668,7 @@ pub(crate) fn cmd_explore(
         report.failed
             + usize::from(
                 report.properties_failed
+                    || !report.interrupted_audits.is_empty()
                     || !report.interrupted_interventions.is_empty()
                     || report.alternatives.iter().any(|a| !a.missing.is_empty()),
             ),
@@ -1727,6 +1729,7 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
         report.failed
             + usize::from(
                 report.properties_failed
+                    || !report.interrupted_audits.is_empty()
                     || !report.interrupted_interventions.is_empty()
                     || report.alternatives.iter().any(|a| !a.missing.is_empty()),
             ),
@@ -1735,6 +1738,12 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
 }
 
 fn print_failure_groups(report: &falsim_core::explore::ExploreReport) {
+    for audit in &report.interrupted_audits {
+        println!(
+            "  interrupted by time budget: audit {:?} variant {:?} on node {}",
+            audit.observation, audit.variant, audit.node
+        );
+    }
     for gate in &report.interrupted_interventions {
         println!("  interrupted by time budget: {gate}");
     }
@@ -1744,6 +1753,9 @@ fn print_failure_groups(report: &falsim_core::explore::ExploreReport) {
                 "  branch {branch} audit {:?} on node {} at {}ns",
                 call.observation, call.node, call.at_ns
             );
+            if let Some(reason) = &call.rejection {
+                println!("    {reason}");
+            }
             for variant in &call.variants {
                 println!("    {variant}");
             }

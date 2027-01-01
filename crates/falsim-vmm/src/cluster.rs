@@ -7910,6 +7910,16 @@ impl Cluster {
         self.switch.config()
     }
 
+    /// Temporarily suspend recording and retain the accumulated fault trace.
+    pub fn take_nemesis_trace(&mut self) -> Option<Vec<(u64, FaultKind)>> {
+        self.switch.take_nemesis_trace()
+    }
+
+    /// Restore the parent trace after discarding a speculative execution.
+    pub fn restore_nemesis_trace(&mut self, trace: Option<Vec<(u64, FaultKind)>>) {
+        self.switch.restore_nemesis_trace(trace);
+    }
+
     /// Enables or disables recording of concrete faults fired by nemesis ticks.
     pub fn set_record_nemesis_faults(&mut self, enabled: bool) {
         self.switch.set_record_nemesis_faults(enabled);
@@ -12381,18 +12391,32 @@ impl Cluster {
         idx: usize,
         obs: &mut dyn ClusterObserver,
     ) -> Result<bool> {
+        self.restart_node_transactional_until(idx, obs, None)
+    }
+
+    /// Bound template creation and restart by the active simulation deadline.
+    pub fn restart_node_transactional_until(
+        &mut self,
+        idx: usize,
+        obs: &mut dyn ClusterObserver,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
         self.ensure_not_poisoned()?;
         self.validate_interactive_fault(&FaultKind::Restart { node: idx })?;
         let Some(node) = self.nodes.get(idx) else {
             bail!("restart target node index {idx} out of range");
         };
-        node.boot_count.checked_add(1).ok_or_else(|| {
-            anyhow!("node {} boot_count overflow during Restart", node.cfg.name)
-        })?;
-        self.prewarm_restart_templates(&[idx], None)?;
+        node.boot_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("node {} boot_count overflow during Restart", node.cfg.name))?;
+        if !self.prewarm_restart_templates(&[idx], deadline)?
+            || deadline.is_some_and(|d| Instant::now() >= d)
+        {
+            bail!("restart deadline expired");
+        }
 
         if self.node_is_crashed(idx) {
-            self.apply_fault_now(&FaultKind::Restart { node: idx }, obs)?;
+            self.apply_fault_now_until(&FaultKind::Restart { node: idx }, obs, deadline)?;
             return Ok(false);
         }
 
@@ -12482,8 +12506,8 @@ impl Cluster {
                 dirty_log: self.dirty_log,
                 edge_pause_ppm: self.switch.config().edge_pause_ppm,
                 edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    point_probes: self.switch.config().point_probes.clone(),
-                deadline: None,
+                point_probes: self.switch.config().point_probes.clone(),
+                deadline,
                 has_cluster_checkpoints: !self.checkpoints.is_empty(),
             };
             self.switch.apply_immediate_fault_with(
@@ -12571,8 +12595,8 @@ impl Cluster {
                 dirty_log: self.dirty_log,
                 edge_pause_ppm: self.switch.config().edge_pause_ppm,
                 edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    point_probes: self.switch.config().point_probes.clone(),
-                deadline: None,
+                point_probes: self.switch.config().point_probes.clone(),
+                deadline,
                 has_cluster_checkpoints: !self.checkpoints.is_empty(),
             };
             self.switch.apply_immediate_fault_with(
@@ -12783,10 +12807,29 @@ impl Cluster {
         kind: &FaultKind,
         obs: &mut dyn ClusterObserver,
     ) -> Result<()> {
+        self.apply_fault_now_until(kind, obs, None)
+    }
+
+    /// Apply a control with the same boot deadline as the surrounding run.
+    pub fn apply_fault_now_until(
+        &mut self,
+        kind: &FaultKind,
+        obs: &mut dyn ClusterObserver,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         self.ensure_not_poisoned()?;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            bail!("control deadline expired");
+        }
         self.validate_interactive_fault(kind)?;
         if let FaultKind::ApplyBranch { branch } = kind {
-            return self.branch_in_place_observed(branch, obs);
+            if self
+                .branch_in_place_observed_with_deadline(branch, obs, deadline)?
+                .is_some()
+            {
+                bail!("branch deadline expired");
+            }
+            return Ok(());
         }
         let mut net_events = Vec::new();
         let at_ns = self.cluster_ns;
@@ -12798,8 +12841,8 @@ impl Cluster {
             dirty_log: self.dirty_log,
             edge_pause_ppm: self.switch.config().edge_pause_ppm,
             edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    point_probes: self.switch.config().point_probes.clone(),
-            deadline: None,
+            point_probes: self.switch.config().point_probes.clone(),
+            deadline,
             has_cluster_checkpoints: !self.checkpoints.is_empty(),
         };
         let actions =
@@ -15352,6 +15395,19 @@ mod tests {
 
         struct NoopObs;
         impl ClusterObserver for NoopObs {}
+        let expired = Some(Instant::now());
+        assert!(
+            cluster
+                .restart_node_transactional_until(1, &mut NoopObs, expired)
+                .is_err()
+        );
+        assert!(
+            cluster
+                .apply_fault_now_until(&FaultKind::ReplaceNode { node: 1 }, &mut NoopObs, expired)
+                .is_err()
+        );
+        assert_eq!(cluster.cluster_step, step_before);
+        assert!(!cluster.is_poisoned());
         assert!(cluster.restart_node_transactional(1, &mut NoopObs).is_err());
         assert!(!cluster.is_poisoned(), "failed crash rollback must keep cluster usable");
         assert_eq!(cluster.cluster_step, step_before);
@@ -15459,18 +15515,28 @@ mod tests {
     /// clears already-released siblings, and lets a retry complete cleanly.
     #[test]
     fn failed_release_commit_keeps_handle_releasing_and_retryable() {
+        exercise_failed_release(Cluster::release_checkpoint);
+        exercise_failed_release(Cluster::discard_leaf_checkpoint);
+    }
+
+    fn exercise_failed_release(release: fn(&mut Cluster, ClusterCheckpointId) -> Result<()>) {
         let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let w1_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fail_flag = Arc::clone(&fail_once);
         let rel_count = Arc::clone(&w1_releases);
+        let mut next_id = 0;
+        let mut checkpoint = move || {
+            next_id += 1;
+            Some(WorkerResp::Checkpointed(Ok((
+                Some(CheckpointId::from_raw_for_test(next_id)),
+                Some(next_id),
+            ))))
+        };
         let w1 = {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
-                        Some(CheckpointId::from_raw_for_test(7)),
-                        Some(42),
-                    )))),
+                    proc_worker::WireReq::Checkpoint(_) => checkpoint(),
                     proc_worker::WireReq::CanReleaseCheckpoint { .. } => {
                         Some(WorkerResp::Released(Ok(true)))
                     }
@@ -15490,10 +15556,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
-                        Some(CheckpointId::from_raw_for_test(7)),
-                        Some(42),
-                    )))),
+                    WorkerReq::Checkpoint(_) => checkpoint(),
                     WorkerReq::CanReleaseCheckpoint { .. } => Some(WorkerResp::Released(Ok(true))),
                     WorkerReq::ReleaseCheckpoint { .. } => {
                         rel_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -15516,14 +15579,15 @@ mod tests {
         let n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
         let mut cluster = dummy_two_node_cluster(n0, n1);
 
-        let cp = cluster.checkpoint().expect("checkpoint succeeds");
-        assert_eq!(cluster.live_checkpoint_count(), 1);
+        let parent = cluster.continuation_checkpoint().expect("park alternative");
+        let cp = cluster.continuation_checkpoint().expect("audit leaf");
+        assert_eq!(cluster.live_checkpoint_count(), 2);
 
         // First release fails on node 1 after clearing node 0.
-        assert!(cluster.release_checkpoint(cp).is_err());
+        assert!(release(&mut cluster, cp).is_err());
         assert_eq!(
             cluster.live_checkpoint_count(),
-            1,
+            2,
             "handle must stay registered until all nodes release"
         );
         let entry = cluster.checkpoints.get(&cp).expect("handle retained");
@@ -15543,12 +15607,12 @@ mod tests {
         );
 
         // Retry release succeeds on node 1 and removes the handle.
-        cluster
-            .release_checkpoint(cp)
-            .expect("retry release succeeds");
-        assert_eq!(cluster.live_checkpoint_count(), 0);
+        release(&mut cluster, cp).expect("retry release succeeds");
+        assert_eq!(cluster.live_checkpoint_count(), 1);
         assert_eq!(w1_releases.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(cluster.release_checkpoint(cp).is_err());
+        assert!(release(&mut cluster, cp).is_err());
+        cluster.release_checkpoint(parent).expect("release parent");
+        assert_eq!(cluster.live_checkpoint_count(), 0);
     }
 
     /// Finding #1418 (macOS): a disconnected/dead parked worker must be dropped

@@ -2376,6 +2376,7 @@ fn effective_branch_sample_ns(
 /// `http://falsim/sim/<op>` guest control calls execute identically under
 /// `falsim explore` and `falsim run`.
 struct WarmGuestControl<'a> {
+    deadline: Option<Instant>,
     cluster: &'a mut Cluster,
     observer: &'a mut InMemoryJudgeObserver,
     node_names: &'a [String],
@@ -2384,7 +2385,8 @@ struct WarmGuestControl<'a> {
 
 impl WarmGuestControl<'_> {
     fn apply_fault(&mut self, kind: FaultKind) -> Result<()> {
-        self.cluster.apply_fault_now(&kind, self.observer)
+        self.cluster
+            .apply_fault_now_until(&kind, self.observer, self.deadline)
     }
 
     fn resolve_node(&self, name: &str) -> Result<usize> {
@@ -2581,7 +2583,7 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
     fn restart(&mut self, node: &str) -> Result<u32> {
         let idx = self.resolve_node(node)?;
         self.cluster
-            .restart_node_transactional(idx, self.observer)?;
+            .restart_node_transactional_until(idx, self.observer, self.deadline)?;
         self.observer.clear_status(idx);
         Ok(self.cluster.node_boot_count(idx))
     }
@@ -2724,13 +2726,16 @@ fn service_warm_guest_control(
     node_names: &[String],
     node_meta: &[(String, NodeRole)],
     mut trial: Option<(&mut alternatives::Trial<'_>, &Sampler)>,
-    in_audit: bool,
+    audit_deadline: Option<Instant>,
 ) -> Result<bool> {
     let mut serviced = false;
     while let Some(sig) = observer.pending_guest_control.front().cloned() {
+        if deadline_expired(audit_deadline) {
+            return Ok(true);
+        }
         serviced = true;
         if crate::guest_control::is_intervention(&sig)
-            && (in_audit
+            && (audit_deadline.is_some()
                 || trial
                     .as_ref()
                     .is_some_and(|(trial, _)| !matches!(trial.plan.mode, ChoiceMode::Off)))
@@ -2765,6 +2770,7 @@ fn service_warm_guest_control(
                     meta: node_meta,
                     observer: prefix,
                     deadline: trial.deadline,
+                    bounded_by_budget: trial.bounded_by_budget,
                 },
                 &sig,
                 trial.plan.audits.as_deref(),
@@ -2776,6 +2782,7 @@ fn service_warm_guest_control(
             trial.respond(cluster, observer, sampler, &sig)?
         } else {
             let mut target = WarmGuestControl {
+                deadline: audit_deadline,
                 cluster,
                 observer,
                 node_names,
@@ -2783,6 +2790,9 @@ fn service_warm_guest_control(
             };
             crate::guest_control::dispatch_guest_control_on(&mut target, &sig)
         };
+        if observer.audits.interrupted.is_some() || deadline_expired(audit_deadline) {
+            return Ok(true);
+        }
         let release = FaultKind::ControlRelease {
             name: sig.name,
             node: Some(sig.node),
@@ -2842,8 +2852,12 @@ fn drive_warm(
             node_names,
             node_meta,
             trial.as_mut().map(|(t, s)| (&mut **t, *s)),
-            false,
+            None,
         )?;
+        if observer.audits.interrupted.is_some() {
+            out.stop = ClusterStop::TimedOut;
+            return Ok(out);
+        }
         if observer.signal_matched() {
             return Ok(out);
         }
@@ -3370,6 +3384,7 @@ impl WarmCluster {
             self.parked.pop();
         }
         let mut trial = alternatives::Trial {
+            bounded_by_budget,
             deadline,
             plan,
             observed,
@@ -3384,7 +3399,7 @@ impl WarmCluster {
                 &self.node_names,
                 &self.node_meta,
                 Some((&mut trial, &sampler)),
-                false,
+                None,
             )?;
         }
         let any_edge_enabled =
@@ -3494,7 +3509,6 @@ impl WarmCluster {
                 && step_idx >= 1
                 && trial.observed.choices.is_empty()
                 && observer.audits.calls.is_empty()
-                && observer.audits.rejected.is_none()
                 && !self.forks.has_exact(&raw_steps[..step_idx], *at_ns)
             {
                 Self::keep_fork(
@@ -3629,12 +3643,11 @@ impl WarmCluster {
                     observer.audits.calls == *expected,
                     "replayed audit evidence differs from the reproducer"
                 );
-            } else if observer.audits.calls.len() != expected.len()
-                || observer.audits.rejected.is_some()
-            {
+            } else if observer.audits.calls.len() != expected.len() {
                 trial.observed.mismatch = true;
             }
         }
+        trial.observed.interrupted_audit = observer.audits.interrupted.take();
         trial.observed.audits = std::mem::take(&mut observer.audits.calls);
         let trace = match capture_trace_from_ns {
             Some(_) => Some(build_run_trace(
@@ -4769,19 +4782,26 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                     plan.mode,
                     ChoiceMode::Seed | ChoiceMode::Guided | ChoiceMode::Resume
                 );
-                let res = warm
-                    .run(
-                        &steps,
-                        plan,
-                        sample_ns,
-                        sancov_seen,
-                        wall_timeout_ms,
-                        budget_deadline_mono_ns,
-                        capture_trace_from_ns,
-                        &trigger_probes,
-                        trigger_window,
-                    )
-                    .map_err(|e| format!("{e:#}"));
+                let res = warm.run(
+                    &steps,
+                    plan,
+                    sample_ns,
+                    sancov_seen,
+                    wall_timeout_ms,
+                    budget_deadline_mono_ns,
+                    capture_trace_from_ns,
+                    &trigger_probes,
+                    trigger_window,
+                );
+                if let Err(error) = &res
+                    && error.is::<audit::Cleanup>()
+                {
+                    // Never send more work to a VM with a live, unreachable
+                    // descendant of a parked continuation.
+                    write_frame(&mut stdout, &ExploreResp::Error(format!("{error:#}")))?;
+                    return Ok(());
+                }
+                let res = res.map_err(|e| format!("{e:#}"));
                 let res = match res {
                     Err(error) if searching && !warm.unfinished.menus.is_empty() => Ok(RunResult {
                         alternatives: std::mem::take(&mut warm.unfinished),
@@ -5380,6 +5400,9 @@ fn compute_unmet_properties(properties: &BTreeMap<String, PropertySummary>) -> V
 /// What a search found.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchResult {
+    /// Child computations interrupted by the campaign wall budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_audits: Vec<audit::Interrupted>,
     /// Outstanding responses when the campaign wall budget interrupted a trial.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interrupted_interventions: Vec<crate::intervention::Intervention>,
@@ -6726,6 +6749,7 @@ struct Burst {
 /// The state every worker thread shares: the virgin map, the corpus, and
 /// what to run next.
 struct Search<'a> {
+    interrupted_audits: Vec<audit::Interrupted>,
     interrupted_interventions: Vec<crate::intervention::Intervention>,
     alternatives: alternatives::Frontier,
     operation_seed: usize,
@@ -6873,6 +6897,7 @@ impl<'a> Search<'a> {
             .filter_map(|lin| lin.first().map(|s| (s.seed, s.schedule)))
             .collect();
         Search {
+            interrupted_audits: Vec::new(),
             interrupted_interventions: Vec::new(),
             alternatives: Default::default(),
             operation_seed: 0,
@@ -9884,6 +9909,7 @@ impl<'a> Search<'a> {
         persisted_entries.truncate(MAX_PERSISTED_CORPUS_ENTRIES);
 
         SearchResult {
+            interrupted_audits: self.interrupted_audits,
             interrupted_interventions: self.interrupted_interventions,
             alternatives: self.alternatives.reports,
             outcomes: self.outcomes,
@@ -10476,6 +10502,9 @@ impl ExplorePool {
                         {
                             stop_after_budget = true;
                             let mut state = search.lock().expect("explore search lock");
+                            state
+                                .interrupted_audits
+                                .extend(r.alternatives.interrupted_audit.take());
                             state.interrupted_interventions.extend(
                                 r.outcome
                                     .interventions
@@ -11056,7 +11085,9 @@ impl MinimizedReproducer {
     pub fn validate(&self) -> Result<()> {
         anyhow::ensure!(
             self.mode == ExploreMode::Guided
-                || (self.interventions.is_empty() && alternatives::path(&self.lineage).is_empty()),
+                || (self.interventions.is_empty()
+                    && alternatives::path(&self.lineage).is_empty()
+                    && audit::path(&self.lineage).is_empty()),
             "flat reproducer contains guided guest controls"
         );
         operations::validate_lineage(
@@ -12061,6 +12092,7 @@ fn completes_cutoff(candidate: &BranchOutcome, prefix: &BranchOutcome) -> bool {
         && candidate.stop != ClusterStop::TimedOut
         && reasons_match_budget_cutoff(&candidate.failure_reasons, &prefix.failure_reasons)
         && alternatives::path(&candidate.lineage).starts_with(alternatives::path(&prefix.lineage))
+        && audit::path(&candidate.lineage).starts_with(audit::path(&prefix.lineage))
         && candidate.interventions.len() >= prefix.interventions.len()
         && candidate
             .interventions
@@ -13521,6 +13553,9 @@ fn group_failures(outcomes: &[BranchOutcome]) -> Vec<(FailureGroup, BranchOutcom
 /// Structured result returned by [`explore_cluster_spec`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExploreReport {
+    /// Child computations interrupted by the campaign wall budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_audits: Vec<audit::Interrupted>,
     /// Outstanding responses when the campaign wall budget interrupted a trial.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interrupted_interventions: Vec<crate::intervention::Intervention>,
@@ -14442,6 +14477,7 @@ pub fn explore_cluster_spec(
     let properties_failed = opts.strict_properties && !unmet_properties.is_empty();
     let verdict = if failed > 0
         || properties_failed
+        || !found.interrupted_audits.is_empty()
         || !found.interrupted_interventions.is_empty()
         || found.alternatives.iter().any(|a| !a.missing.is_empty())
     {
@@ -14480,6 +14516,7 @@ pub fn explore_cluster_spec(
     };
 
     let mut report = ExploreReport {
+        interrupted_audits: found.interrupted_audits,
         interrupted_interventions: found.interrupted_interventions,
         alternatives: found.alternatives,
         name: spec.name.clone(),
@@ -14971,6 +15008,10 @@ pub fn merge_explore_reports(
     let probes: Vec<String> = probes_set.into_iter().collect();
     let unmet_properties = compute_unmet_properties(&properties);
     let properties_failed = strict_properties && !unmet_properties.is_empty();
+    let interrupted_audits: Vec<_> = order
+        .iter()
+        .flat_map(|&i| reports[i].interrupted_audits.clone())
+        .collect();
     let interrupted_interventions: Vec<_> = order
         .iter()
         .flat_map(|&i| reports[i].interrupted_interventions.clone())
@@ -14981,6 +15022,7 @@ pub fn merge_explore_reports(
         .collect();
     let verdict = if failed > 0
         || properties_failed
+        || !interrupted_audits.is_empty()
         || !interrupted_interventions.is_empty()
         || alternatives.iter().any(|a| !a.missing.is_empty())
     {
@@ -15018,6 +15060,7 @@ pub fn merge_explore_reports(
     }
 
     let mut merged = ExploreReport {
+        interrupted_audits,
         interrupted_interventions,
         alternatives,
         name,
@@ -20530,6 +20573,7 @@ mod tests {
 
         let make_report = |shard_idx: usize, passed: usize, failed: usize, probes: &[&str], unreached: &[&str]| {
             ExploreReport {
+                interrupted_audits: Vec::new(),
                 interrupted_interventions: Vec::new(),
                 alternatives: Vec::new(),
                 name: "demo".into(),
@@ -23300,6 +23344,7 @@ mod tests {
         // Verify load_explore_report and merge_explore_reports both preserve
         // recovered legacy counts and explicit sampled counts.
         let mut base_report = ExploreReport {
+            interrupted_audits: Vec::new(),
             interrupted_interventions: Vec::new(),
             alternatives: Vec::new(),
             name: "legacy-edge-count".into(),
