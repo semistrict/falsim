@@ -122,6 +122,15 @@ $ node npm/falsim/bin/falsim.js run examples/ping-pong/index.ts
 the static site and client script separately. [Direct I/O](ebpf-direct-io/compose.yaml)
 mounts both the Python worker and the guest SDK.
 
+## structured-operations-rust
+
+The [replicated credit journal](structured-operations-rust/README.md) shows
+how a Rust test can explore typed requests. Two hand-written sequences
+miss a recovery bug. Falsim finds it and shrinks the failure to a credit
+followed by replication. Run `cargo test --locked` from
+`examples/structured-operations-rust`, then follow the example to reproduce
+the failure.
+
 ## control-http-rust
 
 The [Rust port of control-http](control-http-rust/README.md) runs two

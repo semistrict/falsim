@@ -46,6 +46,10 @@ pub const CLUSTER_KEYFRAME_EXT: &str = "ckf";
 /// Version of the cluster manifest format.
 pub const CLUSTER_MANIFEST_VERSION: u32 = 1;
 
+/// The Rust test driver parks here with its seed sequences until a branch
+/// supplies its operations. This uses the existing guest barrier protocol.
+pub const RUST_OPERATIONS_BARRIER: &str = "falsim-rust-operations-v1";
+
 /// Outcome of one branch (or nested fork subtree) spawned by `POST /fork`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ForkBranchResult {

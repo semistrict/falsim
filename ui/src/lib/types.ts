@@ -367,6 +367,7 @@ export interface GrowthPoint {
 }
 
 export interface LineageStep {
+  operations?: unknown[] | null;
   from_ns: number;
   seed: number;
   schedule: number;

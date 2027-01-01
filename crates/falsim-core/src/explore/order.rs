@@ -355,7 +355,7 @@ impl Search<'_> {
         Some(Job {
             lineage,
             parent: Some(parent),
-            target: None,
+            target: Some(super::Target::Order),
             op: None,
             is_seed: false,
         })

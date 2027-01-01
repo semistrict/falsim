@@ -147,6 +147,37 @@ pub async fn report_async(data: impl Serialize) -> Result<()> {
     Ok(())
 }
 
+fn operation_request<T: Serialize>(seeds: &[Vec<T>]) -> Result<(String, Value)> {
+    ensure!(
+        std::env::var_os("FALSIM_RUST_OPERATIONS").is_some(),
+        "sim::operations requires Explore::operations()"
+    );
+    let path = format!("/barrier/{}", crate::spec::RUST_OPERATIONS_BARRIER);
+    let body = serde_json::to_value(seeds)?;
+    // A second barrier would never get a second root release.
+    static CHECKPOINT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    ensure!(
+        CHECKPOINT.set(()).is_ok(),
+        "only one operation checkpoint per test"
+    );
+    Ok((path, body))
+}
+
+/// End setup and receive this branch's typed sequence. Call once with
+/// [`crate::Explore::operations`]. Supply alternative arguments in the seeds.
+/// A branch can return an empty sequence, including during minimization.
+pub fn operations<T: Serialize + DeserializeOwned>(seeds: &[Vec<T>]) -> Result<Vec<T>> {
+    let (path, body) = operation_request(seeds)?;
+    Ok(serde_json::from_value(request(&path, Some(body))?)?)
+}
+
+/// Async version of [`operations`].
+pub async fn operations_async<T: Serialize + DeserializeOwned>(seeds: &[Vec<T>]) -> Result<Vec<T>> {
+    let (path, body) = operation_request(seeds)?;
+    let response = request_async(&path, Some(body)).await?;
+    Ok(serde_json::from_value(response)?)
+}
+
 /// Which copy of a branch-list fork is executing.
 #[derive(Debug, Deserialize)]
 pub struct Branch<T> {

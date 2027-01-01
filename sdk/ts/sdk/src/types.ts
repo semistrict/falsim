@@ -950,6 +950,7 @@ export type ExploreBranchFault =
 
 /** One step of an exploration branch's lineage (`LineageStep`). */
 export interface ExploreLineageStep {
+  operations?: unknown[] | null;
   from_ns: number;
   seed: number;
   schedule: number;

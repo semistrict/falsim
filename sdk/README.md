@@ -537,6 +537,81 @@ reject shared `corpus_out` paths. This adapter covers one search per case.
 Use the full exploration interfaces for sharding, disk fault tuning,
 warmup signals and HTML reports.
 
+#### Explore typed operations
+
+Use `Explore::operations()` when a test should vary its requests along
+with the schedule, faults and BUGGIFY choices. Try the
+[replicated credit journal](../examples/structured-operations-rust/README.md)
+to find, shrink and replay a recovery bug with Cargo or nextest.
+
+```rust
+use falsim_test::{Explore, Suite, sdk, sim};
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+enum Op { Add(u32), Read }
+
+#[falsim_test::test(Suite::default().seed(42)
+    .explore(Explore::new(48).operations().buggify().minimize(32)))]
+fn counter() -> falsim_test::Result<()> {
+    let seeds = [vec![Op::Add(2), Op::Read], vec![Op::Add(7)]];
+    let mut journal = Vec::new();
+    let mut expected = 0;
+    for op in sim::operations(&seeds)? {
+        match op {
+            Op::Add(n) => {
+                journal.push(n);
+                expected += n;
+                sdk::state_tag(0, u64::from(expected));
+            }
+            Op::Read => assert_eq!(journal.iter().sum::<u32>(), expected),
+        }
+    }
+    sdk::always!(journal.iter().sum::<u32>() == expected, "balance");
+    Ok(())
+}
+```
+
+Call `sim::operations` or `sim::operations_async` once after setup. This
+call **is the checkpoint**. The test waits at a guest barrier while
+Falsim snapshots the cluster. Each branch releases the waiting call
+with a concrete `Vec<Op>`. Mutating that vector reruns from the checkpoint.
+A later fork can reuse a saved prefix only with the same input.
+
+Falsim tries the seeds in order within the branch budget. It then uses
+the existing probe, state and coverage feedback to choose parents. It
+can insert, remove, duplicate, swap or replace whole operations and
+splice sequences. Supply alternative argument values in the seeds.
+For example, replacing `Add(2)` with `Add(7)` keeps the type valid.
+The engine does not invent new argument values or enforce protocol
+preconditions. Define the expected response to invalid orders in your
+model. Use a stable `sdk::always!` ID for each invariant so shrinking
+can distinguish failures.
+
+Use JSON-round-trippable Serde types. Each seed must contain 1 to 128
+operations and fit in 16 KiB of compact JSON. The whole seed request
+must also fit the guest control limit. A mutation or minimization can
+return an empty vector. Always run the final recovery checks.
+
+With a matching Falsim build and guest images, run the example from the
+repository root. The first command checks correct recovery. The second
+deliberately fails when two replicas each contribute the same credit.
+
+```sh
+cd examples/structured-operations-rust
+cargo nextest run --locked -E 'test(=recovers_once)'
+cargo test --locked --test credits -- --ignored --exact double_counts --nocapture
+```
+
+The two seeds pass. Exploration finds a failing sequence and shrinks it
+to a credit followed by replication. Follow the printed replay command.
+The report, reproducer and engine corpus store the actual
+sequence in `lineage[0].operations` alongside the schedule and faults.
+Imported corpus entries are eligible only if every operation still
+occurs in the current seeds. Replay uses the exported sequence directly.
+Hotbed requires a worker build with operation support and the same
+immutable guest inputs. Keep the downloaded reproducer for remote replay.
+
 #### Native Hotbed execution
 
 With a signed-in Hotbed CLI, select a project and run the same test.
