@@ -37,7 +37,7 @@ Falsim runs Linux workloads and multi-node distributed clusters inside determini
 ### Falsim for Mac
 
 On Apple Silicon, unzip `Falsim-arm64.zip` from a [native release](https://github.com/semistrict/falsim/releases), move Falsim.app to Applications and open it.
-The app includes Studio, the VM server, Linux guest images and disk tools.
+The app includes the local UI, the VM server, Linux guest images and disk tools.
 Add the bundled CLI to your shell path with
 
 ```sh
@@ -49,7 +49,7 @@ Quitting Falsim stops its workers. The bundled CLI requires the app to be runnin
 The standalone Mac CLI connects automatically while the app is running.
 Set `FALSIM_DESKTOP=1` to require a connection or `FALSIM_DESKTOP=0` to run independently.
 
-Commands keep your terminal's working directory. Studio uses your home directory by default.
+Commands keep your terminal's working directory. The Mac app uses your home directory by default.
 To see recordings from a project, quit the app and launch it with
 `FALSIM_WORKDIR="$PWD" /Applications/Falsim.app/Contents/MacOS/Falsim` in that project.
 

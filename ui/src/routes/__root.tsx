@@ -6,6 +6,7 @@ import {
   Scripts,
   createRootRoute,
   useRouterState,
+  useNavigate,
 } from "@tanstack/react-router";
 import {
   PanelLeft,
@@ -21,7 +22,7 @@ import { CommandPalette } from "@/components/CommandPalette";
 import { cn } from "@/lib/utils";
 import { getLiveStatusFn, listCampaignsFn } from "@/server/functions";
 
-const desktop = import.meta.env.VITE_FALSIM_DESKTOP === "1";
+import { desktop, choose } from "@/lib/desktop";
 
 export const Route = createRootRoute({
   head: () => ({
@@ -52,7 +53,7 @@ const NAV_ITEMS = [
   },
   {
     to: "/studio",
-    label: "Studio",
+    label: "Cluster setup",
     desc: "JSON, Compose, Pull",
     icon: Layers,
     exact: false,
@@ -87,6 +88,20 @@ function RootLayout() {
   const [runningCampaigns, setRunningCampaigns] = React.useState(0);
   const [compact, setCompact] = React.useState(false);
   const [paletteOpen, setPaletteOpen] = React.useState(false);
+
+  const navigate = useNavigate();
+  React.useEffect(() => {
+    if (!desktop) return;
+    return window.falsimDesktop.onCommand((command) => {
+      if (command === "back") window.history.back();
+      if (command === "forward") window.history.forward();
+      if (command === "sidebar") setCompact((value) => !value);
+      if (command === "search") setPaletteOpen((value) => !value);
+      if (command === "open" && pathname !== "/studio") {
+        void choose("spec", (specPath) => void navigate({ to: "/studio", search: { specPath } }));
+      }
+    });
+  }, [navigate, pathname]);
 
   React.useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {

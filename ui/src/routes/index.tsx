@@ -551,7 +551,7 @@ function HostOverviewPage() {
           <CardContent className="p-0">
             {clusters.length === 0 ? (
               <div className="p-6 text-center font-mono text-xs text-muted-foreground">
-                No recorded cluster runs yet. Start one in Studio or Live cluster.
+                No recorded cluster runs yet. Start one in Cluster setup.
               </div>
             ) : (
               <div className="divide-y divide-border/70">
@@ -613,7 +613,7 @@ function HostOverviewPage() {
           <CardContent className="p-0">
             {!env || env.ociImages.length === 0 ? (
               <div className="p-6 text-center font-mono text-xs text-muted-foreground">
-                No cached OCI images yet. Pull alpine or valkey in Studio.
+                No cached OCI images yet. Pull alpine or valkey in Cluster setup.
               </div>
             ) : (
               <div className="divide-y divide-border/70">

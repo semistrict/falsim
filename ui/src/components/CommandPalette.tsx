@@ -1,3 +1,4 @@
+import { desktop } from "@/lib/desktop";
 import * as React from "react";
 import { useNavigate } from "@tanstack/react-router";
 import {
@@ -75,8 +76,8 @@ export function CommandPalette({
     {
       id: "nav-studio",
       group: "Navigate",
-      title: "Specs, Compose & OCI",
-      subtitle: "Author cluster JSON, import Docker Compose, pull OCI images",
+      title: "Cluster setup",
+      subtitle: "Write cluster specs in JSON, import Docker Compose, pull OCI images",
       icon: Layers,
       onSelect: () => go("/studio"),
     },
@@ -241,7 +242,7 @@ export function CommandPalette({
 
           <div className="flex items-center justify-between border-t border-border pt-2 font-mono text-[10px] text-muted-foreground">
             <span>Up/Down to navigate · Enter to open · Esc to close</span>
-            <span>Shortcut: Cmd+K / Ctrl+K</span>
+            <span>{desktop ? "⌘ K" : "Cmd+K / Ctrl+K"}</span>
           </div>
         </div>
       </DialogContent>
