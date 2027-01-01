@@ -11,9 +11,7 @@
  * Every mode writes one line of the same length and exits 0, so two modes
  * that make the same exits make the same steps.
  */
-#include <arpa/inet.h>
 #include <stdio.h>
-#include <sys/socket.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -38,80 +36,6 @@ static void pause_ms(long ms)
 	nanosleep(&ts, NULL);
 }
 
-/* The reader incorrectly assumes a writer on another node has published
- * by its local deadline. Require eventual delivery to rule out packet loss. */
-static int publish_race(int writer)
-{
-	struct sockaddr_in addr = {
-		.sin_family = AF_INET,
-		.sin_port = htons(5500),
-		.sin_addr.s_addr = inet_addr("10.0.0.2"),
-	};
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0)
-		return 2;
-	if (writer) {
-		pause_ms(200);
-		FALSIM_PROBE("publish");
-		if (sendto(fd, "a", 1, 0, (struct sockaddr *)&addr, sizeof addr) != 1)
-			return 3;
-		pause_ms(300);
-	} else {
-		if (bind(fd, (struct sockaddr *)&addr, sizeof addr) < 0)
-			return 4;
-		pause_ms(215);
-		FALSIM_PROBE("read");
-		char byte;
-		int ready = recv(fd, &byte, 1, MSG_DONTWAIT) == 1;
-		if (!ready && recv(fd, &byte, 1, 0) != 1)
-			return 5;
-		FALSIM_ALWAYS(ready, "read-before-publish", "reader assumed publication");
-	}
-	return 0;
-}
-
-/* Source A hands off to B; B emits a named probe on acceptance and replies.
- * Used to verify explicit event-triggered `after_probe` faults. */
-static int handoff_race(int sender)
-{
-	struct sockaddr_in b_addr = {
-		.sin_family = AF_INET,
-		.sin_port = htons(5501),
-		.sin_addr.s_addr = inet_addr("10.0.0.2"),
-	};
-	struct sockaddr_in a_addr = {
-		.sin_family = AF_INET,
-		.sin_port = htons(5502),
-		.sin_addr.s_addr = inet_addr("10.0.0.1"),
-	};
-	int fd = socket(AF_INET, SOCK_DGRAM, 0);
-	if (fd < 0)
-		return 2;
-	if (sender) {
-		if (bind(fd, (struct sockaddr *)&a_addr, sizeof a_addr) < 0)
-			return 3;
-		struct timeval tv = { .tv_sec = 0, .tv_usec = 200000 };
-		setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-		pause_ms(60);
-		if (sendto(fd, "h", 1, 0, (struct sockaddr *)&b_addr, sizeof b_addr) != 1)
-			return 4;
-		char byte;
-		int got_ack = recv(fd, &byte, 1, 0) == 1;
-		FALSIM_ALWAYS(got_ack, "handoff-ack-lost", "handoff reply from B was lost");
-	} else {
-		if (bind(fd, (struct sockaddr *)&b_addr, sizeof b_addr) < 0)
-			return 5;
-		char byte;
-		if (recv(fd, &byte, 1, 0) != 1)
-			return 6;
-		FALSIM_PROBE("handoff_accepted");
-		if (sendto(fd, "k", 1, 0, (struct sockaddr *)&a_addr, sizeof a_addr) != 1)
-			return 7;
-		pause_ms(200);
-	}
-	return 0;
-}
-
 static int check_site0(void)
 {
 	return FALSIM_BUGGIFY("site-0");
@@ -122,10 +46,6 @@ int main(int argc, char **argv)
 	const char *mode = argc > 1 ? argv[1] : "";
 	unsigned long n = argc > 2 ? strtoul(argv[2], NULL, 10) : 0;
 
-	if (strcmp(mode, "publish-race") == 0)
-		return publish_race(n);
-	if (strcmp(mode, "handoff-race") == 0)
-		return handoff_race(n);
 	if (strcmp(mode, "probe") == 0) {
 		for (unsigned long i = 0; i < n; i++) {
 			FALSIM_PROBE("loop");

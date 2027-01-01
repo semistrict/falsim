@@ -1874,6 +1874,23 @@ fn explore_dispatches_guest_control_and_falsim_test_runs_fork_suite() {
     assert!(junit.contains("name=\"beta\""));
 }
 
+fn build_probe_order_race(root: &Path) {
+    let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
+    let sdk = repo().join("sdk/c");
+    let status = Command::new(&cc)
+        .args(["-static", "-O2", "-o"])
+        .arg(root.join("probe_order_race"))
+        .arg("-I")
+        .arg(&sdk)
+        .arg(repo().join("crates/falsim-core/tests/guest/probe_order_race.c"))
+        .status()
+        .unwrap_or_else(|e| panic!("running {cc}: {e}"));
+    assert!(
+        status.success(),
+        "{cc} failed to build probe_order_race: {status}"
+    );
+}
+
 fn build_probe_thread_race(root: &Path) {
     let cc = std::env::var("CC").unwrap_or_else(|_| "cc".into());
     let sdk = repo().join("sdk/c");
@@ -1900,7 +1917,7 @@ fn guided_reverses_probe_order_and_replays_failure() {
     };
     let root = TempDir::new("order-root");
     let dir = TempDir::new("order");
-    build_cov_probes(&root.0);
+    build_probe_order_race(&root.0);
     let spec_path = dir.0.join("cluster.json");
     let repro_path = dir.0.join("repro.json");
     let spec = serde_json::json!({
@@ -1909,9 +1926,9 @@ fn guided_reverses_probe_order_and_replays_failure() {
         "nemesis": {"pause_prob_ppm": 1, "tick_ms": 5000},
         "nodes": [
             {"name": "writer", "root": root.0, "ip": "10.0.0.1",
-             "command": ["/cov_probes", "publish-race", "1"]},
+             "command": ["/probe_order_race", "publish-race", "1"]},
             {"name": "reader", "root": root.0, "ip": "10.0.0.2", "role": "driver",
-             "command": ["/cov_probes", "publish-race", "0"]}
+             "command": ["/probe_order_race", "publish-race", "0"]}
         ]
     });
     fs::write(&spec_path, serde_json::to_vec(&spec).unwrap()).unwrap();
@@ -2018,7 +2035,7 @@ fn after_probe_drops_handoff_reply_and_replays() {
     };
     let root = TempDir::new("handoff-root");
     let dir = TempDir::new("handoff");
-    build_cov_probes(&root.0);
+    build_probe_order_race(&root.0);
 
     // Baseline without `after_probe` passes.
     let pass_spec = dir.0.join("pass.json");
@@ -2029,9 +2046,9 @@ fn after_probe_drops_handoff_reply_and_replays() {
         "network": {"subnet": "10.0.0.0/24", "latency_us": 2000},
         "nodes": [
             {"name": "sender", "root": root.0, "ip": "10.0.0.1", "role": "driver",
-             "command": ["/cov_probes", "handoff-race", "1"]},
+             "command": ["/probe_order_race", "handoff-race", "1"]},
             {"name": "receiver", "root": root.0, "ip": "10.0.0.2",
-             "command": ["/cov_probes", "handoff-race", "0"]}
+             "command": ["/probe_order_race", "handoff-race", "0"]}
         ]
     });
     fs::write(&pass_spec, serde_json::to_vec(&base).unwrap()).unwrap();
@@ -2060,9 +2077,9 @@ fn after_probe_drops_handoff_reply_and_replays() {
         ],
         "nodes": [
             {"name": "sender", "root": root.0, "ip": "10.0.0.1", "role": "driver",
-             "command": ["/cov_probes", "handoff-race", "1"]},
+             "command": ["/probe_order_race", "handoff-race", "1"]},
             {"name": "receiver", "root": root.0, "ip": "10.0.0.2",
-             "command": ["/cov_probes", "handoff-race", "0"]}
+             "command": ["/probe_order_race", "handoff-race", "0"]}
         ]
     });
     fs::write(&fail_spec, serde_json::to_vec(&with_fault).unwrap()).unwrap();

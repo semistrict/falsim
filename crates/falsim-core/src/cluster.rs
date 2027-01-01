@@ -2742,160 +2742,24 @@ pub(crate) fn node_sources_match(
     }
 }
 
-/// Resolves a [`ClusterSpecFile`] into a deterministic [`PreparedCluster`].
-pub fn prepare_cluster(
-    home: &Home,
-    guest: &Guest,
-    spec_file: &ClusterSpecFile,
-    spec_dir: &Path,
-    spec_source: &str,
-    opts: &ClusterRunOptions,
-) -> Result<PreparedCluster> {
-    if spec_file.nodes.is_empty() {
-        bail!("cluster spec {:?} defines no nodes", spec_file.name);
-    }
+type ParsedClusterFaults = (
+    Vec<ScheduledFault>,
+    BTreeMap<String, Vec<(u64, FaultKind)>>,
+    BTreeMap<String, Vec<(u64, FaultKind)>>,
+    Option<u64>,
+);
 
-    let subnet = spec_file
-        .network
-        .subnet
-        .as_deref()
-        .unwrap_or("10.0.0.0/24");
-    let (base_ip, prefix_len) = parse_cidr(subnet)?;
-    let base_ip_u32 = u32::from(base_ip);
-
-    // 1. Resolve unique names, IPs, MACs, roles, and /etc/hosts table.
-    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
-    let mut resolved_ips: Vec<String> = Vec::with_capacity(spec_file.nodes.len());
-    let mut hosts: Vec<(String, String)> = Vec::with_capacity(spec_file.nodes.len());
-    let mut roles: Vec<NodeRole> = Vec::with_capacity(spec_file.nodes.len());
-
-    for (idx, n) in spec_file.nodes.iter().enumerate() {
-        if n.name.is_empty()
-            || !n
-                .name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-        {
-            bail!(
-                "invalid node name {:?}; use ASCII letters, digits, '-' or '_'",
-                n.name
-            );
-        }
-        if name_to_idx.insert(n.name.clone(), idx).is_some() {
-            bail!("duplicate node name {:?}", n.name);
-        }
-        if n.command.is_empty() && n.image.is_none() && n.entrypoint.as_deref().is_none_or(<[String]>::is_empty) {
-            bail!("node {:?} has an empty command", n.name);
-        }
-        let ip = match &n.ip {
-            Some(ip) => {
-                let _: Ipv4Addr = ip
-                    .parse()
-                    .with_context(|| format!("invalid IPv4 {ip:?} on node {}", n.name))?;
-                ip.clone()
-            }
-            None => Ipv4Addr::from(base_ip_u32 + (idx as u32) + 1).to_string(),
-        };
-        hosts.push((ip.clone(), n.name.clone()));
-        for alias in &n.aliases {
-            let trimmed = alias.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            validate_hosts_entry_name(&n.name, "alias", trimmed)?;
-            if trimmed != n.name {
-                hosts.push((ip.clone(), trimmed.to_string()));
-            }
-        }
-        resolved_ips.push(ip);
-        roles.push(parse_role(n.role.as_deref())?);
-    }
-
-    let has_driver = roles.contains(&NodeRole::Driver);
-    let stop_when = parse_stop_when(spec_file.stop_when.as_deref(), has_driver)?;
-    let epoch = opts.epoch.unwrap_or_else(default_epoch);
-    let extras = falsim_vmm::extras_for(opts.cpu)?;
-    let default_mem = opts
-        .mem_mib_override
-        .or(spec_file.mem_mib)
-        .unwrap_or(DEFAULT_CLUSTER_MEM_MIB);
-    let default_cores = opts
-        .cores_override
-        .or(spec_file.cores)
-        .unwrap_or(DEFAULT_CORES);
-    let max_virtual_ns = opts
-        .max_virtual_ms_override
-        .or(spec_file.max_virtual_ms)
-        .or(Some(DEFAULT_MAX_VIRTUAL_MS))
-        .map(|ms| ms.saturating_mul(1_000_000));
-    let slice_ns = spec_file
-        .slice_us
-        .map_or(DEFAULT_SLICE_NS, |us| us.saturating_mul(1_000));
-
-    // 2. Build network & fault config.
-    let latency_ns = spec_file
-        .network
-        .latency_us
-        .map(|us| us * 1_000)
-        .or_else(|| spec_file.network.latency_ms.map(|ms| ms * 1_000_000))
-        .unwrap_or(DEFAULT_LATENCY_NS);
-    let jitter_ns = spec_file
-        .network
-        .jitter_us
-        .map(|us| us * 1_000)
-        .or_else(|| spec_file.network.jitter_ms.map(|ms| ms * 1_000_000))
-        .unwrap_or(0);
-    // When schedule != 0 and no explicit jitter was set, introduce mild deterministic
-    // jitter (25% of base latency) so schedule exploration reorders packets too!
-    let effective_jitter_ns = opts.jitter_ns.unwrap_or(if opts.schedule != 0 && jitter_ns == 0 {
-        latency_ns / 4
-    } else {
-        jitter_ns
-    });
-
-    let mut links = Vec::new();
-    for l in &spec_file.network.links {
-        let &from = name_to_idx
-            .get(&l.from)
-            .with_context(|| format!("link references unknown node {:?}", l.from))?;
-        let &to = name_to_idx
-            .get(&l.to)
-            .with_context(|| format!("link references unknown node {:?}", l.to))?;
-        links.push(LinkOverride {
-            from,
-            to,
-            latency_ns: l
-                .latency_us
-                .map(|us| us * 1_000)
-                .or_else(|| l.latency_ms.map(|ms| ms * 1_000_000)),
-            jitter_ns: l
-                .jitter_us
-                .map(|us| us * 1_000)
-                .or_else(|| l.jitter_ms.map(|ms| ms * 1_000_000)),
-            drop_ppm: l.drop_ppm,
-            duplicate_ppm: None,
-        });
-    }
-    for l in &opts.link_overrides {
-        if l.from >= spec_file.nodes.len() || l.to >= spec_file.nodes.len() {
-            bail!(
-                "link override ({} -> {}) references out-of-range node index",
-                l.from,
-                l.to
-            );
-        }
-        if let Some(existing) = links.iter_mut().find(|e| e.from == l.from && e.to == l.to) {
-            *existing = l.clone();
-        } else {
-            links.push(l.clone());
-        }
-    }
-
+fn parse_cluster_faults(
+    spec_faults: &[falsim_trace::cluster::FaultSpecFile],
+    name_to_idx: &HashMap<String, usize>,
+    roles: &[NodeRole],
+    max_virtual_ns: Option<u64>,
+) -> Result<ParsedClusterFaults> {
     let mut faults = Vec::new();
     let mut signal_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
     let mut probe_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
     let mut recovery_at_ns = None;
-    for f in &spec_file.faults {
+    for f in spec_faults {
         let at_ns = f.at_ms.saturating_mul(1_000_000);
         if f.after_signal.is_some() && f.after_probe.is_some() {
             bail!("fault cannot specify both after_signal and after_probe");
@@ -3045,6 +2909,160 @@ pub fn prepare_cluster(
             kind,
         });
     }
+    Ok((faults, signal_faults, probe_faults, recovery_at_ns))
+}
+
+/// Resolves a [`ClusterSpecFile`] into a deterministic [`PreparedCluster`].
+pub fn prepare_cluster(
+    home: &Home,
+    guest: &Guest,
+    spec_file: &ClusterSpecFile,
+    spec_dir: &Path,
+    spec_source: &str,
+    opts: &ClusterRunOptions,
+) -> Result<PreparedCluster> {
+    if spec_file.nodes.is_empty() {
+        bail!("cluster spec {:?} defines no nodes", spec_file.name);
+    }
+
+    let subnet = spec_file
+        .network
+        .subnet
+        .as_deref()
+        .unwrap_or("10.0.0.0/24");
+    let (base_ip, prefix_len) = parse_cidr(subnet)?;
+    let base_ip_u32 = u32::from(base_ip);
+
+    // 1. Resolve unique names, IPs, MACs, roles, and /etc/hosts table.
+    let mut name_to_idx: HashMap<String, usize> = HashMap::new();
+    let mut resolved_ips: Vec<String> = Vec::with_capacity(spec_file.nodes.len());
+    let mut hosts: Vec<(String, String)> = Vec::with_capacity(spec_file.nodes.len());
+    let mut roles: Vec<NodeRole> = Vec::with_capacity(spec_file.nodes.len());
+
+    for (idx, n) in spec_file.nodes.iter().enumerate() {
+        if n.name.is_empty()
+            || !n
+                .name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            bail!(
+                "invalid node name {:?}; use ASCII letters, digits, '-' or '_'",
+                n.name
+            );
+        }
+        if name_to_idx.insert(n.name.clone(), idx).is_some() {
+            bail!("duplicate node name {:?}", n.name);
+        }
+        if n.command.is_empty() && n.image.is_none() && n.entrypoint.as_deref().is_none_or(<[String]>::is_empty) {
+            bail!("node {:?} has an empty command", n.name);
+        }
+        let ip = match &n.ip {
+            Some(ip) => {
+                let _: Ipv4Addr = ip
+                    .parse()
+                    .with_context(|| format!("invalid IPv4 {ip:?} on node {}", n.name))?;
+                ip.clone()
+            }
+            None => Ipv4Addr::from(base_ip_u32 + (idx as u32) + 1).to_string(),
+        };
+        hosts.push((ip.clone(), n.name.clone()));
+        for alias in &n.aliases {
+            let trimmed = alias.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            validate_hosts_entry_name(&n.name, "alias", trimmed)?;
+            if trimmed != n.name {
+                hosts.push((ip.clone(), trimmed.to_string()));
+            }
+        }
+        resolved_ips.push(ip);
+        roles.push(parse_role(n.role.as_deref())?);
+    }
+
+    let has_driver = roles.contains(&NodeRole::Driver);
+    let stop_when = parse_stop_when(spec_file.stop_when.as_deref(), has_driver)?;
+    let epoch = opts.epoch.unwrap_or_else(default_epoch);
+    let extras = falsim_vmm::extras_for(opts.cpu)?;
+    let default_mem = opts
+        .mem_mib_override
+        .or(spec_file.mem_mib)
+        .unwrap_or(DEFAULT_CLUSTER_MEM_MIB);
+    let default_cores = opts
+        .cores_override
+        .or(spec_file.cores)
+        .unwrap_or(DEFAULT_CORES);
+    let max_virtual_ns = opts
+        .max_virtual_ms_override
+        .or(spec_file.max_virtual_ms)
+        .or(Some(DEFAULT_MAX_VIRTUAL_MS))
+        .map(|ms| ms.saturating_mul(1_000_000));
+    let slice_ns = spec_file
+        .slice_us
+        .map_or(DEFAULT_SLICE_NS, |us| us.saturating_mul(1_000));
+
+    // 2. Build network & fault config.
+    let latency_ns = spec_file
+        .network
+        .latency_us
+        .map(|us| us * 1_000)
+        .or_else(|| spec_file.network.latency_ms.map(|ms| ms * 1_000_000))
+        .unwrap_or(DEFAULT_LATENCY_NS);
+    let jitter_ns = spec_file
+        .network
+        .jitter_us
+        .map(|us| us * 1_000)
+        .or_else(|| spec_file.network.jitter_ms.map(|ms| ms * 1_000_000))
+        .unwrap_or(0);
+    // When schedule != 0 and no explicit jitter was set, introduce mild deterministic
+    // jitter (25% of base latency) so schedule exploration reorders packets too!
+    let effective_jitter_ns = opts.jitter_ns.unwrap_or(if opts.schedule != 0 && jitter_ns == 0 {
+        latency_ns / 4
+    } else {
+        jitter_ns
+    });
+
+    let mut links = Vec::new();
+    for l in &spec_file.network.links {
+        let &from = name_to_idx
+            .get(&l.from)
+            .with_context(|| format!("link references unknown node {:?}", l.from))?;
+        let &to = name_to_idx
+            .get(&l.to)
+            .with_context(|| format!("link references unknown node {:?}", l.to))?;
+        links.push(LinkOverride {
+            from,
+            to,
+            latency_ns: l
+                .latency_us
+                .map(|us| us * 1_000)
+                .or_else(|| l.latency_ms.map(|ms| ms * 1_000_000)),
+            jitter_ns: l
+                .jitter_us
+                .map(|us| us * 1_000)
+                .or_else(|| l.jitter_ms.map(|ms| ms * 1_000_000)),
+            drop_ppm: l.drop_ppm,
+            duplicate_ppm: None,
+        });
+    }
+    for l in &opts.link_overrides {
+        if l.from >= spec_file.nodes.len() || l.to >= spec_file.nodes.len() {
+            bail!(
+                "link override ({} -> {}) references out-of-range node index",
+                l.from,
+                l.to
+            );
+        }
+        if let Some(existing) = links.iter_mut().find(|e| e.from == l.from && e.to == l.to) {
+            *existing = l.clone();
+        } else {
+            links.push(l.clone());
+        }
+    }
+
+    let (faults, signal_faults, probe_faults, recovery_at_ns) =
+        parse_cluster_faults(&spec_file.faults, &name_to_idx, &roles, max_virtual_ns)?;
 
     let eligible_service_nodes: Vec<usize> = roles
         .iter()
@@ -11731,72 +11749,11 @@ mod keyframe_file_tests {
         );
         assert_ne!(base_id, pt_id);
 
-        // Spec validation rejects ambiguous or empty `after_probe` faults.
-        let make_spec = |fault: falsim_trace::cluster::FaultSpecFile| ClusterSpecFile {
-            name: "validate-after-probe".into(),
-            mem_mib: Some(128),
-            cores: Some(1),
-            stop_when: Some("all".into()),
-            max_virtual_ms: Some(1000),
-            slice_us: None,
-            sched_fuzz_ppm: 0,
-            packages: Vec::new(),
-            network: falsim_trace::cluster::NetworkSpecFile::default(),
-            faults: vec![fault],
-            nemesis: None,
-            corpus_in: None,
-            corpus_out: None,
-            trigger_probes: Vec::new(),
-            ebpf: Vec::new(),
-            nodes: vec![falsim_trace::cluster::NodeSpecFile {
-                name: "n0".into(),
-                ip: Some("10.0.0.1".into()),
-                root: Some(PathBuf::from("/nonexistent")),
-                root_hash: None,
-                image: None,
-                build: None,
-                packages: Vec::new(),
-                entrypoint: None,
-                cwd: None,
-                command: vec!["/bin/true".into()],
-                env: Vec::new(),
-                uid: None,
-                gid: None,
-                mem_mib: None,
-                cores: None,
-                clock_skew_ms: 0,
-                clock_drift_ppm: 0,
-                role: Some("driver".into()),
-                zone: None,
-                rack: None,
-                dc: None,
-                display: false,
-                display_width: None,
-                display_height: None,
-                disk_mib: None,
-                disk_image: None,
-                disk_mount: None,
-                nested_kvm: false,
-                files: Vec::new(),
-                mounts: Vec::new(),
-                aliases: Vec::new(),
-                extra_hosts: Vec::new(),
-                ebpf: Vec::new(),
-            }],
-        };
-        let tmp = tempfile::tempdir().unwrap();
-        let home = Home::at(tmp.path().to_path_buf()).unwrap();
-        let kernel = tmp.path().join("vmlinux");
-        let initrd = tmp.path().join("initrd");
-        fs::write(&kernel, b"k").unwrap();
-        fs::write(&initrd, b"i").unwrap();
-        let guest = Guest {
-            kernel,
-            initrd,
-            kernel_debug: None,
-        };
-        let opts = ClusterRunOptions::default();
-        let bad_both = make_spec(falsim_trace::cluster::FaultSpecFile {
+        // Spec validation rejects ambiguous, empty, or recovery `after_probe` faults
+        // independently of host KVM/CPU availability.
+        let name_to_idx = HashMap::from([("n0".to_string(), 0usize)]);
+        let roles = vec![NodeRole::Driver];
+        let bad_both = [falsim_trace::cluster::FaultSpecFile {
             after_signal: Some("sig".into()),
             after_probe: Some("prb".into()),
             at_ms: 0,
@@ -11806,14 +11763,14 @@ mod keyframe_file_tests {
             node: Some("n0".into()),
             until_ms: None,
             io_error_ppm: None,
-        });
+        }];
         assert!(
-            prepare_cluster(&home, &guest, &bad_both, tmp.path(), "test", &opts)
+            parse_cluster_faults(&bad_both, &name_to_idx, &roles, Some(1_000_000_000))
                 .unwrap_err()
                 .to_string()
                 .contains("both after_signal and after_probe")
         );
-        let bad_empty = make_spec(falsim_trace::cluster::FaultSpecFile {
+        let bad_empty = [falsim_trace::cluster::FaultSpecFile {
             after_signal: None,
             after_probe: Some("   ".into()),
             at_ms: 0,
@@ -11823,12 +11780,43 @@ mod keyframe_file_tests {
             node: Some("n0".into()),
             until_ms: None,
             io_error_ppm: None,
-        });
+        }];
         assert!(
-            prepare_cluster(&home, &guest, &bad_empty, tmp.path(), "test", &opts)
+            parse_cluster_faults(&bad_empty, &name_to_idx, &roles, Some(1_000_000_000))
                 .unwrap_err()
                 .to_string()
                 .contains("after_probe needs a nonempty probe name")
         );
+        let bad_recover = [falsim_trace::cluster::FaultSpecFile {
+            after_signal: None,
+            after_probe: Some("done".into()),
+            at_ms: 500,
+            kind: "recover".into(),
+            groups: Vec::new(),
+            blocked: Vec::new(),
+            node: None,
+            until_ms: None,
+            io_error_ppm: None,
+        }];
+        assert!(
+            parse_cluster_faults(&bad_recover, &name_to_idx, &roles, Some(1_000_000_000))
+                .unwrap_err()
+                .to_string()
+                .contains("recover requires")
+        );
+        let ok_probe = [falsim_trace::cluster::FaultSpecFile {
+            after_signal: None,
+            after_probe: Some("handoff_accepted".into()),
+            at_ms: 5,
+            kind: "pause".into(),
+            groups: Vec::new(),
+            blocked: Vec::new(),
+            node: Some("n0".into()),
+            until_ms: None,
+            io_error_ppm: None,
+        }];
+        let (_, _, parsed_probes, _) =
+            parse_cluster_faults(&ok_probe, &name_to_idx, &roles, Some(1_000_000_000)).unwrap();
+        assert_eq!(parsed_probes["handoff_accepted"].len(), 1);
     }
 }
