@@ -140,12 +140,27 @@ pub(crate) fn check(
     reasons: &mut Vec<String>,
 ) {
     let Some(at) = at else { return };
-    if let Err(e) = verify(at, outcome, signals) {
+    check_prefix(at, outcome, signals, true, reasons);
+}
+
+pub(crate) fn check_prefix(
+    at: u64,
+    outcome: &ClusterOutcome,
+    signals: &[ControlSignal],
+    complete: bool,
+    reasons: &mut Vec<String>,
+) {
+    if let Err(e) = verify(at, outcome, signals, complete) {
         reasons.push(format!("recovery: {e:#}"));
     }
 }
 
-fn verify(at: u64, outcome: &ClusterOutcome, signals: &[ControlSignal]) -> Result<()> {
+fn verify(
+    at: u64,
+    outcome: &ClusterOutcome,
+    signals: &[ControlSignal],
+    complete: bool,
+) -> Result<()> {
     let mut verified = BTreeSet::new();
     let mut starts = BTreeMap::new();
     let mut owners = BTreeMap::<String, (u64, String)>::new();
@@ -279,6 +294,16 @@ fn verify(at: u64, outcome: &ClusterOutcome, signals: &[ControlSignal]) -> Resul
             _ => unreachable!(),
         }
     }
+    if !complete {
+        // Pending calls and absent readbacks are legal at a campaign cutoff.
+        // Check the histories already closed by a final observation.
+        for (key, calls) in &mut logs {
+            if let Some(value) = observed.get(key) {
+                check_register(key, calls, value.as_deref())?;
+            }
+        }
+        return Ok(());
+    }
     if let Some((id, (_, _, req))) = starts.first_key_value() {
         bail!("{}: invocation {id} never completed", req.key);
     }
@@ -321,6 +346,10 @@ mod tests {
     }
 
     fn judge(events: &[ControlSignal]) -> Result<()> {
+        judge_prefix(events, true)
+    }
+
+    fn judge_prefix(events: &[ControlSignal], complete: bool) -> Result<()> {
         let outcome = ClusterOutcome {
             stop: ClusterStop::Completed,
             cluster_ns: 20_000_000,
@@ -338,7 +367,7 @@ mod tests {
             net_stats: Default::default(),
             replacements: 0,
         };
-        verify(5_000_000, &outcome, events)
+        verify(5_000_000, &outcome, events, complete)
     }
 
     fn history(status: &str, value: Option<&str>) -> Vec<ControlSignal> {
@@ -389,6 +418,15 @@ mod tests {
         assert!(judge(&events).is_err());
         events[2] = event(5, "observe", json!({"key":"k","value":null}));
         judge(&events).unwrap();
+    }
+
+    #[test]
+    fn interrupted_recovery_checks_only_observed_evidence() {
+        let events = history("ok", Some("wrong"));
+        assert!(judge_prefix(&events[..1], false).is_ok());
+        assert!(judge_prefix(&events[..2], false).is_ok());
+        assert!(judge_prefix(&events[..3], false).is_err());
+        assert!(judge_prefix(&events[..2], true).is_err());
     }
 
     #[test]

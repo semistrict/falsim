@@ -4,6 +4,7 @@
  * + `TunnelConnection`, `LocalTcpProxy`, and standalone `runs` & `inspect` helpers.
  */
 
+import { parseReportJson } from "./reportJson.js";
 import fs from "node:fs";
 import net from "node:net";
 
@@ -3072,7 +3073,7 @@ export class Cluster<TNodeName extends string = string> {
       params_json: JSON.stringify(params),
     });
     if ("report_written" in report) {
-      return JSON.parse(
+      return parseReportJson(
         await fs.promises.readFile(params.report_out as string, "utf8"),
       ) as ExploreReport;
     }

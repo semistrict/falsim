@@ -142,23 +142,25 @@ fn campaign() -> Suite {
             {"name":"writer","command":[],"env":[format!("HANDOFF_CASE={mode}")]}
         ]
     })).expect("handoff workload");
-    Suite::new(spec)
-        .test_node("writer")
-        .runtime_dir("tests/fixtures")
-        .seed(77)
-        .explore(
-            Explore::new(3)
-                .operations()
-                .minimize(if mode == "unsafe" { 16 } else { 1 })
-                .check_coverage(|report| {
-                    assert_eq!(report.alternatives.len(), 1);
-                    let point = &report.alternatives[0];
-                    assert!(point.missing.is_empty());
-                    assert_eq!(point.choices.len(), 3);
-                    assert!(point.choices.iter().all(|c| c.passed == 1));
-                    Ok(())
-                }),
-        )
+    let suite = Suite::new(spec).test_node("writer");
+    let suite = if mode == "restart" {
+        suite
+    } else {
+        suite.runtime_dir("tests/fixtures")
+    };
+    suite.seed(77).explore(
+        Explore::new(3)
+            .operations()
+            .minimize(if mode == "unsafe" { 16 } else { 1 })
+            .check_coverage(|report| {
+                assert_eq!(report.alternatives.len(), 1);
+                let point = &report.alternatives[0];
+                assert!(point.missing.is_empty());
+                assert_eq!(point.choices.len(), 3);
+                assert!(point.choices.iter().all(|c| c.passed == 1));
+                Ok(())
+            }),
+    )
 }
 
 #[falsim_test::test(campaign())]
@@ -225,6 +227,13 @@ fn handoff() -> Result<()> {
     let action = sim::explore_alternatives(&[Deliver, DelayMs(50), Suppress])?;
     assert_eq!(rpc(Rpc::Read)?, json!([5, "B2", 0]));
     assert_eq!(arm.poll::<Move>()?.unwrap().context, hit.context);
+    assert!(
+        sim::call(
+            "intervention",
+            json!({"action":"resolve","id":0,"decision":{"suppress":null}})
+        )
+        .is_err()
+    );
     assert!(arm.resolve(DelayMs(0)).is_err());
     let start = Instant::now();
     arm.resolve(action)?;
@@ -265,6 +274,7 @@ fn verify_handoff() -> Result<()> {
     for case in ["unsafe", "miss", "held", "restart"] {
         let output = Command::new(std::env::current_exe()?)
             .args(["--exact", "handoff", "--ignored", "--nocapture"])
+            .env("FALSIM_RUNTIME_DIR", "tests/fixtures")
             .env("HANDOFF_CASE", case)
             .env("TMPDIR", temp.path())
             .output()?;

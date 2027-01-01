@@ -35,6 +35,20 @@ pub struct Intervention {
 }
 
 impl Intervention {
+    /// A campaign cutoff may precede the hit or the driver's decision.
+    /// Compare all evidence already observed, including exact timestamps.
+    pub(crate) fn extends(&self, prefix: &Self) -> bool {
+        let mut observed = self.clone();
+        if prefix.hit.is_none() {
+            observed.hit = None;
+        }
+        if prefix.decision.is_none() {
+            observed.decision = None;
+            observed.decided_at_ns = None;
+        }
+        observed == *prefix
+    }
+
     // Shrinking can move a request and change the switch sequence number.
     pub(crate) fn identity(&self) -> String {
         serde_json::to_string(&(
@@ -104,8 +118,32 @@ enum Request {
     },
     Resolve {
         id: usize,
+        #[serde(deserialize_with = "decision")]
         decision: ResponseAction,
     },
+}
+
+// Serde also accepts {"suppress":null} for a unit variant. Only accept
+// the documented strings and a single delay_ms field on the HTTP wire.
+fn decision<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ResponseAction, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged, deny_unknown_fields)]
+    enum Wire {
+        Unit(String),
+        Delay { delay_ms: u64 },
+    }
+    match Wire::deserialize(d)? {
+        Wire::Unit(s) if s == "deliver" => Ok(ResponseAction::Deliver),
+        Wire::Unit(s) if s == "suppress" => Ok(ResponseAction::Suppress),
+        Wire::Delay { delay_ms } => Ok(ResponseAction::DelayMs(delay_ms)),
+        _ => Err(serde::de::Error::custom("invalid response decision")),
+    }
+}
+
+fn live(cluster: &Cluster, node: usize, boot: u32) -> bool {
+    cluster.node_boot_count(node) == boot
+        && !cluster.node_is_crashed(node)
+        && !cluster.node_exited(node)
 }
 
 fn validate(site: &str, context: &Value) -> Result<()> {
@@ -181,6 +219,17 @@ impl Controller {
         names: &[String],
         is_driver: impl Fn(usize) -> bool,
     ) -> Update {
+        // Another signal in the same round can have restarted the sender.
+        // Never deliver an old reply to the replacement or consume a gate.
+        if !cluster.waiting_for(sig)
+            || cluster.node_is_crashed(sig.node)
+            || cluster.node_exited(sig.node)
+        {
+            return Update {
+                state: self.clone(),
+                replies: Vec::new(),
+            };
+        }
         let mut state = self.clone();
         let mut replies = Vec::new();
         let result = state.handle(sig, cluster, names, is_driver, &mut replies);
@@ -249,6 +298,7 @@ impl Controller {
                 let Some(gate) = self.0.iter_mut().find(|gate| {
                     let r = &gate.record;
                     r.hit.is_none()
+                        && live(cluster, r.driver, r.driver_boot)
                         && names[sig.node] == r.node
                         && r.site == site
                         && gate
@@ -294,9 +344,7 @@ impl Controller {
                     .position(|n| n == &gate.record.node)
                     .context("service disappeared")?;
                 ensure!(
-                    cluster.node_boot_count(node) == hit.boot
-                        && !cluster.node_is_crashed(node)
-                        && !cluster.node_exited(node)
+                    live(cluster, node, hit.boot)
                         && cluster
                             .waiting_barriers()
                             .iter()

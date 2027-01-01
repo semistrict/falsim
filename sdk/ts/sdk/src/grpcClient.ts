@@ -4,6 +4,7 @@
  * streams into read-only in-memory cluster forks.
  */
 
+import { parseReportJson } from "./reportJson.js";
 import { spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -824,21 +825,7 @@ export class AsyncGrpcClient {
   ): Promise<T> {
     const res = await this.invoke<{ json?: string }>(method, payload, timeoutMs);
     const raw = res.json ?? "{}";
-    // Preserve exact 64-bit integer precision for `"seq"` cursors (synthetic
-    // guest marks start at 2^62, exceeding JS `Number.MAX_SAFE_INTEGER`).
-    return JSON.parse(raw, (key, value, context?: { source?: string }) => {
-      if (
-        key === "seq" &&
-        typeof value === "number" &&
-        context &&
-        typeof context.source === "string" &&
-        /^\d+$/.test(context.source) &&
-        !Number.isSafeInteger(value)
-      ) {
-        return context.source;
-      }
-      return value;
-    }) as T;
+    return parseReportJson(raw) as T;
   }
 
   async openTunnel(

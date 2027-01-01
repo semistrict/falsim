@@ -98,7 +98,7 @@ impl Choice {
     }
 }
 
-#[derive(Default, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Default, Debug, Serialize, Deserialize)]
 pub(super) enum Mode {
     #[default]
     Off,

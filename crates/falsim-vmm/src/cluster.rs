@@ -12271,6 +12271,11 @@ impl Cluster {
         }
     }
 
+    /// Whether the connection that issued this queued request is still blocked.
+    pub fn waiting_for(&self, signal: &crate::control::ControlSignal) -> bool {
+        self.switch.waiting_for(signal)
+    }
+
     /// Deterministically sorted `(node_idx, barrier_name)` pairs currently
     /// parked on `http://falsim/barrier/<name>`.
     pub fn waiting_barriers(&self) -> Vec<(usize, String)> {
