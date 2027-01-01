@@ -35,11 +35,7 @@ function isVisible(el: Element | null): boolean {
   const htmlEl = el as HTMLElement;
   const style = htmlEl.ownerDocument.defaultView?.getComputedStyle(htmlEl);
   if (!style) return true;
-  return (
-    style.display !== "none" &&
-    style.visibility !== "hidden" &&
-    style.opacity !== "0"
-  );
+  return style.display !== "none" && style.visibility !== "hidden" && style.opacity !== "0";
 }
 
 function parseIntSafe(text: string | null): number | null {
@@ -79,9 +75,7 @@ type TodoItem = {
 };
 
 function getItems(state: State): TodoItem[] {
-  const liNodes = Array.from(
-    state.document.querySelectorAll(".todo-list li"),
-  ) as HTMLElement[];
+  const liNodes = Array.from(state.document.querySelectorAll(".todo-list li")) as HTMLElement[];
 
   const result: TodoItem[] = [];
 
@@ -94,9 +88,7 @@ function getItems(state: State): TodoItem[] {
     const labelVisible = !!(label && isVisible(label));
     const text = normalizeText(label?.textContent) ?? "";
 
-    const cb = li.querySelector(
-      "input[type=checkbox]",
-    ) as HTMLInputElement | null;
+    const cb = li.querySelector("input[type=checkbox]") as HTMLInputElement | null;
     const checked = cb ? cb.checked : null;
 
     if (itemVisible && (labelVisible || isEditing)) {
@@ -124,9 +116,7 @@ function getEditInput(state: State): { text: string; active: boolean } | null {
 // Extractors
 
 const selectedFilter = extract((state) => {
-  const el = state.document.querySelector(
-    ".todoapp .filters a.selected",
-  ) as HTMLElement | null;
+  const el = state.document.querySelector(".todoapp .filters a.selected") as HTMLElement | null;
   if (!el || !isVisible(el)) return null;
   return normalizeText(el.textContent);
 });
@@ -139,16 +129,8 @@ const itemsUncheckedCount = extract(
   (state) => getItems(state).filter((i) => i.checked === false).length,
 );
 
-const itemsCheckedCount = extract(
-  (state) => getItems(state).filter((i) => i.checked === true).length,
-);
-
 const itemsUnknownCheckedCount = extract(
   (state) => getItems(state).filter((i) => i.checked === null).length,
-);
-
-const itemsInEditModeCount = extract(
-  (state) => getItems(state).filter((i) => i.isEditing).length,
 );
 
 const items = extract((state) => getItems(state));
@@ -163,23 +145,17 @@ const newTodoInputExists = extract(
 );
 
 const newTodoPendingText = extract((state) => {
-  const el = state.document.querySelector(
-    ".todoapp .new-todo",
-  ) as HTMLInputElement | null;
+  const el = state.document.querySelector(".todoapp .new-todo") as HTMLInputElement | null;
   return el?.value ?? "";
 });
 
 const newTodoInputActive = extract((state) => {
-  const el = state.document.querySelector(
-    ".todoapp .new-todo",
-  ) as HTMLInputElement | null;
+  const el = state.document.querySelector(".todoapp .new-todo") as HTMLInputElement | null;
   return el !== null && state.document.activeElement === el;
 });
 
 const newTodoInput = extract((state) => {
-  const el = state.document.querySelector(
-    ".todoapp .new-todo",
-  ) as HTMLInputElement | null;
+  const el = state.document.querySelector(".todoapp .new-todo") as HTMLInputElement | null;
   if (!el) return null;
   const point = getCenterPoint(el);
   if (!point) return null;
@@ -187,9 +163,7 @@ const newTodoInput = extract((state) => {
 });
 
 const todoCount = extract((state) => {
-  const el = state.document.querySelector(
-    ".todoapp .todo-count",
-  ) as HTMLElement | null;
+  const el = state.document.querySelector(".todoapp .todo-count") as HTMLElement | null;
   if (!el || !isVisible(el)) return null;
 
   const strong = el.querySelector("strong") as HTMLElement | null;
@@ -201,17 +175,13 @@ const todoCount = extract((state) => {
 });
 
 const itemsLeft = extract((state) => {
-  const el = state.document.querySelector(
-    ".todoapp .todo-count",
-  ) as HTMLElement | null;
+  const el = state.document.querySelector(".todoapp .todo-count") as HTMLElement | null;
   if (!el || !isVisible(el)) return null;
   return normalizeText(el.innerText);
 });
 
 const availableFilters = extract((state) => {
-  const nodes = Array.from(
-    state.document.querySelectorAll(".todoapp .filters a"),
-  ) as HTMLElement[];
+  const nodes = Array.from(state.document.querySelectorAll(".todoapp .filters a")) as HTMLElement[];
   return nodes
     .filter(isVisible)
     .map((el) => normalizeText(el.textContent))
@@ -227,9 +197,7 @@ const toggleAllLabel = extract((state) => {
 });
 
 const todoLabels = extract((state) => {
-  const liNodes = Array.from(
-    state.document.querySelectorAll(".todo-list li"),
-  ) as HTMLElement[];
+  const liNodes = Array.from(state.document.querySelectorAll(".todo-list li")) as HTMLElement[];
 
   return liNodes
     .filter((li) => {
@@ -292,9 +260,7 @@ export const editModeHasItems = always(() => {
   return itemsCount.current > 0;
 });
 
-export const noBlankTodos = always(() =>
-  items.current.every((i) => i.text.trim() !== ""),
-);
+export const noBlankTodos = always(() => items.current.every((i) => i.text.trim() !== ""));
 
 export const itemsLeftPluralized = always(() => {
   const count = todoCount.current;
@@ -338,11 +304,7 @@ export const filterToAllShowsMoreItems = always(() => {
   const itemsCountNow = itemsCount.current;
 
   return now(() => filtersNow.length > 0)
-    .and(
-      now(() => filterNow === "Active").or(
-        now(() => filterNow === "Completed"),
-      ),
-    )
+    .and(now(() => filterNow === "Active").or(now(() => filterNow === "Completed")))
     .and(next(() => availableFilters.current.length > 0))
     .and(next(() => selectedFilter.current === "All"))
     .implies(next(() => itemsCount.current >= itemsCountNow));
@@ -378,11 +340,7 @@ export const addingItemPreservesFilter = always(() => {
     .and(
       next(() => {
         const todoCountNext = todoCount.current;
-        return (
-          todoCountNow != null &&
-          todoCountNext != null &&
-          todoCountNext > todoCountNow
-        );
+        return todoCountNow != null && todoCountNext != null && todoCountNext > todoCountNow;
       }),
     )
     .implies(next(() => selectedFilter.current === filterNow));
@@ -398,11 +356,7 @@ const waitForAppToLoad = actions(() => {
 });
 
 const focusNewTodoInput: ActionGenerator<ActionTemplate> = actions(() => {
-  if (
-    !newTodoInputExists.current ||
-    newTodoInputActive.current ||
-    isInEditMode.current
-  ) {
+  if (!newTodoInputExists.current || newTodoInputActive.current || isInEditMode.current) {
     return [];
   }
   const target = newTodoInput.current;
@@ -416,11 +370,7 @@ const editTodo: ActionGenerator<ActionTemplate> = actions(() => {
 });
 
 const typePendingText = actions(() => {
-  if (
-    !newTodoInputExists.current ||
-    !newTodoInputActive.current ||
-    isInEditMode.current
-  ) {
+  if (!newTodoInputExists.current || !newTodoInputActive.current || isInEditMode.current) {
     return [];
   }
   return [
