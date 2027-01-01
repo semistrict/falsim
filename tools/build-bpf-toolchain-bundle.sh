@@ -4,6 +4,7 @@
 # without `rustup`, network access, or `LD_LIBRARY_PATH` overrides.
 #
 # Archive layout (single top-level directory `falsim-bpf-toolchain/`):
+#   falsim-bpf-toolchain/.falsim-bpf-toolchain
 #   falsim-bpf-toolchain/bin/{cargo,rustc,bpf-linker}
 #   falsim-bpf-toolchain/lib/{libLLVM*,librustc_driver*,rustlib/...}
 #   falsim-bpf-toolchain/vendor/...
@@ -24,7 +25,8 @@ OUT_TAR=""
 PREBUILT_VENDOR_DIR=""
 SKIP_INSTALL=0
 VERIFY=0
-REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd -P)"
+BUNDLE_MARKER=".falsim-bpf-toolchain"
 
 usage() {
   cat >&2 <<'EOF'
@@ -91,11 +93,35 @@ fi
 
 resolve_abs() {
   local target="$1"
-  local parent base
+  if [[ -z "$target" || "$target" == "/" ]]; then
+    echo "refusing unsafe output path: '$target'" >&2
+    return 1
+  fi
+  while [[ "$target" == */ ]]; do
+    target="${target%/}"
+  done
+  if [[ -z "$target" ]]; then
+    echo "refusing unsafe output path: '/'" >&2
+    return 1
+  fi
+  local parent base abs_parent
   parent="$(dirname "$target")"
   base="$(basename "$target")"
+  if [[ -z "$base" || "$base" == "." || "$base" == ".." ]]; then
+    echo "refusing unsafe output path: '$1'" >&2
+    return 1
+  fi
   mkdir -p "$parent"
-  printf '%s/%s\n' "$(cd "$parent" && pwd)" "$base"
+  abs_parent="$(cd "$parent" && pwd -P)"
+  if [[ -z "$abs_parent" || "$abs_parent" != /* ]]; then
+    echo "failed to resolve parent directory for '$1'" >&2
+    return 1
+  fi
+  if [[ "$abs_parent" == "/" ]]; then
+    printf '/%s\n' "$base"
+  else
+    printf '%s/%s\n' "$abs_parent" "$base"
+  fi
 }
 
 if [[ -n "$OUT_DIR" ]]; then
@@ -104,12 +130,39 @@ fi
 if [[ -n "$OUT_TAR" ]]; then
   OUT_TAR="$(resolve_abs "$OUT_TAR")"
 fi
+
+# Validate both destinations up front before touching either path.
+if [[ -n "$OUT_DIR" && -n "$OUT_TAR" ]]; then
+  if [[ "$OUT_TAR" == "$OUT_DIR" || "$OUT_TAR" == "$OUT_DIR/"* || "$OUT_DIR" == "$OUT_TAR/"* ]]; then
+    echo "refusing overlapping --out-dir ($OUT_DIR) and --out-tar ($OUT_TAR)" >&2
+    exit 1
+  fi
+fi
+
+if [[ -n "$OUT_TAR" && -d "$OUT_TAR" ]]; then
+  echo "--out-tar points to an existing directory: $OUT_TAR" >&2
+  exit 1
+fi
+
+if [[ -n "$OUT_DIR" && ( -e "$OUT_DIR" || -L "$OUT_DIR" ) ]]; then
+  if [[ -L "$OUT_DIR" || ! -d "$OUT_DIR" ]]; then
+    echo "refusing to overwrite non-directory --out-dir: $OUT_DIR" >&2
+    exit 1
+  fi
+  if [[ ! -f "$OUT_DIR/$BUNDLE_MARKER" ]]; then
+    if [[ -n "$(ls -A "$OUT_DIR")" ]]; then
+      echo "refusing to overwrite populated unmanaged directory --out-dir: $OUT_DIR" >&2
+      exit 1
+    fi
+  fi
+fi
+
 if [[ -n "$PREBUILT_VENDOR_DIR" ]]; then
   if [[ ! -d "$PREBUILT_VENDOR_DIR" ]]; then
     echo "--vendor-dir does not exist: $PREBUILT_VENDOR_DIR" >&2
     exit 1
   fi
-  PREBUILT_VENDOR_DIR="$(cd "$PREBUILT_VENDOR_DIR" && pwd)"
+  PREBUILT_VENDOR_DIR="$(cd "$PREBUILT_VENDOR_DIR" && pwd -P)"
 fi
 
 if [[ "$SKIP_INSTALL" -eq 0 ]]; then
@@ -129,14 +182,24 @@ fi
 
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/falsim-bpf-bundle.XXXXXX")"
 OUT_DIR_TMP=""
+OUT_DIR_BACKUP=""
 OUT_TAR_TMP=""
 cleanup() {
+  # Restore previous --out-dir if interrupted mid-swap.
+  if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && -n "$OUT_DIR" && ! -e "$OUT_DIR" ]]; then
+    mv "$OUT_DIR_BACKUP" "$OUT_DIR" 2>/dev/null || true
+    OUT_DIR_BACKUP=""
+  fi
   # Restore write bits on any read-only verify copy before deleting temp paths.
   chmod -R u+w "$WORK_DIR" 2>/dev/null || true
   rm -rf "$WORK_DIR"
   if [[ -n "$OUT_DIR_TMP" && -e "$OUT_DIR_TMP" ]]; then
     chmod -R u+w "$OUT_DIR_TMP" 2>/dev/null || true
     rm -rf "$OUT_DIR_TMP"
+  fi
+  if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" ]]; then
+    chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
+    rm -rf "$OUT_DIR_BACKUP"
   fi
   if [[ -n "$OUT_TAR_TMP" && -e "$OUT_TAR_TMP" ]]; then
     rm -f "$OUT_TAR_TMP"
@@ -150,9 +213,15 @@ mkdir -p \
   "$BUNDLE_ROOT/lib/rustlib/$HOST_TRIPLE/lib" \
   "$BUNDLE_ROOT/lib/rustlib/src"
 
+cat > "$BUNDLE_ROOT/$BUNDLE_MARKER" <<EOF
+toolchain=$TOOLCHAIN
+host=$HOST_TRIPLE
+bpf_linker=$LINKER_VERSION
+EOF
+
 # 1. Copy cargo and rustc binaries (already linked with $ORIGIN/../lib / @loader_path/../lib).
-cp -p "$SYSROOT/bin/cargo" "$BUNDLE_ROOT/bin/cargo"
-cp -p "$SYSROOT/bin/rustc" "$BUNDLE_ROOT/bin/rustc"
+cp -pL "$SYSROOT/bin/cargo" "$BUNDLE_ROOT/bin/cargo"
+cp -pL "$SYSROOT/bin/rustc" "$BUNDLE_ROOT/bin/rustc"
 chmod 0755 "$BUNDLE_ROOT/bin/cargo" "$BUNDLE_ROOT/bin/rustc"
 
 # 2. Copy shared runtime libraries (libLLVM and librustc_driver).
@@ -214,7 +283,7 @@ ENCODED_FLAGS="-L${US}native=${LLVM_PREFIX}/lib${US}-l${US}dylib=LLVM${US}-C${US
       --version "=$LINKER_VERSION" \
       --root "$LINKER_ROOT"
 )
-cp -p "$LINKER_ROOT/bin/bpf-linker" "$BUNDLE_ROOT/bin/bpf-linker"
+cp -pL "$LINKER_ROOT/bin/bpf-linker" "$BUNDLE_ROOT/bin/bpf-linker"
 chmod 0755 "$BUNDLE_ROOT/bin/bpf-linker"
 
 # 4. Copy host target libraries for proc-macros and build scripts (omitting
@@ -236,7 +305,7 @@ if [[ -d "$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin" ]]; then
       "$BUNDLE_ROOT/lib/rustlib/$HOST_TRIPLE/bin/rust-lld"
   fi
   if [[ -d "$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/gcc-ld" ]]; then
-    cp -pR "$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/gcc-ld" \
+    cp -pRL "$SYSROOT/lib/rustlib/$HOST_TRIPLE/bin/gcc-ld" \
       "$BUNDLE_ROOT/lib/rustlib/$HOST_TRIPLE/bin/gcc-ld"
   fi
 fi
@@ -246,7 +315,8 @@ cp -pR "$SYSROOT/lib/rustlib/src/rust" "$BUNDLE_ROOT/lib/rustlib/src/rust"
 
 # 6. Populate offline Cargo vendor cache matching `crates/falsim-core/src/ebpf/rust_compile.rs`.
 if [[ -n "$PREBUILT_VENDOR_DIR" ]]; then
-  cp -pR "$PREBUILT_VENDOR_DIR" "$BUNDLE_ROOT/vendor"
+  mkdir -p "$BUNDLE_ROOT/vendor"
+  cp -pRL "$PREBUILT_VENDOR_DIR/." "$BUNDLE_ROOT/vendor/"
 else
   VENDOR_STAGE="$WORK_DIR/vendor-stage"
   mkdir -p "$VENDOR_STAGE/src" "$VENDOR_STAGE/falsim-ebpf/src" "$BUNDLE_ROOT/vendor"
@@ -262,6 +332,31 @@ else
   fi
   (cd "$VENDOR_STAGE" && cargo +"$TOOLCHAIN" vendor "${vendor_args[@]}" "$BUNDLE_ROOT/vendor" >/dev/null)
 fi
+
+# Reject any symlink in the staged bundle that is absolute, dangles, or escapes BUNDLE_ROOT.
+BUNDLE_ROOT_REAL="$(cd "$BUNDLE_ROOT" && pwd -P)"
+while IFS= read -r -d '' link_path; do
+  link_target="$(readlink "$link_path")"
+  if [[ "$link_target" == /* ]]; then
+    echo "staged bundle contains absolute symlink: $link_path -> $link_target" >&2
+    exit 1
+  fi
+  link_dir="$(dirname "$link_path")"
+  if [[ ! -e "$link_path" ]]; then
+    echo "staged bundle contains dangling symlink: $link_path -> $link_target" >&2
+    exit 1
+  fi
+  if [[ -d "$link_path" ]]; then
+    resolved_target="$(cd "$link_path" && pwd -P)"
+  else
+    resolved_dir="$(cd "$link_dir" && cd "$(dirname "$link_target")" && pwd -P)"
+    resolved_target="$resolved_dir/$(basename "$link_target")"
+  fi
+  if [[ "$resolved_target" != "$BUNDLE_ROOT_REAL" && "$resolved_target" != "$BUNDLE_ROOT_REAL/"* ]]; then
+    echo "staged bundle symlink escapes bundle root: $link_path -> $resolved_target" >&2
+    exit 1
+  fi
+done < <(find "$BUNDLE_ROOT" -type l -print0)
 
 # Normalize permissions so extracted bundles work under read-only mounts.
 chmod -R a+rX "$BUNDLE_ROOT"
@@ -391,14 +486,20 @@ EOF
   echo "Verified relocated read-only BPF toolchain offline compile: $OUT_ELF ($(wc -c < "$OUT_ELF") bytes)"
 fi
 
-# 9. Commit staged outputs.
+# 9. Commit staged outputs with recoverable replacement for --out-dir.
 if [[ -n "$OUT_DIR" ]]; then
   if [[ -e "$OUT_DIR" ]]; then
-    chmod -R u+w "$OUT_DIR" 2>/dev/null || true
-    rm -rf "$OUT_DIR"
+    OUT_DIR_BACKUP="$(mktemp -d "$(dirname "$OUT_DIR")/.falsim-bpf-old.XXXXXX")"
+    rm -rf "$OUT_DIR_BACKUP"
+    mv "$OUT_DIR" "$OUT_DIR_BACKUP"
   fi
   mv "$OUT_DIR_TMP" "$OUT_DIR"
   OUT_DIR_TMP=""
+  if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" ]]; then
+    chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
+    rm -rf "$OUT_DIR_BACKUP"
+    OUT_DIR_BACKUP=""
+  fi
   echo "Relocatable BPF toolchain directory ready: $OUT_DIR"
 fi
 
