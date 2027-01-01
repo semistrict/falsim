@@ -1,3 +1,4 @@
+import { parseReportJson } from "../../../sdk/ts/sdk/src/reportJson";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -81,7 +82,7 @@ class CampaignManager {
         if (!file.endsWith(".campaign.json")) continue;
         const full = path.join(dir, file);
         try {
-          const parsed = JSON.parse(fs.readFileSync(full, "utf8")) as CampaignJob & {
+          const parsed = parseReportJson(fs.readFileSync(full, "utf8"), true) as CampaignJob & {
             pid?: number | null;
           };
           if (!parsed || typeof parsed.id !== "string") continue;
@@ -188,7 +189,7 @@ class CampaignManager {
     if (!fs.existsSync(resolved)) {
       throw new Error(`Explore report file not found: ${resolved}`);
     }
-    const parsed = JSON.parse(fs.readFileSync(resolved, "utf8")) as ExploreReport;
+    const parsed = parseReportJson(fs.readFileSync(resolved, "utf8"), true) as ExploreReport;
     if (!parsed || typeof parsed.total_branches !== "number" || !Array.isArray(parsed.outcomes)) {
       throw new Error("File is not a valid falsim explore --json report");
     }
@@ -428,7 +429,7 @@ class CampaignManager {
       if (!cleaned) return;
       if (cleaned.startsWith("{") && cleaned.endsWith("}")) {
         try {
-          const ev = JSON.parse(cleaned) as {
+          const ev = parseReportJson(cleaned, true) as {
             type?: string;
             event?: string;
             completed?: number;
@@ -496,7 +497,7 @@ class CampaignManager {
       const trimmed = stdout.trim();
       if (trimmed) {
         try {
-          const parsed = JSON.parse(trimmed) as ExploreReport;
+          const parsed = parseReportJson(trimmed, true) as ExploreReport;
           job.report = parsed;
           if (job.status !== "cancelled") {
             job.status = "completed";

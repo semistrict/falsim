@@ -3,6 +3,7 @@
  * Parity with `crates/falsim-core/src/hotbed_backend.rs` and `sdk/python/falsim/hotbed.py`.
  */
 
+import { parseReportJson } from "./reportJson.js";
 import fs from "node:fs";
 import path from "node:path";
 
@@ -593,7 +594,7 @@ export class HotbedBackend {
       if (!line) return;
       let ev: Record<string, unknown>;
       try {
-        ev = JSON.parse(line) as Record<string, unknown>;
+        ev = parseReportJson(line) as Record<string, unknown>;
       } catch (err) {
         throw new ClusterError(
           `invalid NDJSON from ${url}: ${String(err)}: ${JSON.stringify(line)}`,

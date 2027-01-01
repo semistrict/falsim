@@ -181,7 +181,7 @@ struct SessionRecorder {
     interventions: Option<crate::intervention::Controller>,
     audit_plan: Vec<crate::explore::audit::Audit>,
     audits: crate::explore::audit::Log,
-    alternatives: std::collections::VecDeque<crate::explore::Choice>,
+    alternatives: Option<std::collections::VecDeque<crate::explore::Choice>>,
     guest_reports: Vec<serde_json::Value>,
     warmup: Option<Warmup>,
     command_output: Option<command::CommandOutput>,
@@ -2631,7 +2631,7 @@ impl ClusterSession {
     ) {
         self.recorder.audit_plan = audits.to_vec();
         self.recorder.interventions = Some(Default::default());
-        self.recorder.alternatives = choices.iter().cloned().collect();
+        self.recorder.alternatives = Some(choices.iter().cloned().collect());
     }
 
     pub(crate) fn interventions(&self) -> Vec<crate::intervention::Intervention> {
@@ -2642,7 +2642,7 @@ impl ClusterSession {
     }
 
     pub(crate) fn exploration_consumed(&self) -> bool {
-        self.recorder.alternatives.is_empty()
+        self.recorder.alternatives.as_ref().is_none_or(|q| q.is_empty())
             && self.recorder.audits.calls == self.recorder.audit_plan
     }
 
@@ -2701,9 +2701,10 @@ impl ClusterSession {
                         &sig,
                         Some(&self.recorder.audit_plan),
                     )?
-                } else if self.is_explore_compat() && crate::guest_control::is_alternatives(&sig) {
-                    self.recorder
-                        .alternatives
+                } else if crate::guest_control::is_alternatives(&sig)
+                    && let Some(queue) = &self.recorder.alternatives
+                {
+                    queue
                         .front()
                         .context("unexpected exploration alternative")?
                         .recorded_reply(&sig, self.cluster_ns())?
@@ -2717,8 +2718,10 @@ impl ClusterSession {
                     resp.content_type,
                     resp.body,
                 )?;
-                if self.is_explore_compat() && crate::guest_control::is_alternatives(&sig) {
-                    self.recorder.alternatives.pop_front();
+                if crate::guest_control::is_alternatives(&sig)
+                    && let Some(queue) = &mut self.recorder.alternatives
+                {
+                    queue.pop_front();
                 }
             }
         }

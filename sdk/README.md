@@ -682,7 +682,11 @@ request. Guided runs still reject `/fork`.
 The worker parks the HTTP request and checkpoints the whole cluster,
 including in-flight traffic, the driver's heap and pending assertions.
 It releases the first index immediately and visits siblings in list order
-by rewinding that same checkpoint. Calls can nest to depth 16 and run
+by rewinding that same checkpoint. Imported corpus seeds can start with
+a previously saved index when the menu still matches. Each campaign
+schedules the other indices again, even on a corpus hit. Identical
+checkpoint keys share one report and one owner across workers.
+Calls can nest to depth 16 and run
 depth first. Every completed continuation enters the corpus even with
 zero new features. Follow-up mutations can change the schedule and enabled
 faults after the choice. They preserve prior operations and choices.
@@ -774,12 +778,15 @@ extra branches. The three choices above cost at least three branches.
 - The driver names a service VM and an exact site. A filter is a subset of
   the context, with exact keys, types and values. An empty filter matches
   any context at that site. The first matching unused arm wins in arming
-  order. Subsequent calls pass through unless another arm matches.
+  order. Skip arms whose driver boot has ended. Subsequent calls pass
+  through unless another arm matches.
 - Each branch can arm up to 64 responses, counting resolved ones. A
   context or filter is a flat JSON object with up to 16 fields. Sites and
   keys are nonempty. Sites, keys and string values are at most 128 UTF-8
   bytes each. Values can also be booleans or unsigned 64-bit integers.
   Use strings for identifiers outside JavaScript's safe integer range.
+  The TypeScript host and UI show larger integer fields as objects with
+  a decimal `u64` string. The host writes their original numbers to JSON.
   Choose stable identifiers and omit secrets. Context appears in reports.
 - Only the arming driver boot can poll or resolve an arm. An invalid
   decision or early resolve leaves the arm intact. A held reply cannot be
@@ -787,6 +794,10 @@ extra branches. The three choices above cost at least three branches.
   or unresolved arm fails and identifies the site and filter. A global
   time cutoff reports outstanding arms in `interrupted_interventions`
   and fails the campaign without manufacturing a guest failure.
+  If a guest failure already occurred, Falsim reruns that prefix before
+  recording, minimizing or exporting. If the rerun cannot confirm the
+  failure and all observed decisions, the report keeps the failure as
+  unverified and omits the reproducer.
   Check `alternatives[].missing` for unvisited choices.
 - Each outcome's `interventions` lists arms in order. It records the full
   hit, service boot, switch sequence, cluster times and decision. The

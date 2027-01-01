@@ -992,13 +992,13 @@ export interface ResponseIntervention {
   driver_boot: number;
   node: string;
   site: string;
-  filter: Record<string, boolean | number | string>;
+  filter: Record<string, boolean | number | string | { readonly u64: string }>;
   armed_at_ns: number;
   hit: {
     boot: number;
-    seq: number;
+    seq: number | string;
     at_ns: number;
-    context: Record<string, boolean | number | string>;
+    context: Record<string, boolean | number | string | { readonly u64: string }>;
   } | null;
   decision: "deliver" | "suppress" | { delay_ms: number } | null;
   decided_at_ns: number | null;

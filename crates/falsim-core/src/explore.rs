@@ -70,7 +70,7 @@ use falsim_trace::cluster::RUST_OPERATIONS_BARRIER;
 pub use operations::Operation;
 pub(crate) use operations::matches_warm_signal;
 
-const FRAME_MAGIC: [u8; 4] = *b"FL10";
+const FRAME_MAGIC: [u8; 4] = *b"FA10";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -2924,6 +2924,7 @@ fn run_sampled(
 /// A worker's cluster, warm at its root checkpoint.
 struct WarmCluster {
     parked: Vec<alternatives::Parked>,
+    unfinished: alternatives::Observed,
     cluster: Cluster,
     root: ClusterCheckpointId,
     root_ns: u64,
@@ -3330,7 +3331,7 @@ impl WarmCluster {
             });
 
         let t_rewind = Instant::now();
-        let mut observed = alternatives::Observed::default();
+        let observed = &mut self.unfinished;
         let (stats, mut observer, mut sampler, start_idx) = if let Some(idx) = resume {
             let parked = &self.parked[idx];
             let stats = self.cluster.rewind(parked.checkpoint)?;
@@ -3607,12 +3608,15 @@ impl WarmCluster {
             }
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
-        crate::recovery::check(
-            self.cluster.switch_config().recovery_at_ns,
-            &outcome,
-            observer.signals(),
-            &mut failure_reasons,
-        );
+        if let Some(at) = self.cluster.switch_config().recovery_at_ns {
+            crate::recovery::check_prefix(
+                at,
+                &outcome,
+                observer.signals(),
+                !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut),
+                &mut failure_reasons,
+            );
+        }
         // A campaign cutoff can interrupt a healthy operation. Report
         // outstanding gates separately from reproducible guest failures.
         if !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut) {
@@ -3683,7 +3687,8 @@ impl WarmCluster {
             .and_then(|i| steps.get(i))
             .or_else(|| steps.first())
             .map_or((0, 0), |(_, b)| (b.seed, b.schedule));
-        if trial.observed.choices.len() < trial.plan.choices.len()
+        if !matches!(trial.plan.mode, ChoiceMode::Seed)
+            && trial.observed.choices.len() < trial.plan.choices.len()
             && !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut)
         {
             anyhow::ensure!(
@@ -3693,7 +3698,7 @@ impl WarmCluster {
             trial.observed.mismatch = true;
         }
         Ok(RunResult {
-            alternatives: trial.observed,
+            alternatives: std::mem::take(trial.observed),
             outcome: BranchOutcome {
                 interventions: observer.interventions.records(),
                 seed,
@@ -4462,6 +4467,7 @@ fn load_warm_root(
             node_meta,
             stop_when,
             parked: Vec::new(),
+            unfinished: Default::default(),
             forks: ForkCache::default(),
             sancov_sampling: SancovSampling::default(),
             always_sample: meta.always_sample,
@@ -4586,6 +4592,7 @@ impl WarmCluster {
                 node_meta,
                 stop_when,
                 parked: Vec::new(),
+                unfinished: Default::default(),
                 forks: ForkCache::default(),
                 sancov_sampling: SancovSampling::default(),
                 always_sample,
@@ -4755,6 +4762,13 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 trigger_probes,
                 trigger_window,
             } => {
+                // Keep prior valid menus even when the run ends on a bad
+                // nested request or another recoverable execution error.
+                warm.unfinished = Default::default();
+                let searching = matches!(
+                    plan.mode,
+                    ChoiceMode::Seed | ChoiceMode::Guided | ChoiceMode::Resume
+                );
                 let res = warm
                     .run(
                         &steps,
@@ -4768,6 +4782,16 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                         trigger_window,
                     )
                     .map_err(|e| format!("{e:#}"));
+                let res = match res {
+                    Err(error) if searching && !warm.unfinished.menus.is_empty() => Ok(RunResult {
+                        alternatives: std::mem::take(&mut warm.unfinished),
+                        outcome: BranchOutcome::errored(Vec::new(), error),
+                        coverage: RunCoverage::default(),
+                        trace: None,
+                        executed_steps: None,
+                    }),
+                    other => other,
+                };
                 if falsim_vmm::profile_stats::enabled() {
                     let meta = match &res {
                         Ok(r) => format!(
@@ -5080,6 +5104,18 @@ pub enum ExploreMode {
 }
 
 impl ExploreMode {
+    fn guided() -> Self {
+        Self::Guided
+    }
+
+    fn controls(self, requested: ChoiceMode) -> ChoiceMode {
+        if self == Self::Flat {
+            ChoiceMode::Off
+        } else {
+            requested
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ExploreMode::Flat => "flat",
@@ -8471,11 +8507,6 @@ impl<'a> Search<'a> {
         // Truncate any suffix steps occurring at or after `target_at` so a
         // trigger observed in a parent's prefix injects at the exact hit time
         // instead of sliding forward to the parent's final step (#8343).
-        let target_at = target_at.max(
-            alternatives::path(&lineage)
-                .last()
-                .map_or(0, |c| c.at_ns.saturating_add(1)),
-        );
         while lineage.last().is_some_and(|s| s.from_ns >= target_at) {
             lineage.pop();
         }
@@ -8718,15 +8749,21 @@ impl<'a> Search<'a> {
             trace: _,
             executed_steps,
         } = result;
+        if let Some(error) = outcome.error.take() {
+            self.alternatives
+                .observe(wid, &job.lineage, &alternatives, None);
+            if let Some(first) = job.lineage.first_mut() {
+                first.alternatives = alternatives.choices;
+            }
+            return self.take_error(job, error);
+        }
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
         let is_root = job.parent.is_none();
         self.completed_runs += 1;
         let explicit = job.resume || !alternatives.menus.is_empty();
-        let completed = !matches!(
-            outcome.stop,
-            ClusterStop::MaxVirtualTime | ClusterStop::TimedOut
-        );
+        let completed = outcome.stop != ClusterStop::TimedOut
+            && (outcome.stop != ClusterStop::MaxVirtualTime || outcome.passed);
         self.alternatives.observe(
             wid,
             &job.lineage,
@@ -9327,8 +9364,9 @@ impl<'a> Search<'a> {
         });
         let fault_end = self.cfg.template.fault_window.end;
         let mut trigger_updates: Vec<(TriggerKey, u64)> = Vec::new();
+        let continuation = alternatives::continuation_start(&executed_lineage).max(self.root_ns);
         for &(node, hash, bucket, at_ns) in &coverage.trigger_hits {
-            if at_ns < self.root_ns || at_ns >= fault_end {
+            if at_ns < continuation || at_ns >= fault_end {
                 continue;
             }
             let key = TriggerKey { node, hash, bucket };
@@ -9527,7 +9565,7 @@ impl<'a> Search<'a> {
             if explicit {
                 self.alternatives.parents.push_back(id);
             }
-            self.orders.enqueue(id, &coverage.probe_pairs);
+            self.orders.enqueue(id, &coverage.probe_pairs, continuation);
             let new_probe_orders = new_orders
                 .iter()
                 .map(|p| p.describe(|h| self.names.get(&h).cloned().unwrap_or_else(|| format!("#{h:016x}"))))
@@ -9897,6 +9935,7 @@ impl Drop for EphemeralWarmDir {
 }
 
 pub struct ExplorePool {
+    mode: ExploreMode,
     operations: Option<operations::Seeds>,
     workers: Vec<WorkerHandle>,
     node_count: usize,
@@ -10215,6 +10254,7 @@ impl ExplorePool {
             None
         };
         Ok(Self {
+            mode: ExploreMode::Guided,
             operations,
             workers,
             node_count: base_config.nodes.len(),
@@ -10339,6 +10379,7 @@ impl ExplorePool {
         cfg: &SearchConfig,
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
+        self.mode = cfg.mode;
         let first_wave = self.workers.len();
         let root_ns = self.root_ns();
         let trigger_window = Some((
@@ -10406,6 +10447,8 @@ impl ExplorePool {
                         }
                         let mode = if job.resume {
                             ChoiceMode::Resume
+                        } else if job.is_seed {
+                            ChoiceMode::Seed
                         } else if cfg.mode == ExploreMode::Guided {
                             ChoiceMode::Guided
                         } else {
@@ -10494,7 +10537,10 @@ impl ExplorePool {
         lineages: &[Vec<LineageStep>],
         template: &BranchConfig,
         wall_timeout: Option<Duration>,
+        deadline: Option<Instant>,
+        requested: ChoiceMode,
     ) -> BatchEval {
+        let mode = self.mode.controls(requested);
         if lineages.is_empty() {
             return BatchEval {
                 outcomes: Vec::new(),
@@ -10504,7 +10550,6 @@ impl ExplorePool {
         let next_idx = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel::<Result<(usize, BranchOutcome)>>();
-        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
         let mut results: Vec<Option<BranchOutcome>> = vec![None; lineages.len()];
         let mut first_err: Option<anyhow::Error> = None;
         std::thread::scope(|s| {
@@ -10514,6 +10559,11 @@ impl ExplorePool {
                 s.spawn(move || {
                     while !stop_ref.load(Ordering::Acquire) {
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if deadline_expired(deadline) {
+                            break;
+                        }
+                        let timeout_ms = effective_minimize_timeout(wall_timeout, deadline)
+                            .map(|d| d.as_millis().max(1) as u64);
                         let Some(lineage) = lineages.get(idx) else {
                             break;
                         };
@@ -10524,7 +10574,7 @@ impl ExplorePool {
                         let res = worker
                             .run(
                                 &steps,
-                                ChoicePlan::new(ChoiceMode::Reduce, lineage),
+                                ChoicePlan::new(mode, lineage),
                                 None,
                                 false,
                                 timeout_ms,
@@ -10568,6 +10618,7 @@ impl ExplorePool {
             }
         });
         if first_err.is_none()
+            && !deadline_expired(deadline)
             && let Some(idx) = results.iter().position(Option::is_none)
         {
             first_err = Some(anyhow!("missing lineage result for candidate {idx}"));
@@ -10598,7 +10649,7 @@ impl ExplorePool {
             .context("explore pool has no workers")?;
         let mut res = worker.run_with_trace(
             &steps,
-            ChoicePlan::new(ChoiceMode::Replay, lineage),
+            ChoicePlan::new(self.mode.controls(ChoiceMode::Replay), lineage),
             None,
             false,
             timeout_ms,
@@ -10636,7 +10687,7 @@ impl ExplorePool {
             on_progress,
             &mut |batch| {
                 let timeout = effective_minimize_timeout(wall_timeout, deadline);
-                self.run_lineages(batch, template, timeout)
+                self.run_lineages(batch, template, timeout, deadline, ChoiceMode::Reduce)
             },
         );
         if summary.error.is_none()
@@ -10672,7 +10723,13 @@ impl ExplorePool {
                         on_progress,
                         &mut |batch| {
                             let timeout = effective_minimize_timeout(wall_timeout, deadline);
-                            self.run_lineages(batch, template, timeout)
+                            self.run_lineages(
+                                batch,
+                                template,
+                                timeout,
+                                deadline,
+                                ChoiceMode::Reduce,
+                            )
                         },
                     );
                 }
@@ -10931,6 +10988,8 @@ impl ReproducerNodeInput {
 /// from the artifact alone (#1551, #1569, #1570, #1571).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MinimizedReproducer {
+    #[serde(default = "ExploreMode::guided")]
+    pub mode: ExploreMode,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub interventions: Vec<crate::intervention::Intervention>,
     #[serde(default = "default_reproducer_version")]
@@ -10995,6 +11054,11 @@ impl MinimizedReproducer {
     /// Single authority validating schema version and required immutable replay
     /// identity fields on both load and replay (#1584).
     pub fn validate(&self) -> Result<()> {
+        anyhow::ensure!(
+            self.mode == ExploreMode::Guided
+                || (self.interventions.is_empty() && alternatives::path(&self.lineage).is_empty()),
+            "flat reproducer contains guided guest controls"
+        );
         operations::validate_lineage(
             &self.lineage,
             self.warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER),
@@ -11422,7 +11486,7 @@ pub fn replay_minimized_reproducer(
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
     let mut run = warm.run(
         &raw_steps,
-        ChoicePlan::new(ChoiceMode::Replay, &repro.lineage),
+        ChoicePlan::new(repro.mode.controls(ChoiceMode::Replay), &repro.lineage),
         None,
         false,
         timeout_ms,
@@ -11483,7 +11547,7 @@ pub fn replay_minimized_reproducer_with_record(
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
     let mut run = warm.run(
         &raw_steps,
-        ChoicePlan::new(ChoiceMode::Replay, &repro.lineage),
+        ChoicePlan::new(repro.mode.controls(ChoiceMode::Replay), &repro.lineage),
         None,
         false,
         timeout_ms,
@@ -11505,6 +11569,7 @@ pub fn replay_minimized_reproducer_with_record(
     let recorded_run_id = if record && reproduced {
         record_failing_lineage(
             home,
+            repro.mode,
             &template,
             &repro.branch_template,
             repro.seed,
@@ -11625,10 +11690,13 @@ pub fn minimize_reproducer_artifact_with_progress(
 
     let expected = repro_expected_outcome(repro);
     // Verify the artifact reproduces on this pool before minimizing.
+    pool.mode = repro.mode;
     let initial_eval = pool.run_lineages(
         std::slice::from_ref(&repro.lineage),
         &repro.branch_template,
         effective_timeout,
+        None,
+        ChoiceMode::Replay,
     );
     if let Some(err) = initial_eval.transport_error {
         bail!("verifying reproducer before minimization: {err}");
@@ -11702,6 +11770,7 @@ pub fn minimize_reproducer_artifact_with_progress(
     let recorded_run_id = if record {
         record_failing_lineage(
             home,
+            repro.mode,
             &template,
             &repro.branch_template,
             repro.seed,
@@ -11856,7 +11925,7 @@ fn try_materialize_and_minimize_nemesis_with_progress(
         summary.error = Some(err);
         return summary;
     }
-    let Some(mut mat_out) = batch.outcomes.into_iter().next().flatten() else {
+    let Some(mat_out) = batch.outcomes.into_iter().next().flatten() else {
         return summary;
     };
     summary.trials += 1;
@@ -11871,9 +11940,8 @@ fn try_materialize_and_minimize_nemesis_with_progress(
         // Keep the verified pre-materialization reduction untouched.
         return summary;
     }
-    let mat_mutations = lineage_mutation_count(&materialized);
-    mat_out.lineage = materialized;
-    mat_out.depth = mat_out.lineage.len().saturating_sub(1);
+    // The worker restamps choice keys and times for the explicit faults.
+    let mat_mutations = lineage_mutation_count(&mat_out.lineage);
     let remaining = max_trials.saturating_sub(summary.trials);
     let second = minimize_lineage_with_progress(
         root_ns,
@@ -11983,6 +12051,22 @@ fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) ->
     candidate.stop == target.stop
         && canonicalize_failure_reasons(&candidate.failure_reasons)
             == canonicalize_failure_reasons(&target.failure_reasons)
+}
+
+// A cutoff is evidence of an observed failure, but not a portable stop.
+// Complete the same prefix before asking the reducer or recorder to use it.
+fn completes_cutoff(candidate: &BranchOutcome, prefix: &BranchOutcome) -> bool {
+    candidate.failed()
+        && !candidate.budget_cutoff
+        && candidate.stop != ClusterStop::TimedOut
+        && reasons_match_budget_cutoff(&candidate.failure_reasons, &prefix.failure_reasons)
+        && alternatives::path(&candidate.lineage).starts_with(alternatives::path(&prefix.lineage))
+        && candidate.interventions.len() >= prefix.interventions.len()
+        && candidate
+            .interventions
+            .iter()
+            .zip(&prefix.interventions)
+            .all(|(full, seen)| full.extends(seen))
 }
 
 fn reasons_match_budget_cutoff(candidate_reasons: &[String], target_reasons: &[String]) -> bool {
@@ -13740,6 +13824,7 @@ fn recorded_matches_failure_with_stop(
 )]
 fn record_failing_lineage(
     home: &Home,
+    mode: ExploreMode,
     template: &PreparedClusterTemplate,
     branch_template: &BranchConfig,
     seed: u64,
@@ -13810,10 +13895,9 @@ fn record_failing_lineage(
     let remaining = |deadline: Option<Instant>| -> Option<Duration> {
         deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
     };
-    session.expect_guided(
-        alternatives::path(&fail.lineage),
-        audit::path(&fail.lineage),
-    );
+    if mode == ExploreMode::Guided {
+        session.expect_guided(alternatives::path(&fail.lineage), audit::path(&fail.lineage));
+    }
     if !stopped {
         for step in &fail.lineage {
             if step.from_ns > session.cluster_ns() {
@@ -14104,8 +14188,42 @@ pub fn explore_cluster_spec(
         || opts.minimize_max_trials.is_some()
         || opts.minimize_budget.is_some())
         && found.aborted_reason.is_none();
+    // Deduplicate failing outcomes by signature in first-seen order. When
+    // `--record-failure` (or `--record-max-groups`) is enabled, record up to
+    // `record_limit` representative clusters (with keyframes), defaulting to 1
+    // (the first / minimized signature) so multi-group runs stay bounded
+    // (#1424).
+    let mut grouped = group_failures(&found.outcomes);
+    let record_limit = if opts.record_failure || opts.record_max_groups.is_some() {
+        match opts.record_max_groups {
+            Some(0) => MAX_RECORDED_FAILURE_GROUPS,
+            Some(n) => n.min(MAX_RECORDED_FAILURE_GROUPS),
+            None => 1,
+        }
+    } else {
+        0
+    };
+    let needs_witness = usize::from(do_minimize || opts.repro_out.is_some()).max(record_limit);
+    for (_, representative) in grouped.iter_mut().take(needs_witness) {
+        if !representative.budget_cutoff {
+            continue;
+        }
+        let mut replay = pool.run_lineages(
+            std::slice::from_ref(&representative.lineage),
+            &branch_template,
+            opts.wall_timeout,
+            None,
+            ChoiceMode::Guided,
+        );
+        if let Some(Some(full)) = replay.outcomes.pop()
+            && completes_cutoff(&full, representative)
+        {
+            *representative = full;
+        }
+    }
+    let witness = grouped.first().map(|(_, o)| o).filter(|o| !o.budget_cutoff);
     let minimized_failure = if do_minimize {
-        if let Some(fail) = first_failure.as_ref() {
+        if let Some(fail) = witness {
             let min_started = Instant::now();
             let orig_steps = fail.lineage.len();
             let orig_mutations = lineage_mutation_count(&fail.lineage);
@@ -14149,6 +14267,7 @@ pub fn explore_cluster_spec(
                 let canonical_spec_dir =
                     std::fs::canonicalize(spec_dir).unwrap_or_else(|_| spec_dir.to_path_buf());
                 let repro = MinimizedReproducer {
+                    mode: opts.mode,
                     interventions: min_outcome.interventions.clone(),
                     format_version: MINIMIZED_REPRODUCER_VERSION,
                     name: spec.name.clone(),
@@ -14211,14 +14330,12 @@ pub fn explore_cluster_spec(
         None
     };
     let exported_reproducer_path = if let Some(out_path) = opts.repro_out.as_ref() {
-        let target_outcome = minimized_failure
-            .as_ref()
-            .map(|m| &m.outcome)
-            .or(first_failure.as_ref());
+        let target_outcome = minimized_failure.as_ref().map(|m| &m.outcome).or(witness);
         if let Some(target) = target_outcome {
             let canonical_spec_dir =
                 std::fs::canonicalize(spec_dir).unwrap_or_else(|_| spec_dir.to_path_buf());
             let repro = MinimizedReproducer {
+                mode: opts.mode,
                 interventions: target.interventions.clone(),
                 format_version: MINIMIZED_REPRODUCER_VERSION,
                 name: spec.name.clone(),
@@ -14286,21 +14403,6 @@ pub fn explore_cluster_spec(
         0.0
     };
 
-    // Deduplicate failing outcomes by signature in first-seen order. When
-    // `--record-failure` (or `--record-max-groups`) is enabled, record up to
-    // `record_limit` representative clusters (with keyframes), defaulting to 1
-    // (the first / minimized signature) so multi-group runs stay bounded
-    // (#1424).
-    let mut grouped = group_failures(&found.outcomes);
-    let record_limit = if opts.record_failure || opts.record_max_groups.is_some() {
-        match opts.record_max_groups {
-            Some(0) => MAX_RECORDED_FAILURE_GROUPS,
-            Some(n) => n.min(MAX_RECORDED_FAILURE_GROUPS),
-            None => 1,
-        }
-    } else {
-        0
-    };
     let record_started = Instant::now();
     verification::record_groups(
         home,
@@ -14310,6 +14412,7 @@ pub fn explore_cluster_spec(
         |target| {
             record_failing_lineage(
                 home,
+                opts.mode,
                 &template,
                 &branch_template,
                 opts.seed,
@@ -15329,6 +15432,49 @@ mod tests {
             trace: None,
             executed_steps: None,
         }
+    }
+
+    #[test]
+    fn shared_choice_reports_keep_one_owner_and_ignore_prefix_triggers() {
+        let cfg = config(ExploreMode::Guided);
+        let mut search = Search::new(&cfg, 0, 2, 2);
+        let job = search.next_job().unwrap();
+        let mut run = result(&[(feature(3), 10)], 200);
+        run.outcome.stop = ClusterStop::MaxVirtualTime;
+        run.coverage.trigger_hits.push((0, 3, 1, 10));
+        run.alternatives.choices.push(Choice {
+            node: 0,
+            at_ns: 100,
+            index: 1,
+            value: serde_json::json!("second").into(),
+            menu_hash: "a".repeat(64),
+            checkpoint: "b".repeat(64),
+        });
+        run.alternatives.menus.push((
+            0,
+            vec![
+                serde_json::json!("first").into(),
+                serde_json::json!("second").into(),
+            ],
+        ));
+        search
+            .alternatives
+            .observe(1, &job.lineage, &run.alternatives, None);
+        search.take_on(0, job, run);
+        assert!(search.trigger_frontier.is_empty());
+        assert_eq!(search.alternatives.reports.len(), 1);
+        assert_eq!(search.alternatives.reports[0].missing, [0]);
+        assert_eq!(search.alternatives.reserved(), 1);
+        assert!(search.alternatives.next(0).is_none());
+        let sibling = search.alternatives.next(1).unwrap();
+        assert_eq!(sibling.lineage[0].alternatives[0].index, 0);
+        let mut other = result(&[], 200);
+        other
+            .alternatives
+            .choices
+            .clone_from(&sibling.lineage[0].alternatives);
+        search.take_on(1, sibling, other);
+        assert!(search.alternatives.reports[0].missing.is_empty());
     }
 
     fn feature(probe: u16) -> Feature {
@@ -18221,6 +18367,7 @@ mod tests {
             ..BranchConfig::default()
         };
         let repro = MinimizedReproducer {
+            mode: ExploreMode::Guided,
             interventions: Vec::new(),
             format_version: MINIMIZED_REPRODUCER_VERSION,
             name: "demo".into(),
@@ -18400,6 +18547,34 @@ mod tests {
             ClusterStop::Completed,
             &with_assertion,
         ));
+
+        let mut partial = with_assertion.clone();
+        let mut full = completed_rerun.clone();
+        partial
+            .interventions
+            .push(crate::intervention::Intervention {
+                driver: 0,
+                driver_boot: 1,
+                node: "peer".into(),
+                site: "reply".into(),
+                filter: serde_json::json!({}).into(),
+                armed_at_ns: 1,
+                hit: Some(crate::intervention::Hit {
+                    boot: 1,
+                    seq: 3,
+                    at_ns: 5,
+                    context: serde_json::json!({"id":7}).into(),
+                }),
+                decision: None,
+                decided_at_ns: None,
+            });
+        full.interventions.clone_from(&partial.interventions);
+        full.interventions[0].decision = Some(falsim_trace::intervention::ResponseAction::Deliver);
+        full.interventions[0].decided_at_ns = Some(20);
+        assert!(completes_cutoff(&full, &partial));
+        assert!(!outcome_matches_failure(&full, &partial));
+        full.interventions[0].hit.as_mut().unwrap().boot += 1;
+        assert!(!completes_cutoff(&full, &partial));
 
         // Unconstrained rerun that hits wall_timeout after emitting the same assertion must also match.
         let timed_out_rerun = BranchOutcome {
@@ -19932,6 +20107,7 @@ mod tests {
     #[test]
     fn legacy_reproducer_and_minimized_failure_json_decode_without_new_fields() {
         let mut repro = MinimizedReproducer {
+            mode: ExploreMode::Guided,
             interventions: Vec::new(),
             format_version: MINIMIZED_REPRODUCER_VERSION,
             name: "legacy".into(),

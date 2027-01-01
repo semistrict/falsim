@@ -252,8 +252,11 @@ impl Frontier {
         new
     }
 
-    pub(super) fn enqueue(&mut self, parent: usize, pairs: &[Pair]) {
+    pub(super) fn enqueue(&mut self, parent: usize, pairs: &[Pair], continuation: u64) {
         for &Pair(a, b) in pairs {
+            if a.start.min(b.start) < continuation {
+                continue;
+            }
             // Overlapping cross-node intervals yield two tie-break candidates
             // and no directed coverage; strictly ordered pairs enqueue only
             // the unseen reverse order.
@@ -314,7 +317,12 @@ impl Search<'_> {
         } else {
             u64::from(try_idx).min(3) * 5 * MS
         };
-        let at = attempt.before.saturating_sub(lead).max(root);
+        let mut lineage = self.corpus[parent].report.lineage.clone();
+        let at = attempt
+            .before
+            .saturating_sub(lead)
+            .max(root)
+            .max(super::alternatives::continuation_start(&lineage));
         let resume = attempt
             .through
             .saturating_add(2 * MS)
@@ -322,12 +330,6 @@ impl Search<'_> {
         let hold = resume
             .saturating_sub(at)
             .min(CONCURRENT_PAIR_WINDOW_NS + 15 * MS);
-        let mut lineage = self.corpus[parent].report.lineage.clone();
-        let at = at.max(
-            super::alternatives::path(&lineage)
-                .last()
-                .map_or(0, |c| c.at_ns.saturating_add(1)),
-        );
         lineage.retain(|s| s.from_ns < at);
         let mut step = self.fresh_step(at);
 
@@ -428,7 +430,9 @@ mod tests {
         let new = frontier.observe(&pairs);
         assert_eq!(new.len(), 1);
         assert_eq!(frontier.seen_count(), 1);
-        frontier.enqueue(0, &pairs);
+        frontier.enqueue(0, &pairs, 20 * MS);
+        assert!(frontier.pending.is_empty());
+        frontier.enqueue(0, &pairs, 0);
         assert_eq!(frontier.pending.len(), 1);
         assert_eq!(frontier.pending.keys().next().unwrap().0.hash, 22);
 
@@ -442,7 +446,7 @@ mod tests {
         assert!(!ov_pairs[0].ordered());
         let mut ov_frontier = Frontier::default();
         assert!(ov_frontier.observe(&ov_pairs).is_empty());
-        ov_frontier.enqueue(0, &ov_pairs);
+        ov_frontier.enqueue(0, &ov_pairs, 0);
         assert_eq!(ov_frontier.pending.len(), 2);
     }
 

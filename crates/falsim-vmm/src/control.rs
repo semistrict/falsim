@@ -450,6 +450,18 @@ impl ControlPlane {
         out
     }
 
+    // The switch assigns a fresh sequence in each control barrier name.
+    // Reboots clear connections but never recycle that sequence, even if
+    // a new vsock connection reuses the guest's connection ID.
+    pub(crate) fn waiting_for(&self, sig: &ControlSignal) -> bool {
+        let Some(id) = sig.conn_id else { return false };
+        self.state.vsock_barriers.get(&(sig.node, id)) == Some(&sig.name)
+            || self.state.conns.iter().any(|(k, c)| {
+                k.node == sig.node && c.conn_id == id &&
+                    matches!(&c.state, ControlConnState::WaitingBarrier { name } if name == &sig.name)
+            })
+    }
+
     /// Returns deterministically sorted `(node_idx, barrier_name)` pairs for
     /// every guest connection currently parked on `http://falsim/barrier/<name>`.
     pub(crate) fn waiting_barriers(&self) -> Vec<(usize, String)> {
@@ -1884,6 +1896,18 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn queued_controls_expire_when_a_boot_reuses_a_vsock_id() {
+        let mut cp = ControlPlane::new(Some([10, 0, 0, 254]), vec![], false, 7);
+        let req = b"POST /sim/intervention HTTP/1.1\r\nHost: falsim\r\nContent-Length: 2\r\n\r\n{}";
+        let old = cp.on_vsock_http(100, 0, 41, req).signals.remove(0);
+        assert!(cp.waiting_for(&old));
+        cp.drop_node(0);
+        let new = cp.on_vsock_http(200, 0, 41, req).signals.remove(0);
+        assert!(!cp.waiting_for(&old));
+        assert!(cp.waiting_for(&new));
+    }
+
+    #[test]
     fn guest_sim_control_and_fork_routes_use_barriers() {
         let ctrl_ip = [10, 0, 0, 254];
         let guest_ip = [10, 0, 0, 1];
@@ -1919,6 +1943,10 @@ pub(crate) mod tests {
         );
         let out = cp.on_frame(200, 0, &data);
         assert_eq!(out.signals.len(), 1);
+        assert!(cp.waiting_for(&out.signals[0]));
+        let mut stale = out.signals[0].clone();
+        stale.conn_id = Some(0);
+        assert!(!cp.waiting_for(&stale));
         let ctl_barrier = out.signals[0].name.clone();
         assert_eq!(ctl_barrier, "__falsim_ctl:1:network/partition");
         assert!(out.signals[0].barrier);
@@ -1932,6 +1960,7 @@ pub(crate) mod tests {
             "application/json",
             br#"{"ok":true,"blocked_links":2}"#,
         );
+        assert!(!cp.waiting_for(&out.signals[0]));
         assert!(!rel_out.frames.is_empty());
         let (resp_bytes, _, _) = tcp_payload_from_frame(&rel_out.frames[0].2);
         let resp_str = String::from_utf8_lossy(resp_bytes);
