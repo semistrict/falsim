@@ -1464,6 +1464,8 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
     };
 
     let repro = MinimizedReproducer {
+        mode: falsim_core::explore::ExploreMode::Guided,
+        interventions: Vec::new(),
         format_version: MINIMIZED_REPRODUCER_VERSION,
         name: cluster_spec.name.clone(),
         spec: cluster_spec,
@@ -1489,6 +1491,8 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         node_inputs,
         branch_template,
         lineage: vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 10_000_000,
             seed: 42,
@@ -2011,6 +2015,7 @@ fn sancov_counters_excluded_from_dirty_log_keyframes_and_zeroed_on_rewind() {
 
     let root_cp = c.checkpoint().expect("warm checkpoint");
     let root_ram = c.ram_hashes().expect("root ram hash");
+    let continuation = c.continuation_checkpoint().expect("park warm continuation");
 
     let end = run_to_end(&mut c);
     assert_eq!(end.stop, ClusterStop::Completed);
@@ -2034,9 +2039,15 @@ fn sancov_counters_excluded_from_dirty_log_keyframes_and_zeroed_on_rewind() {
         "delta keyframe must omit all SanCov counter pages ({counter_range:?})"
     );
 
+    // Unlike an ordinary checkpoint, an in-branch continuation keeps the
+    // exact prefix counters and discards all child-only hits.
+    c.rewind(continuation).expect("rewind continuation");
+    assert_eq!(node_coverage(&c).edges, warm_cov.edges);
+
     // Rewinding must keep ram_hash identical, preserve warm probes/module table,
     // and zero all claimed SanCov counters.
     let st = c.rewind(root_cp).expect("rewind to warm root");
+    c.release_checkpoint(continuation).unwrap();
     assert_eq!(c.ram_hashes().expect("post-rewind ram hash"), root_ram);
     let after_rw = node_coverage(&c);
     assert_eq!(after_rw.probes().get("sancov_bench_warm"), Some(&1));

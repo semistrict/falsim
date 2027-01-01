@@ -19,9 +19,31 @@ pub struct DiskFaults {
     pub fail_writes_only: bool,
 }
 
+/// Outcomes at a single explicit guest checkpoint.
+#[derive(Debug, Deserialize)]
+pub struct Alternatives {
+    pub checkpoint: String,
+    pub seed: u64,
+    pub node: usize,
+    pub at_ns: u64,
+    pub path: Vec<usize>,
+    pub choices: Vec<Alternative>,
+    pub missing: Vec<usize>,
+}
+
+/// Branch counts for one choice, including guided descendants.
+#[derive(Debug, Deserialize)]
+pub struct Alternative {
+    pub value: Value,
+    pub passed: usize,
+    pub failed: usize,
+}
+
 /// Coverage reached across all branches of a single test.
 #[derive(Debug, Deserialize)]
 pub struct Coverage {
+    #[serde(default)]
+    pub alternatives: Vec<Alternatives>,
     #[serde(default)]
     pub probes: Vec<String>,
     #[serde(default)]
@@ -403,7 +425,9 @@ async fn local_search(
         .context("missing workload")?
         .extend(fields);
     spec["repro_out"] = json!(dir.join("repro.json"));
-    spec["report_out"] = json!(dir.join("report.json"));
+    let path = dir.join("report.json");
+    spec["report_out"] = json!(path);
+    spec["report_transfer_path"] = json!(path);
 
     let driver = spec["nodes"]
         .as_array()
@@ -418,6 +442,11 @@ async fn local_search(
             },
         )
         .await?;
+    let report = if report["report_written"] == true {
+        serde_json::from_slice(&std::fs::read(path)?)?
+    } else {
+        report
+    };
     if let Some(id) = report["recorded_run_id"].as_str() {
         match server.logs(driver, id).await {
             Ok(lines) => eprintln!("{driver} ({id})\n{lines}"),
@@ -482,6 +511,41 @@ fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: b
         report["features"], report["corpus_size"]
     );
     ensure!(report["mode"] == "guided", "expected guided exploration");
+    let mut incomplete = Vec::new();
+    if let Some(audits) = report["interrupted_audits"].as_array() {
+        for audit in audits {
+            incomplete.push(format!("time budget interrupted audit: {audit}"));
+        }
+    }
+    let interrupted = &report["interrupted_interventions"];
+    if interrupted
+        .as_array()
+        .is_some_and(|gates| !gates.is_empty())
+    {
+        incomplete.push(format!(
+            "time budget interrupted response interventions: {interrupted}"
+        ));
+    }
+    let mut missing = Vec::new();
+    for point in report["alternatives"].as_array().into_iter().flatten() {
+        let point: Alternatives = serde_json::from_value(point.clone())?;
+        for (index, choice) in point.choices.iter().enumerate() {
+            eprintln!(
+                "  {}ns #{index} {} passed={} failed={}",
+                point.at_ns, choice.value, choice.passed, choice.failed
+            );
+            if point.missing.contains(&index) {
+                missing.push(format!("{}ns #{index} {}", point.at_ns, choice.value));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        incomplete.push(format!(
+            "missing exploration alternatives: {}",
+            missing.join(", ")
+        ));
+    }
+    ensure!(incomplete.is_empty(), "{}", incomplete.join("\n"));
     let passed =
         report["verdict"] == "passed" && report["passed"] == total && report["failed"] == 0;
     let only_deadlines = inconclusive > 0
@@ -521,6 +585,25 @@ fn check_report(report: &Value, name: &str, seed: u64, allow_virtual_timeouts: b
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cutoff_names_audits_held_replies_and_unvisited_choices() {
+        let report = json!({
+            "mode":"guided", "verdict":"failed", "total_branches":0,
+            "interrupted_audits":[{"observation":"live","variant":"readback"}],
+            "interrupted_interventions":[{"site":"committed"}],
+            "alternatives":[{"checkpoint":"abc", "node":1, "at_ns":4, "seed":0, "path":[],
+                "choices":[{"value":"suppress","passed":0,"failed":0}],"missing":[0]}]
+        });
+        let reason = check_report(&report, "case", 0, false)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            reason.contains("readback")
+                && reason.contains("committed")
+                && reason.contains("suppress")
+        );
+    }
 
     #[test]
     fn require_completion_on_every_branch() {

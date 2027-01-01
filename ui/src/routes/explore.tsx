@@ -915,7 +915,8 @@ function ExploreCampaignsPage() {
                           variant={
                             c.status === "running"
                               ? "info"
-                              : c.report?.failed ||
+                              : c.report?.verdict === "failed" ||
+                                  c.report?.failed ||
                                   c.report?.properties_failed ||
                                   c.status === "failed"
                                 ? "fail"
@@ -1010,7 +1011,8 @@ function ExploreCampaignsPage() {
                       variant={
                         selected.status === "running"
                           ? "info"
-                          : report?.failed ||
+                          : report?.verdict === "failed" ||
+                              report?.failed ||
                               report?.properties_failed ||
                               selected.status === "failed"
                             ? "fail"
@@ -1266,6 +1268,44 @@ function ExploreCampaignsPage() {
 
                       {/* Property Scorecard */}
                       <TabsContent value="scorecard" className="space-y-3">
+                        {report.interrupted_audits?.map((audit, i) => (
+                          <div key={`interrupted-audit-${i}`}>
+                            Time budget interrupted audit {audit.observation} · {audit.variant} on node {audit.node}
+                          </div>
+                        ))}
+                        {report.interrupted_interventions?.map((gate, i) => (
+                          <div key={i} className="break-all font-mono text-xs text-amber-400">
+                            Time budget interrupted {gate.node} · {gate.site} · {JSON.stringify(gate.hit?.context ?? gate.filter)}
+                          </div>
+                        ))}
+                        {report.outcomes.map((branch, i) => branch.lineage[0]?.audits?.map((audit, j) => (
+                          <div key={j} className="rounded-md border p-3 break-all font-mono text-xs">
+                            <strong>Branch {i} · Audit {audit.observation} on node {audit.node} at {audit.at_ns} ns</strong>
+                            {audit.rejection && <div>{audit.rejection}</div>}
+                            {audit.variants.map((v) => (
+                              <div key={v.name} className={v.result ? "" : "text-amber-400"}>
+                                {v.name} · {v.steps} steps · {v.elapsed_ns} ns · {v.result ? <>{v.result.evidence} = {JSON.stringify(v.result.value)}</> : (v.error ?? "Not run")}
+                              </div>
+                            ))}
+                          </div>
+                        )))}
+                        {report.outcomes.map((branch, i) => branch.interventions?.map((gate, j) => (
+                          <div key={j} className="break-all font-mono text-xs">
+                            Branch {i} · {gate.node} · {gate.site} · {gate.hit ? <>boot {gate.hit.boot} #{gate.hit.seq} at {gate.hit.at_ns} ns</> : "Never matched"}
+                            {" · "}{JSON.stringify(gate.hit?.context ?? gate.filter)}
+                            {gate.hit && <> · {gate.decision ? JSON.stringify(gate.decision) : "Never resolved"}</>}
+                          </div>
+                        )))}
+                        {report.alternatives?.map((point) => (
+                          <div key={point.checkpoint} className="rounded-md border p-3 font-mono text-xs">
+                            <strong>Alternatives on node {point.node} at {point.at_ns} ns · {point.checkpoint.slice(0, 12)}</strong>
+                            {point.choices.map((choice, i) => (
+                              <div key={i} className={point.missing.includes(i) ? "text-amber-400" : ""}>
+                                #{i} {JSON.stringify(choice.value)} · {point.missing.includes(i) ? "Missing" : <>{choice.passed} passed / {choice.failed} failed</>}
+                              </div>
+                            ))}
+                          </div>
+                        ))}
                         {report.unmet_properties && report.unmet_properties.length > 0 ? (
                           <div className="rounded-md border border-amber-500/40 bg-amber-500/10 p-3 font-mono text-xs text-amber-200 space-y-1">
                             <div className="flex items-center gap-1.5 font-semibold">

@@ -758,6 +758,9 @@ pub struct MergeReportsRequest {
     /// Optional host paths to shard reproducer JSON artifacts.
     #[prost(string, repeated, tag = "6")]
     pub repro_paths: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// Private host path for the local caller's report. Return a compact acknowledgement.
+    #[prost(string, optional, tag = "7")]
+    pub report_transfer_path: ::core::option::Option<::prost::alloc::string::String>,
 }
 #[allow(clippy::all)]
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]

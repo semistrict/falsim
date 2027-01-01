@@ -1259,6 +1259,16 @@ impl NetSwitch {
         }
     }
 
+    /// Temporarily suspend recording and retain the accumulated fault trace.
+    pub(crate) fn take_nemesis_trace(&mut self) -> Option<Vec<(u64, FaultKind)>> {
+        std::mem::take(&mut self.record_nemesis_faults).then(|| self.take_recorded_nemesis_faults())
+    }
+
+    pub(crate) fn restore_nemesis_trace(&mut self, trace: Option<Vec<(u64, FaultKind)>>) {
+        self.record_nemesis_faults = trace.is_some();
+        self.recorded_nemesis_faults = trace.unwrap_or_default();
+    }
+
     /// Enables or disables recording of concrete faults fired by nemesis ticks,
     /// clearing any previously buffered nemesis faults.
     pub fn set_record_nemesis_faults(&mut self, enabled: bool) {
@@ -2091,6 +2101,11 @@ impl NetSwitch {
     /// Whether a frame from `src` to `dst` is currently blocked by a partition.
     pub fn is_blocked(&self, src: usize, dst: usize) -> bool {
         self.blocked.contains(&(src, dst))
+    }
+
+    /// Whether the connection that issued this queued request is still blocked.
+    pub(crate) fn waiting_for(&self, signal: &crate::control::ControlSignal) -> bool {
+        self.control.waiting_for(signal)
     }
 
     /// Deterministically sorted `(node_idx, barrier_name)` pairs for every
@@ -4706,6 +4721,13 @@ mod tests {
         sw.set_record_nemesis_faults(true);
         sw.fire_due_timed_faults_with(20_000_000, &mut ev, &mut actions, &mut noop)
             .expect("second tick");
+        let trace = sw.take_nemesis_trace();
+        sw.fire_due_timed_faults_with(30_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("disposable tick");
+        assert!(sw.take_recorded_nemesis_faults().is_empty());
+        sw.restore_nemesis_trace(trace);
+        sw.fire_due_timed_faults_with(40_000_000, &mut ev, &mut actions, &mut noop)
+            .expect("parent tick");
         let captured = sw.take_recorded_nemesis_faults();
         assert!(
             captured
@@ -4713,6 +4735,8 @@ mod tests {
                 .any(|(ns, k)| *ns == 20_000_000 && matches!(k, FaultKind::StepClock { .. })),
             "expected StepClock at 20ms, got {captured:?}"
         );
+        assert!(captured.iter().any(|(ns, _)| *ns == 40_000_000));
+        assert!(!captured.iter().any(|(ns, _)| *ns == 30_000_000));
         // Draining clears the buffer.
         assert!(sw.take_recorded_nemesis_faults().is_empty());
     }

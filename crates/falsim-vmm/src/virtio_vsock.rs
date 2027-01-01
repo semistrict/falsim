@@ -323,7 +323,7 @@ impl VirtioVsock {
         std::mem::take(&mut self.pending_http_requests)
     }
 
-    /// Drains connection IDs closed via `VSOCK_OP_RST` or device reset so
+    /// Drains IDs of connections that can no longer receive replies so
     /// [`crate::control::ControlPlane`] can prune any orphaned barrier waiters.
     pub fn take_closed_conns(&mut self) -> Vec<u64> {
         std::mem::take(&mut self.closed_conns)
@@ -537,6 +537,17 @@ impl VirtioVsock {
         Ok(())
     }
 
+    // A port may be replaced before the scheduler drains this slice.
+    // Never dispatch a queued request after its recipient has gone.
+    fn disconnect(&mut self, port: u32) {
+        if let Some(conn) = self.conns.remove(&port) {
+            self.conn_ports.remove(&conn.conn_id);
+            self.pending_http_requests
+                .retain(|&(_, cid, _)| cid != conn.conn_id);
+            self.closed_conns.push(conn.conn_id);
+        }
+    }
+
     fn handle_tx_packet(&mut self, now_ns: u64, raw: &[u8]) {
         let Some(hdr) = VsockHdr::parse(raw) else {
             return;
@@ -560,10 +571,7 @@ impl VirtioVsock {
                 }
                 self.next_conn_id = self.next_conn_id.wrapping_add(1);
                 let conn_id = self.next_conn_id;
-                if let Some(old) = self.conns.remove(&hdr.src_port) {
-                    self.conn_ports.remove(&old.conn_id);
-                    self.closed_conns.push(old.conn_id);
-                }
+                self.disconnect(hdr.src_port);
                 self.conn_ports.insert(conn_id, hdr.src_port);
                 self.conns.insert(
                     hdr.src_port,
@@ -651,24 +659,19 @@ impl VirtioVsock {
                 }
             }
             VSOCK_OP_SHUTDOWN => {
-                let remove = if let Some(conn) = self.conns.get_mut(&hdr.src_port) {
+                if let Some(conn) = self.conns.get_mut(&hdr.src_port) {
                     conn.peer_shutdown |= hdr.flags;
-                    conn.host_shutdown_sent && (conn.peer_shutdown & VSOCK_SHUTDOWN_SEND) != 0
-                } else {
-                    false
-                };
-                if remove && let Some(conn) = self.conns.remove(&hdr.src_port) {
-                    self.conn_ports.remove(&conn.conn_id);
+                    // SEND alone is a normal half-close after the HTTP request.
+                    // RCV cancels both queued requests and parked responses.
+                    if conn.peer_shutdown & VSOCK_SHUTDOWN_RCV != 0
+                        || (conn.host_shutdown_sent
+                            && conn.peer_shutdown & VSOCK_SHUTDOWN_SEND != 0)
+                    {
+                        self.disconnect(hdr.src_port);
+                    }
                 }
             }
-            VSOCK_OP_RST => {
-                if let Some(conn) = self.conns.remove(&hdr.src_port) {
-                    self.conn_ports.remove(&conn.conn_id);
-                    self.pending_http_requests
-                        .retain(|&(_, cid, _)| cid != conn.conn_id);
-                    self.closed_conns.push(conn.conn_id);
-                }
-            }
+            VSOCK_OP_RST => self.disconnect(hdr.src_port),
             _ => {}
         }
     }
@@ -897,6 +900,79 @@ mod tests {
     use crate::virtio_mmio::VRING_DESC_F_WRITE;
 
     #[test]
+    fn receive_shutdown_cancels_queued_and_parked_points_but_send_keeps_the_reply() {
+        use crate::control::ControlPlane;
+        let request = VsockHdr {
+            src_cid: 3,
+            dst_cid: VSOCK_HOST_CID,
+            src_port: 10001,
+            dst_port: VSOCK_CONTROL_PORT,
+            len: 0,
+            sock_type: VSOCK_TYPE_STREAM,
+            op: VSOCK_OP_REQUEST,
+            flags: 0,
+            buf_alloc: 65536,
+            fwd_cnt: 0,
+        };
+        let send = |dev: &mut VirtioVsock, port| {
+            let hdr = VsockHdr {
+                src_port: port,
+                ..request
+            };
+            dev.handle_tx_packet(1, &hdr.encode());
+            let body =
+                b"POST /sim/intervention HTTP/1.1\r\nHost: falsim\r\nContent-Length: 2\r\n\r\n{}";
+            let data = VsockHdr {
+                op: VSOCK_OP_RW,
+                len: body.len() as u32,
+                ..hdr
+            };
+            let mut packet = data.encode().to_vec();
+            packet.extend_from_slice(body);
+            dev.handle_tx_packet(2, &packet);
+            dev.conns[&port].conn_id
+        };
+        let shutdown = |dev: &mut VirtioVsock, flags| {
+            let hdr = VsockHdr {
+                op: VSOCK_OP_SHUTDOWN,
+                flags,
+                ..request
+            };
+            dev.handle_tx_packet(3, &hdr.encode());
+        };
+        for flags in [VSOCK_SHUTDOWN_RCV, VSOCK_SHUTDOWN_RCV | VSOCK_SHUTDOWN_SEND] {
+            let mut dev = VirtioVsock::default();
+            let first = send(&mut dev, request.src_port);
+            shutdown(&mut dev, flags);
+            let next = send(&mut dev, request.src_port + 1);
+            assert_eq!(dev.take_closed_conns(), [first]);
+            let queued = dev.take_http_requests();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].1, next);
+
+            let id = send(&mut dev, request.src_port);
+            shutdown(&mut dev, VSOCK_SHUTDOWN_SEND);
+            assert!(dev.take_closed_conns().is_empty());
+            let (at, cid, body) = dev.take_http_requests().pop().unwrap();
+            assert_eq!(cid, id);
+            let mut cp = ControlPlane::new(None, vec![], false, 7);
+            let point = cp.on_vsock_http(at, 0, cid, &body).signals.remove(0);
+            assert!(cp.waiting_for(&point));
+            let snapshot = dev.snapshot();
+            shutdown(&mut dev, flags);
+            let closed = dev.take_closed_conns();
+            assert_eq!(closed, [id]);
+            cp.prune_vsock_conns(0, &closed);
+            assert!(!cp.waiting_for(&point));
+            assert!(cp.waiting_barriers().is_empty());
+            assert!(!dev.conn_ports.contains_key(&id));
+            dev.restore(&snapshot);
+            assert_eq!(dev.conn_ports[&id], request.src_port);
+            assert!(dev.take_closed_conns().is_empty());
+        }
+    }
+
+    #[test]
     fn vsock_http_request_response_roundtrip() {
         let mut dev = VirtioVsock::default();
         assert_eq!(dev.read(REG_MAGIC, 4), u64::from(VIRTIO_MMIO_MAGIC));
@@ -936,9 +1012,16 @@ mod tests {
         let mut pkt = rw_hdr.encode().to_vec();
         pkt.extend_from_slice(body);
         dev.handle_tx_packet(200, &pkt);
+        // Reuse the guest port before the scheduler dispatches HTTP requests.
+        let first_id = dev.pending_http_requests[0].1;
+        dev.handle_tx_packet(201, &req_hdr.encode());
+        assert_eq!(dev.take_closed_conns(), vec![first_id]);
+        assert_eq!(dev.rx_queue.pop_front().unwrap().op, VSOCK_OP_RESPONSE);
+        dev.handle_tx_packet(202, &pkt);
         let reqs = dev.take_http_requests();
+        assert_ne!(reqs[0].1, first_id);
         assert_eq!(reqs.len(), 1);
-        assert_eq!(reqs[0].0, 200);
+        assert_eq!(reqs[0].0, 202);
         assert_eq!(reqs[0].2, body);
 
         let snap = dev.snapshot();

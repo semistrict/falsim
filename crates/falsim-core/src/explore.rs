@@ -6,7 +6,8 @@
 //! [`Cluster::checkpoint`] there, and then runs lineages: rewind to the root,
 //! and for each [`LineageStep`] run to its virtual time and branch there in
 //! place ([`Cluster::branch_in_place`]). A lineage is the whole of a run's
-//! reproduction, and running one takes no checkpoint beyond the root's.
+//! reproduction. A guest may park a request for several explicit alternatives.
+//! Its worker retains the live checkpoint until it runs the last sibling.
 //!
 //! As a lineage runs, the worker reads the nodes' coverage regions straight
 //! from guest memory at every sample, so the host learns which (node, point,
@@ -21,7 +22,7 @@
 //!   new features or anywhere after its own fork, with a new seed and
 //!   schedule and sometimes BUGGIFY, nemesis or one BUGGIFY site flipped.
 //!   Entries holding features few runs reach, and entries picked less, are
-//!   picked more. A child joins the corpus only if it reaches something new.
+//!   picked more. Explicit guest alternatives also enter the corpus.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -60,12 +61,16 @@ use crate::home::{Guest, Home};
 use crate::run::Keyframes;
 use crate::session_db::{SessionDb, cluster_chunks_dir, cluster_db_path};
 
+mod alternatives;
+pub mod audit;
+pub use alternatives::{AlternativeReport, AlternativeResult, Choice};
+use alternatives::{Mode as ChoiceMode, Plan as ChoicePlan};
 mod operations;
 use falsim_trace::cluster::RUST_OPERATIONS_BARRIER;
 pub use operations::Operation;
 pub(crate) use operations::matches_warm_signal;
 
-const FRAME_MAGIC: [u8; 4] = *b"FLE7";
+const FRAME_MAGIC: [u8; 4] = *b"FA11";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -224,8 +229,14 @@ impl BranchFault {
 /// applied. The first step is at the root.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct LineageStep {
+    /// Disposable child programs and observations, in parent request order.
+    #[serde(default)]
+    pub audits: Vec<audit::Audit>,
+    /// Ordered guest replies, carried on the root even when a later step moves.
+    #[serde(default)]
+    pub alternatives: Vec<Choice>,
     /// Exact guest input on the first step. Some([]) still releases the driver.
-    #[serde(default, with = "operations")]
+    #[serde(default)]
     pub operations: Option<Vec<Operation>>,
     pub from_ns: u64,
     pub seed: u64,
@@ -250,6 +261,9 @@ pub struct LineageStep {
 /// How one run ended.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BranchOutcome {
+    /// Guest response interventions in arming order.
+    #[serde(default)]
+    pub interventions: Vec<crate::intervention::Intervention>,
     /// The last step's seed and schedule.
     pub seed: u64,
     pub schedule: u64,
@@ -297,9 +311,13 @@ pub struct BranchOutcome {
 
 impl BranchOutcome {
     /// A run Falsim failed to make, `error` saying why.
-    fn errored(lineage: Vec<LineageStep>, error: String) -> BranchOutcome {
+    fn errored(mut lineage: Vec<LineageStep>, error: String) -> BranchOutcome {
+        if let Some(root) = lineage.first_mut() {
+            root.audits.clear();
+        }
         let last = lineage.last();
         BranchOutcome {
+            interventions: Vec::new(),
             seed: last.map_or(0, |s| s.seed),
             schedule: last.map_or(0, |s| s.schedule),
             passed: false,
@@ -1166,6 +1184,7 @@ struct RunTrace {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 struct RunResult {
+    alternatives: alternatives::Observed,
     outcome: BranchOutcome,
     coverage: RunCoverage,
     #[serde(default)]
@@ -1226,6 +1245,7 @@ enum ExploreReq {
     /// Rewinds to the root and runs `steps`, each a branch (JSON) applied at
     /// its virtual time, reading coverage every `sample_ns`.
     Run {
+        plan: ChoicePlan,
         steps: Vec<(u64, String)>,
         sample_ns: Option<u64>,
         sancov_seen: bool,
@@ -2221,9 +2241,11 @@ impl Sampler {
                                 glob_trigger_patterns.iter().any(|p| glob_match(p, name))
                             });
                     if matched {
-                        let at_ns = probe_trace
-                            .and_then(|t| t.committed_end(node16, ev.hash, ev.time_ns))
-                            .unwrap_or(ev.time_ns);
+                        let Some(at_ns) = probe_trace.map_or(Some(ev.time_ns), |t| {
+                            t.trigger_time(node16, ev.hash, ev.time_ns)
+                        }) else {
+                            continue;
+                        };
                         trigger_candidates.push((node16, ev.hash, ev.bucket, at_ns));
                     }
                 }
@@ -2359,15 +2381,43 @@ fn effective_branch_sample_ns(
 /// `http://falsim/sim/<op>` guest control calls execute identically under
 /// `falsim explore` and `falsim run`.
 struct WarmGuestControl<'a> {
+    control: ControlDispatch,
     cluster: &'a mut Cluster,
     observer: &'a mut InMemoryJudgeObserver,
     node_names: &'a [String],
     node_meta: &'a [(String, NodeRole)],
 }
 
+// The dispatcher turns guest errors into HTTP responses. In a disposable
+// run, keep infrastructure failures for the worker even if the guest would
+// ignore that response. The child loop owns deadline classification.
+#[derive(Default)]
+struct ControlDispatch {
+    deadline: Option<Instant>,
+    error: std::cell::Cell<Option<anyhow::Error>>,
+}
+
+impl ControlDispatch {
+    fn engine_result<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            if self.deadline.is_none()
+                || deadline_expired(self.deadline)
+                || error.is::<falsim_vmm::cluster::FaultRejection>()
+            {
+                return error;
+            }
+            self.error.set(Some(error));
+            anyhow!("audit control failed")
+        })
+    }
+}
+
 impl WarmGuestControl<'_> {
     fn apply_fault(&mut self, kind: FaultKind) -> Result<()> {
-        self.cluster.apply_fault_now(&kind, self.observer)
+        let applied =
+            self.cluster
+                .apply_fault_now_until(&kind, self.observer, self.control.deadline);
+        self.control.engine_result(applied)
     }
 
     fn resolve_node(&self, name: &str) -> Result<usize> {
@@ -2563,8 +2613,12 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
 
     fn restart(&mut self, node: &str) -> Result<u32> {
         let idx = self.resolve_node(node)?;
-        self.cluster
-            .restart_node_transactional(idx, self.observer)?;
+        let restarted = self.cluster.restart_node_transactional_until(
+            idx,
+            self.observer,
+            self.control.deadline,
+        );
+        self.control.engine_result(restarted)?;
         self.observer.clear_status(idx);
         Ok(self.cluster.node_boot_count(idx))
     }
@@ -2668,25 +2722,27 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
 
     fn status_json(&self) -> Result<serde_json::Value> {
         let roles: Vec<NodeRole> = self.node_meta.iter().map(|(_, r)| *r).collect();
-        crate::guest_control::explore_status_json(
-            self.cluster,
-            self.node_names,
-            &roles,
-            &self.observer.statuses,
-        )
+        self.control
+            .engine_result(crate::guest_control::explore_status_json(
+                self.cluster,
+                self.node_names,
+                &roles,
+                &self.observer.statuses,
+            ))
     }
 
     fn probes(&self) -> Result<BTreeMap<String, u64>> {
-        self.cluster.probes()
+        self.control.engine_result(self.cluster.probes())
     }
 
     fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
-        self.cluster.buggify_sites()
+        self.control.engine_result(self.cluster.buggify_sites())
     }
 
     fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>> {
         let idx = self.resolve_node(node)?;
-        self.cluster.node_disk_stats(idx)
+        self.control
+            .engine_result(self.cluster.node_disk_stats(idx))
     }
 
     fn signals_json(&self, since_seq: u64) -> serde_json::Value {
@@ -2762,32 +2818,104 @@ fn service_warm_guest_control(
     observer: &mut InMemoryJudgeObserver,
     node_names: &[String],
     node_meta: &[(String, NodeRole)],
+    mut trial: Option<(&mut alternatives::Trial<'_>, &Sampler)>,
+    audit_deadline: Option<Instant>,
 ) -> Result<bool> {
     let mut serviced = false;
-    let pending_ctl = observer.drain_pending_guest_control();
-    if !pending_ctl.is_empty() {
-        for sig in pending_ctl {
-            serviced = true;
-            let maybe_resp = {
-                let mut target = WarmGuestControl {
-                    cluster,
-                    observer,
-                    node_names,
-                    node_meta,
-                };
-                crate::guest_control::dispatch_guest_control_on(&mut target, &sig)
-            };
-            if let Some(resp) = maybe_resp {
-                let release = FaultKind::ControlRelease {
-                    name: sig.name,
-                    node: Some(sig.node),
-                    status: resp.status,
-                    content_type: Some(resp.content_type.into()),
-                    body: resp.body,
-                };
-                cluster.apply_fault_now(&release, observer)?;
-            }
+    while let Some(sig) = observer.pending_guest_control.front().cloned() {
+        if deadline_expired(audit_deadline) {
+            return Ok(true);
         }
+        serviced = true;
+        if crate::guest_control::is_intervention(&sig)
+            && (audit_deadline.is_some()
+                || trial
+                    .as_ref()
+                    .is_some_and(|(trial, _)| !matches!(trial.plan.mode, ChoiceMode::Off)))
+        {
+            let update = observer
+                .interventions
+                .stage(&sig, cluster, node_names, |i| {
+                    node_meta[i].1 == NodeRole::Driver
+                });
+            for reply in update.replies {
+                cluster.apply_fault_now(&reply, observer)?;
+            }
+            observer.interventions = update.state;
+            observer.pending_guest_control.pop_front();
+            continue;
+        }
+        let resp = if crate::guest_control::is_audit(&sig)
+            && let Some((trial, _)) = trial.as_mut()
+            && !matches!(trial.plan.mode, ChoiceMode::Off)
+        {
+            let prefix = InMemoryJudgeObserver::for_audit(
+                &observer.statuses,
+                observer.signals(),
+                observer.node_slice_ns(),
+                &observer.interventions,
+                observer.pending_guest_control.iter().skip(1).cloned(),
+                observer.monitors(),
+            );
+            let response = observer.audits.run(
+                cluster,
+                audit::Parent {
+                    names: node_names,
+                    meta: node_meta,
+                    observer: prefix,
+                    deadline: trial.deadline,
+                    bounded_by_budget: trial.bounded_by_budget,
+                },
+                &sig,
+                trial.plan.audits.as_deref(),
+            )?;
+            if let Some(call) = observer.audits.calls.get(trial.observed.audits.len()) {
+                trial.observed.audits.push(call.clone());
+            }
+            response
+        } else if crate::guest_control::is_alternatives(&sig)
+            && let Some((trial, sampler)) = trial.as_mut()
+            && !matches!(trial.plan.mode, ChoiceMode::Off)
+        {
+            let response = trial.respond(cluster, observer, sampler, &sig)?;
+            if let Some(choice) = trial.observed.choices.last() {
+                observer.begin_continuation(choice.at_ns);
+            }
+            response
+        } else {
+            let mut target = WarmGuestControl {
+                control: ControlDispatch {
+                    deadline: audit_deadline,
+                    ..Default::default()
+                },
+                cluster,
+                observer,
+                node_names,
+                node_meta,
+            };
+            let response = crate::guest_control::dispatch_guest_control_on(&mut target, &sig);
+            if let Some(error) = target.control.error.take() {
+                return Err(error);
+            }
+            let Some(response) = response else {
+                // Feed and observe requests are answered from the feed below.
+                observer.pending_guest_control.pop_front();
+                continue;
+            };
+            response
+        };
+        if observer.audits.interrupted.is_some() || deadline_expired(audit_deadline) {
+            return Ok(true);
+        }
+        let release = FaultKind::ControlRelease {
+            name: sig.name,
+            node: Some(sig.node),
+            status: resp.status,
+            content_type: Some(resp.content_type.into()),
+            body: resp.body,
+        };
+        cluster.apply_fault_now(&release, observer)?;
+        observer.pending_guest_control.pop_front();
     }
     let ready_waiters = observer.drain_ready_event_waiters(cluster.cluster_ns());
     for waiter in ready_waiters {
@@ -2829,9 +2957,34 @@ pub(crate) fn run_warm_with_guest_control(
     target_ns: Option<u64>,
     deadline: Option<Instant>,
 ) -> Result<ClusterOutcome> {
+    drive_warm(
+        cluster, observer, node_names, node_meta, target_ns, deadline, None,
+    )
+}
+
+fn drive_warm(
+    cluster: &mut Cluster,
+    observer: &mut InMemoryJudgeObserver,
+    node_names: &[String],
+    node_meta: &[(String, NodeRole)],
+    target_ns: Option<u64>,
+    deadline: Option<Instant>,
+    mut trial: Option<(&mut alternatives::Trial<'_>, &Sampler)>,
+) -> Result<ClusterOutcome> {
     loop {
         let mut out = cluster.run(observer, target_ns, deadline)?;
-        let serviced = service_warm_guest_control(cluster, observer, node_names, node_meta)?;
+        let serviced = service_warm_guest_control(
+            cluster,
+            observer,
+            node_names,
+            node_meta,
+            trial.as_mut().map(|(t, s)| (&mut **t, *s)),
+            None,
+        )?;
+        if observer.audits.interrupted.is_some() {
+            out.stop = ClusterStop::TimedOut;
+            return Ok(out);
+        }
         if observer.signal_matched() || observer.should_stop_ltl_fail_fast() {
             return Ok(out);
         }
@@ -2872,6 +3025,7 @@ fn run_sampled(
     node_names: &[String],
     node_meta: &[(String, NodeRole)],
     sampler: &mut Sampler,
+    trial: &mut alternatives::Trial<'_>,
     sample_ns: Option<u64>,
     full_sample: bool,
     until_ns: Option<u64>,
@@ -2883,8 +3037,14 @@ fn run_sampled(
             (Some(a), Some(b)) => Some(a.min(b)),
             (a, b) => a.or(b),
         };
-        let out = run_warm_with_guest_control(
-            cluster, observer, node_names, node_meta, target, deadline,
+        let out = drive_warm(
+            cluster,
+            observer,
+            node_names,
+            node_meta,
+            target,
+            deadline,
+            Some((trial, sampler)),
         )?;
         if out.stop != ClusterStop::Paused || observer.should_stop_ltl_fail_fast() {
             return Ok(out);
@@ -2904,6 +3064,8 @@ fn run_sampled(
 
 /// A worker's cluster, warm at its root checkpoint.
 struct WarmCluster {
+    parked: Vec<alternatives::Parked>,
+    unfinished: alternatives::Observed,
     cluster: Cluster,
     root: ClusterCheckpointId,
     root_ns: u64,
@@ -3206,10 +3368,6 @@ fn build_run_trace(
 }
 
 impl WarmCluster {
-    fn has_exact_fork(&self, prefix: &[(u64, String)], requested_at_ns: u64) -> bool {
-        self.forks.has_exact(prefix, requested_at_ns)
-    }
-
     fn best_fork(&self, raw_steps: &[(u64, String)]) -> Option<(usize, usize)> {
         self.forks.best_fork(raw_steps)
     }
@@ -3221,6 +3379,7 @@ impl WarmCluster {
     fn run(
         &mut self,
         raw_steps: &[(u64, String)],
+        plan: ChoicePlan,
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
@@ -3247,7 +3406,9 @@ impl WarmCluster {
                     .and_then(|(_, j)| serde_json::from_str::<BranchConfig>(j).ok())
                     .map_or((0, 0), |b| (b.seed, b.schedule));
                 return Ok(RunResult {
+                    alternatives: Default::default(),
                     outcome: BranchOutcome {
+                        interventions: Vec::new(),
                         seed,
                         schedule,
                         passed: false,
@@ -3286,7 +3447,20 @@ impl WarmCluster {
             .filter(|p| !p.is_empty())
             .map(str::to_string)
             .collect();
-        let kept = (steps.len() > 1)
+        let resume = if matches!(plan.mode, ChoiceMode::Resume) {
+            let selected = plan.choices.last().context("missing sibling selection")?;
+            Some(
+                self.parked
+                    .iter()
+                    .rposition(|p| {
+                        p.key == selected.checkpoint && p.depth + 1 == plan.choices.len()
+                    })
+                    .context("missing live alternative checkpoint on owning worker")?,
+            )
+        } else {
+            None
+        };
+        let kept = (resume.is_none() && steps.len() > 1)
             .then(|| self.best_fork(raw_steps))
             .flatten()
             .filter(|&(i, _)| {
@@ -3298,21 +3472,65 @@ impl WarmCluster {
             });
 
         let t_rewind = Instant::now();
-        let (stats, mut observer, mut sampler, start_idx) = match kept {
-            Some((i, resume_idx)) => {
-                // Start from the deepest cached prefix checkpoint on this
-                // worker and promote it to most recently used.
-                let cluster = &mut self.cluster;
-                let (stats, observer, sampler) = self.forks.rewind_hit(i, |cp| cluster.rewind(cp))?;
-                (stats, observer, sampler, resume_idx)
+        let observed = &mut self.unfinished;
+        let (stats, mut observer, mut sampler, start_idx) = if let Some(idx) = resume {
+            let parked = &self.parked[idx];
+            let stats = self.cluster.rewind(parked.checkpoint)?;
+            observed
+                .choices
+                .extend_from_slice(&plan.choices[..parked.depth]);
+            (
+                stats,
+                parked.observer.clone(),
+                parked.sampler.clone(),
+                parked.applied,
+            )
+        } else {
+            match kept {
+                Some((i, resume_idx)) => {
+                    // Start from the deepest cached prefix checkpoint on this
+                    // worker and promote it to most recently used.
+                    let cluster = &mut self.cluster;
+                    let (stats, observer, sampler) =
+                        self.forks.rewind_hit(i, |cp| cluster.rewind(cp))?;
+                    (stats, observer, sampler, resume_idx)
+                }
+                None => (
+                    self.cluster.rewind(self.root)?,
+                    self.root_observer.clone_for_branch(),
+                    Sampler::new(self.edge_buckets, self.edge_node_mask.clone()),
+                    0,
+                ),
             }
-            None => (
-                self.cluster.rewind(self.root)?,
-                self.root_observer.clone_for_branch(),
-                Sampler::new(self.edge_buckets, self.edge_node_mask.clone()),
-                0,
-            ),
         };
+        // Rewind off the old leaf before releasing it. Keep the handle until
+        // release succeeds so a failed release can be retried.
+        while self.parked.len() > resume.map_or(0, |i| i + 1) {
+            let old = self.parked.last().expect("parked leaf");
+            self.cluster.release_checkpoint(old.checkpoint)?;
+            self.parked.pop();
+        }
+        // Keep just the executed prefix for a recoverable worker error.
+        observed.audits.clone_from(&observer.audits.calls);
+        let mut trial = alternatives::Trial {
+            bounded_by_budget,
+            deadline,
+            plan,
+            observed,
+            stack: &mut self.parked,
+            steps: raw_steps,
+            applied: start_idx,
+        };
+        if resume.is_some() {
+            service_warm_guest_control(
+                &mut self.cluster,
+                &mut observer,
+                &self.node_names,
+                &self.node_meta,
+                Some((&mut trial, &sampler)),
+                None,
+            )?;
+        }
         let any_edge_enabled =
             self.edge_node_mask.is_empty() || self.edge_node_mask.iter().any(|&on| on);
         let full_sample = effective_branch_sample_ns(
@@ -3381,6 +3599,7 @@ impl WarmCluster {
                         &self.node_names,
                         &self.node_meta,
                         &mut sampler,
+                        &mut trial,
                         sample_ns,
                         full_sample,
                         Some(trace_ns),
@@ -3404,6 +3623,7 @@ impl WarmCluster {
                     &self.node_names,
                     &self.node_meta,
                     &mut sampler,
+                    &mut trial,
                     sample_ns,
                     full_sample,
                     Some(*at_ns),
@@ -3416,12 +3636,16 @@ impl WarmCluster {
             }
             if capture_trace_from_ns.is_none()
                 && step_idx >= 1
-                && !self.has_exact_fork(&raw_steps[..step_idx], *at_ns)
+                && trial.observed.reusable_prefix()
+                && observer.audits.calls.is_empty()
+                && !self.forks.has_exact(&raw_steps[..step_idx], *at_ns)
             {
-                self.keep_fork(
+                Self::keep_fork(
+                    &mut self.cluster,
+                    &mut self.forks,
+                    &self.root_vm_gens,
                     raw_steps[..step_idx].to_vec(),
                     *at_ns,
-                    self.cluster.cluster_ns(),
                     &observer,
                     &sampler,
                 )?;
@@ -3455,6 +3679,7 @@ impl WarmCluster {
                 break;
             }
             executed_steps = step_idx + 1;
+            trial.applied = executed_steps;
         }
         let outcome = match outcome {
             Some(o) => o,
@@ -3469,6 +3694,7 @@ impl WarmCluster {
                             &self.node_names,
                             &self.node_meta,
                             &mut sampler,
+                            &mut trial,
                             sample_ns,
                             full_sample,
                             Some(trace_ns),
@@ -3496,6 +3722,7 @@ impl WarmCluster {
                         &self.node_names,
                         &self.node_meta,
                         &mut sampler,
+                        &mut trial,
                         sample_ns,
                         full_sample,
                         None,
@@ -3524,12 +3751,40 @@ impl WarmCluster {
             }
         }
         append_cluster_stop_failure(outcome.stop, self.stop_when, &mut failure_reasons);
-        crate::recovery::check(
-            self.cluster.switch_config().recovery_at_ns,
-            &outcome,
-            observer.signals(),
-            &mut failure_reasons,
-        );
+        if let Some(prefix) = trial.plan.recovery_prefix {
+            prefix.confirm(observer.signals())?;
+        }
+        if let Some(at) = self.cluster.switch_config().recovery_at_ns {
+            trial.observed.recovery_prefix = crate::recovery::check_prefix(
+                at,
+                &outcome,
+                observer.signals(),
+                !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut),
+                &mut failure_reasons,
+            );
+        }
+        // A campaign cutoff can interrupt a healthy operation. Report
+        // outstanding gates separately from reproducible guest failures. A
+        // fail-fast violation also stops the run before its driver can resolve
+        // what it armed, and is the failure to report.
+        if !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut)
+            && !observer.should_stop_ltl_fail_fast()
+        {
+            observer.interventions.check(&mut failure_reasons);
+        }
+        observer.audits.check(&mut failure_reasons);
+        if let Some(expected) = &trial.plan.audits {
+            if matches!(trial.plan.mode, ChoiceMode::Replay) {
+                anyhow::ensure!(
+                    observer.audits.calls == *expected,
+                    "replayed audit evidence differs from the reproducer"
+                );
+            } else if observer.audits.calls.len() != expected.len() {
+                trial.observed.mismatch = true;
+            }
+        }
+        trial.observed.interrupted_audit = observer.audits.interrupted.take();
+        trial.observed.audits = std::mem::take(&mut observer.audits.calls);
         let budget_cutoff = matches!(
             outcome.stop,
             ClusterStop::MaxVirtualTime | ClusterStop::TimedOut
@@ -3581,7 +3836,7 @@ impl WarmCluster {
             &self.cluster,
             &observer.lifecycle_resets,
             trigger_probes,
-            eff_trigger_window,
+            trial.observed.trigger_window(eff_trigger_window),
             &watched_syscall_hits,
             observer.probe_trace.as_ref(),
         )?;
@@ -3637,8 +3892,21 @@ impl WarmCluster {
             .and_then(|i| steps.get(i))
             .or_else(|| steps.first())
             .map_or((0, 0), |(_, b)| (b.seed, b.schedule));
+        if !matches!(trial.plan.mode, ChoiceMode::Seed)
+            && trial.observed.choices.len() < trial.plan.choices.len()
+            && !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut)
+        {
+            anyhow::ensure!(
+                matches!(trial.plan.mode, ChoiceMode::Reduce),
+                "run ended before consuming all exploration alternatives"
+            );
+            trial.observed.mismatch = true;
+        }
+        trial.observed.virtual_endpoint = self.stop_when == StopWhen::All;
         Ok(RunResult {
+            alternatives: std::mem::take(trial.observed),
             outcome: BranchOutcome {
+                interventions: observer.interventions.records(),
                 seed,
                 schedule,
                 passed: failure_reasons.is_empty(),
@@ -4412,6 +4680,8 @@ fn load_warm_root(
             node_names,
             node_meta,
             stop_when,
+            parked: Vec::new(),
+            unfinished: Default::default(),
             forks: ForkCache::default(),
             sancov_sampling: SancovSampling::default(),
             always_sample: meta.always_sample,
@@ -4546,6 +4816,8 @@ impl WarmCluster {
                 node_names,
                 node_meta,
                 stop_when,
+                parked: Vec::new(),
+                unfinished: Default::default(),
                 forks: ForkCache::default(),
                 sancov_sampling: SancovSampling::default(),
                 always_sample,
@@ -4560,39 +4832,38 @@ impl WarmCluster {
     /// `prefix` at `requested_at_ns`, evicting the least recently used
     /// releasable leaf checkpoint once [`KEPT_FORKS`] is reached.
     fn keep_fork(
-        &mut self,
+        cluster: &mut Cluster,
+        forks: &mut ForkCache<ClusterCheckpointId>,
+        root_vm_gens: &[u64],
         prefix: Vec<(u64, String)>,
         requested_at_ns: u64,
-        cluster_ns: u64,
         observer: &InMemoryJudgeObserver,
         sampler: &Sampler,
     ) -> Result<()> {
         // Skip fork-checkpoint caching when any node has rebooted since the
         // warm root so cached forks never pin rebooted VM instances (#1348).
-        if self.cluster.node_vm_gens() != self.root_vm_gens {
+        if cluster.node_vm_gens() != root_vm_gens {
             return Ok(());
         }
-        if self.forks.entries.len() >= KEPT_FORKS
-            && !self
-                .forks
+        if forks.entries.len() >= KEPT_FORKS
+            && !forks
                 .entries
                 .iter()
-                .any(|f| f.releasing || self.cluster.can_release_checkpoint(f.checkpoint))
+                .any(|f| f.releasing || cluster.can_release_checkpoint(f.checkpoint))
         {
             return Ok(());
         }
-        let checkpoint = self.cluster.checkpoint()?;
+        let checkpoint = cluster.checkpoint()?;
         let fork = Fork {
             prefix,
             requested_at_ns,
-            cluster_ns,
+            cluster_ns: cluster.cluster_ns(),
             checkpoint,
             observer: observer.clone(),
             sampler: sampler.clone(),
             releasing: false,
         };
-        let cluster = &mut self.cluster;
-        self.forks.insert_and_evict(fork, KEPT_FORKS, |old, force| {
+        forks.insert_and_evict(fork, KEPT_FORKS, |old, force| {
             if !force && !cluster.can_release_checkpoint(old) {
                 return None;
             }
@@ -4707,6 +4978,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
     while let Some(req) = read_frame::<_, ExploreReq>(&mut stdin)? {
         match req {
             ExploreReq::Run {
+                plan,
                 steps,
                 sample_ns,
                 sancov_seen,
@@ -4716,18 +4988,43 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 trigger_probes,
                 trigger_window,
             } => {
-                let res = warm
-                    .run(
-                        &steps,
-                        sample_ns,
-                        sancov_seen,
-                        wall_timeout_ms,
-                        budget_deadline_mono_ns,
-                        capture_trace_from_ns,
-                        &trigger_probes,
-                        trigger_window,
-                    )
-                    .map_err(|e| format!("{e:#}"));
+                // Keep prior valid menus even when the run ends on a bad
+                // nested request or another recoverable execution error.
+                warm.unfinished = Default::default();
+                let searching = matches!(
+                    plan.mode,
+                    ChoiceMode::Seed | ChoiceMode::Guided | ChoiceMode::Resume
+                );
+                let res = warm.run(
+                    &steps,
+                    plan,
+                    sample_ns,
+                    sancov_seen,
+                    wall_timeout_ms,
+                    budget_deadline_mono_ns,
+                    capture_trace_from_ns,
+                    &trigger_probes,
+                    trigger_window,
+                );
+                if let Err(error) = &res
+                    && error.is::<audit::Cleanup>()
+                {
+                    // Never send more work to a VM with a live, unreachable
+                    // descendant of a parked continuation.
+                    write_frame(&mut stdout, &ExploreResp::Error(format!("{error:#}")))?;
+                    return Ok(());
+                }
+                let res = res.map_err(|e| format!("{e:#}"));
+                let res = match res {
+                    Err(error) if searching => Ok(RunResult {
+                        alternatives: std::mem::take(&mut warm.unfinished),
+                        outcome: BranchOutcome::errored(Vec::new(), error),
+                        coverage: RunCoverage::default(),
+                        trace: None,
+                        executed_steps: None,
+                    }),
+                    other => other,
+                };
                 if falsim_vmm::profile_stats::enabled() {
                     let meta = match &res {
                         Ok(r) => format!(
@@ -4918,12 +5215,14 @@ impl WorkerHandle {
     fn run(
         &mut self,
         steps: &[(u64, BranchConfig)],
+        plan: ChoicePlan,
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
     ) -> Result<std::result::Result<RunResult, String>> {
         self.run_with_budget(
             steps,
+            plan,
             sample_ns,
             sancov_seen,
             wall_timeout_ms,
@@ -4937,6 +5236,7 @@ impl WorkerHandle {
     fn run_with_trace(
         &mut self,
         steps: &[(u64, BranchConfig)],
+        plan: ChoicePlan,
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
@@ -4944,6 +5244,7 @@ impl WorkerHandle {
     ) -> Result<std::result::Result<RunResult, String>> {
         self.run_with_budget(
             steps,
+            plan,
             sample_ns,
             sancov_seen,
             wall_timeout_ms,
@@ -4961,6 +5262,7 @@ impl WorkerHandle {
     fn run_with_budget(
         &mut self,
         steps: &[(u64, BranchConfig)],
+        plan: ChoicePlan,
         sample_ns: Option<u64>,
         sancov_seen: bool,
         wall_timeout_ms: Option<u64>,
@@ -4979,6 +5281,7 @@ impl WorkerHandle {
                 .as_mut()
                 .context("explore worker stdin closed")?,
             &ExploreReq::Run {
+                plan,
                 steps,
                 sample_ns,
                 sancov_seen,
@@ -5034,6 +5337,18 @@ pub enum ExploreMode {
 }
 
 impl ExploreMode {
+    fn guided() -> Self {
+        Self::Guided
+    }
+
+    fn controls(self, requested: ChoiceMode) -> ChoiceMode {
+        if self == Self::Flat {
+            ChoiceMode::Off
+        } else {
+            requested
+        }
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             ExploreMode::Flat => "flat",
@@ -5305,6 +5620,16 @@ fn compute_unmet_properties(properties: &BTreeMap<String, PropertySummary>) -> V
 /// What a search found.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SearchResult {
+    // Used only when completing the first witness for a cutoff signature.
+    #[serde(skip)]
+    recovery_prefixes: HashMap<String, crate::recovery::Prefix>,
+    /// Child computations interrupted by the campaign wall budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_audits: Vec<audit::Interrupted>,
+    /// Outstanding responses when the campaign wall budget interrupted a trial.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_interventions: Vec<crate::intervention::Intervention>,
+    pub alternatives: Vec<AlternativeReport>,
     pub outcomes: Vec<BranchOutcome>,
     pub corpus: Vec<CorpusEntry>,
     pub growth: Vec<GrowthPoint>,
@@ -6631,7 +6956,9 @@ struct Job {
     target: Option<Target>,
     /// The mutation operator that produced this fork.
     op: Option<MutOp>,
-    /// True when re-evaluating a portable seed lineage loaded from `--corpus-in`.
+    /// Resume a mandatory sibling on its owning worker.
+    resume: bool,
+    /// Re-evaluate a portable seed lineage loaded from `--corpus-in`.
     is_seed: bool,
 }
 
@@ -6655,6 +6982,11 @@ struct Burst {
 /// The state every worker thread shares: the virgin map, the corpus, and
 /// what to run next.
 struct Search<'a> {
+    recovery_prefixes: HashMap<String, crate::recovery::Prefix>,
+    interrupted_audits: Vec<audit::Interrupted>,
+    interrupted_interventions: Vec<crate::intervention::Intervention>,
+    alternatives: alternatives::Frontier,
+    operation_seed: usize,
     operations: Option<&'a operations::Seeds>,
     cfg: &'a SearchConfig,
     root_ns: u64,
@@ -6787,7 +7119,7 @@ impl<'a> Search<'a> {
         let mut corpus_dropped = cfg.seed_dropped;
         if cfg.mode == ExploreMode::Guided {
             for lineage in &cfg.seed_lineages {
-                if operations::compatible(lineage, operations) {
+                if !lineage.is_empty() && operations::compatible(lineage, operations) {
                     pending_seeds.push_back(lineage.clone());
                 } else {
                     corpus_dropped += 1;
@@ -6799,6 +7131,11 @@ impl<'a> Search<'a> {
             .filter_map(|lin| lin.first().map(|s| (s.seed, s.schedule)))
             .collect();
         Search {
+            recovery_prefixes: HashMap::new(),
+            interrupted_audits: Vec::new(),
+            interrupted_interventions: Vec::new(),
+            alternatives: Default::default(),
+            operation_seed: 0,
             operations,
             cfg,
             root_ns,
@@ -7007,6 +7344,8 @@ impl<'a> Search<'a> {
             let schedule = self.salt;
             if !self.reserved_roots.contains(&(seed, schedule)) {
                 return LineageStep {
+                    audits: Vec::new(),
+                    alternatives: Vec::new(),
                     operations: None,
                     from_ns,
                     seed,
@@ -7049,11 +7388,19 @@ impl<'a> Search<'a> {
         if self.out_of_budget() {
             return None;
         }
+        if let Some(job) = self.alternatives.next(wid) {
+            self.dispatched += 1;
+            return Some(job);
+        }
+        if self.cfg.max_branches.saturating_sub(self.dispatched) <= self.alternatives.reserved() {
+            return None;
+        }
         if let Some(input) = self
             .operations
             .as_ref()
-            .and_then(|s| s.sequences.get(self.dispatched))
+            .and_then(|s| s.sequences.get(self.operation_seed))
         {
+            self.operation_seed += 1;
             let operations = Some(input.clone());
             let mut root = self.fresh_step(self.root_ns);
             root.operations = operations;
@@ -7063,11 +7410,30 @@ impl<'a> Search<'a> {
                 parent: None,
                 target: None,
                 op: None,
+                resume: false,
                 is_seed: false,
             });
         }
+        // Guarantee mutation opportunities even to choices with no unique
+        // features. Interleave follow-ups with ordinary frontier selection.
+        if let Some(&parent) = self.alternatives.parents.front()
+            && (self.corpus[parent].report.picks == 0
+                || self.dispatched.is_multiple_of(4)
+                || (self.earliest.is_empty()
+                    && self.max_frontier.is_empty()
+                    && self.secondary_frontier.is_empty()))
+        {
+            self.alternatives.parents.rotate_left(1);
+            self.dispatched += 1;
+            self.corpus[parent].report.picks += 1;
+            let choice = alternatives::path(&self.corpus[parent].report.lineage)
+                .last()
+                .expect("choice parent");
+            return Some(self.fork_from(parent, choice.at_ns, choice.node as u16));
+        }
         let mut job = self.schedule_job(wid, burst, burst_len)?;
-        if self.operations.is_some() && !job.is_seed {
+        if self.operations.is_some() && !job.is_seed && alternatives::path(&job.lineage).is_empty()
+        {
             self.choose_operations(&mut job);
         }
         Some(job)
@@ -7097,6 +7463,7 @@ impl<'a> Search<'a> {
                     parent: None,
                     target: None,
                     op: None,
+                    resume: false,
                     is_seed: true,
                 });
             }
@@ -7187,7 +7554,7 @@ impl<'a> Search<'a> {
             || (self.earliest.is_empty()
                 && self.max_frontier.is_empty()
                 && self.secondary_frontier.is_empty())
-            || want_fresh_root;
+            || (want_fresh_root && self.alternatives.parents.is_empty());
         if fresh_root {
             let step = self.fresh_step(self.root_ns);
             return Some(Job {
@@ -7195,6 +7562,7 @@ impl<'a> Search<'a> {
                 parent: None,
                 target: None,
                 op: None,
+                resume: false,
                 is_seed: false,
             });
         }
@@ -7919,8 +8287,9 @@ impl<'a> Search<'a> {
         } else {
             u64::MAX
         };
-        let clamped_at = at.min(max_step_at);
-        if clamped_at <= last.from_ns {
+        let anchor = alternatives::path(&lineage).last().map(|c| c.at_ns);
+        let clamped_at = at.min(max_step_at).max(anchor.unwrap_or(0));
+        if clamped_at <= last.from_ns && anchor.is_none_or(|ns| last.from_ns > ns) {
             // A sibling: the parent's last step again, reseeded.
             lineage.pop();
         }
@@ -8211,6 +8580,7 @@ impl<'a> Search<'a> {
             parent: Some(parent),
             target: None,
             op: Some(op),
+            resume: false,
             is_seed: false,
         }
     }
@@ -8416,6 +8786,7 @@ impl<'a> Search<'a> {
             parent: Some(parent),
             target: Some(Target::Trigger(key)),
             op: None,
+            resume: false,
             is_seed: false,
         })
     }
@@ -8456,6 +8827,18 @@ impl<'a> Search<'a> {
                     )
                 });
         }
+    }
+
+    /// Keeps the temporal properties that a branch discarded at the campaign
+    /// cutoff had left open. Unless another branch decides them, the campaign
+    /// has not checked them and must not pass.
+    fn note_undecided(&mut self, props: &[(String, PropertyBranchObs)]) {
+        let undecided: Vec<_> = props
+            .iter()
+            .filter(|(_, p)| p.inconclusive_hits > 0)
+            .cloned()
+            .collect();
+        self.merge_properties(&undecided, true);
     }
 
     fn merge_properties(&mut self, props: &[(String, PropertyBranchObs)], count_branch: bool) {
@@ -8636,18 +9019,47 @@ impl<'a> Search<'a> {
     /// Takes a finished run in: its features into the virgin map, and the
     /// run into the corpus if it set any new one or reached a rare feature
     /// meaningfully earlier.
+    #[cfg(test)]
     fn take(&mut self, job: Job, result: RunResult) -> BranchOutcome {
+        self.take_on(0, job, result)
+    }
+
+    fn take_on(&mut self, wid: usize, mut job: Job, result: RunResult) -> BranchOutcome {
         let RunResult {
+            alternatives,
             mut outcome,
             coverage,
             trace: _,
             executed_steps,
         } = result;
+        if let Some(error) = outcome.error.take() {
+            self.alternatives
+                .observe(wid, &job.lineage, &alternatives, None);
+            return self.take_error_with_observed(job, error, alternatives);
+        }
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
         let is_root = job.parent.is_none();
         self.completed_runs += 1;
+        let explicit = job.resume || !alternatives.menus.is_empty();
+        let completed = outcome.stop != ClusterStop::TimedOut
+            && (outcome.stop != ClusterStop::MaxVirtualTime || alternatives.virtual_endpoint);
+        self.alternatives.observe(
+            wid,
+            &job.lineage,
+            &alternatives,
+            completed.then_some(outcome.passed),
+        );
+        if let Some(first) = job.lineage.first_mut() {
+            first.audits = alternatives.audits;
+            first.alternatives = alternatives.choices;
+        }
         let executed_lineage = apply_executed_lineage(&mut outcome, &job.lineage, executed_steps);
+        if let Some(prefix) = alternatives.recovery_prefix {
+            self.recovery_prefixes
+                .entry(failure_signature(&outcome))
+                .or_insert(prefix);
+        }
         if job.is_seed {
             if executed_lineage.is_empty() {
                 self.corpus_dropped += 1;
@@ -9239,8 +9651,9 @@ impl<'a> Search<'a> {
         });
         let fault_end = self.cfg.template.fault_window.end;
         let mut trigger_updates: Vec<(TriggerKey, u64)> = Vec::new();
+        let continuation = alternatives::continuation_start(&executed_lineage).max(self.root_ns);
         for &(node, hash, bucket, at_ns) in &coverage.trigger_hits {
-            if at_ns < self.root_ns || at_ns >= fault_end {
+            if at_ns < continuation || at_ns >= fault_end {
                 continue;
             }
             let key = TriggerKey { node, hash, bucket };
@@ -9365,7 +9778,7 @@ impl<'a> Search<'a> {
         }
 
         let admitted_to_corpus =
-            !executed_lineage.is_empty() && (admit_high_signal || edge_only_admitted);
+            !executed_lineage.is_empty() && (explicit || admit_high_signal || edge_only_admitted);
         if admitted_to_corpus {
             if admit_high_signal {
                 self.high_signal_corpus_entries += 1;
@@ -9442,7 +9855,10 @@ impl<'a> Search<'a> {
             novel_feature_hashes.sort_unstable();
             novel_feature_hashes.dedup();
             let id = self.corpus.len();
-            self.orders.enqueue(id, &coverage.probe_pairs);
+            if explicit {
+                self.alternatives.parents.push_back(id);
+            }
+            self.orders.enqueue(id, &coverage.probe_pairs, continuation);
             let new_probe_orders = new_orders
                 .iter()
                 .map(|p| p.describe(|h| self.names.get(&h).cloned().unwrap_or_else(|| format!("#{h:016x}"))))
@@ -9619,7 +10035,17 @@ impl<'a> Search<'a> {
     /// Takes in a run Falsim failed to make: reported with its lineage, it
     /// stops nothing, since the guest neither passed nor failed it.
     fn take_error(&mut self, job: Job, error: String) -> BranchOutcome {
+        self.take_error_with_observed(job, error, Default::default())
+    }
+
+    fn take_error_with_observed(
+        &mut self,
+        job: Job,
+        error: String,
+        observed: alternatives::Observed,
+    ) -> BranchOutcome {
         let mut outcome = BranchOutcome::errored(job.lineage, error);
+        alternatives::apply(&mut outcome, observed);
         outcome.at_ms = self.started.elapsed().as_millis() as u64;
         self.outcomes.push(outcome.clone());
         outcome
@@ -9765,6 +10191,10 @@ impl<'a> Search<'a> {
         persisted_entries.truncate(MAX_PERSISTED_CORPUS_ENTRIES);
 
         SearchResult {
+            recovery_prefixes: self.recovery_prefixes,
+            interrupted_audits: self.interrupted_audits,
+            interrupted_interventions: self.interrupted_interventions,
+            alternatives: self.alternatives.reports,
             outcomes: self.outcomes,
             corpus: self.corpus.into_iter().map(|e| e.report).collect(),
             growth: self.growth,
@@ -9814,6 +10244,7 @@ impl Drop for EphemeralWarmDir {
 }
 
 pub struct ExplorePool {
+    mode: ExploreMode,
     operations: Option<operations::Seeds>,
     workers: Vec<WorkerHandle>,
     node_count: usize,
@@ -10132,6 +10563,7 @@ impl ExplorePool {
             None
         };
         Ok(Self {
+            mode: ExploreMode::Guided,
             operations,
             workers,
             node_count: base_config.nodes.len(),
@@ -10192,6 +10624,8 @@ impl ExplorePool {
                             break;
                         };
                         let lineage = vec![LineageStep {
+                            audits: Vec::new(),
+                            alternatives: Vec::new(),
                             operations: None,
                             from_ns: root_ns,
                             seed: b.seed,
@@ -10203,7 +10637,13 @@ impl ExplorePool {
                             delayed_faults: Vec::new(),
                         }];
                         let res = worker
-                            .run(&[(root_ns, b.clone())], None, false, timeout_ms)
+                            .run(
+                                &[(root_ns, b.clone())],
+                                ChoicePlan::default(),
+                                None,
+                                false,
+                                timeout_ms,
+                            )
                             .map(|r| match r {
                                 Ok(r) => r.outcome,
                                 Err(e) => BranchOutcome::errored(lineage, e),
@@ -10248,6 +10688,7 @@ impl ExplorePool {
         cfg: &SearchConfig,
         mut on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
+        self.mode = cfg.mode;
         let first_wave = self.workers.len();
         let root_ns = self.root_ns();
         let trigger_window = Some((
@@ -10313,8 +10754,18 @@ impl ExplorePool {
                         {
                             break;
                         }
+                        let mode = if job.resume {
+                            ChoiceMode::Resume
+                        } else if job.is_seed {
+                            ChoiceMode::Seed
+                        } else if cfg.mode == ExploreMode::Guided {
+                            ChoiceMode::Guided
+                        } else {
+                            ChoiceMode::Off
+                        };
                         let mut run_out = worker.run_with_budget(
                             &steps,
+                            ChoicePlan::new(mode, &job.lineage),
                             sample_ns,
                             sancov_seen,
                             wall_timeout_ms,
@@ -10333,14 +10784,32 @@ impl ExplorePool {
                             && r.outcome.budget_cutoff
                         {
                             stop_after_budget = true;
+                            let mut state = search.lock().expect("explore search lock");
+                            state
+                                .interrupted_audits
+                                .extend(r.alternatives.interrupted_audit.take());
+                            state.interrupted_interventions.extend(
+                                r.outcome
+                                    .interventions
+                                    .iter()
+                                    .filter(|g| g.decision.is_none())
+                                    .cloned(),
+                            );
                             if discard_budget_only_timeout(&mut r.outcome) {
+                                state.note_undecided(&r.coverage.properties);
+                                state.alternatives.observe(
+                                    wid,
+                                    &job.lineage,
+                                    &r.alternatives,
+                                    None,
+                                );
                                 break;
                             }
                         }
                         let res = run_out.map(|r| {
                             let mut st = search.lock().expect("explore search lock");
                             match r {
-                                Ok(r) => st.take(job, r),
+                                Ok(r) => st.take_on(wid, job, r),
                                 Err(e) => st.take_error(job, e),
                             }
                         });
@@ -10381,7 +10850,22 @@ impl ExplorePool {
         lineages: &[Vec<LineageStep>],
         template: &BranchConfig,
         wall_timeout: Option<Duration>,
+        deadline: Option<Instant>,
+        requested: ChoiceMode,
+        recovery_prefix: Option<crate::recovery::Prefix>,
     ) -> BatchEval {
+        let mode = self.mode.controls(requested);
+        let timeout_ms = wall_timeout.map(|d| d.as_millis().max(1) as u64);
+        // Share a single absolute reduction budget across the whole batch.
+        // A cutoff cannot stand in for a reproducible per-branch timeout.
+        let budget = deadline.map(|until| {
+            falsim_vmm::monotonic_now_ns().saturating_add(
+                until
+                    .saturating_duration_since(Instant::now())
+                    .as_nanos()
+                    .min(u128::from(u64::MAX)) as u64,
+            )
+        });
         if lineages.is_empty() {
             return BatchEval {
                 outcomes: Vec::new(),
@@ -10391,7 +10875,6 @@ impl ExplorePool {
         let next_idx = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel::<Result<(usize, BranchOutcome)>>();
-        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
         let mut results: Vec<Option<BranchOutcome>> = vec![None; lineages.len()];
         let mut first_err: Option<anyhow::Error> = None;
         std::thread::scope(|s| {
@@ -10401,6 +10884,9 @@ impl ExplorePool {
                 s.spawn(move || {
                     while !stop_ref.load(Ordering::Acquire) {
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if deadline_expired(deadline) {
+                            break;
+                        }
                         let Some(lineage) = lineages.get(idx) else {
                             break;
                         };
@@ -10409,7 +10895,20 @@ impl ExplorePool {
                             .map(|st| (st.from_ns, lineage_step_branch(template, st)))
                             .collect();
                         let res = worker
-                            .run(&steps, None, false, timeout_ms)
+                            .run_with_budget(
+                                &steps,
+                                ChoicePlan {
+                                    recovery_prefix,
+                                    ..ChoicePlan::new(mode, lineage)
+                                },
+                                None,
+                                false,
+                                timeout_ms,
+                                budget,
+                                None,
+                                &[],
+                                None,
+                            )
                             .map(|r| {
                                 let outcome = match r {
                                     Ok(mut r) => {
@@ -10418,6 +10917,10 @@ impl ExplorePool {
                                             lineage,
                                             r.executed_steps,
                                         );
+                                        if r.alternatives.mismatch {
+                                            r.outcome.failure_reasons.clear();
+                                        }
+                                        alternatives::apply(&mut r.outcome, r.alternatives);
                                         r.outcome
                                     }
                                     Err(e) => BranchOutcome::errored(lineage.clone(), e),
@@ -10445,6 +10948,7 @@ impl ExplorePool {
             }
         });
         if first_err.is_none()
+            && !deadline_expired(deadline)
             && let Some(idx) = results.iter().position(Option::is_none)
         {
             first_err = Some(anyhow!("missing lineage result for candidate {idx}"));
@@ -10473,7 +10977,14 @@ impl ExplorePool {
             .workers
             .first_mut()
             .context("explore pool has no workers")?;
-        let mut res = worker.run_with_trace(&steps, None, false, timeout_ms, Some(fork_at_ns))?;
+        let mut res = worker.run_with_trace(
+            &steps,
+            ChoicePlan::new(self.mode.controls(ChoiceMode::Replay), lineage),
+            None,
+            false,
+            timeout_ms,
+            Some(fork_at_ns),
+        )?;
         if let Ok(run) = &mut res {
             apply_executed_lineage(&mut run.outcome, lineage, run.executed_steps);
         }
@@ -10505,8 +11016,7 @@ impl ExplorePool {
             0,
             on_progress,
             &mut |batch| {
-                let timeout = effective_minimize_timeout(wall_timeout, deadline);
-                self.run_lineages(batch, template, timeout)
+                self.run_lineages(batch, template, wall_timeout, deadline, ChoiceMode::Reduce, None)
             },
         );
         if summary.error.is_none()
@@ -10541,8 +11051,14 @@ impl ExplorePool {
                         started,
                         on_progress,
                         &mut |batch| {
-                            let timeout = effective_minimize_timeout(wall_timeout, deadline);
-                            self.run_lineages(batch, template, timeout)
+                            self.run_lineages(
+                                batch,
+                                template,
+                                wall_timeout,
+                                deadline,
+                                ChoiceMode::Reduce,
+                                None,
+                            )
                         },
                     );
                 }
@@ -10801,6 +11317,10 @@ impl ReproducerNodeInput {
 /// from the artifact alone (#1551, #1569, #1570, #1571).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MinimizedReproducer {
+    #[serde(default = "ExploreMode::guided")]
+    pub mode: ExploreMode,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interventions: Vec<crate::intervention::Intervention>,
     #[serde(default = "default_reproducer_version")]
     pub format_version: u32,
     pub name: String,
@@ -10863,10 +11383,16 @@ impl MinimizedReproducer {
     /// Single authority validating schema version and required immutable replay
     /// identity fields on both load and replay (#1584).
     pub fn validate(&self) -> Result<()> {
-        operations::validate_lineage(
-            &self.lineage,
-            self.warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER),
-        )?;
+        let structured = self.warm_until_signal.as_deref() == Some(RUST_OPERATIONS_BARRIER);
+        anyhow::ensure!(
+            self.mode == ExploreMode::Guided
+                || (!structured
+                    && self.interventions.is_empty()
+                    && alternatives::path(&self.lineage).is_empty()
+                    && audit::path(&self.lineage).is_empty()),
+            "flat reproducer contains guided guest controls"
+        );
+        operations::validate_lineage(&self.lineage, structured)?;
         if self.format_version != MINIMIZED_REPRODUCER_VERSION {
             bail!(
                 "unsupported minimized reproducer format_version {} (expected {})",
@@ -11221,6 +11747,7 @@ fn prepare_verified_reproducer_template(
 fn repro_expected_outcome(repro: &MinimizedReproducer) -> BranchOutcome {
     let last = repro.lineage.last();
     BranchOutcome {
+        interventions: repro.interventions.clone(),
         seed: last.map_or(repro.seed, |s| s.seed),
         schedule: last.map_or(0, |s| s.schedule),
         depth: repro.lineage.len().saturating_sub(1),
@@ -11288,7 +11815,21 @@ pub fn replay_minimized_reproducer(
         })
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
-    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None, &[], None)?;
+    let mut run = warm.run(
+        &raw_steps,
+        ChoicePlan::new(repro.mode.controls(ChoiceMode::Replay), &repro.lineage),
+        None,
+        false,
+        timeout_ms,
+        None,
+        None,
+        &[],
+        None,
+    )?;
+    anyhow::ensure!(
+        run.outcome.interventions == repro.interventions,
+        "replayed response interventions differ from the reproducer"
+    );
     apply_executed_lineage(&mut run.outcome, &repro.lineage, run.executed_steps);
     Ok(run.outcome)
 }
@@ -11336,7 +11877,21 @@ pub fn replay_minimized_reproducer_with_record(
         })
         .collect::<Result<_>>()?;
     let timeout_ms = effective_timeout.map(|d| d.as_millis() as u64);
-    let mut run = warm.run(&raw_steps, None, false, timeout_ms, None, None, &[], None)?;
+    let mut run = warm.run(
+        &raw_steps,
+        ChoicePlan::new(repro.mode.controls(ChoiceMode::Replay), &repro.lineage),
+        None,
+        false,
+        timeout_ms,
+        None,
+        None,
+        &[],
+        None,
+    )?;
+    anyhow::ensure!(
+        run.outcome.interventions == repro.interventions,
+        "replayed response interventions differ from the reproducer"
+    );
     apply_executed_lineage(&mut run.outcome, &repro.lineage, run.executed_steps);
     let outcome = run.outcome;
     drop(warm);
@@ -11346,6 +11901,7 @@ pub fn replay_minimized_reproducer_with_record(
     let recorded_run_id = if record && reproduced {
         record_failing_lineage(
             home,
+            repro.mode,
             &template,
             &repro.branch_template,
             repro.seed,
@@ -11466,10 +12022,14 @@ pub fn minimize_reproducer_artifact_with_progress(
 
     let expected = repro_expected_outcome(repro);
     // Verify the artifact reproduces on this pool before minimizing.
+    pool.mode = repro.mode;
     let initial_eval = pool.run_lineages(
         std::slice::from_ref(&repro.lineage),
         &repro.branch_template,
         effective_timeout,
+        None,
+        ChoiceMode::Replay,
+        None,
     );
     if let Some(err) = initial_eval.transport_error {
         bail!("verifying reproducer before minimization: {err}");
@@ -11480,7 +12040,9 @@ pub fn minimize_reproducer_artifact_with_progress(
         .next()
         .flatten()
         .context("verifying reproducer before minimization: missing outcome")?;
-    if !outcome_matches_failure(&initial_outcome, &expected) {
+    if initial_outcome.interventions != expected.interventions
+        || !outcome_matches_failure(&initial_outcome, &expected)
+    {
         bail!(
             "reproducer did not reproduce expected failure before minimization \
              (expected {:?}: {:?}; got {:?}: {:?})",
@@ -11527,6 +12089,7 @@ pub fn minimize_reproducer_artifact_with_progress(
         let mut updated = repro.clone();
         updated.root_ns = actual_root_ns;
         updated.lineage = min_outcome.lineage.clone();
+        updated.interventions = min_outcome.interventions.clone();
         updated.stop = min_outcome.stop;
         updated.failure_reasons = min_outcome.failure_reasons.clone();
         updated.divergence = divergence.clone();
@@ -11540,6 +12103,7 @@ pub fn minimize_reproducer_artifact_with_progress(
     let recorded_run_id = if record {
         record_failing_lineage(
             home,
+            repro.mode,
             &template,
             &repro.branch_template,
             repro.seed,
@@ -11694,11 +12258,11 @@ fn try_materialize_and_minimize_nemesis_with_progress(
         summary.error = Some(err);
         return summary;
     }
-    let Some(mut mat_out) = batch.outcomes.into_iter().next().flatten() else {
+    let Some(mat_out) = batch.outcomes.into_iter().next().flatten() else {
         return summary;
     };
     summary.trials += 1;
-    if mat_out.error.is_some() {
+    if mat_out.budget_cutoff || mat_out.error.is_some() {
         summary.incomplete = true;
         if !deadline_expired(deadline) {
             summary.error_trials += 1;
@@ -11709,9 +12273,8 @@ fn try_materialize_and_minimize_nemesis_with_progress(
         // Keep the verified pre-materialization reduction untouched.
         return summary;
     }
-    let mat_mutations = lineage_mutation_count(&materialized);
-    mat_out.lineage = materialized;
-    mat_out.depth = mat_out.lineage.len().saturating_sub(1);
+    // The worker restamps choice keys and times for the explicit faults.
+    let mat_mutations = lineage_mutation_count(&mat_out.lineage);
     let remaining = max_trials.saturating_sub(summary.trials);
     let second = minimize_lineage_with_progress(
         root_ns,
@@ -11801,7 +12364,23 @@ fn canonicalize_failure_reasons(reasons: &[String]) -> Vec<String> {
 /// independent guest failures (ignoring any synthetic host wall-timeout reason
 /// and regardless of whether the rerun completes or times out later).
 fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) -> bool {
-    if !candidate.failed() || target.failure_reasons.is_empty() || candidate.failure_reasons.is_empty() {
+    if candidate.budget_cutoff
+        || candidate
+            .interventions
+            .iter()
+            .map(|g| g.identity())
+            .ne(target.interventions.iter().map(|g| g.identity()))
+        || audit::path(&candidate.lineage)
+            .iter()
+            .map(audit::Audit::identity)
+            .ne(audit::path(&target.lineage)
+                .iter()
+                .map(audit::Audit::identity))
+        || alternatives::identity(&candidate.lineage).ne(alternatives::identity(&target.lineage))
+        || !candidate.failed()
+        || target.failure_reasons.is_empty()
+        || candidate.failure_reasons.is_empty()
+    {
         return false;
     }
     if target.budget_cutoff {
@@ -11812,16 +12391,79 @@ fn outcome_matches_failure(candidate: &BranchOutcome, target: &BranchOutcome) ->
             == canonicalize_failure_reasons(&target.failure_reasons)
 }
 
+// A cutoff is evidence of an observed failure, but not a portable stop.
+// Complete the same prefix before asking the reducer or recorder to use it.
+fn completes_cutoff(
+    candidate: &BranchOutcome,
+    prefix: &BranchOutcome,
+    confirmed: Option<crate::recovery::Prefix>,
+) -> bool {
+    let mut reasons = prefix.failure_reasons.clone();
+    if confirmed.is_some() {
+        // The worker has verified all recovery events through the cutoff.
+        // A rejected write may have shifted the conflicting group's start.
+        for reason in &mut reasons {
+            if let Some(key) = crate::recovery::conflict_key(reason)
+                && let Some(full) = candidate
+                    .failure_reasons
+                    .iter()
+                    .find(|r| crate::recovery::conflict_key(r) == Some(key))
+            {
+                reason.clone_from(full);
+            }
+        }
+    }
+    candidate.failed()
+        && !candidate.budget_cutoff
+        && candidate.stop != ClusterStop::TimedOut
+        && reasons_match_budget_cutoff(&candidate.failure_reasons, &reasons)
+        && alternatives::path(&candidate.lineage).starts_with(alternatives::path(&prefix.lineage))
+        && audit::path(&candidate.lineage).starts_with(audit::path(&prefix.lineage))
+        && candidate.interventions.len() >= prefix.interventions.len()
+        && candidate
+            .interventions
+            .iter()
+            .zip(&prefix.interventions)
+            .all(|(full, seen)| full.extends(seen))
+}
+
 fn reasons_match_budget_cutoff(candidate_reasons: &[String], target_reasons: &[String]) -> bool {
-    let cand_guest: Vec<String> = candidate_reasons
+    // The judge joins the assertions from one node in emission order.
+    // A completed run can append assertions, including repeated failures.
+    let mut remaining: Vec<_> = candidate_reasons
         .iter()
         .filter(|r| r.as_str() != crate::cluster::CLUSTER_WALL_TIMEOUT_REASON)
         .map(|r| canonicalize_failure_reason(r))
         .collect();
-    !cand_guest.is_empty()
-        && target_reasons
-            .iter()
-            .all(|t| cand_guest.contains(&canonicalize_failure_reason(t)))
+    !target_reasons.is_empty()
+        && target_reasons.iter().all(|reason| {
+            let prefix = canonicalize_failure_reason(reason);
+            let assertions = reason.starts_with("node ") && reason.contains(": step ");
+            let Some(i) = remaining.iter().position(|full| {
+                full == &prefix
+                    || (assertions
+                        && full
+                            .strip_prefix(&prefix)
+                            .is_some_and(|s| s.starts_with("; ")))
+            }) else {
+                return false;
+            };
+            remaining.swap_remove(i);
+            true
+        })
+}
+
+// A structured root and its named audits share one reducer and trial budget.
+// The program order stays fixed even when a program shrinks to zero operations.
+fn programs_mut(lineage: &mut [LineageStep]) -> impl Iterator<Item = &mut Vec<Operation>> {
+    lineage.first_mut().into_iter().flat_map(|root| {
+        root.operations.iter_mut().chain(
+            root.audits
+                .iter_mut()
+                .flat_map(|call| &mut call.variants)
+                .map(|v| &mut v.operations),
+        )
+    })
 }
 
 fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
@@ -11830,6 +12472,11 @@ fn lineage_mutation_count(lineage: &[LineageStep]) -> usize {
         .map(|s| {
             s.faults.len()
                 + s.operations.as_ref().map_or(0, Vec::len)
+                + s.audits
+                    .iter()
+                    .flat_map(|a| &a.variants)
+                    .map(|v| v.operations.len())
+                    .sum::<usize>()
                 + s.delayed_faults.len()
                 + s.force_buggify.len()
                 + usize::from(s.nemesis)
@@ -11944,6 +12591,10 @@ fn minimize_lineage_with_progress(
                 continue;
             };
             completed += 1;
+            if out.budget_cutoff {
+                *budget_exhausted = true;
+                continue;
+            }
             if out.error.is_some() {
                 if expired_after_batch {
                     *budget_exhausted = true;
@@ -11959,7 +12610,11 @@ fn minimize_lineage_with_progress(
             if !outcome_matches_failure(&out, fail) {
                 continue;
             }
-            let effective = if !out.lineage.is_empty() && out.lineage.len() < cand.len() {
+            let effective = if !out.lineage.is_empty()
+                && (out.lineage.len() < cand.len()
+                    || !alternatives::path(&cand).is_empty()
+                    || !audit::path(&cand).is_empty())
+            {
                 out.lineage.clone()
             } else {
                 cand
@@ -11995,7 +12650,17 @@ fn minimize_lineage_with_progress(
                        tested: &HashSet<Vec<LineageStep>>|
      -> Vec<Vec<LineageStep>> {
         let mut all_unique: Vec<Vec<LineageStep>> = Vec::new();
-        for c in cands {
+        for mut c in cands {
+            if !audit::path(best).is_empty() {
+                let Some(first) = c.first_mut() else { continue };
+                if first.audits.is_empty() {
+                    first.audits.clone_from(&best[0].audits);
+                }
+            }
+            if !alternatives::path(best).is_empty() {
+                let Some(first) = c.first_mut() else { continue };
+                first.alternatives.clone_from(&best[0].alternatives);
+            }
             if c.as_slice() == best || tested.contains(&c) || all_unique.contains(&c) {
                 continue;
             }
@@ -12193,33 +12858,32 @@ fn minimize_lineage_with_progress(
         }
 
         // Remove contiguous ranges of whole operations, down to singletons.
-        // A changed release invalidates any cached suffix via the branch JSON.
-        let mut width = best
-            .first()
-            .and_then(|step| step.operations.as_ref())
-            .map_or(0, Vec::len);
-        while width > 0 && transport_error.is_none() {
-            let len = best[0].operations.as_ref().expect("input root").len();
-            if len == 0 {
-                break;
-            }
-            if trials >= max_trials || deadline_expired(deadline) {
-                budget_exhausted = true;
-                break;
-            }
-            let candidates = (0..len)
-                .step_by(width)
-                .map(|start| {
-                    let mut c = best.clone();
-                    c[0].operations
-                        .as_mut()
-                        .expect("input root")
-                        .drain(start..(start + width).min(len));
-                    c
-                })
-                .collect();
-            if !run_candidates!(candidates) {
-                width /= 2;
+        // Revisit shared history after reducing each child in the fixpoint loop.
+        for index in 0..programs_mut(&mut best).count() {
+            let mut width = programs_mut(&mut best).nth(index).expect("program").len();
+            while width > 0 && transport_error.is_none() {
+                let len = programs_mut(&mut best).nth(index).expect("program").len();
+                if len == 0 {
+                    break;
+                }
+                if trials >= max_trials || deadline_expired(deadline) {
+                    budget_exhausted = true;
+                    break;
+                }
+                let candidates = (0..len)
+                    .step_by(width)
+                    .map(|start| {
+                        let mut c = best.clone();
+                        programs_mut(&mut c)
+                            .nth(index)
+                            .expect("program")
+                            .drain(start..(start + width).min(len));
+                        c
+                    })
+                    .collect();
+                if !run_candidates!(candidates) {
+                    width /= 2;
+                }
             }
         }
 
@@ -12389,7 +13053,7 @@ fn select_passing_sibling_candidates(
 
     // 1. Exact parent lineage (continuing past the fork without the failing step;
     //    for single-step failures this is the empty unbranched warm-root lineage, #1568).
-    if last.operations.is_none() {
+    if last.operations.is_none() && last.alternatives.is_empty() {
         out.push((failing[..failing.len() - 1].to_vec(), last_from));
     }
 
@@ -13152,7 +13816,23 @@ const MAX_RECORDED_FAILURE_GROUPS: usize = 16;
 /// Strips volatile guest step numbers and dynamic SDK assertion detail suffixes
 /// so runs violating the same invariant group together.
 pub fn failure_signature(outcome: &BranchOutcome) -> String {
-    let stop = format!("{:?}", outcome.stop);
+    let mut stop = format!("{:?}", outcome.stop);
+    for choice in alternatives::path(&outcome.lineage) {
+        stop.push_str(&format!(
+            " [node {} {} #{} {}]",
+            choice.node,
+            choice.menu_hash,
+            choice.index,
+            choice.value.as_json()
+        ));
+    }
+    for call in audit::path(&outcome.lineage) {
+        let digest = blake3::hash(call.identity().as_bytes());
+        stop.push_str(&format!(" [audit {} {digest}]", call.observation));
+    }
+    for intervention in &outcome.interventions {
+        stop.push_str(&format!(" [intervention {}]", intervention.identity()));
+    }
     if outcome.failure_reasons.is_empty() {
         stop
     } else {
@@ -13217,6 +13897,14 @@ fn group_failures(outcomes: &[BranchOutcome]) -> Vec<(FailureGroup, BranchOutcom
 /// Structured result returned by [`explore_cluster_spec`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ExploreReport {
+    /// Child computations interrupted by the campaign wall budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_audits: Vec<audit::Interrupted>,
+    /// Outstanding responses when the campaign wall budget interrupted a trial.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interrupted_interventions: Vec<crate::intervention::Intervention>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alternatives: Vec<AlternativeReport>,
     pub name: String,
     pub mode: String,
     pub workers: usize,
@@ -13381,6 +14069,57 @@ pub struct ExploreReport {
     pub outcomes: Vec<BranchOutcome>,
 }
 
+const NO_BRANCH_COMPLETED: &str = "no branch completed before exploration stopped";
+
+impl ExploreReport {
+    /// Temporal properties that no branch decided before it was cut off.
+    pub fn undecided_properties(&self) -> Vec<&str> {
+        self.ltl_properties(crate::scorecard::PropertyStatus::Inconclusive)
+    }
+
+    fn ltl_properties(&self, status: crate::scorecard::PropertyStatus) -> Vec<&str> {
+        self.properties
+            .iter()
+            .filter(|(_, p)| {
+                p.kind == falsim_trace::sdk::PropertyKind::Ltl
+                    && crate::scorecard::classify_property(p) == status
+            })
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
+    // Local and merged results start without a verdict. An older bridge may
+    // omit it too. Keep explicit failures even if newer details are absent.
+    pub(crate) fn finalize_verdict(&mut self) {
+        if self.total_branches == 0 {
+            self.aborted_reason.get_or_insert_with(|| NO_BRANCH_COMPLETED.into());
+        }
+        self.properties_failed |= self.strict_properties && !self.unmet_properties.is_empty();
+        self.verdict = if self.verdict == "failed"
+            || self.failed > 0
+            || self.aborted_reason.is_some()
+            || self.properties_failed
+            || !self.interrupted_audits.is_empty()
+            || !self.interrupted_interventions.is_empty()
+            || self.alternatives.iter().any(|a| !a.missing.is_empty())
+            || !self.undecided_properties().is_empty()
+            || !self
+                .ltl_properties(crate::scorecard::PropertyStatus::Fail)
+                .is_empty()
+        {
+            "failed"
+        } else if self.errors > 0
+            || !matches!(self.verdict.as_str(), "" | "passed")
+            || self.passed != self.total_branches
+        {
+            "error"
+        } else {
+            "passed"
+        }
+        .into();
+    }
+}
+
 /// Builds the exact [`BranchConfig`] for one [`LineageStep`] from `template`,
 /// shared by [`SearchState::branch`] and `--record-failure` lineage replay.
 fn lineage_step_branch(template: &BranchConfig, step: &LineageStep) -> BranchConfig {
@@ -13515,6 +14254,7 @@ fn recorded_matches_failure_with_stop(
 )]
 fn record_failing_lineage(
     home: &Home,
+    mode: ExploreMode,
     template: &PreparedClusterTemplate,
     branch_template: &BranchConfig,
     seed: u64,
@@ -13585,6 +14325,9 @@ fn record_failing_lineage(
     let remaining = |deadline: Option<Instant>| -> Option<Duration> {
         deadline.map(|dl| dl.saturating_duration_since(Instant::now()))
     };
+    if mode == ExploreMode::Guided {
+        session.expect_guided(alternatives::path(&fail.lineage), audit::path(&fail.lineage));
+    }
     if !stopped {
         for step in &fail.lineage {
             if step.from_ns > session.cluster_ns() {
@@ -13601,6 +14344,9 @@ fn record_failing_lineage(
     }
     if !stopped {
         session.advance(None, None, remaining(deadline))?;
+    }
+    if !session.exploration_consumed() || session.interventions() != fail.interventions {
+        return Ok(None);
     }
     // Validate verdict & stop before publishing so a mismatch never writes or
     // deletes another publisher's recording under `home.clusters()`.
@@ -13861,7 +14607,12 @@ pub fn explore_cluster_spec(
         trigger_probes: trigger_probes.clone(),
     };
     let started = Instant::now();
-    let found = pool.search(&cfg, on_outcome)?;
+    let mut found = pool.search(&cfg, on_outcome)?;
+    if found.outcomes.is_empty() {
+        found
+            .aborted_reason
+            .get_or_insert_with(|| NO_BRANCH_COMPLETED.into());
+    }
     let elapsed = started.elapsed();
 
     let first_failure = found.outcomes.iter().find(|o| o.failed()).cloned();
@@ -13872,9 +14623,56 @@ pub fn explore_cluster_spec(
         || opts.minimize_max_trials.is_some()
         || opts.minimize_budget.is_some())
         && found.aborted_reason.is_none();
+    // Deduplicate failing outcomes by signature in first-seen order. When
+    // `--record-failure` (or `--record-max-groups`) is enabled, record up to
+    // `record_limit` representative clusters (with keyframes), defaulting to 1
+    // (the first / minimized signature) so multi-group runs stay bounded
+    // (#1424).
+    let mut grouped = group_failures(&found.outcomes);
+    let record_limit = if opts.record_failure || opts.record_max_groups.is_some() {
+        match opts.record_max_groups {
+            Some(0) => MAX_RECORDED_FAILURE_GROUPS,
+            Some(n) => n.min(MAX_RECORDED_FAILURE_GROUPS),
+            None => 1,
+        }
+    } else {
+        0
+    };
+    let minimize_only = do_minimize && record_limit == 0 && opts.repro_out.is_none();
+    let completion_started = Instant::now();
+    let completion_deadline = opts
+        .minimize_budget
+        .filter(|_| minimize_only)
+        .map(|b| completion_started + b);
+    let needs_witness = usize::from(do_minimize || opts.repro_out.is_some()).max(record_limit);
+    for (group, representative) in grouped.iter_mut().take(needs_witness) {
+        if !representative.budget_cutoff {
+            continue;
+        }
+        let recovery_prefix = found.recovery_prefixes.get(&group.signature).copied();
+        let mut replay = pool.run_lineages(
+            std::slice::from_ref(&representative.lineage),
+            &branch_template,
+            opts.wall_timeout,
+            completion_deadline,
+            ChoiceMode::Guided,
+            recovery_prefix,
+        );
+        if let Some(Some(full)) = replay.outcomes.pop()
+            && completes_cutoff(&full, representative, recovery_prefix)
+        {
+            *representative = full;
+        }
+    }
+    let completion_ms = completion_started.elapsed().as_millis() as u64;
+    let witness = grouped.first().map(|(_, o)| o).filter(|o| !o.budget_cutoff);
     let minimized_failure = if do_minimize {
-        if let Some(fail) = first_failure.as_ref() {
-            let min_started = Instant::now();
+        if let Some(fail) = witness {
+            let min_started = if minimize_only {
+                completion_started
+            } else {
+                Instant::now()
+            };
             let orig_steps = fail.lineage.len();
             let orig_mutations = lineage_mutation_count(&fail.lineage);
             let max_trials = opts.minimize_max_trials.unwrap_or(MAX_MINIMIZE_TRIALS);
@@ -13917,6 +14715,8 @@ pub fn explore_cluster_spec(
                 let canonical_spec_dir =
                     std::fs::canonicalize(spec_dir).unwrap_or_else(|_| spec_dir.to_path_buf());
                 let repro = MinimizedReproducer {
+                    mode: opts.mode,
+                    interventions: min_outcome.interventions.clone(),
                     format_version: MINIMIZED_REPRODUCER_VERSION,
                     name: spec.name.clone(),
                     spec: spec.clone(),
@@ -13978,14 +14778,13 @@ pub fn explore_cluster_spec(
         None
     };
     let exported_reproducer_path = if let Some(out_path) = opts.repro_out.as_ref() {
-        let target_outcome = minimized_failure
-            .as_ref()
-            .map(|m| &m.outcome)
-            .or(first_failure.as_ref());
+        let target_outcome = minimized_failure.as_ref().map(|m| &m.outcome).or(witness);
         if let Some(target) = target_outcome {
             let canonical_spec_dir =
                 std::fs::canonicalize(spec_dir).unwrap_or_else(|_| spec_dir.to_path_buf());
             let repro = MinimizedReproducer {
+                mode: opts.mode,
+                interventions: target.interventions.clone(),
                 format_version: MINIMIZED_REPRODUCER_VERSION,
                 name: spec.name.clone(),
                 spec: spec.clone(),
@@ -14052,21 +14851,6 @@ pub fn explore_cluster_spec(
         0.0
     };
 
-    // Deduplicate failing outcomes by signature in first-seen order. When
-    // `--record-failure` (or `--record-max-groups`) is enabled, record up to
-    // `record_limit` representative clusters (with keyframes), defaulting to 1
-    // (the first / minimized signature) so multi-group runs stay bounded
-    // (#1424).
-    let mut grouped = group_failures(&found.outcomes);
-    let record_limit = if opts.record_failure || opts.record_max_groups.is_some() {
-        match opts.record_max_groups {
-            Some(0) => MAX_RECORDED_FAILURE_GROUPS,
-            Some(n) => n.min(MAX_RECORDED_FAILURE_GROUPS),
-            None => 1,
-        }
-    } else {
-        0
-    };
     let record_started = Instant::now();
     verification::record_groups(
         home,
@@ -14076,6 +14860,7 @@ pub fn explore_cluster_spec(
         |target| {
             record_failing_lineage(
                 home,
+                opts.mode,
                 &template,
                 &branch_template,
                 opts.seed,
@@ -14090,11 +14875,13 @@ pub fn explore_cluster_spec(
         },
     );
     let record_ms = if record_limit > 0 && !grouped.is_empty() {
-        record_started.elapsed().as_millis() as u64
+        completion_ms + record_started.elapsed().as_millis() as u64
     } else {
         0
     };
-    let minimize_ms = minimized_failure.as_ref().map_or(0, |m| m.elapsed_ms);
+    let minimize_ms = minimized_failure
+        .as_ref()
+        .map_or(if minimize_only { completion_ms } else { 0 }, |m| m.elapsed_ms);
     let failure_groups: Vec<FailureGroup> = grouped.into_iter().map(|(g, _)| g).collect();
     let recorded_run_id = failure_groups
         .first()
@@ -14103,14 +14890,6 @@ pub fn explore_cluster_spec(
     let failed = total_branches - passed - errors;
     let unmet_properties = compute_unmet_properties(&found.properties);
     let properties_failed = opts.strict_properties && !unmet_properties.is_empty();
-    let verdict = if failed > 0 || properties_failed {
-        "failed".to_string()
-    } else if errors > 0 {
-        "error".to_string()
-    } else {
-        "passed".to_string()
-    };
-
     let coverage_digest_path = if let Some(cov_path) = opts.coverage_out.as_ref() {
         let digest = found.coverage_digest.clone().unwrap_or(ExploreCoverageDigest {
             format_version: COVERAGE_DIGEST_VERSION,
@@ -14139,6 +14918,9 @@ pub fn explore_cluster_spec(
     };
 
     let mut report = ExploreReport {
+        interrupted_audits: found.interrupted_audits,
+        interrupted_interventions: found.interrupted_interventions,
+        alternatives: found.alternatives,
         name: spec.name.clone(),
         mode: opts.mode.as_str().to_string(),
         workers,
@@ -14169,7 +14951,7 @@ pub fn explore_cluster_spec(
         properties: found.properties,
         strict_properties: opts.strict_properties,
         properties_failed,
-        verdict,
+        verdict: String::new(),
         edge_pauses: found.edge_pauses,
         sched_fuzz_events: found.sched_fuzz_events,
         buggify_sites: found.buggify_sites,
@@ -14207,6 +14989,7 @@ pub fn explore_cluster_spec(
         corpus: found.corpus,
         outcomes: found.outcomes,
     };
+    report.finalize_verdict();
     if let Some(ref html_path) = opts.report_html {
         match crate::scorecard::write_campaign_scorecard_html_atomic(html_path, &report) {
             Ok(()) => {
@@ -14516,8 +15299,12 @@ pub fn merge_explore_reports(
         if recorded_run_id.is_none() && r.recorded_run_id.is_some() {
             recorded_run_id = r.recorded_run_id.clone();
         }
-        if aborted_reason.is_none() && r.aborted_reason.is_some() {
-            aborted_reason = r.aborted_reason.clone();
+        // Legacy reports may have no explicit abort. Preserve it at the
+        // shard boundary before summing counts or re-evaluating properties.
+        if aborted_reason.is_none() {
+            aborted_reason = r.aborted_reason.clone().or_else(|| {
+                (r.total_branches == 0).then(|| NO_BRANCH_COMPLETED.into())
+            });
         }
 
         max_features = max_features.max(r.features);
@@ -14631,14 +15418,18 @@ pub fn merge_explore_reports(
     let probes: Vec<String> = probes_set.into_iter().collect();
     let unmet_properties = compute_unmet_properties(&properties);
     let properties_failed = strict_properties && !unmet_properties.is_empty();
-    let verdict = if failed > 0 || properties_failed {
-        "failed".to_string()
-    } else if errors > 0 {
-        "error".to_string()
-    } else {
-        "passed".to_string()
-    };
-
+    let interrupted_audits: Vec<_> = order
+        .iter()
+        .flat_map(|&i| reports[i].interrupted_audits.clone())
+        .collect();
+    let interrupted_interventions: Vec<_> = order
+        .iter()
+        .flat_map(|&i| reports[i].interrupted_interventions.clone())
+        .collect();
+    let alternatives: Vec<_> = order
+        .iter()
+        .flat_map(|&i| reports[i].alternatives.clone())
+        .collect();
     // Copy the winning shard's reproducer artifact when `--repro-out` is requested.
     let mut reproducer_path: Option<String> = None;
     if let Some(dst) = repro_out {
@@ -14666,6 +15457,9 @@ pub fn merge_explore_reports(
     }
 
     let mut merged = ExploreReport {
+        interrupted_audits,
+        interrupted_interventions,
+        alternatives,
         name,
         mode,
         workers,
@@ -14692,7 +15486,7 @@ pub fn merge_explore_reports(
         unmet_properties,
         strict_properties,
         properties_failed,
-        verdict,
+        verdict: String::new(),
         edge_pauses,
         sched_fuzz_events,
         buggify_sites,
@@ -14736,6 +15530,7 @@ pub fn merge_explore_reports(
         corpus,
         outcomes,
     };
+    merged.finalize_verdict();
 
     if let Some(html_path) = report_html {
         match crate::scorecard::write_campaign_scorecard_html_atomic(html_path, &merged) {
@@ -14804,6 +15599,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_branch_discarded_at_the_cutoff_leaves_its_open_properties() {
+        let cfg = config(ExploreMode::Guided);
+        let mut search = Search::new(&cfg, 0, 1, 1);
+        let property = |kind, open: u64| PropertyBranchObs {
+            kind,
+            must_hit: true,
+            registered: true,
+            hits: 1,
+            true_hits: 0,
+            false_hits: 0,
+            inconclusive_hits: open,
+        };
+        use falsim_trace::sdk::PropertyKind::{Ltl, Sometimes};
+        search.note_undecided(&[
+            ("open".into(), property(Ltl, 1)),
+            ("seen".into(), property(Sometimes, 0)),
+        ]);
+        assert_eq!(search.properties.len(), 1);
+        let open = &search.properties["open"];
+        assert_eq!((open.inconclusive_hits, open.branches_inconclusive), (1, 1));
+    }
+
+    #[test]
     fn read_frame_rejects_non_protocol_stdout() {
         let mut garbage: &[u8] = b"not an explore frame\n";
         let err = read_frame::<_, ExploreResp>(&mut garbage)
@@ -14851,6 +15669,8 @@ mod tests {
     fn run_results_round_trip_through_the_worker_pipe() {
         let mut errored = BranchOutcome::errored(
             vec![LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 5,
                 seed: 1,
@@ -14867,6 +15687,8 @@ mod tests {
         let mut forced = result(&[(feature(3), 9)], 10);
         forced.coverage.max_values.push((0, 77, 42, 8));
         forced.outcome.lineage = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: Some(vec![serde_json::json!({"put": [12, "abc"]}).into()]),
             from_ns: 1,
             seed: 2,
@@ -14927,6 +15749,7 @@ mod tests {
         budget_cut.outcome.failure_reasons = vec!["node n0: failed assertion x".into()];
         for run in [
             RunResult {
+                alternatives: Default::default(),
                 outcome: errored,
                 coverage: RunCoverage::default(),
                 trace: None,
@@ -14959,6 +15782,7 @@ mod tests {
             write_frame(
                 &mut buf,
                 &ExploreReq::Run {
+                    plan: Default::default(),
                     steps: vec![(0, "{}".into())],
                     sample_ns: Some(1_000_000),
                     sancov_seen: true,
@@ -15042,7 +15866,9 @@ mod tests {
 
     fn result(features: &[(Feature, u64)], end_ns: u64) -> RunResult {
         RunResult {
+            alternatives: Default::default(),
             outcome: BranchOutcome {
+                interventions: Vec::new(),
                 seed: 0,
                 schedule: 0,
                 passed: true,
@@ -15072,12 +15898,139 @@ mod tests {
         }
     }
 
+    #[test]
+    fn shared_choice_reports_keep_one_owner_and_ignore_prefix_triggers() {
+        let cfg = config(ExploreMode::Guided);
+        let mut search = Search::new(&cfg, 0, 2, 2);
+        let job = search.next_job().unwrap();
+        let mut run = result(&[(feature(3), 10)], 200);
+        run.outcome.stop = ClusterStop::MaxVirtualTime;
+        run.alternatives.virtual_endpoint = true;
+        run.coverage.trigger_hits.push((0, 3, 1, 10));
+        run.alternatives.choices.push(Choice {
+            node: 0,
+            at_ns: 100,
+            index: 1,
+            value: serde_json::json!("second").into(),
+            menu_hash: "a".repeat(64),
+            checkpoint: "b".repeat(64),
+        });
+        run.alternatives.menus.push((
+            0,
+            vec![
+                serde_json::json!("first").into(),
+                serde_json::json!("second").into(),
+            ],
+        ));
+        search
+            .alternatives
+            .observe(1, &job.lineage, &run.alternatives, None);
+        search.take_on(0, job, run);
+        assert!(search.trigger_frontier.is_empty());
+        assert_eq!(search.alternatives.reports.len(), 1);
+        assert_eq!(search.alternatives.reports[0].missing, [0]);
+        assert_eq!(search.alternatives.reserved(), 1);
+        assert!(search.alternatives.next(0).is_none());
+        let sibling = search.alternatives.next(1).unwrap();
+        assert_eq!(sibling.lineage[0].alternatives[0].index, 0);
+        let mut other = result(&[], 200);
+        other.outcome.stop = ClusterStop::MaxVirtualTime;
+        other.outcome.passed = false;
+        other
+            .outcome
+            .failure_reasons
+            .push("failed assertion".into());
+        other.alternatives.virtual_endpoint = true;
+        other
+            .alternatives
+            .choices
+            .clone_from(&sibling.lineage[0].alternatives);
+        search.take_on(1, sibling, other);
+        let report = &search.alternatives.reports[0];
+        assert!(report.missing.is_empty());
+        assert_eq!(report.choices[0].failed, 1);
+        assert_eq!(report.choices[1].passed, 1);
+    }
+
+    #[test]
+    fn empty_direct_seed_is_dropped_before_scheduling() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.seed_lineages.push(vec![]);
+        let mut search = Search::new(&cfg, 0, 1, 1);
+        assert_eq!(search.corpus_dropped, 1);
+        assert!(!search.next_job().unwrap().lineage.is_empty());
+    }
+
+    #[test]
+    fn pre_choice_hits_cannot_fill_the_continuation_sample() {
+        let mut observed = alternatives::Observed::default();
+        observed.choices.push(Choice {
+            node: 0,
+            at_ns: 1000,
+            index: 0,
+            value: serde_json::json!(0).into(),
+            menu_hash: "a".repeat(64),
+            checkpoint: "b".repeat(64),
+        });
+        let candidates = (0..512).map(|i| (0, i, 1, i)).chain([(0, 42, 1, 1001)]);
+        let selected = select_bounded_trigger_hits(
+            candidates,
+            observed.trigger_window((0, 2000)),
+            MAX_TRIGGER_HITS_PER_RUN,
+        );
+        assert_eq!(selected, [(0, 42, 1, 1001)]);
+    }
+
     fn feature(probe: u16) -> Feature {
         Feature {
             node: 0,
             point: Point::Probe(u64::from(probe)),
             bucket: 1,
         }
+    }
+
+    #[test]
+    fn explicit_choices_need_no_coverage_and_keep_their_worker_and_inputs() {
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 4;
+        let seeds = operations::Seeds::parse("[[1,2]]").unwrap();
+        let mut search = Search::new_with_disks(&cfg, 0, 2, 1, vec![], Some(&seeds));
+        let root = search.next_job().unwrap();
+        let mut first = result(&[], 100);
+        let values = vec![
+            Operation::from(serde_json::json!("A")),
+            Operation::from(serde_json::json!("B")),
+        ];
+        first.alternatives.menus.push((0, values.clone()));
+        first.alternatives.choices.push(Choice {
+            at_ns: 50,
+            node: 0,
+            index: 0,
+            value: values[0].clone(),
+            checkpoint: "a".repeat(64),
+            menu_hash: "b".repeat(64),
+        });
+        let mut a = search.take_on(1, root, first);
+        assert!(search.alternatives.next(0).is_none());
+        let sibling = search.next_job_in_burst(1, &mut None, 1).unwrap();
+        assert!(sibling.resume);
+        let mut second = result(&[], 100);
+        second.alternatives.choices = sibling.lineage[0].alternatives.clone();
+        let mut b = search.take_on(1, sibling, second);
+        assert_eq!(search.corpus.len(), 2);
+        assert_eq!(a.seed, b.seed);
+        assert!(search.alternatives.reports[0].missing.is_empty());
+        for expected in [&a, &b] {
+            let child = search.next_job().unwrap();
+            assert_eq!(child.lineage[0], expected.lineage[0]);
+            assert!(child.lineage[1].from_ns >= 50);
+        }
+        for outcome in [&mut a, &mut b] {
+            outcome.passed = false;
+            outcome.failure_reasons.push("same assertion".into());
+        }
+        assert!(!outcome_matches_failure(&a, &b));
+        assert_eq!(group_failures(&[a, b]).len(), 2);
     }
 
     #[test]
@@ -15304,6 +16257,8 @@ mod tests {
         assert_eq!(
             first.lineage,
             [LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 50,
                 seed: 10,
@@ -15634,18 +16589,54 @@ mod tests {
         assert_eq!(s.corpus.len(), 5);
     }
 
+    #[test]
+    fn audit_dispatch_keeps_engine_errors_out_of_guest_responses() {
+        let mut control = ControlDispatch::default();
+        let fail = || Err::<(), _>(anyhow!("restart template I/O failure"));
+        assert!(control.engine_result(fail()).is_err());
+        assert!(control.error.take().is_none());
+        control.deadline = Some(Instant::now() + Duration::from_secs(30));
+        let invalid = anyhow!(falsim_vmm::cluster::FaultRejection::DuringRecovery);
+        assert!(control.engine_result::<()>(Err(invalid)).is_err());
+        assert!(control.error.take().is_none());
+        let response = control.engine_result(fail()).unwrap_err();
+        assert_eq!(response.to_string(), "audit control failed");
+        assert_eq!(
+            control.error.take().unwrap().to_string(),
+            "restart template I/O failure"
+        );
+        control.deadline = Some(Instant::now());
+        assert!(control.engine_result(fail()).is_err());
+        assert!(control.error.take().is_none());
+    }
+
     /// A run Falsim failed to make is reported with its lineage and stops
     /// nothing; the guest's own failure stops the search.
     #[test]
     fn an_errored_run_is_reported_and_the_search_goes_on() {
         let cfg = config(ExploreMode::Flat);
         let mut s = Search::new(&cfg, 0, 1, 1);
-        let job = s.next_job().expect("a job");
+        let mut job = s.next_job().expect("a job");
         let lineage = job.lineage.clone();
+        let audit = audit::Audit {
+            rejection: Some("invalid audit: stale".into()),
+            node: 0,
+            observation: "prior".into(),
+            request_hash: "a".repeat(64),
+            at_ns: 50,
+            variants: Vec::new(),
+        };
+        job.lineage[0].audits.push(audit.clone());
         let out = s.take_error(job, "cluster scheduler made no progress".into());
         assert_eq!(out.lineage, lineage);
         assert!(!out.failed());
-        assert!(s.next_job().is_some());
+        let mut job = s.next_job().unwrap();
+        job.lineage[0].audits.push(audit.clone());
+        let mut observed = alternatives::Observed::default();
+        observed.audits.push(audit::Audit { at_ns: 10, ..audit });
+        let actual = s.take_error_with_observed(job, "io".into(), observed);
+        assert_eq!(actual.lineage[0].audits.len(), 1);
+        assert_eq!(actual.lineage[0].audits[0].at_ns, 10);
     }
 
     /// The search stops at its run budget and at its first failure.
@@ -16369,6 +17360,8 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let step = LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 75_000_000,
             seed: 42,
@@ -16700,7 +17693,17 @@ mod tests {
             };
             let raw = vec![(warm.root_ns, serde_json::to_string(&b).unwrap())];
             let res = warm
-                .run(&raw, None, false, Some(30_000), None, None, &[], None)
+                .run(
+                    &raw,
+                    ChoicePlan::default(),
+                    None,
+                    false,
+                    Some(30_000),
+                    None,
+                    None,
+                    &[],
+                    None,
+                )
                 .expect("branch run");
             assert!(
                 !res.outcome.passed,
@@ -17082,6 +18085,8 @@ mod tests {
 
         let original = vec![
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 50_000_000,
                 seed: 1,
@@ -17093,6 +18098,8 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 90_000_000,
                 seed: 2,
@@ -17104,6 +18111,8 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 140_000_000,
                 seed: 3,
@@ -17120,6 +18129,7 @@ mod tests {
         ];
 
         let mk_outcome = |lineage: &[LineageStep], failed: bool, reason: &str| BranchOutcome {
+            interventions: Vec::new(),
             seed: lineage.last().map_or(0, |s| s.seed),
             schedule: lineage.last().map_or(0, |s| s.schedule),
             passed: !failed,
@@ -17222,6 +18232,8 @@ mod tests {
         // revisiting Pass 1 drops step 0 cleanly.
         let fixpoint_orig = vec![
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 50_000_000,
                 seed: 1,
@@ -17233,6 +18245,8 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 90_000_000,
                 seed: 2,
@@ -17270,6 +18284,8 @@ mod tests {
     #[test]
     fn minimize_lineage_removes_coupled_buggify_and_reports_errors_and_budget() {
         let original = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 50_000_000,
             seed: 7,
@@ -17281,6 +18297,7 @@ mod tests {
             delayed_faults: Vec::new(),
         }];
         let fail = BranchOutcome {
+            interventions: Vec::new(),
             seed: 7,
             schedule: 7,
             passed: false,
@@ -17347,6 +18364,8 @@ mod tests {
     #[test]
     fn minimize_lineage_rejects_different_failure_reason_and_respects_budget() {
         let mk_step = |from_ns: u64, seed: u64| LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns,
             seed,
@@ -17359,6 +18378,7 @@ mod tests {
         };
         let original = vec![mk_step(50_000_000, 1), mk_step(100_000_000, 2)];
         let fail = BranchOutcome {
+            interventions: Vec::new(),
             seed: 2,
             schedule: 2,
             passed: false,
@@ -17379,6 +18399,27 @@ mod tests {
             error: None,
             max_probes: BTreeMap::new(),
         };
+
+        let mut timeout = fail.clone();
+        timeout.stop = ClusterStop::TimedOut;
+        timeout.failure_reasons = vec![crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into()];
+        let mut limited = timeout.clone();
+        limited.budget_cutoff = true;
+        assert!(!outcome_matches_failure(&limited, &timeout));
+        let interrupted =
+            minimize_lineage_with(50_000_000, &timeout, 8, None, &mut |batch| BatchEval {
+                outcomes: batch
+                    .iter()
+                    .map(|lin| {
+                        let mut out = limited.clone();
+                        out.lineage.clone_from(lin);
+                        Some(out)
+                    })
+                    .collect(),
+                transport_error: None,
+            });
+        assert!(interrupted.incomplete);
+        assert_eq!(interrupted.outcome.lineage, original);
 
         // Any shrunk candidate triggers a different failure ("bug B"), so the
         // minimizer must reject it and keep the original 2-step lineage.
@@ -17760,6 +18801,8 @@ mod tests {
     #[test]
     fn select_passing_siblings_and_atomic_reproducer_roundtrip() {
         let s0 = LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 50_000_000,
             seed: 1,
@@ -17771,6 +18814,8 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let s1 = LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 200_000_000,
             seed: 2,
@@ -17782,6 +18827,8 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let s1_earlier_pass = LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 120_000_000,
             seed: 9,
@@ -17793,6 +18840,7 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let passing_sibling = BranchOutcome {
+            interventions: Vec::new(),
             seed: 9,
             schedule: 9,
             passed: true,
@@ -17830,6 +18878,8 @@ mod tests {
         // Single-step failure with no faults/nemesis/buggify must still try the
         // empty unbranched warm-root parent (#1568).
         let single_quiet = LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 50_000_000,
             seed: 4,
@@ -17879,6 +18929,8 @@ mod tests {
             ..BranchConfig::default()
         };
         let repro = MinimizedReproducer {
+            mode: ExploreMode::Guided,
+            interventions: Vec::new(),
             format_version: MINIMIZED_REPRODUCER_VERSION,
             name: "demo".into(),
             spec,
@@ -17931,6 +18983,15 @@ mod tests {
         structured.lineage[0].operations = Some(seeds.sequences[0].clone());
         write_reproducer_atomic(&out_path, &structured).unwrap();
         let reloaded = MinimizedReproducer::load(&out_path).unwrap();
+        let mut flat = reloaded.clone();
+        flat.mode = ExploreMode::Flat;
+        assert!(flat.validate().unwrap_err().to_string().contains("flat reproducer"));
+        flat.lineage[0].operations = Some(Vec::new());
+        assert!(flat.validate().is_err());
+        flat.warm_until_signal = None;
+        assert!(flat.validate().is_err());
+        flat.lineage[0].operations = None;
+        flat.validate().unwrap();
         for r in [&structured, &reloaded] {
             let branch = lineage_step_branch(&r.branch_template, &r.lineage[0]);
             let FaultKind::ControlRelease { body, .. } = &branch.faults[0] else {
@@ -17996,6 +19057,7 @@ mod tests {
     #[test]
     fn budget_timeout_preserves_independent_observed_failures_and_matches_reruns() {
         let mut pure_timeout = BranchOutcome {
+            interventions: Vec::new(),
             seed: 1,
             schedule: 1,
             passed: false,
@@ -18022,6 +19084,7 @@ mod tests {
         );
 
         let mut with_assertion = BranchOutcome {
+            interventions: Vec::new(),
             failure_reasons: vec![
                 "node n0: failed assertion invariant_x".into(),
                 crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into(),
@@ -18041,12 +19104,39 @@ mod tests {
 
         // Unconstrained rerun that finishes cleanly with the same assertion must match.
         let completed_rerun = BranchOutcome {
+            interventions: Vec::new(),
             stop: ClusterStop::Completed,
             budget_cutoff: false,
             failure_reasons: vec!["node n0: failed assertion invariant_x".into()],
             ..with_assertion.clone()
         };
         assert!(outcome_matches_failure(&completed_rerun, &with_assertion));
+        assert!(completes_cutoff(&completed_rerun, &with_assertion, None));
+        assert!(!completes_cutoff(&with_assertion, &with_assertion, None));
+
+        // Only cutoff completion can use worker-confirmed prefix evidence.
+        let mut partial = with_assertion.clone();
+        partial.failure_reasons.push("recovery: k: no linearizable register history at 1 ns".into());
+        let mut full = completed_rerun.clone();
+        full.failure_reasons.push("recovery: k: no linearizable register history at 2 ns".into());
+        let confirmed = Some(crate::recovery::Prefix::capture(&[], 0));
+        assert!(!completes_cutoff(&full, &partial, None));
+        assert!(completes_cutoff(&full, &partial, confirmed));
+        let mut changed = full.clone();
+        changed.failure_reasons[1] = "recovery: k: no linearizable register history at 3 ns".into();
+        assert!(!outcome_matches_failure(&changed, &full));
+        changed.failure_reasons[1] = "recovery: other: no linearizable register history at 2 ns".into();
+        assert!(!completes_cutoff(&changed, &partial, confirmed));
+        full.failure_reasons.remove(0);
+        assert!(!completes_cutoff(&full, &partial, confirmed));
+        assert!(matches!(
+            ExploreMode::Flat.controls(ChoiceMode::Replay),
+            ChoiceMode::Off
+        ));
+        assert!(matches!(
+            ExploreMode::Guided.controls(ChoiceMode::Replay),
+            ChoiceMode::Replay
+        ));
         assert!(recorded_matches_failure_with_stop(
             &ClusterVerdict::Failed {
                 reasons: completed_rerun.failure_reasons.clone(),
@@ -18055,8 +19145,37 @@ mod tests {
             &with_assertion,
         ));
 
+        let mut partial = with_assertion.clone();
+        let mut full = completed_rerun.clone();
+        partial
+            .interventions
+            .push(crate::intervention::Intervention {
+                driver: 0,
+                driver_boot: 1,
+                node: "peer".into(),
+                site: "reply".into(),
+                filter: serde_json::json!({}).into(),
+                armed_at_ns: 1,
+                hit: Some(crate::intervention::Hit {
+                    boot: 1,
+                    seq: 3,
+                    at_ns: 5,
+                    context: serde_json::json!({"id":7}).into(),
+                }),
+                decision: None,
+                decided_at_ns: None,
+            });
+        full.interventions.clone_from(&partial.interventions);
+        full.interventions[0].decision = Some(falsim_trace::intervention::ResponseAction::Deliver);
+        full.interventions[0].decided_at_ns = Some(20);
+        assert!(completes_cutoff(&full, &partial, None));
+        assert!(!outcome_matches_failure(&full, &partial));
+        full.interventions[0].hit.as_mut().unwrap().boot += 1;
+        assert!(!completes_cutoff(&full, &partial, None));
+
         // Unconstrained rerun that hits wall_timeout after emitting the same assertion must also match.
         let timed_out_rerun = BranchOutcome {
+            interventions: Vec::new(),
             stop: ClusterStop::TimedOut,
             budget_cutoff: false,
             failure_reasons: vec![
@@ -18076,6 +19195,7 @@ mod tests {
 
         // Timeout-only rerun without the guest assertion must NOT match.
         let timeout_only_rerun = BranchOutcome {
+            interventions: Vec::new(),
             stop: ClusterStop::TimedOut,
             budget_cutoff: false,
             failure_reasons: vec![crate::cluster::CLUSTER_WALL_TIMEOUT_REASON.into()],
@@ -18755,6 +19875,8 @@ mod tests {
     fn nemesis_materialization_and_ddmin_shrinks_large_fault_trace_to_minimal_pair() {
         let root_ns = 100_000_000u64;
         let orig_step = LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: root_ns,
             seed: 5,
@@ -18766,6 +19888,7 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let fail = BranchOutcome {
+            interventions: Vec::new(),
             seed: 5,
             schedule: 7,
             passed: false,
@@ -18821,6 +19944,7 @@ mod tests {
             });
             let failed = has_nem || (has_crash && has_restart);
             BranchOutcome {
+                interventions: Vec::new(),
                 passed: !failed,
                 failure_reasons: if failed {
                     fail.failure_reasons.clone()
@@ -18873,6 +19997,8 @@ mod tests {
     fn nemesis_materialization_preserves_verified_reduction_on_mismatch() {
         let root_ns = 50_000_000u64;
         let orig = LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: root_ns,
             seed: 1,
@@ -18884,6 +20010,7 @@ mod tests {
             delayed_faults: Vec::new(),
         };
         let fail = BranchOutcome {
+            interventions: Vec::new(),
             seed: 1,
             schedule: 2,
             passed: false,
@@ -18926,6 +20053,7 @@ mod tests {
                     .iter()
                     .map(|c| {
                         Some(BranchOutcome {
+                            interventions: Vec::new(),
                             passed: true,
                             failure_reasons: Vec::new(),
                             lineage: c.clone(),
@@ -18944,6 +20072,7 @@ mod tests {
     #[test]
     fn group_failures_deduplicates_by_signature_in_first_seen_order() {
         let mk = |seed: u64, passed: bool, reasons: Vec<&str>, error: Option<&str>| BranchOutcome {
+            interventions: Vec::new(),
             seed,
             schedule: seed,
             passed,
@@ -19012,6 +20141,35 @@ mod tests {
     }
 
     #[test]
+    fn cutoff_matches_only_an_ordered_prefix_of_the_same_nodes_assertions() {
+        let a = "node d: step 1: always \"A\" failed".to_string();
+        let aa = format!("{a}; step 3: always \"A\" failed");
+        let ab = format!("{a}; step 3: always \"B\" failed");
+        let prefix = std::slice::from_ref(&a);
+        assert!(reasons_match_budget_cutoff(
+            std::slice::from_ref(&aa),
+            prefix
+        ));
+        assert!(reasons_match_budget_cutoff(
+            std::slice::from_ref(&ab),
+            prefix
+        ));
+        assert!(!reasons_match_budget_cutoff(prefix, &[aa]));
+        assert!(!reasons_match_budget_cutoff(
+            &[ab.replace("node d", "node x")],
+            prefix
+        ));
+        assert!(!reasons_match_budget_cutoff(
+            &[ab.replace('A', "B")],
+            prefix
+        ));
+        assert!(!reasons_match_budget_cutoff(
+            prefix,
+            &[a.clone(), a.clone()]
+        ));
+    }
+
+    #[test]
     fn canonicalize_failure_reason_allows_ddmin_and_dedup_across_shifted_assertion_steps() {
         let root_ns = 100_000_000u64;
         let mut faults = Vec::new();
@@ -19024,6 +20182,8 @@ mod tests {
             faults.push((k * 50_000_000, f));
         }
         let step = LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: root_ns,
             seed: 47,
@@ -19035,6 +20195,7 @@ mod tests {
             delayed_faults: faults,
         };
         let fail = BranchOutcome {
+            interventions: Vec::new(),
             seed: 47,
             schedule: 5,
             passed: false,
@@ -19091,6 +20252,7 @@ mod tests {
                         ]
                     };
                     Some(BranchOutcome {
+                        interventions: Vec::new(),
                         passed: false,
                         failure_reasons: reasons,
                         lineage: cand.clone(),
@@ -19580,6 +20742,8 @@ mod tests {
     #[test]
     fn legacy_reproducer_and_minimized_failure_json_decode_without_new_fields() {
         let mut repro = MinimizedReproducer {
+            mode: ExploreMode::Guided,
+            interventions: Vec::new(),
             format_version: MINIMIZED_REPRODUCER_VERSION,
             name: "legacy".into(),
             spec: ClusterSpecFile {
@@ -19763,6 +20927,8 @@ mod tests {
         let root_ns = 50_000_000u64;
         let orig = vec![
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 80_000_000,
                 seed: 1,
@@ -19774,6 +20940,8 @@ mod tests {
                 delayed_faults: vec![(10_000_000, BranchFault::Pause { node: 0 })],
             },
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 120_000_000,
                 seed: 2,
@@ -19786,6 +20954,7 @@ mod tests {
             },
         ];
         let fail = BranchOutcome {
+            interventions: Vec::new(),
             seed: 2,
             schedule: 2,
             passed: false,
@@ -19854,6 +21023,8 @@ mod tests {
         // Per-candidate errors (e.g. wall timeouts) must NOT be memoized in
         // `tested` so a subsequent round can retry and accept the reduction.
         let one_step = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 80_000_000,
             seed: 3,
@@ -19994,6 +21165,9 @@ mod tests {
 
         let make_report = |shard_idx: usize, passed: usize, failed: usize, probes: &[&str], unreached: &[&str]| {
             ExploreReport {
+                interrupted_audits: Vec::new(),
+                interrupted_interventions: Vec::new(),
+                alternatives: Vec::new(),
                 name: "demo".into(),
                 mode: "guided".into(),
                 workers: 2,
@@ -20098,6 +21272,82 @@ mod tests {
                 outcomes: Vec::new(),
             }
         };
+
+        let mut empty = make_report(1, 0, 0, &[], &[]);
+        empty.verdict.clear();
+        let passing = make_report(1, 2, 0, &[], &[]);
+        for (input, expected) in [
+            ("", "passed"),
+            ("passed", "passed"),
+            ("failed", "failed"),
+            ("error", "error"),
+            ("unknown", "error"),
+        ] {
+            let mut remote = passing.clone();
+            remote.verdict = input.into();
+            remote.finalize_verdict();
+            assert_eq!(remote.verdict, expected);
+        }
+        // A property no branch decided is not checked. Another shard can
+        // decide it, and a violation always wins.
+        let ltl = |passes: u64, open: u64, violations: u64| {
+            let mut report = passing.clone();
+            report.verdict.clear();
+            let summary = PropertySummary {
+                kind: falsim_trace::sdk::PropertyKind::Ltl,
+                must_hit: true,
+                registered: true,
+                hits: 1,
+                true_hits: passes,
+                false_hits: violations,
+                inconclusive_hits: open,
+                branches_hit: 1,
+                branches_true: 0,
+                branches_false: 0,
+                branches_inconclusive: 0,
+            };
+            report.properties.insert("recovers".into(), summary);
+            report
+        };
+        for (input, expected) in [
+            (ltl(0, 1, 0), "failed"),
+            (ltl(1, 1, 0), "passed"),
+            (ltl(1, 0, 1), "failed"),
+        ] {
+            let mut report = input;
+            report.finalize_verdict();
+            assert_eq!(report.verdict, expected);
+        }
+        let mut open = ltl(0, 1, 0);
+        open.finalize_verdict();
+        assert_eq!(open.undecided_properties(), ["recovers"]);
+        let merged = merge_explore_reports(&[open, ltl(1, 0, 0)], &[], None, None, &[]).unwrap();
+        assert_eq!(merged.verdict, "passed");
+        let mut partial = passing.clone();
+        partial.passed -= 1;
+        partial.finalize_verdict();
+        assert_eq!(partial.verdict, "error");
+        let mut strict = make_report(0, 1, 0, &[], &[]);
+        strict.properties_failed = false;
+        strict.verdict.clear();
+        strict.finalize_verdict();
+        assert_eq!(strict.verdict, "failed");
+        let merge = |reports: &[ExploreReport]| {
+            merge_explore_reports(reports, &[], None, None, &[]).unwrap()
+        };
+        let once = merge(std::slice::from_ref(&empty));
+        for input in [empty, once] {
+            let mixed = merge(&[passing.clone(), input]);
+            assert_eq!(mixed.verdict, "failed");
+            assert_eq!(mixed.aborted_reason.as_deref(), Some(NO_BRANCH_COMPLETED));
+            assert_eq!(merge(&[mixed, passing.clone()]).verdict, "failed");
+        }
+        let mut explicit = passing.clone();
+        explicit.aborted_reason = Some("stopped".into());
+        assert_eq!(merge(&[explicit]).aborted_reason.as_deref(), Some("stopped"));
+        // Strict coverage is established by the union of the shards.
+        let missing_property = make_report(0, 1, 0, &[], &[]);
+        assert_eq!(merge(&[missing_property, passing]).verdict, "passed");
 
         let r0_path = dir.join("r0.json");
         let r1_path = dir.join("r1.json");
@@ -20419,6 +21669,8 @@ mod tests {
         // first and rebase onto current_root_ns (including absolute ClogNode
         // deadlines), while invalid entries drop cleanly.
         let step = |from_ns, seed, nemesis, faults: Vec<BranchFault>| LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns,
             seed,
@@ -20590,6 +21842,8 @@ mod tests {
         // - Rejects BUGGIFY step when buggify_enabled=false, SetEdgePause when
         //   edge_pause_adaptive=false, and ineligible (driver) node targets.
         let buggify_step = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 20_000_000,
             seed: 1,
@@ -20605,6 +21859,8 @@ mod tests {
                 .is_none()
         );
         let ep_step = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 20_000_000,
             seed: 1,
@@ -20628,6 +21884,8 @@ mod tests {
         );
         // Reject SetEdgePause with adaptive=false even when adaptive mode is on (#8284).
         let ep_uniform_step = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 20_000_000,
             seed: 1,
@@ -20820,6 +22078,7 @@ mod tests {
             step(75_000_000, 2, true, vec![BranchFault::Pause { node: 1 }]),
         ];
         let fail_outcome = BranchOutcome {
+            interventions: Vec::new(),
             seed: 2,
             schedule: 1,
             passed: false,
@@ -21174,20 +22433,21 @@ mod tests {
         // Lineage minimization retains a required ReplaceNode while stripping noise.
         let required = BranchFault::ReplaceNode { node: 1 };
         let reason = "node n0: lost committed key after replacement".to_string();
-        let original = vec![
-            LineageStep {
-                operations: None,
-                from_ns: 50_000_000,
-                seed: 1,
-                schedule: 1,
-                buggify: false,
-                nemesis: false,
-                force_buggify: Vec::new(),
-                faults: vec![BranchFault::Pause { node: 0 }, required.clone()],
-                delayed_faults: vec![(10_000_000, BranchFault::Heal)],
-            },
-        ];
+        let original = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
+            operations: None,
+            from_ns: 50_000_000,
+            seed: 1,
+            schedule: 1,
+            buggify: false,
+            nemesis: false,
+            force_buggify: Vec::new(),
+            faults: vec![BranchFault::Pause { node: 0 }, required.clone()],
+            delayed_faults: vec![(10_000_000, BranchFault::Heal)],
+        }];
         let mk = |lin: &[LineageStep], failed: bool| BranchOutcome {
+            interventions: Vec::new(),
             seed: lin.last().map_or(0, |s| s.seed),
             schedule: lin.last().map_or(0, |s| s.schedule),
             passed: !failed,
@@ -21631,6 +22891,8 @@ mod tests {
 
         // Persisted corpus rejects StallDisk on diskless node 0, accepts on disk-backed node 1.
         let bad_seed = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 10_000_000,
             seed: 1,
@@ -21645,6 +22907,8 @@ mod tests {
             delayed_faults: Vec::new(),
         }];
         let good_seed = vec![LineageStep {
+            audits: Vec::new(),
+            alternatives: Vec::new(),
             operations: None,
             from_ns: 10_000_000,
             seed: 1,
@@ -21697,6 +22961,8 @@ mod tests {
         });
         multi_cfg.seed_lineages = vec![vec![
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 10_000_000,
                 seed: 10,
@@ -21708,6 +22974,8 @@ mod tests {
                 delayed_faults: Vec::new(),
             },
             LineageStep {
+                audits: Vec::new(),
+                alternatives: Vec::new(),
                 operations: None,
                 from_ns: 200_000_000,
                 seed: 11,
@@ -22183,6 +23451,7 @@ mod tests {
                 parent: None,
                 target: None,
                 op: None,
+                resume: false,
                 is_seed: false,
             };
             let mut r = result(
@@ -22618,6 +23887,7 @@ mod tests {
                 parent: None,
                 target: None,
                 op: None,
+                resume: false,
                 is_seed: false,
             };
             let mut rr = result(&[], 100);
@@ -22744,6 +24014,9 @@ mod tests {
         // Verify load_explore_report and merge_explore_reports both preserve
         // recovered legacy counts and explicit sampled counts.
         let mut base_report = ExploreReport {
+            interrupted_audits: Vec::new(),
+            interrupted_interventions: Vec::new(),
+            alternatives: Vec::new(),
             name: "legacy-edge-count".into(),
             mode: "guided".into(),
             workers: 1,

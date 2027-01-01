@@ -1975,16 +1975,14 @@ impl crate::Machine {
         active_counters_len_in(ctrl, info.size as usize)
     }
 
-    /// Copies the claimed SanCov counter slice only when guest code actively
-    /// reads counters for control-flow decisions (`libvoidstar.so` v2 leases
-    /// or adaptive edge pausing); returns `None` for all standard write-only
-    /// SanCov workloads.
-    pub(crate) fn snapshot_coverage_counters_if_needed(&self) -> Option<Vec<u8>> {
+    /// Continuations need the parent's edge counts even when the guest
+    /// only writes them. Normal warm roots still skip write-only counters.
+    pub(crate) fn snapshot_coverage_counters(&self, continuation: bool) -> Option<Vec<u8>> {
         let info = self.dev.cov_region?;
         let off = info.addr.checked_sub(crate::RAM_BASE)? as usize;
         let ram = self.dev.ram.as_slice();
         let ctrl = ram.get(off..off + CONTROL_LEN)?;
-        if !needs_counter_snapshot(ctrl) {
+        if !continuation && !needs_counter_snapshot(ctrl) {
             return None;
         }
         let len = active_counters_len_in(ctrl, info.size as usize);

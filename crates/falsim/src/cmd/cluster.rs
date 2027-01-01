@@ -1433,10 +1433,7 @@ pub(crate) fn cmd_explore(
         } else {
             print_explore_summary(home, &report, args.buggify, args.edge_pause_ppm, None);
         }
-        return Ok(explore_exit_code(
-            report.failed + usize::from(report.properties_failed),
-            report.errors,
-        ));
+        return Ok(explore_exit_code(&report.verdict));
     }
 
     falsim_vmm::kvm::open()?;
@@ -1658,10 +1655,7 @@ pub(crate) fn cmd_explore(
         );
     }
 
-    Ok(explore_exit_code(
-        report.failed + usize::from(report.properties_failed),
-        report.errors,
-    ))
+    Ok(explore_exit_code(&report.verdict))
 }
 
 pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCode> {
@@ -1713,13 +1707,63 @@ pub(crate) fn cmd_merge_reports(args: ClusterMergeReportsArgs) -> Result<ExitCod
             println!("  reproducer: {path}");
         }
     }
-    Ok(explore_exit_code(
-        report.failed + usize::from(report.properties_failed),
-        report.errors,
-    ))
+    Ok(explore_exit_code(&report.verdict))
 }
 
 fn print_failure_groups(report: &falsim_core::explore::ExploreReport) {
+    if let Some(reason) = &report.aborted_reason {
+        println!("  aborted: {reason}");
+    } else if report.verdict != "passed" {
+        println!("  campaign verdict: {}", report.verdict);
+    }
+    for id in report.undecided_properties() {
+        println!("  inconclusive: every branch ended before property {id:?} was decided");
+    }
+    for audit in &report.interrupted_audits {
+        println!(
+            "  interrupted by time budget: audit {:?} variant {:?} on node {}",
+            audit.observation, audit.variant, audit.node
+        );
+    }
+    for gate in &report.interrupted_interventions {
+        println!("  interrupted by time budget: {gate}");
+    }
+    for (branch, outcome) in report.outcomes.iter().enumerate() {
+        for call in outcome.lineage.iter().flat_map(|step| &step.audits) {
+            println!(
+                "  branch {branch} audit {:?} on node {} at {}ns",
+                call.observation, call.node, call.at_ns
+            );
+            if let Some(reason) = &call.rejection {
+                println!("    {reason}");
+            }
+            for variant in &call.variants {
+                println!("    {variant}");
+            }
+        }
+        for gate in &outcome.interventions {
+            println!("  branch {branch} intervention on {gate}");
+        }
+    }
+    for point in &report.alternatives {
+        println!(
+            "  alternatives on node {} at {}ns ({})",
+            point.node, point.at_ns, point.checkpoint
+        );
+        for (index, choice) in point.choices.iter().enumerate() {
+            let status = if point.missing.contains(&index) {
+                "MISSING"
+            } else {
+                ""
+            };
+            println!(
+                "    #{index} {} {} passed, {} failed {status}",
+                choice.value.as_json(),
+                choice.passed,
+                choice.failed
+            );
+        }
+    }
     if report.failure_groups.is_empty() {
         return;
     }
@@ -1753,9 +1797,6 @@ fn print_explore_summary(
             "explore {} ({} mode, {} workers, {warm_str}{quiesce_str}, avg boot {:.0}ms):",
             report.name, report.mode, report.workers, report.boot_ms
         );
-        if let Some(reason) = &report.aborted_reason {
-            println!("  aborted: {reason}");
-        }
         println!(
             "  {} branches in {}ms ({:.1} br/s, avg branch {:.1}ms, avg rewind {:.2}ms): {} passed, {} failed",
             report.total_branches,
@@ -1850,10 +1891,11 @@ fn print_explore_summary(
                 })
                 .count();
             println!(
-                "  properties: {} tracked ({} failed, {} unmet)",
+                "  properties: {} tracked ({} failed, {} unmet, {} inconclusive)",
                 report.properties.len(),
                 prop_fail,
-                report.unmet_properties.len()
+                report.unmet_properties.len(),
+                report.undecided_properties().len()
             );
             for line in falsim_core::scorecard::format_property_scorecard(&report.properties) {
                 println!("{line}");
@@ -2062,13 +2104,11 @@ fn print_divergence_diff(diff: &falsim_core::explore::DivergenceDiff) {
     }
 }
 
-fn explore_exit_code(failed: usize, errors: usize) -> ExitCode {
-    if failed > 0 {
-        ExitCode::from(exit::DIFFERS)
-    } else if errors > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
+fn explore_exit_code(verdict: &str) -> ExitCode {
+    match verdict {
+        "passed" => ExitCode::SUCCESS,
+        "failed" => ExitCode::from(exit::DIFFERS),
+        _ => ExitCode::FAILURE,
     }
 }
 
@@ -3328,20 +3368,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn explore_exit_code_fails_on_engine_errors() {
-        assert_eq!(format!("{:?}", explore_exit_code(0, 0)), format!("{:?}", ExitCode::SUCCESS));
-        assert_eq!(
-            format!("{:?}", explore_exit_code(0, 1)),
-            format!("{:?}", ExitCode::FAILURE)
-        );
-        assert_eq!(
-            format!("{:?}", explore_exit_code(1, 0)),
-            format!("{:?}", ExitCode::from(exit::DIFFERS))
-        );
-        assert_eq!(
-            format!("{:?}", explore_exit_code(1, 2)),
-            format!("{:?}", ExitCode::from(exit::DIFFERS))
-        );
+    fn explore_exit_code_requires_a_passing_verdict() {
+        assert_eq!(explore_exit_code("passed"), ExitCode::SUCCESS);
+        assert_eq!(explore_exit_code("failed"), ExitCode::from(exit::DIFFERS));
+        for verdict in ["error", "", "unknown"] {
+            assert_eq!(explore_exit_code(verdict), ExitCode::FAILURE);
+        }
     }
 
     #[test]

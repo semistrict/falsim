@@ -34,7 +34,7 @@ mod explore;
 mod hotbed;
 mod inputs;
 pub mod ltl;
-pub use explore::{Coverage, DiskFaults, Explore};
+pub use explore::{Alternative, Alternatives, Coverage, DiskFaults, Explore};
 mod server;
 pub mod sim;
 
@@ -371,6 +371,10 @@ impl Suite {
             }
             node.ebpf.extend(overrides.ebpf);
         }
+        let runtime = self
+            .runtime
+            .take()
+            .or_else(|| std::env::var_os("FALSIM_RUNTIME_DIR").map(PathBuf::from));
         let driver = if let Some(name) = test {
             let mut spec = serde_json::to_value(workload)?;
             let exe = driver::install(
@@ -378,6 +382,7 @@ impl Suite {
                 name,
                 self.explore.is_some(),
                 self.test_node.as_deref(),
+                runtime.is_some(),
             )
             .await?;
             workload = serde_json::from_value(spec)?;
@@ -406,10 +411,6 @@ impl Suite {
             }
             ensure!(matched, "no nodes for mount {target:?}");
         }
-        let runtime = self
-            .runtime
-            .take()
-            .or_else(|| std::env::var_os("FALSIM_RUNTIME_DIR").map(PathBuf::from));
         inputs::prepare(
             &mut workload,
             &base,

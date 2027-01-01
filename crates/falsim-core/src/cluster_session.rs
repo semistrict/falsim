@@ -178,6 +178,10 @@ struct SessionRecorder {
     pending_guest_control: Vec<ControlSignal>,
     pending_guest_fork: std::collections::VecDeque<ControlSignal>,
     explore_compat: bool,
+    interventions: Option<crate::intervention::Controller>,
+    audit_plan: Vec<crate::explore::audit::Audit>,
+    audits: crate::explore::audit::Log,
+    alternatives: Option<std::collections::VecDeque<crate::explore::Choice>>,
     guest_reports: Vec<serde_json::Value>,
     warmup: Option<Warmup>,
     command_output: Option<command::CommandOutput>,
@@ -208,6 +212,10 @@ impl SessionRecorder {
             pending_guest_control: Vec::new(),
             pending_guest_fork: std::collections::VecDeque::new(),
             explore_compat: false,
+            interventions: None,
+            audit_plan: Vec::new(),
+            audits: Default::default(),
+            alternatives: Default::default(),
             guest_reports: Vec::new(),
             warmup: None,
             command_output: None,
@@ -253,6 +261,17 @@ impl SessionRecorder {
         self.ltl = Some(falsim_trace::ltl::LiveMonitor::new(
             falsim_trace::ltl::LtlMonitor::new(self.node_names.clone(), properties, true),
         ));
+    }
+
+    /// Everything a disposable copy of this cluster needs to keep answering
+    /// guests and judging properties.
+    fn monitors(&self) -> crate::guest_ltl::Monitors {
+        crate::guest_ltl::Monitors {
+            node_names: self.node_names.clone(),
+            sim_events: self.sim_events.clone(),
+            guest_ltl: self.guest_ltl.clone_for_branch(),
+            ltl: self.ltl.as_ref().map(falsim_trace::ltl::LiveMonitor::clone_for_branch),
+        }
     }
 
     fn observe(&mut self, obs: crate::guest_ltl::Observation) {
@@ -2572,6 +2591,10 @@ impl ClusterSession {
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
             explore_compat: false,
+            interventions: None,
+            audit_plan: Vec::new(),
+            audits: Default::default(),
+            alternatives: Default::default(),
             guest_reports: saved.guest_reports,
             warmup: None,
             command_output: None,
@@ -2706,6 +2729,10 @@ impl ClusterSession {
             pending_guest_control: Vec::new(),
             pending_guest_fork: saved.pending_guest_fork.into_iter().collect(),
             explore_compat: false,
+            interventions: None,
+            audit_plan: Vec::new(),
+            audits: Default::default(),
+            alternatives: Default::default(),
             guest_reports: saved.guest_reports,
             warmup: None,
             command_output: None,
@@ -2854,6 +2881,28 @@ impl ClusterSession {
         self.recorder.explore_compat = enabled;
     }
 
+    pub(crate) fn expect_guided(
+        &mut self,
+        choices: &[crate::explore::Choice],
+        audits: &[crate::explore::audit::Audit],
+    ) {
+        self.recorder.audit_plan = audits.to_vec();
+        self.recorder.interventions = Some(Default::default());
+        self.recorder.alternatives = Some(choices.iter().cloned().collect());
+    }
+
+    pub(crate) fn interventions(&self) -> Vec<crate::intervention::Intervention> {
+        self.recorder
+            .interventions
+            .as_ref()
+            .map_or_else(Vec::new, |i| i.records())
+    }
+
+    pub(crate) fn exploration_consumed(&self) -> bool {
+        self.recorder.alternatives.as_ref().is_none_or(|q| q.is_empty())
+            && self.recorder.audits.calls == self.recorder.audit_plan
+    }
+
     pub(crate) fn is_explore_compat(&self) -> bool {
         self.recorder.explore_compat
     }
@@ -2935,20 +2984,79 @@ impl ClusterSession {
             .map_err(|e| anyhow::anyhow!("{e}"))
     }
 
-    fn service_pending_guest_control(&mut self) -> Result<bool> {
+    fn service_pending_guest_control(&mut self, deadline: Option<Instant>) -> Result<bool> {
         let mut serviced = false;
         if !self.recorder.pending_guest_control.is_empty() {
-            let pending = std::mem::take(&mut self.recorder.pending_guest_control);
-            for sig in pending {
+            let mut pending = std::mem::take(&mut self.recorder.pending_guest_control).into_iter();
+            while let Some(sig) = pending.next() {
                 serviced = true;
-                if let Some(resp) = crate::guest_control::dispatch_guest_control(self, &sig) {
-                    self.reply_to_guest_raw(
-                        &sig.name,
-                        sig.node,
-                        resp.status,
-                        resp.content_type,
-                        resp.body,
-                    )?;
+                if crate::guest_control::is_intervention(&sig)
+                    && let Some(state) = &self.recorder.interventions
+                {
+                    let update = state.stage(&sig, &self.cluster, &self.node_names, |i| {
+                        self.prepared.manifest.nodes[i].role == "driver"
+                    });
+                    for reply in update.replies {
+                        self.apply_interactive_fault(reply)?;
+                    }
+                    self.recorder.interventions = Some(update.state);
+                    continue;
+                }
+                let resp = if crate::guest_control::is_audit(&sig)
+                    && let Some(interventions) = &self.recorder.interventions
+                {
+                    let meta: Vec<_> = self
+                        .prepared
+                        .cluster_config
+                        .nodes
+                        .iter()
+                        .map(|n| (n.name.clone(), n.role))
+                        .collect();
+                    self.recorder.audits.run(
+                        &mut self.cluster,
+                        crate::explore::audit::Parent {
+                            names: &self.node_names,
+                            meta: &meta,
+                            observer: crate::cluster::InMemoryJudgeObserver::for_audit(
+                                &self.recorder.statuses,
+                                &self.recorder.signals,
+                                &self.recorder.node_slice_ns,
+                                interventions,
+                                pending.as_slice().iter().cloned(),
+                                self.recorder.monitors(),
+                            ),
+                            deadline,
+                            bounded_by_budget: false,
+                        },
+                        &sig,
+                        Some(&self.recorder.audit_plan),
+                    )?
+                } else if crate::guest_control::is_alternatives(&sig)
+                    && let Some(queue) = &self.recorder.alternatives
+                {
+                    queue
+                        .front()
+                        .context("unexpected exploration alternative")?
+                        .recorded_reply(&sig, self.cluster_ns())?
+                } else {
+                    // Feed and observe requests are answered from the feed below.
+                    let Some(resp) = crate::guest_control::dispatch_guest_control(self, &sig)
+                    else {
+                        continue;
+                    };
+                    resp
+                };
+                self.reply_to_guest_raw(
+                    &sig.name,
+                    sig.node,
+                    resp.status,
+                    resp.content_type,
+                    resp.body,
+                )?;
+                if crate::guest_control::is_alternatives(&sig)
+                    && let Some(queue) = &mut self.recorder.alternatives
+                {
+                    queue.pop_front();
                 }
             }
         }
@@ -3381,7 +3489,10 @@ impl ClusterSession {
                 deadline.clone(),
             )?;
             self.last_stop = out.stop;
-            let serviced = self.service_pending_guest_control()?;
+            let serviced = self.service_pending_guest_control(match deadline {
+                Some(falsim_vmm::Deadline::At(d)) => Some(d),
+                _ => None,
+            })?;
             if self.recorder.warmup.as_ref().is_some_and(|w| w.matched)
                 || self.recorder.should_stop_ltl_fail_fast()
             {
@@ -3599,7 +3710,7 @@ impl ClusterSession {
                 self.save_startup(tracker.last_progress_ns, logs)?;
                 continue;
             }
-            let serviced = self.service_pending_guest_control()?;
+            let serviced = self.service_pending_guest_control(deadline)?;
             if !self.recorder.pending_guest_fork.is_empty()
                 || self.recorder.should_stop_ltl_fail_fast()
             {
@@ -5064,7 +5175,20 @@ impl ClusterSession {
         crate::cluster::append_cluster_stop_failure(outcome.stop, stop_when, &mut failure_reasons);
 
         let before_checks = failure_reasons.len();
-        crate::recovery::check(net_cfg.recovery_at_ns, &outcome, &self.recorder.signals, &mut failure_reasons);
+        crate::recovery::check(
+            net_cfg.recovery_at_ns,
+            &outcome,
+            &self.recorder.signals,
+            &mut failure_reasons,
+        );
+        // A fail-fast violation stops the run before its driver can resolve
+        // what it armed. The exploration judge makes the same exception.
+        if let Some(gates) = &self.recorder.interventions
+            && !self.recorder.should_stop_ltl_fail_fast()
+        {
+            gates.check(&mut failure_reasons);
+        }
+        self.recorder.audits.check(&mut failure_reasons);
         let budget_cutoff = matches!(
             outcome.stop,
             ClusterStop::MaxVirtualTime | ClusterStop::TimedOut

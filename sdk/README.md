@@ -650,6 +650,325 @@ occurs in the current seeds. Replay uses the exported sequence directly.
 Hotbed requires a worker build with operation support and the same
 immutable guest inputs. Keep the downloaded reproducer for remote replay.
 
+#### Explore explicit alternatives
+
+Use `sim::explore_alternatives` in a guided test when several actions must
+start at exactly the same point. Call it after setup, including after
+`sim::operations` or `sim::checkpoint` if configured. For example, once a
+writer has acknowledged a commit and the bucket is unavailable, choose
+the next action before changing the cluster.
+
+```rust
+#[derive(Clone, serde::Serialize)]
+enum Action { Healthy, KillWriter, KillBackup, DrainBackup, PartitionPeers }
+
+use Action::*;
+let action = sim::explore_alternatives(&[
+    Healthy, KillWriter, KillBackup, DrainBackup, PartitionPeers,
+])?;
+```
+
+Match on the returned value, perform the action and check each acknowledged
+commit against the driver's model. A permanent loss test should leave the
+lost node unavailable throughout verification. Use `explore_alternatives_async`
+in Tokio. Both functions accept 1 to 256 serializable, cloneable values.
+The HTTP request must fit the usual guest control limit. Python has
+`await sim.explore_alternatives(values)`, TypeScript has
+`await sim.exploreAlternatives(values)`, and Rust's `SimClient` accepts JSON
+values. They use `POST /sim/explore-alternatives` with a `choices` array
+and receive a zero-based `index`. Ordinary runs and setup reject this
+request. Guided runs still reject `/fork`.
+
+The worker parks the HTTP request and checkpoints the whole cluster,
+including in-flight traffic, the driver's heap and pending assertions.
+It releases the first index immediately and visits siblings in list order
+by rewinding that same checkpoint. Imported corpus seeds can start with
+a previously saved index when the menu still matches. Each campaign
+schedules the other indices again, even on a corpus hit. Identical
+checkpoint keys share one report and one owner across workers.
+Calls can nest to depth 16 and run
+depth first. Every completed continuation enters the corpus even with
+zero new features. Follow-up mutations can change the schedule and enabled
+faults after the choice. They preserve prior operations and choices.
+
+Each leaf costs one branch. Five actions need at least five branches per
+prefix. Two successive lists of sizes five and three need fifteen. Allow
+extra branches for mutations. Independent workers, shards and operation
+seeds can reach separate checkpoints. Use one worker and one seed to spend
+a small budget on one prefix. A deadline, failure limit or the default
+stop on first failure can leave choices missing. Use `collect_failures`
+with enough groups to continue after failures.
+
+The report and `check_coverage` expose `alternatives` per checkpoint, with
+the parent index path, ordered values, pass and fail counts including
+descendants, and `missing` indices. A missing choice fails the campaign.
+The virtual horizon counts as an endpoint with `stop_when = "all"`, even
+for a failing branch. A campaign cutoff leaves unfinished choices missing.
+If an assertion already failed, the report retains it. To record, export
+or shrink that failure, Falsim runs the same prefix to completion outside
+the search budget, using the per-branch wall timeout. If the failure or
+selection cannot be confirmed, the failure remains unverified and has no
+reproducer. The minimization budget includes this run when only shrinking
+was requested. Set a per-branch wall timeout to bound recording and export.
+A search with a positive branch allowance that completes no branch fails,
+even if the last reply was already resolved when the budget ran out.
+A call the driver never reaches cannot be counted. Assert the expected
+checkpoint count in `check_coverage` when reaching it is a requirement.
+The first lineage step carries the ordered selections. Shrinking may move
+the request in virtual time, but must reproduce the same node, menu,
+selection and failure. Replay checks the recorded prefix and timing.
+Use matching worker and replay binaries, including on Hotbed.
+
+Run the [two-node example and replay tests](../crates/falsim-test/tests/alternatives.rs)
+from the repository root with matching guest images.
+
+```sh
+cargo build --locked -p falsim
+FALSIM_BIN="$PWD/target/debug/falsim" cargo test --locked -p falsim-test --test alternatives -- --ignored --nocapture --test-threads=1
+```
+
+#### Hold a successful response
+
+Use a response point when a specific change must commit before the driver
+chooses the fate of its reply. The service cooperates at the application
+boundary. Enable the hook for the guided test and call it after success,
+after dropping shared locks and before sending any part of the reply.
+For a Tokio handler, the key step looks like this.
+
+```rust
+let reply = head.replace(&request).await?;
+let context = serde_json::json!({
+    "request": request.id, "attempt": request.attempt, "cell": request.cell,
+    "epoch": request.epoch, "backup": reply.backup,
+});
+if sim::response_point_async("head.replace.success", context).await? {
+    stream.send(reply).await?;
+}
+```
+
+Each handler needs its own task or thread. On suppression, withhold the
+reply for that operation only. For a multiplexed protocol, keep unrelated
+streams alive and avoid automatic success or error replies from the
+framework. The service chooses how to finish the affected stream. The hook
+does not reset connections or cancel the committed change. Other requests
+can continue while one reply waits. Propagate control errors.
+
+In the driver, arm the point after setup and before starting the request.
+Keep the request in flight while polling. A driver waiting for the original
+response before polling would deadlock. This example assumes a serializable
+selector and a service context that can deserialize into `Move`.
+
+```rust
+use falsim_test::sim::{self, ResponseAction::*};
+
+let arm = sim::arm_response("head", "head.replace.success",
+    serde_json::json!({"request":17, "attempt":1, "cell":"A", "epoch":5}))?;
+let pending = start_handoff()?;
+let hit = loop {
+    if let Some(hit) = arm.poll::<Move>()? {
+        break hit;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+};
+assert_eq!(hit.context.backup, "B2");
+let action = sim::explore_alternatives(&[Deliver, DelayMs(50), Suppress])?;
+arm.resolve(action)?;
+check_handoff(pending, action)?;
+```
+
+The checkpoint includes the waiting service call, the driver's connection,
+its pending checks and the matched context. Each continuation can resolve
+the same arm once. `Deliver` resumes the handler immediately. `DelayMs`
+resumes it with a guest sleep of 1 to 60,000 milliseconds before returning
+true. `Suppress` returns false. Resolution records the decision. The
+workload must still check what the client received. Use virtual deadlines
+to bound the workload and the wait for a match. A point alone costs no
+extra branches. The three choices above cost at least three branches.
+
+- The driver names a service VM and an exact site. A filter is a subset of
+  the context, with exact keys, types and values. An empty filter matches
+  any context at that site. The first matching unused arm wins in arming
+  order. Skip arms whose driver boot has ended. Subsequent calls pass
+  through unless another arm matches.
+- Each branch can arm up to 64 responses, counting resolved ones. A
+  context or filter is a flat JSON object with up to 16 fields. Sites and
+  keys are nonempty. Sites, keys and string values are at most 128 UTF-8
+  bytes each. Values can also be booleans or unsigned 64-bit integers.
+  Use strings for identifiers outside JavaScript's safe integer range.
+  The TypeScript host and UI show larger integer fields as objects with
+  a decimal `u64` string. The host writes their original numbers to JSON.
+  Choose stable identifiers and omit secrets. Context appears in reports.
+- Only the arming driver boot can poll or resolve an arm. An invalid
+  decision or early resolve leaves the arm intact. A held reply cannot be
+  released after its service restarts. A branch ending with an unmatched
+  or unresolved arm fails and identifies the site and filter. A global
+  time cutoff reports outstanding arms in `interrupted_interventions`
+  and fails the campaign without manufacturing a guest failure.
+  If a guest failure already occurred, Falsim reruns that prefix before
+  recording, minimizing or exporting. If the rerun cannot confirm the
+  failure and all observed decisions, the report keeps the failure as
+  unverified and omits the reproducer.
+  Check `alternatives[].missing` for unvisited choices.
+- Each outcome's `interventions` lists arms in order. It records the full
+  hit, service boot, switch sequence, cluster times and decision. The
+  reproducer carries the same evidence. Shrinking permits time and sequence
+  changes while keeping the selected alternatives, site, filter, matched
+  context, boots, decision and failure identity. Replay checks the exact
+  recorded evidence. Context values do not create coverage features.
+
+The Rust test API has synchronous and `_async` variants. In Python use
+`sim.arm_response`, `sim.poll_response`, `sim.resolve_response` and
+`sim.response_point`. TypeScript has `armResponse`, `pollResponse`,
+`resolveResponse` and `responsePoint`. Rust's standalone `SimClient` uses
+the Python spellings. These clients use an integer arm ID and return a
+poll object with nullable `hit` and `decision`. All clients use
+`POST http://falsim/sim/intervention` in guided branches after setup.
+
+| JSON action | Other fields | Result |
+| --- | --- | --- |
+| `arm` | `node`, `site`, `filter` | `id` |
+| `point` | `site`, `context` | `decision`, held on a match |
+| `poll` | `id` | `hit` and `decision` |
+| `resolve` | `id`, `decision` | `ok` |
+
+The wire decisions are `"deliver"`, `"suppress"` and `{"delay_ms":50}`.
+Use matching engine, worker and replay binaries locally and on Hotbed.
+
+Run the [two-VM Peer WAL example](../crates/falsim-test/tests/interventions.rs)
+with the same guest images as the alternatives example.
+
+```sh
+FALSIM_BIN="$PWD/target/debug/falsim" cargo test --locked -p falsim-test --test interventions -- --ignored --nocapture --test-threads=1
+```
+
+The mock head holds the B1 to B2 update reply while the bucket lacks two
+acknowledged commits. The driver reads the new head over another connection.
+After a lost reply a rival takes the cell before the old writer retries.
+The test checks each acknowledged ID and its exact bytes on the taker.
+It also runs an intentionally unsafe cleanup that deletes B2 on the fenced
+retry and checks that shrinking and replay preserve the failure.
+
+This fixture models the protocol. To evaluate the live cladefs race, add
+the hook to the real successful head update path, correlate the writer's
+request and attempt with the cell and epoch, and drive a real drain and
+takeover with the bucket unavailable. Observe whether the old writer
+actually requests deletion and whether the backup accepts it. Preserve
+real fencing and verify every acknowledged commit on the new owner.
+
+#### Disposable audits in guided tests
+
+Use `sim::audit` when you want to run a destructive check and keep driving
+the original workload. Use `sim::audit_map` to compare several named
+computations from the same live state. Call either in the driver after
+guided setup, including after `sim::operations` or an explicit alternative.
+Ordinary `sim::fork` and `sim::fork_map` keep their existing behavior.
+
+```rust
+use falsim_test::sim::{self, AuditVariant, Observation};
+
+let programs = [
+    AuditVariant::new("immediate", vec![Read]),
+    AuditVariant::new("after-cleanup", vec![Cleanup, Read]).timeout_ms(2000),
+];
+let results = sim::audit_map("live-bytes", &programs, |name, ops| {
+    let mut collected = false;
+    for op in ops {
+        match op {
+            Cleanup => collected = run_collector_pass()?,
+            Read => {
+                anyhow::ensure!(name == "immediate" || collected, "collector skipped");
+                let evidence = if collected { "collected-and-read" } else { "read" };
+                return Ok(Observation::new(evidence, read_live_value()?));
+            }
+        }
+    }
+    anyhow::bail!("no read")
+})?;
+sdk::always!(results[0].value == results[1].value, "cleanup-preserves-live-bytes");
+```
+
+The callback runs once per copy. The parent receives a vector in input
+order. The driver chooses the comparison and a stable assertion name.
+For a single check, `sim::audit("live", || check_live())?` returns one
+`Observation<T>`. Use `audit_async` or `audit_map_async` with async
+callbacks. Operations and values must round-trip through JSON.
+
+The worker parks the driver request and checkpoints all VMs and the
+virtual switch. Each copy starts with the same model, pending faults,
+random state, and virtual clock. After each callback the worker rewinds
+the checkpoint, including on failure. The parent sees only its reply.
+Child probes, coverage, and guidance earn no discovery credit. Child work
+uses the current worker and counts against wall time. It consumes no
+extra guided branches. Child virtual time stays local to each copy.
+
+| Limit | Scope |
+| --- | --- |
+| 1–8 distinct variant names, 16 KiB JSON request | Per call |
+| 32 children | Across calls on one branch, including its prefix |
+| 64 operations and a 4 KiB JSON value | Per child |
+| 1–60,000 virtual ms, default 5,000 | Per child, also subject to the cluster end time |
+| 30 wall seconds | Per child or the remaining branch or campaign deadline, whichever comes first |
+| 128 UTF-8 bytes each | Nonblank observation name, variant name, and evidence |
+
+Virtual time starts at the request timestamp. The child must return before
+its deadline. A campaign cutoff lists the interrupted observation and
+variant in `interrupted_audits` and fails the campaign. A cutoff alone
+does not count as a guest failure. Falsim keeps failures the child
+reported before the cutoff. Worker errors stay separate from failed
+observations.
+
+A callback error, failed child assertion, missing return, invalid evidence
+or child timeout fails the branch even if the parent catches the error. The
+first failure stops the batch. Remaining variants show as unrun. Nested
+audits, alternative points, and ordinary forks inside a child are unsupported.
+Inspect `outcomes[].lineage[0].audits` for programs, named results, errors,
+virtual elapsed nanoseconds and cluster step counts. A malformed request
+records one terminal `rejection` with its input hash. Later requests on
+that branch receive the same error without running more children.
+A returned JSON `null` is a valid value and is distinct from an absent result.
+
+An audit can resolve a copy of a parent response arm. An arm created
+inside a child must match and be resolved before that child returns.
+Child failures include new unsuccessful exits and all observed failed
+assertions. Guest clients retain a digest when shortening long callback
+errors. Use string panic messages or return an error in Rust. Non-string
+panic payloads share one diagnostic. The TypeScript host and UI preserve
+large integer tokens in nested operations and results as `{u64: "..."}`
+or `{i64: "..."}`. The host writes the original numbers to exported JSON.
+Elapsed time for a returned value uses the requesting driver's clock.
+
+Shrinking tries whole-operation deletions from the shared history and
+each child program under one minimization budget. Execute the supplied
+`ops` slice, including when it is empty. Record evidence from work the
+child actually completed. The reducer keeps the original request identity,
+ordered variants, all evidence and exact observed values, and the same
+failure. Keep incidental timing or counters out of the returned value.
+`replay-repro` reruns the common prefix and all computations, then checks
+the full log. Machine replay of a recorded parent follows the recorded
+control reply. Use the reproducer to recheck both sides.
+
+Python exposes `await sim.audit_map(label, variants, callback)` and
+`await sim.audit(name, callback)`. TypeScript exposes `sim.auditMap` and
+`sim.audit` with `timeoutMs`. The standalone Rust `SimClient` accepts
+JSON through `audit_map` and `audit`. These clients send a guided driver
+`POST /sim/audit` with `observation` and `variants` containing `name`,
+`operations` and `timeout_ms`. Children receive `index` and `operations`,
+then park at `POST /sim/audit-return` with either `{evidence, value}`
+or `{error}`. Only the parent receives `{results}` or an HTTP error.
+Use matching guest clients, workers and replay binaries on local and
+Hotbed runs.
+
+Run the [two-VM comparison](../crates/falsim-test/tests/audits.rs)
+with the guest images from the alternatives example.
+
+```sh
+FALSIM_BIN="$PWD/target/debug/falsim" cargo test --locked -p falsim-test --test audits -- --ignored --nocapture --test-threads=1
+```
+
+The test checks a healthy cleanup and a deliberate lost value. It verifies
+the minimized shared write and both reduced reads, replays the failure,
+and checks that skipping cleanup invalidates the local reproducer.
+
 #### Native Hotbed execution
 
 With a signed-in Hotbed CLI, select a project and run the same test.
@@ -900,6 +1219,13 @@ Rust tests normally use `falsim_test::ltl::GuestMonitor`, which drives all
 three from properties written as closures. See the
 [recovery example](../examples/ltl-recovery-rust/README.md). The host fails
 a run whose registered monitor never finishes, so a dead driver cannot pass.
+
+A monitor carries on through guided exploration. Each alternative continues
+with its own copy of the pending obligations and reports its own verdict. An
+audit's copy can use the monitor too. What it observes is discarded with it,
+but a violation there fails the branch, as does a monitor that it starts and
+never finishes. A campaign fails if every branch was cut off before a property
+was decided.
 
 ### Snapshot reuse
 

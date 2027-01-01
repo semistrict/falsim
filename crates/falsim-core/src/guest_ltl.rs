@@ -784,6 +784,18 @@ struct FinishedMonitor {
     verdicts: BTreeMap<String, LtlPropertyResult>,
 }
 
+/// State that a disposable audit copies from its parent branch. The guests in
+/// the copy hold cursors into this feed, connections parked on it and monitors
+/// registered with this tracker. The copy is dropped with the audit, so nothing
+/// it adds reaches the parent.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Monitors {
+    pub(crate) node_names: Vec<String>,
+    pub(crate) sim_events: SimEventLog,
+    pub(crate) guest_ltl: GuestLtlTracker,
+    pub(crate) ltl: Option<falsim_trace::ltl::LiveMonitor>,
+}
+
 /// Host-side tracker for guest-owned live LTL properties reported over
 /// `POST http://falsim/sim/ltl`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -828,6 +840,45 @@ impl GuestLtlTracker {
 
     pub(crate) fn drain_obligation_triggers(&mut self) -> Vec<ObligationTrigger> {
         std::mem::take(&mut self.obligation_triggers)
+    }
+
+    /// Starts an explored alternative at `at_ns`. Forks taken for it must come
+    /// later, so obligations opened before the choice and still pending are
+    /// offered again from there. Each alternative gets its own recovery window.
+    pub(crate) fn begin_continuation(&mut self, at_ns: u64) {
+        self.obligation_triggers = self
+            .live
+            .values()
+            .flat_map(|m| &m.open)
+            .map(|ob| ObligationTrigger {
+                property_id: ob.property_id.clone(),
+                scenario: ob.scenario.clone(),
+                at_ns: at_ns.saturating_add(1),
+            })
+            .collect();
+    }
+
+    /// Violations recorded here and not in `parent`, and with `returned` also
+    /// monitors registered here that were left unfinished.
+    pub(crate) fn failures_since(&self, parent: &Self, returned: bool) -> Vec<String> {
+        let mut failures: Vec<String> = self
+            .results
+            .values()
+            .flat_map(|r| &r.violations)
+            .filter(|v| {
+                let before = parent.results.get(&v.property_id);
+                before.is_none_or(|r| !r.violations.contains(v))
+            })
+            .map(ToString::to_string)
+            .collect();
+        if returned {
+            let started = self.live.range(parent.last_monitor.saturating_add(1)..);
+            failures.extend(started.map(|(_, m)| {
+                let ids: Vec<&str> = m.properties.keys().map(String::as_str).collect();
+                format!("monitor for {ids:?} started but never finished")
+            }));
+        }
+        failures
     }
 
     /// Rejects restored state that could not have come from a live tracker.
@@ -1791,5 +1842,41 @@ mod tests {
         let other = json!({ "action": "violation", "violation": violation("q") });
         send(&mut t, 0, 20, &other).unwrap();
         assert!(t.validate(1, &SimEventLog::default()).is_ok());
+    }
+
+    #[test]
+    fn an_alternative_reopens_only_what_is_still_pending() {
+        let mut t = GuestLtlTracker::default();
+        register(&mut t, 0, &["open", "closed"]);
+        open(&mut t, "open", 1, 900, true);
+        open(&mut t, "closed", 2, 900, true);
+        let close = json!({
+            "action": "obligation_close", "property_id": "closed", "obligation_hash": 2,
+        });
+        send(&mut t, 0, 200, &close).unwrap();
+        t.begin_continuation(300);
+        let triggers = t.drain_obligation_triggers();
+        assert_eq!(triggers.len(), 1);
+        assert_eq!((triggers[0].property_id.as_str(), triggers[0].at_ns), ("open", 301));
+    }
+
+    #[test]
+    fn a_disposable_copy_reports_only_what_it_added() {
+        let report = |id: &str| json!({ "action": "violation", "violation": violation(id) });
+        let mut parent = GuestLtlTracker::default();
+        register(&mut parent, 0, &["old", "new"]);
+        send(&mut parent, 0, 20, &report("old")).unwrap();
+        let mut copy = parent.clone();
+        // The parent's own unfinished monitor is the parent's business.
+        assert!(copy.failures_since(&parent, true).is_empty());
+        send(&mut copy, 0, 30, &report("new")).unwrap();
+        register(&mut copy, 0, &["started"]);
+        let running = copy.failures_since(&parent, false);
+        assert_eq!(running.len(), 1);
+        assert!(running[0].contains("new"));
+        let returned = copy.failures_since(&parent, true);
+        assert_eq!(returned.len(), 2);
+        assert!(returned[1].contains("started") && returned[1].contains("never finished"));
+        assert!(parent.failures_since(&parent, true).is_empty());
     }
 }

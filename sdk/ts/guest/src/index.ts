@@ -100,6 +100,8 @@ export {
   meta,
   signal,
   sim,
+  type AuditVariant,
+  type AuditObservation,
   type ControlCallOptions,
   type GuestDiskFaultsOptions,
   type GuestDurationOptions,
@@ -112,5 +114,8 @@ export {
   type GuestLogsResult,
   type GuestLtlReport,
   type GuestMeta,
+  type ResponseAction,
+  type ResponseContext,
+  type ResponseStatus,
   type GuestStepClockOptions,
 } from "./control.js";

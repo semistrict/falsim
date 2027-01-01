@@ -3940,6 +3940,21 @@ fn fast_pre_mount_restart_disk_fault_on_mount_cold_fallback_and_post_restart_cp_
         };
         let _ = cl.run(&mut obs, Some(150_000_000), None).expect("boot 1");
         let cp_root = cl.checkpoint().expect("root checkpoint on boot 1");
+        let root_ns = cl.cluster_ns();
+        cl.run(&mut obs, Some(root_ns + 10_000_000), None).unwrap();
+        let leaf = cl.checkpoint().expect("disposable checkpoint");
+        let leaf_ns = cl.cluster_ns();
+        assert!(cl.discard_leaf_checkpoint(cp_root).is_err());
+        assert!(cl.release_checkpoint(leaf).is_err());
+        cl.run(&mut obs, Some(leaf_ns + 10_000_000), None).unwrap();
+        cl.rewind(leaf).expect("leaf still usable");
+        cl.discard_leaf_checkpoint(leaf)
+            .expect("discard rewound leaf");
+        assert!(cl.rewind(leaf).is_err());
+        assert!(cl.discard_leaf_checkpoint(leaf).is_err());
+        assert_eq!(cl.cluster_ns(), leaf_ns);
+        cl.rewind(cp_root).expect("parent still usable");
+        assert_eq!(cl.cluster_ns(), root_ns);
         cl.apply_fault_now(&falsim_vmm::net::FaultKind::Crash { node: 0 }, &mut obs)
             .expect("crash 1");
         cl.apply_fault_now(&falsim_vmm::net::FaultKind::Restart { node: 0 }, &mut obs)

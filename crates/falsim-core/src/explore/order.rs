@@ -52,9 +52,15 @@ pub(super) struct Hit {
 pub(crate) struct Trace {
     hits: Vec<Hit>,
     next_seq: u32,
+    continuation: Option<u64>,
 }
 
 impl Trace {
+    pub(crate) fn begin_continuation(&mut self, at_ns: u64) {
+        self.hits.clear();
+        self.continuation = Some(at_ns);
+    }
+
     pub(crate) fn full(&self) -> bool {
         self.hits.len() >= MAX_EVENTS
     }
@@ -101,6 +107,13 @@ impl Trace {
             .min()
     }
 
+    /// A guest can stamp a prefix event with a planned slice horizon later
+    /// than the checkpoint. Only observed publications can cross that boundary.
+    pub(super) fn trigger_time(&self, node: u16, hash: u64, ev_time_ns: u64) -> Option<u64> {
+        self.committed_end(node, hash, ev_time_ns)
+            .or_else(|| self.continuation.is_none().then_some(ev_time_ns))
+    }
+
     pub(super) fn pairs(mut self, resets: &[(u64, usize, LifecycleResetKind)]) -> Vec<Pair> {
         // Stable sort by slice start preserves single-node log order within
         // identical slices; secondary tie-breakers keep extraction canonical.
@@ -112,6 +125,9 @@ impl Trace {
         let mut seen_keys = BTreeSet::<Order>::new();
 
         for hit in self.hits {
+            if self.continuation.is_some_and(|at| hit.start <= at) {
+                continue;
+            }
             for (&other_node, list) in &mut recent {
                 // Always prune using the widest window and monotonic `start`
                 // times so an intervening same-node hit cannot evict a valid
@@ -252,8 +268,11 @@ impl Frontier {
         new
     }
 
-    pub(super) fn enqueue(&mut self, parent: usize, pairs: &[Pair]) {
+    pub(super) fn enqueue(&mut self, parent: usize, pairs: &[Pair], continuation: u64) {
         for &Pair(a, b) in pairs {
+            if a.start.min(b.start) < continuation {
+                continue;
+            }
             // Overlapping cross-node intervals yield two tie-break candidates
             // and no directed coverage; strictly ordered pairs enqueue only
             // the unseen reverse order.
@@ -314,7 +333,12 @@ impl Search<'_> {
         } else {
             u64::from(try_idx).min(3) * 5 * MS
         };
-        let at = attempt.before.saturating_sub(lead).max(root);
+        let mut lineage = self.corpus[parent].report.lineage.clone();
+        let at = attempt
+            .before
+            .saturating_sub(lead)
+            .max(root)
+            .max(super::alternatives::continuation_start(&lineage));
         let resume = attempt
             .through
             .saturating_add(2 * MS)
@@ -322,7 +346,6 @@ impl Search<'_> {
         let hold = resume
             .saturating_sub(at)
             .min(CONCURRENT_PAIR_WINDOW_NS + 15 * MS);
-        let mut lineage = self.corpus[parent].report.lineage.clone();
         lineage.retain(|s| s.from_ns < at);
         let mut step = self.fresh_step(at);
 
@@ -375,6 +398,7 @@ impl Search<'_> {
             parent: Some(parent),
             target: Some(super::Target::Order),
             op: None,
+            resume: false,
             is_seed: false,
         })
     }
@@ -410,6 +434,23 @@ mod tests {
     }
 
     #[test]
+    fn continuation_gets_fresh_space_after_a_full_probe_trace() {
+        let mut trace = Trace::default();
+        let prefix = vec![obs(1, 1, 15, 1); MAX_EVENTS];
+        trace.record(0, 0, 5, &prefix);
+        assert!(trace.full());
+        trace.begin_continuation(10);
+        assert!(!trace.full());
+        trace.record(0, 0, 20, &[obs(2, 1, 20, 10), obs(3, 1, 20, 11)]);
+        trace.record(1, 0, 30, &[obs(4, 1, 30, 21)]);
+        assert_eq!(trace.trigger_time(0, 1, 15), None);
+        assert_eq!(trace.trigger_time(0, 2, 20), Some(20));
+        let pairs = trace.pairs(&[]);
+        assert_eq!(pairs.len(), 1);
+        assert_eq!((pairs[0].0.site.hash, pairs[0].1.site.hash), (3, 4));
+    }
+
+    #[test]
     fn disjoint_slices_record_direction_and_overlaps_stay_ambiguous() {
         let mut disjoint = Trace::default();
         disjoint.record(0, 0, 12 * MS, &[obs(11, 1, 15 * MS, 10 * MS)]);
@@ -422,7 +463,9 @@ mod tests {
         let new = frontier.observe(&pairs);
         assert_eq!(new.len(), 1);
         assert_eq!(frontier.seen_count(), 1);
-        frontier.enqueue(0, &pairs);
+        frontier.enqueue(0, &pairs, 20 * MS);
+        assert!(frontier.pending.is_empty());
+        frontier.enqueue(0, &pairs, 0);
         assert_eq!(frontier.pending.len(), 1);
         assert_eq!(frontier.pending.keys().next().unwrap().0.hash, 22);
 
@@ -436,7 +479,7 @@ mod tests {
         assert!(!ov_pairs[0].ordered());
         let mut ov_frontier = Frontier::default();
         assert!(ov_frontier.observe(&ov_pairs).is_empty());
-        ov_frontier.enqueue(0, &ov_pairs);
+        ov_frontier.enqueue(0, &ov_pairs, 0);
         assert_eq!(ov_frontier.pending.len(), 2);
     }
 

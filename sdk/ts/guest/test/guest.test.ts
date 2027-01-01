@@ -458,6 +458,36 @@ describe("in-guest http://falsim control-plane client", () => {
         const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
         received.push({ url: req.url ?? "", body: parsed });
 
+        if (req.url === "/sim/audit") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify(
+              parsed.observation === "child"
+                ? { index: 0, operations: [3] }
+                : { results: [{ evidence: "read", value: null }] },
+            ),
+          );
+          return;
+        }
+        if (req.url === "/sim/audit-return") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end("{}");
+          return;
+        }
+        if (req.url === "/sim/intervention") {
+          res.end(
+            JSON.stringify({
+              id: 3,
+              hit: null,
+              decision: parsed.site === "held" ? "suppress" : { delay_ms: 1 },
+            }),
+          );
+          return;
+        }
+        if (req.url === "/sim/explore-alternatives") {
+          res.end(JSON.stringify({ index: 1 }));
+          return;
+        }
         if (req.url === "/sim/partition") {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(JSON.stringify({ ok: true, blocked_links: 2 }));
@@ -549,6 +579,63 @@ describe("in-guest http://falsim control-plane client", () => {
     const sim = new GuestSimClient(`http://127.0.0.1:${addr.port}`);
 
     try {
+      const filter = { attempt: 2, cell: "A", committed: true };
+      const observed = { evidence: "read", value: null };
+      assert.deepEqual(await sim.audit("live", () => assert.fail()), observed);
+      assert.deepEqual(received.at(-1), {
+        url: "/sim/audit",
+        body: {
+          observation: "live",
+          variants: [{ name: "live", operations: [], timeout_ms: 5000 }],
+        },
+      });
+      const programs = [{ name: "now", operations: [1, 3], timeoutMs: 20 }];
+      await assert.rejects(
+        () =>
+          sim.auditMap("child", programs, (name, ops) => {
+            assert.equal(name, "now");
+            assert.deepEqual(ops, [3]);
+            return observed;
+          }),
+        /resumed/,
+      );
+      assert.deepEqual(received.at(-1), { url: "/sim/audit-return", body: observed });
+      const messages = new Set<string>();
+      for (const detail of ["lost value", "missing fixture"]) {
+        await assert.rejects(
+          () =>
+            sim.auditMap("child", programs, () => {
+              throw new Error("x".repeat(500) + detail);
+            }),
+          /resumed/,
+        );
+        const message = received.at(-1)?.body.error;
+        assert.ok(typeof message === "string" && message.length <= 256);
+        assert.match(message, /\[sha256:[0-9a-f]{64}\]$/);
+        messages.add(message);
+      }
+      assert.equal(messages.size, 2);
+      await assert.rejects(
+        () => sim.auditMap("live", [...programs, ...programs], () => observed),
+        /incomplete/,
+      );
+      const arm = await sim.armResponse("head", "held", filter);
+      assert.equal(arm, 3);
+      assert.deepEqual(received.at(-1), {
+        url: "/sim/intervention",
+        body: { action: "arm", node: "head", site: "held", filter },
+      });
+      assert.equal((await sim.pollResponse(arm)).hit, null);
+      await sim.resolveResponse(arm, "suppress");
+      assert.deepEqual(received.at(-1)?.body, { action: "resolve", id: 3, decision: "suppress" });
+      assert.equal(await sim.responsePoint("held", filter), false);
+      assert.equal(await sim.responsePoint("slow", filter), true);
+      await assert.rejects(() => sim.responsePoint("held", { epoch: 2 ** 64 }), /use a string/);
+      const choices = [{ move: 1 }, { move: 2 }];
+      assert.equal(await sim.exploreAlternatives(choices), choices[1]);
+      assert.deepEqual(received.at(-1), { url: "/sim/explore-alternatives", body: { choices } });
+      await assert.rejects(() => sim.exploreAlternatives([1]), /invalid alternative/);
+      await assert.rejects(() => sim.exploreAlternatives([]), /expected 1 to 256/);
       const part = await sim.network.partition(["db"], ["app", "browser"]);
       assert.equal(part.blocked_links, 2);
 

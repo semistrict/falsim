@@ -41,6 +41,19 @@ impl Default for SimClient {
     }
 }
 
+/// Preserve failure identity when a diagnostic is too long for the guest control.
+#[doc(hidden)]
+pub fn audit_error(error: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let message = if error.chars().count() > 256 {
+        let prefix = error.chars().take(180).collect::<String>();
+        format!("{prefix} [sha256:{:x}]", Sha256::digest(error.as_bytes()))
+    } else {
+        error.to_owned()
+    };
+    json!({"error":message})
+}
+
 impl SimClient {
     /// Creates a client targeting `addr` (for example `"falsim:80"` or `"10.0.0.254:80"`).
     pub fn new(addr: impl Into<String>) -> Self {
@@ -329,6 +342,132 @@ impl SimClient {
         }
         serde_json::from_slice(&resp.body)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
+    /// Run bounded disposable programs. Return JSON observations in input order.
+    /// Each callback returns an object with evidence and value fields.
+    pub fn audit_map(
+        &self,
+        observation: &str,
+        variants: &[Value],
+        callback: impl FnOnce(&str, &[Value]) -> io::Result<Value>,
+    ) -> io::Result<Vec<Value>> {
+        let invalid = |message| io::Error::new(io::ErrorKind::InvalidData, message);
+        if !(1..=8).contains(&variants.len()) {
+            return Err(invalid("expected 1 to 8 audit variants"));
+        }
+        let mut programs = variants.to_vec();
+        for p in &mut programs {
+            p.as_object_mut()
+                .ok_or_else(|| invalid("invalid audit program"))?
+                .entry("timeout_ms")
+                .or_insert(json!(5000));
+        }
+        let mut reply = self.post_json_with_timeout(
+            "/sim/audit",
+            &json!({"observation":observation, "variants":programs}),
+            None,
+        )?;
+        if let Some(results) = reply["results"].as_array_mut() {
+            if results.len() != programs.len() {
+                return Err(invalid("incomplete audit results"));
+            }
+            return Ok(std::mem::take(results));
+        }
+        let name = reply["index"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| programs.get(i))
+            .and_then(|p| p["name"].as_str())
+            .ok_or_else(|| invalid("invalid audit index"))?;
+        let ops = reply["operations"]
+            .as_array()
+            .ok_or_else(|| invalid("missing audit operations"))?;
+        let body = match callback(name, ops) {
+            Ok(value) if value.to_string().len() <= 8192 => value,
+            Ok(_) => json!({"error":"oversized audit observation"}),
+            Err(e) => audit_error(&e.to_string()),
+        };
+        self.post_json_with_timeout("/sim/audit-return", &body, None)?;
+        Err(invalid("audit child resumed after returning"))
+    }
+
+    /// Run one disposable check in a guided branch.
+    pub fn audit(
+        &self,
+        name: &str,
+        callback: impl FnOnce() -> io::Result<Value>,
+    ) -> io::Result<Value> {
+        self.audit_map(name, &[json!({"name":name,"operations":[]})], |_, _| {
+            callback()
+        })?
+        .pop()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing audit observation"))
+    }
+
+    /// Arm a one-shot service reply in a guided branch.
+    pub fn arm_response(&self, node: &str, site: &str, filter: Value) -> io::Result<u64> {
+        self.call(
+            "intervention",
+            json!({"action":"arm","node":node,"site":site,"filter":filter}),
+        )?["id"]
+            .as_u64()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid response arm"))
+    }
+
+    /// Query a response arm. The hit is null until a match.
+    pub fn poll_response(&self, id: u64) -> io::Result<Value> {
+        self.call("intervention", json!({"action":"poll","id":id}))
+    }
+
+    /// Choose "deliver", "suppress" or an object with a delay_ms field.
+    pub fn resolve_response(&self, id: u64, decision: Value) -> io::Result<()> {
+        self.call(
+            "intervention",
+            json!({"action":"resolve","id":id,"decision":decision}),
+        )
+        .map(drop)
+    }
+
+    /// After committing the operation, send its reply only if this returns true.
+    pub fn response_point(&self, site: &str, context: Value) -> io::Result<bool> {
+        let reply = self.post_json_with_timeout(
+            "/sim/intervention",
+            &json!({"action":"point","site":site,"context":context}),
+            None,
+        )?;
+        let decision = &reply["decision"];
+        match decision.as_str() {
+            Some("deliver") => Ok(true),
+            Some("suppress") => Ok(false),
+            _ => {
+                let delay = decision["delay_ms"]
+                    .as_u64()
+                    .filter(|ms| (1..=60000).contains(ms))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid response decision")
+                    })?;
+                thread::sleep(Duration::from_millis(delay));
+                Ok(true)
+            }
+        }
+    }
+
+    /// Select one of the guided continuations from a common checkpoint.
+    pub fn explore_alternatives(&self, values: &[Value]) -> io::Result<Value> {
+        if !(1..=256).contains(&values.len()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "expected 1 to 256 alternatives",
+            ));
+        }
+        let reply = self.call("explore-alternatives", json!({"choices": values}))?;
+        reply["index"]
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(|i| values.get(i))
+            .cloned()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid alternative index"))
     }
 
     /// Forks the whole cluster into parallel CoW child branches via `POST /fork`.
@@ -665,7 +804,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server = thread::spawn(move || {
-            for expected in 0..5 {
+            for expected in 0..10 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut req_bytes = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -705,6 +844,28 @@ mod tests {
                         assert!(req.starts_with("POST /signal/db%20ready%3F%251 HTTP/1.1"));
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n"
                     }
+                    9 => {
+                        assert!(req.starts_with("POST /sim/audit HTTP/1.1"));
+                        let sent: serde_json::Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                        assert_eq!(sent,json!({"observation":"live","variants":[{"name":"live","operations":[],"timeout_ms":5000}]}));
+                        let body = json!({"results":[{"evidence":"read","value":null}]}).to_string();
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+                        continue;
+                    }
+                    5..=8 => {
+                        assert!(req.starts_with("POST /sim/intervention HTTP/1.1"));
+                        let sent: serde_json::Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                        let (request, response) = [
+                            (json!({"action":"arm","node":"db","site":"ok","filter":{"id":4}}), json!({"id":2})),
+                            (json!({"action":"poll","id":2}), json!({"hit":null,"decision":null})),
+                            (json!({"action":"resolve","id":2,"decision":"suppress"}), json!({"ok":true})),
+                            (json!({"action":"point","site":"ok","context":{"id":4}}), json!({"decision":"suppress"})),
+                        ][expected-5].clone();
+                        assert_eq!(sent, request);
+                        let body = response.to_string();
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+                        continue;
+                    }
                     3 => {
                         // Short body relative to declared Content-Length must fail closed.
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\n\r\nshort"
@@ -727,6 +888,18 @@ mod tests {
         );
         assert!(client.cat("db", "/truncated").is_err());
         assert!(client.fork(&[json!("a")], None, None).is_err());
+
+        let id = client.arm_response("db", "ok", json!({"id":4})).unwrap();
+        assert!(client.poll_response(id).unwrap()["hit"].is_null());
+        client.resolve_response(id, json!("suppress")).unwrap();
+        assert!(!client.response_point("ok", json!({"id":4})).unwrap());
+
+        assert_eq!(
+            client
+                .audit("live", || panic!("callback in parent"))
+                .unwrap(),
+            json!({"evidence":"read","value":null})
+        );
 
         // Oversized request is rejected client-side before connecting.
         let huge = "x".repeat(MAX_REQUEST_BYTES);

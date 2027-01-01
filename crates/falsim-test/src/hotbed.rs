@@ -222,8 +222,9 @@ pub(super) async fn search(spec: Value, mut options: Value, dir: &Path) -> Resul
         .context("submitting Hotbed exploration")?;
     ensure!(
         output.status.success(),
-        "Hotbed submission failed: {}",
-        String::from_utf8_lossy(&output.stderr)
+        "Hotbed submission failed: {}{}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
     );
     let id = std::str::from_utf8(&output.stdout)?.trim();
     ensure!(id.starts_with("fsim-"), "missing Hotbed run ID");

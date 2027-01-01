@@ -367,7 +367,27 @@ export interface GrowthPoint {
   corpus: number;
 }
 
+/** One checkpoint and its ordered disposable computations. */
+export interface ExploreAudit {
+  rejection?: string | null;
+  observation: string;
+  node: number;
+  at_ns: number;
+  request_hash: string;
+  variants: {
+    name: string;
+    operations: unknown[];
+    timeout_ms: number;
+    elapsed_ns: number;
+    steps: number;
+    result: { evidence: string; value: unknown } | null;
+    error: string | null;
+  }[];
+}
+
 export interface LineageStep {
+  audits?: ExploreAudit[];
+  alternatives?: { node:number; at_ns:number; index:number; value:unknown; menu_hash:string; checkpoint:string }[];
   operations?: unknown[] | null;
   from_ns: number;
   seed: number;
@@ -379,7 +399,25 @@ export interface LineageStep {
   delayed_faults: [number, unknown][];
 }
 
+export interface ResponseIntervention {
+  driver: number;
+  driver_boot: number;
+  node: string;
+  site: string;
+  filter: Record<string, boolean | number | string | {readonly u64: string}>;
+  armed_at_ns: number;
+  hit: {
+    boot: number;
+    seq: number | string;
+    at_ns: number;
+    context: Record<string, boolean | number | string | {readonly u64: string}>;
+  } | null;
+  decision: "deliver" | "suppress" | { delay_ms: number } | null;
+  decided_at_ns: number | null;
+}
+
 export interface BranchOutcome {
+  interventions?: ResponseIntervention[];
   seed: number;
   schedule: number;
   passed: boolean;
@@ -413,6 +451,8 @@ export interface PropertySummary {
   registered: boolean;
   hits: number;
   true_hits: number;
+  /** Branches cut off while a temporal property was still open. */
+  inconclusive_hits?: number;
   false_hits: number;
   branches_hit: number;
   branches_true: number;
@@ -469,6 +509,9 @@ export interface CorpusEntry {
 }
 
 export interface ExploreReport {
+  interrupted_audits?: (Omit<ExploreAudit, "variants" | "rejection"> & { variant: string })[];
+  interrupted_interventions?: ResponseIntervention[];
+  alternatives?: { checkpoint:string; seed:number; node:number; at_ns:number; path:number[]; choices:{value:unknown;passed:number;failed:number}[]; missing:number[] }[];
   name: string;
   mode: string;
   workers: number;

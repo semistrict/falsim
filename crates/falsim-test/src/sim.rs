@@ -10,6 +10,14 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+mod audit;
+pub use audit::{AuditVariant, Observation, audit, audit_async, audit_map, audit_map_async};
+mod response;
+pub use response::{
+    ResponseAction, ResponseArm, ResponseMatch, arm_response, arm_response_async, response_point,
+    response_point_async,
+};
+
 const MAX_RESPONSE: usize = 32 << 20;
 // The switch buffers 64 KiB including the request line and headers. Reserve
 // space for the fixed HTTP fields emitted by both guest clients.
@@ -248,6 +256,39 @@ pub async fn operations_async<T: Serialize + DeserializeOwned>(seeds: &[Vec<T>])
     let (path, body) = operation_request(seeds)?;
     let response = request_async(&path, Some(body)).await?;
     Ok(serde_json::from_value(response)?)
+}
+
+fn alternatives_request<T: Serialize>(values: &[T]) -> Result<Value> {
+    ensure!(
+        (1..=256).contains(&values.len()),
+        "expected 1 to 256 alternatives"
+    );
+    Ok(json!({"choices": serde_json::to_value(values)?}))
+}
+
+fn selected<T: Clone>(values: &[T], response: Value) -> Result<T> {
+    let index: usize = serde_json::from_value(response["index"].clone())?;
+    values
+        .get(index)
+        .cloned()
+        .context("invalid alternative index")
+}
+
+/// Continue a guided branch once per value from the same live cluster.
+/// Each continuation costs one branch. Call after setup or [operations].
+pub fn explore_alternatives<T: Clone + Serialize>(values: &[T]) -> Result<T> {
+    selected(
+        values,
+        call("explore-alternatives", alternatives_request(values)?)?,
+    )
+}
+
+/// Async version of [explore_alternatives].
+pub async fn explore_alternatives_async<T: Clone + Serialize>(values: &[T]) -> Result<T> {
+    selected(
+        values,
+        call_async("explore-alternatives", alternatives_request(values)?).await?,
+    )
 }
 
 /// Which copy of a branch-list fork is executing.

@@ -1122,7 +1122,7 @@ enum WorkerReq {
     SetTransientDiskError(Option<u32>),
     EnableDirtyLog,
     DisableDirtyLog,
-    Checkpoint,
+    Checkpoint(bool),
     RollbackCheckpoint {
         id: Option<CheckpointId>,
         vm_gen: u64,
@@ -1133,15 +1133,13 @@ enum WorkerReq {
     CanReleaseCheckpoint {
         id: CheckpointId,
         vm_gen: u64,
-        #[cfg(target_os = "macos")]
-        parked: bool,
+        allow_anchor: bool,
     },
     ReleaseCheckpoint {
         id: Option<CheckpointId>,
         vm_gen: u64,
         disk_cp: Option<u64>,
-        #[cfg(target_os = "macos")]
-        parked: bool,
+        allow_anchor: bool,
     },
     CanRewind {
         id: Option<CheckpointId>,
@@ -2402,12 +2400,12 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
-            WorkerReq::Checkpoint => {
+            WorkerReq::Checkpoint(continuation) => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                     let cp_id = match machine.as_mut() {
                         Some(m) => {
                             m.enable_dirty_log()?;
-                            Some(m.checkpoint()?)
+                            Some(m.checkpoint_with_counters(continuation)?)
                         }
                         None => None,
                     };
@@ -2453,11 +2451,16 @@ fn worker_loop(
                 }
                 WorkerResp::Unit
             }
-            WorkerReq::CanReleaseCheckpoint { id, vm_gen } => {
+            WorkerReq::CanReleaseCheckpoint {
+                id,
+                vm_gen,
+                allow_anchor,
+            } => {
                 let res = if current_vm_gen == vm_gen
                     && let Some(m) = machine.as_ref()
                 {
-                    m.can_release_checkpoint(id).map(|()| true)
+                    m.can_release_checkpoint_inner(id, allow_anchor)
+                        .map(|()| true)
                 } else if let Some(parked) = parked_machines.get(&vm_gen) {
                     parked.can_release_parked_checkpoint(id).map(|()| true)
                 } else {
@@ -2469,13 +2472,14 @@ fn worker_loop(
                 id,
                 vm_gen,
                 disk_cp,
+                allow_anchor,
             } => {
                 let res = (|| -> Result<bool> {
                     if let Some(cp_id) = id {
                         if current_vm_gen == vm_gen
                             && let Some(m) = machine.as_mut()
                         {
-                            m.release_checkpoint(cp_id)?;
+                            m.release_checkpoint_inner(cp_id, allow_anchor)?;
                         } else if let Some(parked) = parked_machines.get_mut(&vm_gen) {
                             parked.release_parked_checkpoint(cp_id)?;
                             let is_restart_vm = parked_restart_gens.contains(&vm_gen);
@@ -2992,7 +2996,7 @@ mod proc_worker {
         SetTransientDiskError(Option<u32>),
         EnableDirtyLog,
         DisableDirtyLog,
-        Checkpoint,
+        Checkpoint(bool),
         RollbackCheckpoint {
             id: Option<CheckpointId>,
             vm_gen: u64,
@@ -3068,7 +3072,7 @@ mod proc_worker {
 
     #[derive(Serialize, Deserialize)]
     pub(super) enum WireResp {
-        Meta(std::result::Result<NodeMeta, String>),
+        Meta(std::result::Result<NodeMeta, MetaError>),
         Booted(std::result::Result<(NodeMeta, Option<Box<Coverage>>), String>),
         MetaResult(
             Option<NodeMeta>,
@@ -3195,7 +3199,7 @@ mod proc_worker {
                             Ok(Some(wire)) => {
                                 let resp = match wire {
                                     WireResp::Meta(r) => {
-                                        WorkerResp::Meta(r.map_err(|e| anyhow!(e)))
+                                        WorkerResp::Meta(r.map_err(MetaError::unpack))
                                     }
                                     WireResp::Booted(r) => {
                                         WorkerResp::Booted(r.map_err(|e| anyhow!(e)))
@@ -3443,7 +3447,7 @@ mod proc_worker {
                 WorkerReq::SetTransientDiskError(ppm) => WireReq::SetTransientDiskError(ppm),
                 WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
                 WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
-                WorkerReq::Checkpoint => WireReq::Checkpoint,
+                WorkerReq::Checkpoint(continuation) => WireReq::Checkpoint(continuation),
                 WorkerReq::RollbackCheckpoint {
                     id,
                     vm_gen,
@@ -3454,19 +3458,25 @@ mod proc_worker {
                     disk_cp,
                 },
                 WorkerReq::HasCheckpoints => WireReq::HasCheckpoints,
-                WorkerReq::CanReleaseCheckpoint { id, vm_gen, parked } => {
-                    WireReq::CanReleaseCheckpoint { id, vm_gen, parked }
-                }
+                WorkerReq::CanReleaseCheckpoint {
+                    id,
+                    vm_gen,
+                    allow_anchor,
+                } => WireReq::CanReleaseCheckpoint {
+                    id,
+                    vm_gen,
+                    parked: allow_anchor,
+                },
                 WorkerReq::ReleaseCheckpoint {
                     id,
                     vm_gen,
                     disk_cp,
-                    parked,
+                    allow_anchor,
                 } => WireReq::ReleaseCheckpoint {
                     id,
                     vm_gen,
                     disk_cp,
-                    parked,
+                    parked: allow_anchor,
                 },
                 WorkerReq::CanRewind {
                     id,
@@ -3797,7 +3807,7 @@ mod proc_worker {
                         current_vm_gen = vm_gen;
                         restart_cp = None;
                     }
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Meta(res.map_err(MetaError::pack))
                 }
                 WireReq::NeededInPlaceHashes { chain } => {
                     let chain: Vec<Keyframe> =
@@ -3971,7 +3981,7 @@ mod proc_worker {
                             .map(|()| NodeMeta::from_machine(m)),
                         None => Err(anyhow!("worker has no live Machine for AdvanceIdleTo")),
                     };
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Meta(res.map_err(MetaError::pack))
                 }
                 WireReq::SendInput { data } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -3980,7 +3990,7 @@ mod proc_worker {
                             .map(|()| NodeMeta::from_machine(m)),
                         None => Err(anyhow!("worker has no live Machine for SendInput")),
                     };
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Meta(res.map_err(MetaError::pack))
                 }
                 WireReq::SendHid { events } => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
@@ -3989,7 +3999,7 @@ mod proc_worker {
                             .map(|()| NodeMeta::from_machine(m)),
                         None => Err(anyhow!("worker has no live Machine for SendHid")),
                     };
-                    WireResp::Meta(res.map_err(|e| format!("{e:#}")))
+                    WireResp::Meta(res.map_err(MetaError::pack))
                 }
                 WireReq::ReadFramebuffer => {
                     let res = match if vm_live { machine.as_ref() } else { None } {
@@ -4218,13 +4228,13 @@ mod proc_worker {
                     };
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
                 }
-                WireReq::Checkpoint => {
+                WireReq::Checkpoint(continuation) => {
                     let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                         let cp_id = if vm_live
                             && let Some(m) = machine.as_mut()
                         {
                             m.enable_dirty_log()?;
-                            Some(m.checkpoint()?)
+                            Some(m.checkpoint_with_counters(continuation)?)
                         } else {
                             None
                         };
@@ -7298,10 +7308,10 @@ impl LiveNode {
     /// Returns whether this node currently has a virtual disk attached,
     /// matching `Cluster::restore` and `on_restart` (including diskless
     /// snapshot restores under a `disk_mib` override).
-    fn has_attached_disk(&self) -> bool {
+    fn has_attached_disk(&self) -> Result<bool> {
         match &self.backend {
-            NodeBackend::Local(_) => self.disk.is_some(),
-            NodeBackend::Worker(_) => self.disk_stats().ok().flatten().is_some(),
+            NodeBackend::Local(_) => Ok(self.disk.is_some()),
+            NodeBackend::Worker(_) => Ok(self.disk_stats()?.is_some()),
         }
     }
 
@@ -7599,6 +7609,71 @@ pub struct Cluster {
     poisoned: Option<String>,
 }
 
+/// An invalid guest request can be answered without failing the worker.
+#[derive(Debug, Serialize, Deserialize)]
+pub enum FaultRejection {
+    DuringRecovery,
+    NoDisk(String),
+    ConsoleFull { buffered: usize, incoming: usize },
+}
+
+impl std::fmt::Display for FaultRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuringRecovery => f.write_str("cannot inject faults during recovery"),
+            Self::NoDisk(name) => write!(f, "node {name} does not have a virtual disk attached"),
+            Self::ConsoleFull { buffered, incoming } => write!(
+                f,
+                "virtio-console input buffer full ({buffered} + {incoming} > {} bytes)",
+                crate::virtio_console::MAX_RX_QUEUE_BYTES
+            ),
+        }
+    }
+}
+
+impl std::error::Error for FaultRejection {}
+
+// The HVF process worker must preserve the same typed rejection as the
+// in-process and thread backends. Other failures stay infrastructure errors.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Serialize, Deserialize)]
+enum MetaError {
+    Rejected(FaultRejection),
+    Worker(String),
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl MetaError {
+    fn pack(error: anyhow::Error) -> Self {
+        match error.downcast::<FaultRejection>() {
+            Ok(rejected) => Self::Rejected(rejected),
+            Err(error) => Self::Worker(format!("{error:#}")),
+        }
+    }
+
+    fn unpack(self) -> anyhow::Error {
+        match self {
+            Self::Rejected(rejected) => anyhow!(rejected),
+            Self::Worker(message) => anyhow!(message),
+        }
+    }
+}
+
+#[test]
+fn console_rejection_survives_worker_serialization() {
+    let roundtrip = |error| {
+        let bytes = bincode::serialize(&MetaError::pack(error)).unwrap();
+        bincode::deserialize::<MetaError>(&bytes).unwrap().unpack()
+    };
+    let full = FaultRejection::ConsoleFull { buffered: 65536, incoming: 1 };
+    let error = roundtrip(anyhow!(full));
+    assert!(error.is::<FaultRejection>());
+    // Text alone must never turn an engine error into a guest rejection.
+    let worker = roundtrip(anyhow!(error.to_string()));
+    assert!(!worker.is::<FaultRejection>());
+    assert_eq!(worker.to_string(), error.to_string());
+}
+
 struct ClusterFaultHooks<'a> {
     nodes: &'a mut [LiveNode],
     poisoned: &'a mut Option<String>,
@@ -7801,10 +7876,9 @@ impl FaultHooks for ClusterFaultHooks<'_> {
     }
 
     fn on_set_disk_faults(&mut self, idx: usize, faults: DiskFaultConfig) -> Result<()> {
-        let Some(node) = self.nodes.get_mut(idx) else {
-            bail!("disk fault target node index {idx} out of range");
-        };
-        node.set_disk_faults(faults)
+        // Validate before sending an RPC which only returns a string on error.
+        self.validate_disk_target(idx)?;
+        self.nodes[idx].set_disk_faults(faults)
     }
 
     fn on_set_disk_stalled(&mut self, at_ns: u64, idx: usize, stalled: bool) -> Result<()> {
@@ -7843,7 +7917,7 @@ impl FaultHooks for ClusterFaultHooks<'_> {
     fn node_has_disk(&self, idx: usize) -> bool {
         self.nodes
             .get(idx)
-            .is_some_and(|n| n.is_alive() && n.has_attached_disk())
+            .is_some_and(|n| n.is_alive() && n.has_attached_disk().unwrap_or(false))
     }
 
     fn node_is_exited(&self, idx: usize) -> bool {
@@ -7854,8 +7928,8 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         let Some(node) = self.nodes.get(idx) else {
             bail!("disk fault target node index {idx} out of range");
         };
-        if !node.has_attached_disk() {
-            bail!("node {} does not have a virtual disk attached", node.cfg.name);
+        if !node.has_attached_disk()? {
+            bail!(FaultRejection::NoDisk(node.cfg.name.clone()));
         }
         Ok(())
     }
@@ -7911,6 +7985,16 @@ impl Cluster {
     /// Current effective network switch configuration (including branch mutations).
     pub fn switch_config(&self) -> &NetSwitchConfig {
         self.switch.config()
+    }
+
+    /// Temporarily suspend recording and retain the accumulated fault trace.
+    pub fn take_nemesis_trace(&mut self) -> Option<Vec<(u64, FaultKind)>> {
+        self.switch.take_nemesis_trace()
+    }
+
+    /// Restore the parent trace after discarding a speculative execution.
+    pub fn restore_nemesis_trace(&mut self, trace: Option<Vec<(u64, FaultKind)>>) {
+        self.switch.restore_nemesis_trace(trace);
     }
 
     /// Enables or disables recording of concrete faults fired by nemesis ticks.
@@ -8692,6 +8776,16 @@ impl Cluster {
     ///
     /// Requires the cluster to have been booted with [`DirtyLog::On`].
     pub fn checkpoint(&mut self) -> Result<ClusterCheckpointId> {
+        self.checkpoint_inner(false)
+    }
+
+    /// Capture the entire prefix, including write-only SanCov counts. Use
+    /// this when a rewind continues an in-flight coverage measurement.
+    pub fn continuation_checkpoint(&mut self) -> Result<ClusterCheckpointId> {
+        self.checkpoint_inner(true)
+    }
+
+    fn checkpoint_inner(&mut self, continuation: bool) -> Result<ClusterCheckpointId> {
         self.ensure_not_poisoned()?;
         if self.dirty_log != DirtyLog::On {
             bail!("Cluster::checkpoint requires DirtyLog::On");
@@ -8711,7 +8805,7 @@ impl Cluster {
         let mut dispatched: Vec<usize> = Vec::new();
         for (idx, node) in self.nodes.iter().enumerate() {
             if let NodeBackend::Worker(w) = &node.backend {
-                match w.send(WorkerReq::Checkpoint) {
+                match w.send(WorkerReq::Checkpoint(continuation)) {
                     Ok(()) => dispatched.push(idx),
                     Err(e) => {
                         if first_err.is_none() {
@@ -8732,7 +8826,7 @@ impl Cluster {
                         let cp = match opt.as_mut() {
                             Some(m) => {
                                 m.enable_dirty_log()?;
-                                Some(m.checkpoint()?)
+                                Some(m.checkpoint_with_counters(continuation)?)
                             }
                             None => None,
                         };
@@ -8936,7 +9030,7 @@ impl Cluster {
                 )
             })
             .collect();
-        self.preflight_release_checkpoint(&targets).is_ok()
+        self.preflight_release_checkpoint(&targets, false).is_ok()
     }
 
     /// Read-only Phase 1 validation shared by [`Cluster::can_release_checkpoint`]
@@ -8945,6 +9039,7 @@ impl Cluster {
     fn preflight_release_checkpoint(
         &self,
         targets: &[(Option<CheckpointId>, u64, Option<u64>, bool)],
+        allow_anchor: bool,
     ) -> Result<()> {
         let mut preflight_err: Option<anyhow::Error> = None;
         #[cfg(target_os = "macos")]
@@ -8963,19 +9058,18 @@ impl Cluster {
                     let res = if node.vm_gen == vm_gen
                         && let Some(m) = opt.as_deref()
                     {
-                        m.can_release_checkpoint(cp_id).with_context(|| {
-                            format!("checking checkpoint release on node {}", node.cfg.name)
-                        })
+                        m.can_release_checkpoint_inner(cp_id, allow_anchor)
                     } else if let Some(parked) = node.parked_machines.get(&vm_gen) {
-                        parked.can_release_parked_checkpoint(cp_id).with_context(|| {
-                            format!(
-                                "checking parked vm_gen {vm_gen} checkpoint release on node {}",
-                                node.cfg.name
-                            )
-                        })
+                        parked.can_release_parked_checkpoint(cp_id)
                     } else {
                         Ok(())
-                    };
+                    }
+                    .with_context(|| {
+                        format!(
+                            "checking checkpoint release on node {} vm_gen {vm_gen}",
+                            node.cfg.name
+                        )
+                    });
                     if let Err(e) = res
                         && preflight_err.is_none()
                     {
@@ -8985,7 +9079,11 @@ impl Cluster {
                 NodeBackend::Worker(w) => {
                     #[cfg(not(target_os = "macos"))]
                     {
-                        match w.send(WorkerReq::CanReleaseCheckpoint { id: cp_id, vm_gen }) {
+                        match w.send(WorkerReq::CanReleaseCheckpoint {
+                            id: cp_id,
+                            vm_gen,
+                            allow_anchor,
+                        }) {
                             Ok(()) => preflight_pending.push(idx),
                             Err(e) => {
                                 if preflight_err.is_none() {
@@ -9000,7 +9098,7 @@ impl Cluster {
                             match w.send(WorkerReq::CanReleaseCheckpoint {
                                 id: cp_id,
                                 vm_gen,
-                                parked: false,
+                                allow_anchor,
                             }) {
                                 Ok(()) => preflight_pending.push((idx, None)),
                                 Err(e) => {
@@ -9017,7 +9115,7 @@ impl Cluster {
                                 .send(WorkerReq::CanReleaseCheckpoint {
                                     id: cp_id,
                                     vm_gen,
-                                    parked: true,
+                                    allow_anchor: true,
                                 })
                                 .is_ok()
                             {
@@ -9103,6 +9201,21 @@ impl Cluster {
     /// cleared so a mid-commit worker error stays retryable without losing the
     /// handle.
     pub fn release_checkpoint(&mut self, id: ClusterCheckpointId) -> Result<()> {
+        self.release_checkpoint_inner(id, false)
+    }
+
+    /// Discard a temporary leaf after rewinding it. Fold its dirty pages into
+    /// the parent delta so the previous anchor remains independently usable.
+    /// As with normal release, preflight every node and reject kept descendants.
+    pub fn discard_leaf_checkpoint(&mut self, id: ClusterCheckpointId) -> Result<()> {
+        self.release_checkpoint_inner(id, true)
+    }
+
+    fn release_checkpoint_inner(
+        &mut self,
+        id: ClusterCheckpointId,
+        allow_anchor: bool,
+    ) -> Result<()> {
         let Some(cp) = self.checkpoints.get(&id) else {
             bail!("unknown, invalidated, or released cluster checkpoint {id:?}");
         };
@@ -9120,7 +9233,7 @@ impl Cluster {
             .collect();
 
         // Phase 1: read-only validation across all remaining nodes with zero mutation.
-        self.preflight_release_checkpoint(&targets)?;
+        self.preflight_release_checkpoint(&targets, allow_anchor)?;
 
         // Phase 2: mark the handle `releasing = true` (so no rewind can ever
         // target a half-released checkpoint) while keeping `id` in
@@ -9144,7 +9257,7 @@ impl Cluster {
                         if node.vm_gen == vm_gen
                             && let Some(m) = opt.as_deref_mut()
                         {
-                            m.release_checkpoint(cp_id)
+                            m.release_checkpoint_inner(cp_id, allow_anchor)
                         } else if let Some(parked) = node.parked_machines.get_mut(&vm_gen) {
                             let r = parked.release_parked_checkpoint(cp_id);
                             let is_restart_vm = node.parked_restart_gens.contains(&vm_gen);
@@ -9186,6 +9299,7 @@ impl Cluster {
                                 id: machine_cp,
                                 vm_gen,
                                 disk_cp,
+                                allow_anchor,
                             })
                             .and_then(|()| match w.recv()? {
                                 WorkerResp::Released(r) => r.map(|_| ()).with_context(|| {
@@ -9217,7 +9331,7 @@ impl Cluster {
                                     id: machine_cp,
                                     vm_gen,
                                     disk_cp,
-                                    parked: false,
+                                    allow_anchor,
                                 })
                                 .and_then(|()| match w.recv()? {
                                     WorkerResp::Released(r) => r.map(|_| ()).with_context(|| {
@@ -9242,7 +9356,7 @@ impl Cluster {
                                     id: machine_cp,
                                     vm_gen,
                                     disk_cp,
-                                    parked: true,
+                                    allow_anchor: true,
                                 })
                                 .and_then(|()| parked_w.recv());
                             match ipc_res {
@@ -12274,6 +12388,11 @@ impl Cluster {
         }
     }
 
+    /// Whether the connection that issued this queued request is still blocked.
+    pub fn waiting_for(&self, signal: &crate::control::ControlSignal) -> bool {
+        self.switch.waiting_for(signal)
+    }
+
     /// Deterministically sorted `(node_idx, barrier_name)` pairs currently
     /// parked on `http://falsim/barrier/<name>`.
     pub fn waiting_barriers(&self) -> Vec<(usize, String)> {
@@ -12349,18 +12468,32 @@ impl Cluster {
         idx: usize,
         obs: &mut dyn ClusterObserver,
     ) -> Result<bool> {
+        self.restart_node_transactional_until(idx, obs, None)
+    }
+
+    /// Bound template creation and restart by the active simulation deadline.
+    pub fn restart_node_transactional_until(
+        &mut self,
+        idx: usize,
+        obs: &mut dyn ClusterObserver,
+        deadline: Option<Instant>,
+    ) -> Result<bool> {
         self.ensure_not_poisoned()?;
         self.validate_interactive_fault(&FaultKind::Restart { node: idx })?;
         let Some(node) = self.nodes.get(idx) else {
             bail!("restart target node index {idx} out of range");
         };
-        node.boot_count.checked_add(1).ok_or_else(|| {
-            anyhow!("node {} boot_count overflow during Restart", node.cfg.name)
-        })?;
-        self.prewarm_restart_templates(&[idx], None)?;
+        node.boot_count
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("node {} boot_count overflow during Restart", node.cfg.name))?;
+        if !self.prewarm_restart_templates(&[idx], deadline)?
+            || deadline.is_some_and(|d| Instant::now() >= d)
+        {
+            bail!("restart deadline expired");
+        }
 
         if self.node_is_crashed(idx) {
-            self.apply_fault_now(&FaultKind::Restart { node: idx }, obs)?;
+            self.apply_fault_now_until(&FaultKind::Restart { node: idx }, obs, deadline)?;
             return Ok(false);
         }
 
@@ -12427,7 +12560,7 @@ impl Cluster {
                 held_machine = Some((saved_vm_gen, m));
             }
         } else if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-            w.send(WorkerReq::Checkpoint)?;
+            w.send(WorkerReq::Checkpoint(false))?;
             match w.recv()? {
                 WorkerResp::Checkpointed(res) => {
                     worker_rollback_cp = Some(res?);
@@ -12450,8 +12583,8 @@ impl Cluster {
                 dirty_log: self.dirty_log,
                 edge_pause_ppm: self.switch.config().edge_pause_ppm,
                 edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    point_probes: self.switch.config().point_probes.clone(),
-                deadline: None,
+                point_probes: self.switch.config().point_probes.clone(),
+                deadline,
                 has_cluster_checkpoints: !self.checkpoints.is_empty(),
             };
             self.switch.apply_immediate_fault_with(
@@ -12539,8 +12672,8 @@ impl Cluster {
                 dirty_log: self.dirty_log,
                 edge_pause_ppm: self.switch.config().edge_pause_ppm,
                 edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    point_probes: self.switch.config().point_probes.clone(),
-                deadline: None,
+                point_probes: self.switch.config().point_probes.clone(),
+                deadline,
                 has_cluster_checkpoints: !self.checkpoints.is_empty(),
             };
             self.switch.apply_immediate_fault_with(
@@ -12577,7 +12710,7 @@ impl Cluster {
                                 id: cp_id,
                                 vm_gen: saved_vm_gen,
                                 disk_cp,
-                                parked: true,
+                                allow_anchor: true,
                             });
                             if let Ok(WorkerResp::Released(Ok(false))) = parked_w.recv() {
                                 n.parked_workers.remove(&saved_vm_gen);
@@ -12587,7 +12720,7 @@ impl Cluster {
                                 id: cp_id,
                                 vm_gen: saved_vm_gen,
                                 disk_cp,
-                                parked: false,
+                                allow_anchor: false,
                             });
                             let _ = w.recv();
                         }
@@ -12599,6 +12732,7 @@ impl Cluster {
                                 id: cp_id,
                                 vm_gen: saved_vm_gen,
                                 disk_cp,
+                                allow_anchor: false,
                             });
                             let _ = w.recv();
                         }
@@ -12737,7 +12871,7 @@ impl Cluster {
                     | FaultKind::SetBuggify { enabled: false } | FaultKind::SetNemesis { enabled: false }
             )
         {
-            bail!("cannot inject faults during recovery");
+            bail!(FaultRejection::DuringRecovery);
         }
         Ok(())
     }
@@ -12750,10 +12884,29 @@ impl Cluster {
         kind: &FaultKind,
         obs: &mut dyn ClusterObserver,
     ) -> Result<()> {
+        self.apply_fault_now_until(kind, obs, None)
+    }
+
+    /// Apply a control with the same boot deadline as the surrounding run.
+    pub fn apply_fault_now_until(
+        &mut self,
+        kind: &FaultKind,
+        obs: &mut dyn ClusterObserver,
+        deadline: Option<Instant>,
+    ) -> Result<()> {
         self.ensure_not_poisoned()?;
+        if deadline.is_some_and(|d| Instant::now() >= d) {
+            bail!("control deadline expired");
+        }
         self.validate_interactive_fault(kind)?;
         if let FaultKind::ApplyBranch { branch } = kind {
-            return self.branch_in_place_observed(branch, obs);
+            if self
+                .branch_in_place_observed_with_deadline(branch, obs, deadline)?
+                .is_some()
+            {
+                bail!("branch deadline expired");
+            }
+            return Ok(());
         }
         let mut net_events = Vec::new();
         let at_ns = self.cluster_ns;
@@ -12765,8 +12918,8 @@ impl Cluster {
             dirty_log: self.dirty_log,
             edge_pause_ppm: self.switch.config().edge_pause_ppm,
             edge_pause_adaptive: self.switch.config().edge_pause_adaptive,
-                    point_probes: self.switch.config().point_probes.clone(),
-            deadline: None,
+            point_probes: self.switch.config().point_probes.clone(),
+            deadline,
             has_cluster_checkpoints: !self.checkpoints.is_empty(),
         };
         let actions =
@@ -15239,7 +15392,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -15253,7 +15406,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -15299,7 +15452,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(9)),
                         Some(3),
                     )))),
@@ -15317,7 +15470,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(9)),
                         Some(3),
                     )))),
@@ -15340,6 +15493,19 @@ mod tests {
 
         struct NoopObs;
         impl ClusterObserver for NoopObs {}
+        let expired = Some(Instant::now());
+        assert!(
+            cluster
+                .restart_node_transactional_until(1, &mut NoopObs, expired)
+                .is_err()
+        );
+        assert!(
+            cluster
+                .apply_fault_now_until(&FaultKind::ReplaceNode { node: 1 }, &mut NoopObs, expired)
+                .is_err()
+        );
+        assert_eq!(cluster.cluster_step, step_before);
+        assert!(!cluster.is_poisoned());
         assert!(cluster.restart_node_transactional(1, &mut NoopObs).is_err());
         assert!(!cluster.is_poisoned(), "failed crash rollback must keep cluster usable");
         assert_eq!(cluster.cluster_step, step_before);
@@ -15366,7 +15532,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(11)),
                         Some(4),
                     )))),
@@ -15394,7 +15560,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(11)),
                         Some(4),
                     )))),
@@ -15447,18 +15613,28 @@ mod tests {
     /// clears already-released siblings, and lets a retry complete cleanly.
     #[test]
     fn failed_release_commit_keeps_handle_releasing_and_retryable() {
+        exercise_failed_release(Cluster::release_checkpoint);
+        exercise_failed_release(Cluster::discard_leaf_checkpoint);
+    }
+
+    fn exercise_failed_release(release: fn(&mut Cluster, ClusterCheckpointId) -> Result<()>) {
         let fail_once = Arc::new(std::sync::atomic::AtomicBool::new(true));
         let w1_releases = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let fail_flag = Arc::clone(&fail_once);
         let rel_count = Arc::clone(&w1_releases);
+        let mut next_id = 0;
+        let mut checkpoint = move || {
+            next_id += 1;
+            Some(WorkerResp::Checkpointed(Ok((
+                Some(CheckpointId::from_raw_for_test(next_id)),
+                Some(next_id),
+            ))))
+        };
         let w1 = {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
-                        Some(CheckpointId::from_raw_for_test(7)),
-                        Some(42),
-                    )))),
+                    proc_worker::WireReq::Checkpoint(_) => checkpoint(),
                     proc_worker::WireReq::CanReleaseCheckpoint { .. } => {
                         Some(WorkerResp::Released(Ok(true)))
                     }
@@ -15478,10 +15654,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", move |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
-                        Some(CheckpointId::from_raw_for_test(7)),
-                        Some(42),
-                    )))),
+                    WorkerReq::Checkpoint(_) => checkpoint(),
                     WorkerReq::CanReleaseCheckpoint { .. } => Some(WorkerResp::Released(Ok(true))),
                     WorkerReq::ReleaseCheckpoint { .. } => {
                         rel_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -15504,14 +15677,15 @@ mod tests {
         let n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
         let mut cluster = dummy_two_node_cluster(n0, n1);
 
-        let cp = cluster.checkpoint().expect("checkpoint succeeds");
-        assert_eq!(cluster.live_checkpoint_count(), 1);
+        let parent = cluster.continuation_checkpoint().expect("park alternative");
+        let cp = cluster.continuation_checkpoint().expect("audit leaf");
+        assert_eq!(cluster.live_checkpoint_count(), 2);
 
         // First release fails on node 1 after clearing node 0.
-        assert!(cluster.release_checkpoint(cp).is_err());
+        assert!(release(&mut cluster, cp).is_err());
         assert_eq!(
             cluster.live_checkpoint_count(),
-            1,
+            2,
             "handle must stay registered until all nodes release"
         );
         let entry = cluster.checkpoints.get(&cp).expect("handle retained");
@@ -15531,12 +15705,12 @@ mod tests {
         );
 
         // Retry release succeeds on node 1 and removes the handle.
-        cluster
-            .release_checkpoint(cp)
-            .expect("retry release succeeds");
-        assert_eq!(cluster.live_checkpoint_count(), 0);
+        release(&mut cluster, cp).expect("retry release succeeds");
+        assert_eq!(cluster.live_checkpoint_count(), 1);
         assert_eq!(w1_releases.load(std::sync::atomic::Ordering::SeqCst), 2);
-        assert!(cluster.release_checkpoint(cp).is_err());
+        assert!(release(&mut cluster, cp).is_err());
+        cluster.release_checkpoint(parent).expect("release parent");
+        assert_eq!(cluster.live_checkpoint_count(), 0);
     }
 
     /// Finding #1418 (macOS): a disconnected/dead parked worker must be dropped
@@ -15545,7 +15719,7 @@ mod tests {
     #[test]
     fn dead_parked_worker_is_dropped_on_release() {
         let active_w = NodeWorker::mock_for_test("n0", |req| match req {
-            proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+            proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                 Some(CheckpointId::from_raw_for_test(3)),
                 None,
             )))),
@@ -15584,7 +15758,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n0", move |req| match req {
-                    proc_worker::WireReq::Checkpoint => {
+                    proc_worker::WireReq::Checkpoint(_) => {
                         Some(WorkerResp::Checkpointed(Ok((Some(cp_id), Some(99)))))
                     }
                     proc_worker::WireReq::RollbackCheckpoint {
@@ -15601,7 +15775,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n0", move |req| match req {
-                    WorkerReq::Checkpoint => {
+                    WorkerReq::Checkpoint(_) => {
                         Some(WorkerResp::Checkpointed(Ok((Some(cp_id), Some(99)))))
                     }
                     WorkerReq::RollbackCheckpoint {
@@ -15620,7 +15794,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Err(
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Err(
                         anyhow!("injected sibling checkpoint failure"),
                     ))),
                     _ => Some(WorkerResp::Unit),
@@ -15629,7 +15803,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n1", |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Err(anyhow!(
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Err(anyhow!(
                         "injected sibling checkpoint failure"
                     )))),
                     _ => Some(WorkerResp::Unit),
@@ -15661,7 +15835,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             {
                 NodeWorker::mock_for_test("n0", |req| match req {
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -15672,7 +15846,7 @@ mod tests {
             #[cfg(not(target_os = "macos"))]
             {
                 NodeWorker::mock_for_test("n0", |req| match req {
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -15768,7 +15942,7 @@ mod tests {
         let next_cp_c = next_cp.clone();
         #[cfg(target_os = "macos")]
         let worker = NodeWorker::mock_for_test("bucket", move |req| match req {
-            proc_worker::WireReq::Checkpoint => {
+            proc_worker::WireReq::Checkpoint(_) => {
                 let id = next_cp_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Some(WorkerResp::Checkpointed(Ok((
                     Some(CheckpointId::from_raw_for_test(id)),
@@ -15793,7 +15967,7 @@ mod tests {
         });
         #[cfg(not(target_os = "macos"))]
         let worker = NodeWorker::mock_for_test("bucket", move |req| match req {
-            WorkerReq::Checkpoint => {
+            WorkerReq::Checkpoint(_) => {
                 let id = next_cp_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 Some(WorkerResp::Checkpointed(Ok((
                     Some(CheckpointId::from_raw_for_test(id)),
@@ -16734,7 +16908,7 @@ mod tests {
                         Some(WorkerResp::Coverage(Box::new(Ok(None))))
                     }
                     proc_worker::WireReq::Crash => Some(WorkerResp::Crashed(Ok((1, None)))),
-                    proc_worker::WireReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    proc_worker::WireReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),
@@ -16757,7 +16931,7 @@ mod tests {
                         Some(WorkerResp::Coverage(Box::new(Ok(None))))
                     }
                     WorkerReq::Crash => Some(WorkerResp::Crashed(Ok((1, None)))),
-                    WorkerReq::Checkpoint => Some(WorkerResp::Checkpointed(Ok((
+                    WorkerReq::Checkpoint(_) => Some(WorkerResp::Checkpointed(Ok((
                         Some(CheckpointId::from_raw_for_test(1)),
                         None,
                     )))),

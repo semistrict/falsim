@@ -7058,6 +7058,8 @@ impl SyscallTriggerWatch {
 
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
+    pub(crate) audits: crate::explore::audit::Log,
+    pub(crate) interventions: crate::intervention::Controller,
     pub(crate) probe_trace: Option<crate::explore::order::Trace>,
     pub(crate) statuses: Vec<Option<i32>>,
     pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
@@ -7079,7 +7081,8 @@ pub(crate) struct InMemoryJudgeObserver {
     /// Optional per-round watcher for `syscall:<name>` trigger patterns.
     syscall_trigger_watch: Option<SyscallTriggerWatch>,
     /// Pending `http://falsim/sim/<op>` control barrier requests.
-    pending_guest_control: Vec<falsim_vmm::control::ControlSignal>,
+    pub(crate) pending_guest_control:
+        std::collections::VecDeque<falsim_vmm::control::ControlSignal>,
     /// Pending `POST http://falsim/fork` requests (rejected cleanly in explore).
     pending_guest_fork: Vec<falsim_vmm::control::ControlSignal>,
     /// Non-internal guest control signals (and synthetic Antithesis lifecycle
@@ -7124,7 +7127,9 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
-            pending_guest_control: Vec::new(),
+            audits: Default::default(),
+            interventions: Default::default(),
+            pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
             next_mark_signal_seq: crate::guest_control::SYNTHETIC_MARK_SEQ_BASE,
@@ -7133,6 +7138,35 @@ impl InMemoryJudgeObserver {
             sim_events: crate::guest_ltl::SimEventLog::default(),
             guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
             ltl: None,
+        }
+    }
+
+    /// Preserve the guest-visible prefix without importing parent failures,
+    /// coverage guidance or trace capture into a disposable computation.
+    pub(crate) fn for_audit(
+        statuses: &[Option<i32>],
+        signals: &[falsim_vmm::control::ControlSignal],
+        node_slice_ns: &[u64],
+        interventions: &crate::intervention::Controller,
+        pending: impl Iterator<Item = falsim_vmm::control::ControlSignal>,
+        monitors: crate::guest_ltl::Monitors,
+    ) -> Self {
+        Self {
+            node_names: monitors.node_names,
+            sim_events: monitors.sim_events,
+            guest_ltl: monitors.guest_ltl,
+            ltl: monitors.ltl,
+            audits: crate::explore::audit::Log {
+                exits: Some(Vec::new()),
+                ..Default::default()
+            },
+            statuses: statuses.to_vec(),
+            signals: signals.to_vec(),
+            next_mark_signal_seq: Self::next_mark_seq_from(signals),
+            node_slice_ns: node_slice_ns.to_vec(),
+            interventions: interventions.clone(),
+            pending_guest_control: pending.collect(),
+            ..Self::new(statuses.len())
         }
     }
 
@@ -7164,7 +7198,9 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
-            pending_guest_control: Vec::new(),
+            audits: Default::default(),
+            interventions: Default::default(),
+            pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals,
             next_mark_signal_seq,
@@ -7391,6 +7427,43 @@ impl InMemoryJudgeObserver {
         Ok(())
     }
 
+    // Keep coverage and syscall baselines, but give the continuation its
+    // own sample of order pairs and first crossings after the last choice.
+    pub(crate) fn begin_continuation(&mut self, at_ns: u64) {
+        if let Some(trace) = &mut self.probe_trace {
+            trace.begin_continuation(at_ns);
+        }
+        if let Some(watch) = &mut self.syscall_trigger_watch {
+            watch.hits.clear();
+        }
+        self.guest_ltl.begin_continuation(at_ns);
+    }
+
+    /// See [`crate::guest_ltl::Monitors`].
+    pub(crate) fn monitors(&self) -> crate::guest_ltl::Monitors {
+        crate::guest_ltl::Monitors {
+            node_names: self.node_names.clone(),
+            sim_events: self.sim_events.clone(),
+            guest_ltl: self.guest_ltl.clone_for_branch(),
+            ltl: self.ltl.as_ref().map(falsim_trace::ltl::LiveMonitor::clone_for_branch),
+        }
+    }
+
+    /// Temporal property evidence that a disposable copy adds to its parent's.
+    /// `returned` says the computation is over, so a monitor it started and
+    /// never finished will not be finished by anyone.
+    pub(crate) fn monitor_failures(&self, parent: &Self, returned: bool) -> Vec<String> {
+        let mut failures = self.guest_ltl.failures_since(&parent.guest_ltl, returned);
+        let host = |obs: &Self| -> Vec<falsim_trace::ltl::LtlViolation> {
+            let results = obs.ltl.as_ref().map(|m| m.monitor().results(0));
+            results.into_iter().flatten().flat_map(|r| r.violations).collect()
+        };
+        let before = host(parent);
+        let new = host(self).into_iter().filter(|v| !before.contains(v));
+        failures.extend(new.map(|v| v.to_string()));
+        failures
+    }
+
     pub(crate) fn syscall_trigger_hits(&self) -> Vec<(u16, u64, u8, u64)> {
         let Some(watch) = self.syscall_trigger_watch.as_ref() else {
             return Vec::new();
@@ -7450,12 +7523,6 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn signal_matched(&self) -> bool {
         self.signal_matched
-    }
-
-    pub(crate) fn drain_pending_guest_control(
-        &mut self,
-    ) -> Vec<falsim_vmm::control::ControlSignal> {
-        std::mem::take(&mut self.pending_guest_control)
     }
 
     pub(crate) fn drain_pending_guest_fork(&mut self) -> Vec<falsim_vmm::control::ControlSignal> {
@@ -7531,7 +7598,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
 
     fn control_signal(&mut self, signal: &falsim_vmm::control::ControlSignal) {
         if crate::guest_control::is_internal_guest_control_signal(signal) {
-            self.pending_guest_control.push(signal.clone());
+            self.pending_guest_control.push_back(signal.clone());
             return;
         }
         if crate::guest_control::is_guest_fork_signal(signal) {
@@ -7643,6 +7710,11 @@ impl ClusterObserver for InMemoryJudgeObserver {
                 if let Some(falsim_init::Mark::Exit { status }) =
                     self.init_marks[node].mark(&event)
                 {
+                    if status != 0
+                        && let Some(exits) = &mut self.audits.exits
+                    {
+                        exits.push((node, status));
+                    }
                     self.statuses[node] = Some(status);
                 }
                 if let Some(mark) = event.sdk_mark()
@@ -11305,39 +11377,97 @@ mod keyframe_file_tests {
         assert!(summary.contains("bytes)"), "{summary}");
     }
 
+    fn judge_mark(pid: u32, payload: &str) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
+        r.extend_from_slice(&10u16.to_le_bytes());
+        r.extend_from_slice(&0u16.to_le_bytes());
+        r.extend_from_slice(&pid.to_le_bytes());
+        r.extend_from_slice(&pid.to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes());
+        r.extend_from_slice(payload.as_bytes());
+        falsim_trace::stamped(&r, 0)
+    }
+
+    #[test]
+    fn audit_child_records_new_exit_even_if_parent_saw_the_same_status() {
+        let status = 7 << 8;
+        let record = judge_mark(
+            falsim_init::INIT_PID,
+            &falsim_init::Mark::Exit { status }.to_string(),
+        );
+        let mut parent = InMemoryJudgeObserver::new(1);
+        parent.node_record(0, 1, &record);
+        assert_eq!(parent.statuses, [Some(status)]);
+        assert!(parent.audits.exits.is_none());
+        let mut child = InMemoryJudgeObserver::for_audit(
+            &parent.statuses,
+            &[],
+            &[0],
+            &parent.interventions,
+            std::iter::empty(),
+            parent.monitors(),
+        );
+        assert!(child.audits.exits.as_ref().unwrap().is_empty());
+        child.clear_status(0);
+        child.node_record(0, 2, &record);
+        assert_eq!(child.statuses, parent.statuses);
+        assert_eq!(child.audits.exits.unwrap(), [(0, status)]);
+    }
+
+    #[test]
+    fn an_audit_child_continues_the_parents_feed_and_monitors() {
+        let mut parent = InMemoryJudgeObserver::new(1);
+        parent.set_node_names(vec!["driver".into()]);
+        parent.sim_events.note_clock(5);
+        parent.net_event(&NetEvent::Heal { ns: 5 });
+        let register = serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] });
+        let id = parent.sim_ltl(0, 5, &register).unwrap()["monitor"].clone();
+        let mut child = InMemoryJudgeObserver::for_audit(
+            &parent.statuses,
+            &[],
+            &[0],
+            &parent.interventions,
+            std::iter::empty(),
+            parent.monitors(),
+        );
+        // The guest in the copy holds this id and a cursor after event 1.
+        child.net_event(&NetEvent::NodeCrash { ns: 6, node: 0 });
+        child.sim_events.note_clock(6);
+        assert_eq!(child.sim_events.latest_seq(), 2);
+        let violation = serde_json::json!({
+            "action": "violation", "monitor": id, "violation": {
+                "property_id": "p", "onset_ns": 5, "violation_ns": 6,
+                "summary": "lost", "proof": [],
+            },
+        });
+        child.sim_ltl(0, 6, &violation).unwrap();
+        assert_eq!(child.monitor_failures(&parent, false).len(), 1);
+        assert_eq!(parent.sim_events.latest_seq(), 1);
+        assert!(parent.monitor_failures(&parent, true).is_empty());
+    }
+
     #[test]
     fn in_memory_judge_observer_handles_antithesis_marks_and_signals() {
-        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
-            let mut r = Vec::new();
-            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
-            r.extend_from_slice(&10u16.to_le_bytes());
-            r.extend_from_slice(&0u16.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&0u32.to_le_bytes());
-            r.extend_from_slice(payload.as_bytes());
-            falsim_trace::stamped(&r, 0)
-        };
-
         let mut obs = InMemoryJudgeObserver::new(2);
         obs.set_stop_on_signal(Some("setup_complete".into()));
         assert!(!obs.stop());
 
         // Startup catalog registration (`hit: false`) must not record a failure.
         let catalog = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"inv","message":"inv"}}"#;
-        obs.node_record(0, 1, &make_mark(42, catalog));
+        obs.node_record(0, 1, &judge_mark(42, catalog));
         assert!(obs.failed_assertions[0].is_empty());
         assert!(!obs.stop());
 
         // Antithesis setup_complete stops the warm-root observer immediately.
         let setup = r#"{"antithesis_setup":{"status":"complete","details":{"ready":true}}}"#;
-        obs.node_record(1, 2, &make_mark(43, setup));
+        obs.node_record(1, 2, &judge_mark(43, setup));
         assert!(obs.signal_matched());
         assert!(obs.stop());
 
         // Failing Antithesis assertion (`hit: true`, `condition: false`) is captured.
         let fail = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"always","condition":false,"id":"balance conserved","message":"balance conserved","details":{"got":99}}}"#;
-        obs.node_record(0, 3, &make_mark(42, fail));
+        obs.node_record(0, 3, &judge_mark(42, fail));
         assert_eq!(obs.failed_assertions[0].len(), 1);
         assert_eq!(
             obs.failed_assertions[0][0].text,
@@ -11347,43 +11477,31 @@ mod keyframe_file_tests {
 
     #[test]
     fn in_memory_judge_observer_tracks_guidance_and_property_catalog() {
-        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
-            let mut r = Vec::new();
-            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
-            r.extend_from_slice(&10u16.to_le_bytes());
-            r.extend_from_slice(&0u16.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&0u32.to_le_bytes());
-            r.extend_from_slice(payload.as_bytes());
-            falsim_trace::stamped(&r, 0)
-        };
-
         let mut obs = InMemoryJudgeObserver::new(2);
         obs.node_slice_time(0, 100);
         // Numeric guidance (maximize: true -> push left-right upward).
         let g1 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":2.0,"right":10.0}}}"#;
-        obs.node_record(0, 1, &make_mark(10, g1));
+        obs.node_record(0, 1, &judge_mark(10, g1));
         obs.node_slice_time(0, 200);
         let g2 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":9.0,"right":10.0}}}"#;
-        obs.node_record(0, 2, &make_mark(10, g2));
+        obs.node_record(0, 2, &judge_mark(10, g2));
         obs.node_slice_time(0, 300);
         // Worse score must not overwrite best_value/at_ns, but still increments hits.
         let g3 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":1.0,"right":10.0}}}"#;
-        obs.node_record(0, 3, &make_mark(10, g3));
+        obs.node_record(0, 3, &judge_mark(10, g3));
         // Catalog (`hit: false`) guidance must be ignored.
         let g_cat = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":false,"maximize":true,"guidance_data":{"left":999.0,"right":0.0}}}"#;
-        obs.node_record(0, 4, &make_mark(10, g_cat));
+        obs.node_record(0, 4, &judge_mark(10, g_cat));
 
         // Minimize guidance (`maximize: false`, e.g., always_greater_than): smaller diff wins.
         let m1 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"headroom","message":"headroom","hit":true,"maximize":false,"guidance_data":{"left":10.0,"right":2.0}}}"#;
         let m2 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"headroom","message":"headroom","hit":true,"maximize":false,"guidance_data":{"left":3.0,"right":2.0}}}"#;
-        obs.node_record(1, 1, &make_mark(11, m1));
-        obs.node_record(1, 2, &make_mark(11, m2));
+        obs.node_record(1, 1, &judge_mark(11, m1));
+        obs.node_record(1, 2, &judge_mark(11, m2));
 
         // Boolean guidance (`sometimes_all`, maximize: true).
         let b1 = r#"{"antithesis_guidance":{"guidance_type":"boolean","id":"all_ok","message":"all_ok","hit":true,"maximize":true,"guidance_data":{"a":true,"b":false,"c":true}}}"#;
-        obs.node_record(0, 5, &make_mark(10, b1));
+        obs.node_record(0, 5, &judge_mark(10, b1));
 
         // Property catalog + live evaluations.
         let p_cat = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"inv_a","message":"inv_a"}}"#;
@@ -11395,7 +11513,7 @@ mod keyframe_file_tests {
             .into_iter()
             .enumerate()
         {
-            obs.node_record(0, 10 + i as u64, &make_mark(10, payload));
+            obs.node_record(0, 10 + i as u64, &judge_mark(10, payload));
         }
 
         let lag = &obs.guidance[&(0, "lag".into())];

@@ -1,3 +1,4 @@
+import { parseReportJson } from "../dist/reportJson.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import http from "node:http";
@@ -571,6 +572,38 @@ services:
     assert.equal(deadline, null);
   });
 
+  test("local reports stay tied to their request when output paths collide", async (t) => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "report-test-"));
+    t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const transfers = new Set<string>();
+    t.mock.method(
+      AsyncGrpcClient.prototype,
+      "invokeJson",
+      async (rpc: string, req: Record<string, string>) => {
+        const params = rpc === "Explore" ? JSON.parse(req.params_json) : req;
+        const destination = params.report_out ?? params.out_path;
+        transfers.add(params.report_transfer_path);
+        fs.writeFileSync(params.report_transfer_path, JSON.stringify({ verdict: "failed" }));
+        if (destination) fs.writeFileSync(destination, JSON.stringify({ verdict: "passed" }));
+        return { report_written: true };
+      },
+    );
+    const cluster = new Cluster({ entryPoint: "runner.ts", dedicated: true });
+    for (const output of [undefined, path.join(dir, "shared.json")]) {
+      const report = await cluster.explore({
+        backend: "local",
+        specPath: "spec.json",
+        branches: 1,
+        reportOut: output,
+      });
+      assert.equal(report.verdict, "failed");
+      const merged = await cluster.mergeReports(["input.json"], { outPath: output });
+      assert.equal(merged.verdict, "failed");
+    }
+    assert.equal(transfers.size, 4);
+    for (const transfer of transfers) assert.ok(!fs.existsSync(transfer));
+  });
+
   test("runSpec uses the resolved spec path as the recording entry point", async (t) => {
     const expected = path.join(process.cwd(), "suites", "cluster.json");
     const invoke = t.mock.method(AsyncGrpcClient.prototype, "invokeJson", async () => ({}));
@@ -800,6 +833,41 @@ describe("Hotbed L0 bridge parity & typed wire/report contracts", () => {
     assert.equal(estimateHotbedMemBytes(huge, 8), 32 * GIB);
   });
 
+  test("audit programs and results retain nested integer tokens in SDK and UI reports", () => {
+    const raw =
+      '{"observation":"read","request_hash":"a","variants":[{"operations":[9007199254740993,{"seq":9007199254740992},-9007199254740993],"result":{"value":[{"id":9007199254740993},"9007199254740993",9007199254740992]}}]}';
+    assert.equal(JSON.stringify(parseReportJson(raw)), raw);
+    const ui = parseReportJson(raw, true) as {
+      variants: { operations: unknown[]; result: { value: unknown } }[];
+    };
+    assert.deepEqual(ui.variants[0]!.operations, [
+      { u64: "9007199254740993" },
+      { seq: { u64: "9007199254740992" } },
+      { i64: "-9007199254740993" },
+    ]);
+    assert.deepEqual(ui.variants[0]!.result.value, [
+      { id: { u64: "9007199254740993" } },
+      "9007199254740993",
+      { u64: "9007199254740992" },
+    ]);
+  });
+
+  test("intervention evidence preserves adjacent u64 values and string IDs", () => {
+    const raw =
+      '{"driver_boot":1,"filter":{"id":9007199254740992},"hit":{"boot":1,"seq":1,"context":{"id":"9007199254740993","seq":9007199254740993}}}';
+    const report = parseReportJson(raw);
+    assert.equal(JSON.stringify(report), raw);
+    assert.deepEqual(parseReportJson(raw, true), {
+      driver_boot: 1,
+      filter: { id: { u64: "9007199254740992" } },
+      hit: {
+        boot: 1,
+        seq: 1,
+        context: { id: "9007199254740993", seq: { u64: "9007199254740993" } },
+      },
+    });
+  });
+
   test("HotbedBackend and Cluster.explore/runSpec match Hotbed L0 bridge contract end-to-end", async () => {
     const receivedRequests: Array<{ method: string; url: string; body: unknown }> = [];
     const progressPosts: Array<Record<string, unknown>> = [];
@@ -825,6 +893,11 @@ describe("Hotbed L0 bridge parity & typed wire/report contracts", () => {
 
         if (req.url === "/explore") {
           const report: ExploreReport = {
+            interrupted_interventions: [
+              parseReportJson(
+                '{"driver":0,"driver_boot":1,"node":"db","site":"put","armed_at_ns":0,"filter":{"id":9007199254740993},"hit":null,"decision":null,"decided_at_ns":null}',
+              ) as NonNullable<ExploreReport["interrupted_interventions"]>[number],
+            ],
             name: "hb-parity",
             mode: "guided",
             workers: 4,
@@ -1001,6 +1074,11 @@ describe("Hotbed L0 bridge parity & typed wire/report contracts", () => {
         },
       });
 
+      assert.equal(
+        JSON.stringify(report.interrupted_interventions?.[0].filter),
+        '{"id":9007199254740993}',
+      );
+      assert.match(fs.readFileSync(reportPath, "utf8"), /"id": 9007199254740993/);
       assert.equal(report.total_branches, 20);
       assert.equal(report.failed, 1);
       const check = report.failure_groups?.[0].verification;

@@ -346,6 +346,7 @@ mod tests {
 
     fn branch(passed: bool) -> BranchOutcome {
         BranchOutcome {
+            interventions: Vec::new(),
             seed: 7,
             schedule: 3,
             passed,

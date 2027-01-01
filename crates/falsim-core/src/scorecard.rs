@@ -381,7 +381,74 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
         &report.failure_groups.len().to_string(),
     );
 
-    let properties_section = render_properties_section(&report.properties);
+    let mut properties_section = render_properties_section(&report.properties);
+    for audit in &report.interrupted_audits {
+        let _ = write!(
+            properties_section,
+            "<p>Interrupted by time budget: audit {} variant {} on node {}</p>",
+            escape_html(&audit.observation),
+            escape_html(&audit.variant),
+            audit.node
+        );
+    }
+    for gate in &report.interrupted_interventions {
+        let _ = write!(
+            properties_section,
+            "<p>Interrupted by time budget: {}</p>",
+            escape_html(&gate.to_string())
+        );
+    }
+    for (branch, outcome) in report.outcomes.iter().enumerate() {
+        for call in outcome.lineage.iter().flat_map(|step| &step.audits) {
+            let _ = write!(
+                properties_section,
+                "<section><h2>Branch {branch} audit {} on node {} at {}ns</h2>",
+                escape_html(&call.observation),
+                call.node,
+                call.at_ns
+            );
+            if let Some(reason) = &call.rejection {
+                let _ = write!(properties_section, "<p>{}</p>", escape_html(reason));
+            }
+            for variant in &call.variants {
+                let _ = write!(
+                    properties_section,
+                    "<p><code>{}</code></p>",
+                    escape_html(&variant.to_string())
+                );
+            }
+            properties_section.push_str("</section>");
+        }
+        for gate in &outcome.interventions {
+            let _ = write!(
+                properties_section,
+                "<p>Branch {branch} intervention on {}</p>",
+                escape_html(&gate.to_string())
+            );
+        }
+    }
+    for point in &report.alternatives {
+        let _ = write!(
+            properties_section,
+            "<section><h2>Alternatives on node {} at {}ns</h2><table>",
+            point.node, point.at_ns
+        );
+        for (index, choice) in point.choices.iter().enumerate() {
+            let status = if point.missing.contains(&index) {
+                "MISSING"
+            } else {
+                ""
+            };
+            let _ = write!(
+                properties_section,
+                "<tr><td>#{index} <code>{}</code></td><td>{} passed / {} failed {status}</td></tr>",
+                escape_html(choice.value.as_json()),
+                choice.passed,
+                choice.failed
+            );
+        }
+        properties_section.push_str("</table></section>");
+    }
     let guidance_section = render_guidance_section(report);
     let failures_section = render_failures_section(report);
     let escaped_title = escape_html(&report.name);
@@ -661,6 +728,9 @@ mod tests {
         );
 
         let report = ExploreReport {
+            interrupted_audits: Vec::new(),
+            interrupted_interventions: Vec::new(),
+            alternatives: Vec::new(),
             name: "demo <cluster>".to_string(),
             mode: "guided".to_string(),
             workers: 2,
