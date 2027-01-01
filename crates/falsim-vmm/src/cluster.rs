@@ -11016,11 +11016,26 @@ impl Cluster {
             }
         }
         if let Some(err) = commit_err {
+            let mut rollback_poison_reason: Option<String> = None;
+            let err_text = format!("{err:#}");
+            if err_text.contains(crate::checkpoint::REWIND_ROLLBACK_FAILED_MARKER) {
+                rollback_poison_reason = Some(err_text);
+            }
             for (idx, rb) in committed_local_in_place {
                 if let NodeBackend::Local(Some(m)) = &mut self.nodes[idx].backend {
                     m.rollback_in_place(rb);
+                    if rollback_poison_reason.is_none()
+                        && let Some(reason) = &m.dev.poisoned
+                    {
+                        rollback_poison_reason = Some(reason.clone());
+                    }
                 }
                 self.nodes[idx].meta = old_metas[idx].clone();
+            }
+            if let Some(reason) = rollback_poison_reason
+                && self.poisoned.is_none()
+            {
+                self.poisoned = Some(reason);
             }
             let mut rollback_pending: Vec<usize> = Vec::new();
             for idx in committed_worker_in_place {

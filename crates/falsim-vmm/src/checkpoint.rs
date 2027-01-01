@@ -2085,6 +2085,7 @@ impl Machine {
         pages: &(dyn Pages + Sync),
         trace: &[(u64, Vec<u8>)],
     ) -> Result<StagedInPlaceRestore> {
+        self.check_not_poisoned()?;
         let last = chain.last().context("restoring from no keyframes")?;
         if chain[0].parent.is_some() {
             anyhow::bail!("a keyframe chain must start with a full keyframe");
@@ -2228,6 +2229,7 @@ impl Machine {
         &mut self,
         staged: StagedInPlaceRestore,
     ) -> Result<(usize, InPlaceRollback)> {
+        self.check_not_poisoned()?;
         if let Some((_, ppm)) = staged.pre_setup_sched_fuzz
             && ppm > 1_000_000
         {
@@ -2356,6 +2358,9 @@ impl Machine {
             .and_then(|()| self.resume_records(&staged.trace, staged.devices.step));
         if let Err(e) = apply_res {
             self.rollback_in_place(rollback);
+            if let Some(reason) = &self.dev.poisoned {
+                return Err(e.context(reason.clone()));
+            }
             return Err(e);
         }
         if let Some(schedule) = staged.schedule {
@@ -2400,7 +2405,12 @@ impl Machine {
         );
         self.origin = rb.old_origin;
         self.checkpoints = rb.old_checkpoints;
-        let _ = self.apply_state(&rb.old_cpu, &rb.old_irqchips, &rb.old_devices);
+        if let Err(re) = self.apply_state(&rb.old_cpu, &rb.old_irqchips, &rb.old_devices) {
+            let msg = format!(
+                "{REWIND_ROLLBACK_FAILED_MARKER} (in-place restore rollback failed; VM CPU/device state is inconsistent): {re:#}"
+            );
+            self.dev.poisoned = Some(msg);
+        }
         self.dev.io = rb.old_io;
         self.dev.switches = rb.old_switches;
         self.dev.schedule = rb.old_schedule;

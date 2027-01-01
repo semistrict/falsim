@@ -849,6 +849,27 @@ impl Machine {
         reset_sregs.interrupt_bitmap = [0; 4];
         v.set_sregs(&reset_sregs)?;
         v.set_sregs(&sregs)?;
+        // Linux KVM's `__set_sregs_common` ignores `svm_set_efer()`'s return
+        // code: if `svm_allocate_nested()` fails under memory pressure while
+        // re-enabling `EFER.SVME`, KVM restores the prior `EFER` (`SVME=0`)
+        // while `KVM_SET_SREGS` still returns 0, and `KVM_SET_NESTED_STATE`
+        // accepts a header-only `GIF_SET` blob with `SVME=0`. Read back `sregs`
+        // so we fail closed instead of resuming L1 with virtualization disabled.
+        if self.config.nested_kvm && (sregs.efer & X86_EFER_SVME) != 0 {
+            let actual_efer = v.get_sregs()?.efer;
+            #[cfg(test)]
+            let actual_efer = if take_inject_svme_re_enable_failure() {
+                actual_efer & !X86_EFER_SVME
+            } else {
+                actual_efer
+            };
+            if (actual_efer & X86_EFER_SVME) == 0 {
+                bail!(
+                    "KVM did not re-enable EFER.SVME after nested state reset \
+                     (actual efer={actual_efer:#x})"
+                );
+            }
+        }
         // SAFETY: a kvm_xsave read back from this CPU model's KVM.
         unsafe { v.set_xsave(&unpod::<kvm_xsave>(&c.xsave)?)? };
         v.set_xcrs(&unpod::<kvm_xcrs>(&c.xcrs)?)?;
@@ -1569,5 +1590,41 @@ pub(crate) mod tests {
 
         injected.interrupt.nr = (vec as u8).wrapping_sub(1);
         assert!(!lapic_callback_in_flight(&blank_lapic, &injected));
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static INJECT_SVME_RE_ENABLE_FAIL_MASK: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn take_inject_svme_re_enable_failure() -> bool {
+    INJECT_SVME_RE_ENABLE_FAIL_MASK.with(|cell| {
+        let mask = cell.get();
+        cell.set(mask >> 1);
+        (mask & 1) != 0
+    })
+}
+
+/// Fault-injection guard for testing `EFER.SVME` re-enable failures in
+/// `apply_state_with_shared`. Each bit in `mask` (LSB first) fails the
+/// corresponding SVME readback check on the current thread; the guard clears
+/// any remaining bits on drop.
+#[cfg(test)]
+pub(crate) struct SvmeReEnableFailGuard;
+
+#[cfg(test)]
+impl SvmeReEnableFailGuard {
+    pub(crate) fn arm(mask: u8) -> Self {
+        INJECT_SVME_RE_ENABLE_FAIL_MASK.with(|cell| cell.set(mask));
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for SvmeReEnableFailGuard {
+    fn drop(&mut self) {
+        INJECT_SVME_RE_ENABLE_FAIL_MASK.with(|cell| cell.set(0));
     }
 }
