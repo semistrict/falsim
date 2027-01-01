@@ -2519,6 +2519,15 @@ fn btf_types_match(
         return false;
     }
 
+    // Per libbpf `__bpf_core_types_match`, compare base type names after
+    // stripping modifiers for every kind (including scalars like
+    // `unsigned long` vs `unsigned long long`, composites, and enums).
+    let lname = essential_name(local.str_at(lt.name_off));
+    let tname = essential_name(target.str_at(tt.name_off));
+    if lname != tname {
+        return false;
+    }
+
     match lt.kind {
         BTF_KIND_INT => {
             if lt.payload_off + 4 > local.bytes.len() || tt.payload_off + 4 > target.bytes.len() {
@@ -2555,11 +2564,6 @@ fn btf_types_match(
         }
         BTF_KIND_ENUM | BTF_KIND_ENUM64 => {
             if lt.size_or_type != tt.size_or_type {
-                return false;
-            }
-            let lname = essential_name(local.str_at(lt.name_off));
-            let tname = essential_name(target.str_at(tt.name_off));
-            if (!lname.is_empty() || !tname.is_empty()) && lname != tname {
                 return false;
             }
             if lt.vlen == 0 {
@@ -2606,25 +2610,25 @@ fn btf_types_match(
             true
         }
         BTF_KIND_STRUCT | BTF_KIND_UNION => {
-            let lname = essential_name(local.str_at(lt.name_off));
-            let tname = essential_name(target.str_at(tt.name_off));
-            if (!lname.is_empty() || !tname.is_empty()) && lname != tname {
-                return false;
-            }
-            if behind_ptr && !lname.is_empty() {
+            // Once composite kinds and base names agree behind a pointer
+            // (including two anonymous composites), stop without recursing.
+            if behind_ptr {
                 return true;
             }
-            btf_composite_members_match(local, lt, target, tid, depth)
+            btf_composite_members_match(local, lt, target, tt, depth)
         }
         _ => false,
     }
 }
 
+/// Direct-member structural matching for by-value composites in
+/// `BPF_CORE_TYPE_MATCHES`, matching libbpf without flattening anonymous
+/// composite boundaries into outer structs.
 fn btf_composite_members_match(
     local: &Btf<'_>,
     lt: BtfTypeEntry,
     target: &Btf<'_>,
-    target_id: u32,
+    tt: BtfTypeEntry,
     depth: usize,
 ) -> bool {
     if depth >= 32 {
@@ -2635,33 +2639,50 @@ fn btf_composite_members_match(
         if moff + 12 > local.bytes.len() {
             return false;
         }
-        let mname = local.str_at(read_u32(local.bytes, moff));
+        let mname = essential_name(local.str_at(read_u32(local.bytes, moff)));
         let mtype = read_u32(local.bytes, moff + 4);
-        if mname.is_empty() {
-            let sub_id = local.resolve_modifiers(mtype);
-            let Some(sub_ty) = local.get_type(sub_id) else {
-                return false;
-            };
-            if matches!(sub_ty.kind, BTF_KIND_STRUCT | BTF_KIND_UNION)
-                && !btf_composite_members_match(local, sub_ty, target, target_id, depth + 1)
-            {
+        let mut matched = false;
+        for j in 0..tt.vlen as usize {
+            let tmoff = tt.payload_off + j * 12;
+            if tmoff + 12 > target.bytes.len() {
                 return false;
             }
-            continue;
+            let tmname = essential_name(target.str_at(read_u32(target.bytes, tmoff)));
+            if tmname != mname {
+                continue;
+            }
+            let tmtype = read_u32(target.bytes, tmoff + 4);
+            if btf_types_match(local, mtype, target, tmtype, false, depth + 1) {
+                matched = true;
+                break;
+            }
         }
-        let Some((t_mtype, _, _)) = target.find_member_recursive(target_id, mname, 0) else {
-            return false;
-        };
-        if !btf_types_match(local, mtype, target, t_mtype, false, depth + 1) {
+        if !matched {
             return false;
         }
     }
     true
 }
 
-/// Strips CO-RE flavor suffix (`___<flavor>`) per libbpf convention.
+/// Strips a CO-RE flavor suffix (`___<flavor>`) per libbpf's
+/// `bpf_core_essential_name_len`, removing only the last `___` run
+/// bounded on both sides by non-`_` characters.
 fn essential_name(name: &str) -> &str {
-    name.split("___").next().unwrap_or(name)
+    let b = name.as_bytes();
+    if b.len() < 5 {
+        return name;
+    }
+    for i in (1..=b.len() - 4).rev() {
+        if b[i] == b'_'
+            && b[i + 1] == b'_'
+            && b[i + 2] == b'_'
+            && b[i - 1] != b'_'
+            && b[i + 3] != b'_'
+        {
+            return &name[..i];
+        }
+    }
+    name
 }
 
 #[repr(C)]
@@ -4708,6 +4729,94 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn core_scalar_names_anon_boundaries_and_flavor_parsing_match_libbpf() {
+        // Flavor suffix parsing: only strip the last `___` bounded on both sides by non-`_`.
+        assert_eq!(essential_name("___task_state"), "___task_state");
+        assert_eq!(essential_name("foo____bar"), "foo____bar");
+        assert_eq!(essential_name("sample___v1"), "sample");
+        assert_eq!(essential_name("foo___a___b"), "foo___a");
+
+        let mut local = SyntheticBtfBuilder::new();
+        let l_ulong = local.add_int("unsigned long", 8, false);
+        let l_u32 = local.add_int("u32", 4, false);
+        let l_scalar_wrap = local.add_struct("scalar_wrap", 8, &[("n", l_ulong, 0)]);
+        let l_anon_ptee = local.add_struct("", 4, &[("a", l_u32, 0)]);
+        let l_anon_ptr = local.add_ptr(l_anon_ptee);
+        let l_ptr_wrap = local.add_struct("ptr_wrap", 8, &[("p", l_anon_ptr, 0)]);
+        let l_anon_u = local.add_union("", 4, &[("x", l_u32, 0)]);
+        let l_val_wrap = local.add_struct("val_wrap", 4, &[("", l_anon_u, 0)]);
+        let l_leading_enum = local.add_enum("___task_state", &[("RUNNING", 0)]);
+        let l_enum_wrap = local.add_struct("enum_wrap", 4, &[("state", l_leading_enum, 0)]);
+        let s_f0 = local.add_str("0:0");
+        let l_bytes = local.finish();
+        let l_btf = Btf::parse(&l_bytes).expect("local BTF");
+
+        let mut target = SyntheticBtfBuilder::new();
+        let t_ullong = target.add_int("unsigned long long", 8, false);
+        let t_u32 = target.add_int("u32", 4, false);
+        let t_scalar_wrap = target.add_struct("scalar_wrap", 8, &[("n", t_ullong, 0)]);
+        let t_anon_ptee = target.add_struct("", 4, &[("b", t_u32, 0)]);
+        let t_anon_ptr = target.add_ptr(t_anon_ptee);
+        let t_ptr_wrap = target.add_struct("ptr_wrap", 8, &[("p", t_anon_ptr, 0)]);
+        let t_val_wrap = target.add_struct("val_wrap", 4, &[("x", t_u32, 0)]);
+        let t_io_enum = target.add_enum("io_state", &[("IDLE", 0)]);
+        let _t_enum_wrap = target.add_struct("enum_wrap", 4, &[("state", t_io_enum, 0)]);
+        let t_bytes = target.finish();
+        let t_btf = Btf::parse(&t_bytes).expect("target BTF");
+
+        // Same-width scalars with different names (`unsigned long` vs `unsigned long long`) differ.
+        assert!(!btf_types_match(
+            &l_btf,
+            l_scalar_wrap,
+            &t_btf,
+            t_scalar_wrap,
+            false,
+            0
+        ));
+        // Anonymous composite behind a pointer matches without recursing into pointee members.
+        assert!(btf_types_match(
+            &l_btf,
+            l_ptr_wrap,
+            &t_btf,
+            t_ptr_wrap,
+            false,
+            0
+        ));
+        // By-value anonymous union containing `x` does NOT match a direct field `x`.
+        assert!(!btf_types_match(
+            &l_btf,
+            l_val_wrap,
+            &t_btf,
+            t_val_wrap,
+            false,
+            0
+        ));
+        // Leading `___` (`enum ___task_state`) is named, not anonymous, so it
+        // must NOT match `enum io_state`.
+        let mut exists = vec![BpfInsn {
+            code: BPF_ALU64 | BPF_MOV | BPF_K,
+            regs: 0,
+            off: 0,
+            imm: 1,
+        }];
+        apply_core_relo(
+            &mut exists,
+            0,
+            1,
+            &CoreRelo {
+                insn_off: 0,
+                type_id: l_enum_wrap,
+                access_str_off: s_f0,
+                kind: BPF_CORE_FIELD_EXISTS,
+            },
+            &l_btf,
+            &t_btf,
+        )
+        .expect("leading ___ enum check");
+        assert_eq!(exists[0].imm, 0);
     }
 
     #[test]

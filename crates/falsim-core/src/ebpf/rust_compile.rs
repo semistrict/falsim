@@ -1105,7 +1105,8 @@ mod tests {
         fs::create_dir_all(poisoned_root.join(".cargo")).unwrap();
         fs::write(
             poisoned_root.join(".cargo/config.toml"),
-            "[build]\nrustc-wrapper = \"/nonexistent/wrapper\"\n[env]\nFALSIM_INLINE_MODULE = \"/nonexistent/poison.rs\"\n",
+            "[build]\nrustc-wrapper = \"/nonexistent/wrapper\"\n\
+             [env]\nFALSIM_INLINE_MODULE = { value = \"/nonexistent/poison.rs\", force = true }\n",
         )
         .unwrap();
         let poisoned_cache = poisoned_root.join(".local/share/falsim/ebpf");
