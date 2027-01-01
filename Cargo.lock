@@ -705,7 +705,7 @@ checksum = "7360491ce676a36bf9bb3c56c1aa791658183a54d2744120f27285738d90465a"
 
 [[package]]
 name = "falsim"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -726,7 +726,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-core"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -764,14 +764,14 @@ dependencies = [
 
 [[package]]
 name = "falsim-ebpf"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "aya-ebpf",
 ]
 
 [[package]]
 name = "falsim-init"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "libc",
  "nix-archive",
@@ -781,14 +781,14 @@ dependencies = [
 
 [[package]]
 name = "falsim-sdk"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "serde_json",
 ]
 
 [[package]]
 name = "falsim-store"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "blake3",
@@ -802,7 +802,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-test"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -829,7 +829,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-test-macros"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "blake3",
  "object",
@@ -841,7 +841,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-trace"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "falsim-init",
  "serde",
@@ -852,7 +852,7 @@ dependencies = [
 
 [[package]]
 name = "falsim-vmm"
-version = "0.11.0"
+version = "0.11.1"
 dependencies = [
  "anyhow",
  "bincode",
