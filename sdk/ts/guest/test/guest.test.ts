@@ -458,6 +458,16 @@ describe("in-guest http://falsim control-plane client", () => {
         const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
         received.push({ url: req.url ?? "", body: parsed });
 
+        if (req.url === "/sim/intervention") {
+          res.end(
+            JSON.stringify({
+              id: 3,
+              hit: null,
+              decision: parsed.site === "held" ? "suppress" : { delay_ms: 1 },
+            }),
+          );
+          return;
+        }
         if (req.url === "/sim/explore-alternatives") {
           res.end(JSON.stringify({ index: 1 }));
           return;
@@ -553,6 +563,19 @@ describe("in-guest http://falsim control-plane client", () => {
     const sim = new GuestSimClient(`http://127.0.0.1:${addr.port}`);
 
     try {
+      const filter = { attempt: 2, cell: "A", committed: true };
+      const arm = await sim.armResponse("head", "held", filter);
+      assert.equal(arm, 3);
+      assert.deepEqual(received.at(-1), {
+        url: "/sim/intervention",
+        body: { action: "arm", node: "head", site: "held", filter },
+      });
+      assert.equal((await sim.pollResponse(arm)).hit, null);
+      await sim.resolveResponse(arm, "suppress");
+      assert.deepEqual(received.at(-1)?.body, { action: "resolve", id: 3, decision: "suppress" });
+      assert.equal(await sim.responsePoint("held", filter), false);
+      assert.equal(await sim.responsePoint("slow", filter), true);
+      await assert.rejects(() => sim.responsePoint("held", { epoch: 2 ** 64 }), /use a string/);
       const choices = [{ move: 1 }, { move: 2 }];
       assert.equal(await sim.exploreAlternatives(choices), choices[1]);
       assert.deepEqual(received.at(-1), { url: "/sim/explore-alternatives", body: { choices } });

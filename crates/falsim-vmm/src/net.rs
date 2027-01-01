@@ -2093,6 +2093,11 @@ impl NetSwitch {
         self.blocked.contains(&(src, dst))
     }
 
+    /// Whether the connection that issued this queued request is still blocked.
+    pub(crate) fn waiting_for(&self, signal: &crate::control::ControlSignal) -> bool {
+        self.control.waiting_for(signal)
+    }
+
     /// Deterministically sorted `(node_idx, barrier_name)` pairs for every
     /// guest currently blocked on `http://falsim/barrier/<name>`.
     pub fn waiting_barriers(&self) -> Vec<(usize, String)> {

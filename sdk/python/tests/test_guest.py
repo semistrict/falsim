@@ -17,6 +17,30 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
                 await guest.sim.network.heal()
             connect.assert_awaited_once_with("falsim", 80)
 
+    async def test_response_controls(self) -> None:
+        fields = {"attempt": 1, "cell": "A", "committed": True}
+        with mock.patch.object(guest.sim, "call", return_value={"id": 3}) as call:
+            arm = await guest.sim.arm_response("head", "held", fields)
+            call.assert_awaited_once_with(
+                "intervention", {"action": "arm", "node": "head", "site": "held", "filter": fields}
+            )
+            call.return_value = {"hit": None, "decision": None}
+            self.assertIsNone((await guest.sim.poll_response(arm))["hit"])
+            await guest.sim.resolve_response(arm, "suppress")
+            call.assert_awaited_with("intervention", {"action": "resolve", "id": 3, "decision": "suppress"})
+            call.return_value = {"decision": "suppress"}
+            self.assertFalse(await guest.sim.response_point("held", fields))
+            call.assert_awaited_with(
+                "intervention", {"action": "point", "site": "held", "context": fields}, timeout=None
+            )
+            call.return_value = {"decision": {"delay_ms": 1}}
+            with mock.patch("asyncio.sleep") as sleep:
+                self.assertTrue(await guest.sim.response_point("held", fields))
+                sleep.assert_awaited_once_with(0.001)
+            call.return_value = {"decision": "unexpected"}
+            with self.assertRaises(guest.ClusterError):
+                await guest.sim.response_point("held", fields)
+
     async def test_explore_alternatives(self) -> None:
         choices = [{"move": 1}, {"move": 2}]
         with mock.patch.object(guest.sim, "call", return_value={"index": 1}) as call:

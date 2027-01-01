@@ -319,6 +319,22 @@ pub fn render_campaign_scorecard_html(report: &ExploreReport) -> String {
     );
 
     let mut properties_section = render_properties_section(&report.properties);
+    for gate in &report.interrupted_interventions {
+        let _ = write!(
+            properties_section,
+            "<p>Interrupted by time budget: {}</p>",
+            escape_html(&gate.to_string())
+        );
+    }
+    for (branch, outcome) in report.outcomes.iter().enumerate() {
+        for gate in &outcome.interventions {
+            let _ = write!(
+                properties_section,
+                "<p>Branch {branch} intervention on {}</p>",
+                escape_html(&gate.to_string())
+            );
+        }
+    }
     for point in &report.alternatives {
         let _ = write!(
             properties_section,
@@ -618,6 +634,7 @@ mod tests {
         );
 
         let report = ExploreReport {
+            interrupted_interventions: Vec::new(),
             alternatives: Vec::new(),
             name: "demo <cluster>".to_string(),
             mode: "guided".to_string(),

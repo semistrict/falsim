@@ -969,8 +969,26 @@ export interface ExploreLineageStep {
   delayed_faults: [number, ExploreBranchFault][];
 }
 
+export interface ResponseIntervention {
+  driver: number;
+  driver_boot: number;
+  node: string;
+  site: string;
+  filter: Record<string, boolean | number | string | { readonly u64: string }>;
+  armed_at_ns: number;
+  hit: {
+    boot: number;
+    seq: number | string;
+    at_ns: number;
+    context: Record<string, boolean | number | string | { readonly u64: string }>;
+  } | null;
+  decision: "deliver" | "suppress" | { delay_ms: number } | null;
+  decided_at_ns: number | null;
+}
+
 /** Outcome of one explored branch (`BranchOutcome`). */
 export interface ExploreOutcome {
+  interventions?: ResponseIntervention[];
   seed: number;
   schedule: number;
   passed: boolean;
@@ -1140,6 +1158,7 @@ export interface ExploreMinimizedFailure {
 
 /** Structured campaign result returned by `Cluster.explore()` and `HotbedBackend.explore()` (`ExploreReport`). */
 export interface ExploreReport {
+  interrupted_interventions?: ResponseIntervention[];
   alternatives?: {
     checkpoint: string;
     seed: number;

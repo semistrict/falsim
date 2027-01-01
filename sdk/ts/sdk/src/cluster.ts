@@ -4,6 +4,7 @@
  * + `TunnelConnection`, `LocalTcpProxy`, and standalone `runs` & `inspect` helpers.
  */
 
+import { parseReportJson } from "./reportJson.js";
 import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
@@ -3087,7 +3088,8 @@ export class Cluster<TNodeName extends string = string> {
       const report = await send(file);
       if ("report_written" in report && report.report_written === true) {
         if (!file) throw new ClusterError("Remote server returned a local report");
-        return JSON.parse(await fs.promises.readFile(file, "utf8"));
+        return parseReportJson(await fs.promises.readFile(file, "utf8")) as ExploreReport &
+          Record<string, unknown>;
       }
       return report as ExploreReport & Record<string, unknown>;
     } finally {

@@ -88,6 +88,7 @@ pub(super) async fn install(
     name: &str,
     explore: bool,
     target: Option<&str>,
+    shared_runtime: bool,
 ) -> Result<std::path::PathBuf> {
     let nodes = spec["nodes"]
         .as_array_mut()
@@ -158,14 +159,19 @@ pub(super) async fn install(
         }
     };
     if !mounts.is_empty() {
-        driver
-            .as_object_mut()
-            .context("missing test node")?
-            .entry("mounts")
-            .or_insert_with(|| json!([]))
-            .as_array_mut()
-            .context("invalid mounts")?
-            .extend(mounts);
+        // A service may run a second libtest case from the shared runtime.
+        for vm in nodes.iter_mut().filter(|n| {
+            let program = n["entrypoint"].get(0).unwrap_or(&n["command"][0]);
+            n["name"] == node || (shared_runtime && program == PROGRAM)
+        }) {
+            vm.as_object_mut()
+                .context("missing test node")?
+                .entry("mounts")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .context("invalid mounts")?
+                .extend_from_slice(&mounts);
+        }
     }
     spec["stop_when"] = json!("driver");
     Ok(exe)
@@ -219,7 +225,7 @@ mod tests {
              "ip":"10.0.0.3","root":"disk.erofs","nested_kvm":true}]});
         let target = "client";
         let mut spec = original.clone();
-        install(&mut spec, "tests::module::one", true, Some(target)).await?;
+        install(&mut spec, "tests::module::one", true, Some(target), false).await?;
         assert_eq!(spec["nodes"].as_array().unwrap().len(), 2);
         let client = &spec["nodes"][1];
         for field in ["disk_mib", "ip", "root", "nested_kvm"] {
@@ -250,11 +256,34 @@ mod tests {
             invalid["nodes"][idx][key] = value;
             let before = invalid.clone();
             assert!(
-                install(&mut invalid, "tests::one", true, Some(target))
+                install(&mut invalid, "tests::one", true, Some(target), false)
                     .await
                     .is_err()
             );
             assert_eq!(invalid, before);
+        }
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn service_only_gets_test_libraries_for_a_shared_test_binary() -> Result<()> {
+        for shared in [false, true] {
+            let mut spec = json!({"nodes":[
+                {"name":"mock", "command":[PROGRAM, "--exact", "head"]},
+                {"name":"other", "entrypoint":["/bin/other"], "command":[PROGRAM]},
+                {"name":"entry", "entrypoint":[PROGRAM], "command":["--exact", "head"]},
+                {"name":"empty", "entrypoint":[], "command":[PROGRAM]}
+            ]});
+            install(&mut spec, "case::driver", true, None, shared).await?;
+            let nodes = &spec["nodes"];
+            assert!(nodes[1]["mounts"].is_null());
+            assert_eq!(nodes[0]["mounts"], nodes[2]["mounts"]);
+            assert_eq!(nodes[0]["mounts"], nodes[3]["mounts"]);
+            if shared {
+                assert_eq!(nodes[0]["mounts"], nodes[4]["mounts"]);
+            } else {
+                assert!(nodes[0]["mounts"].is_null());
+            }
         }
         Ok(())
     }
@@ -293,7 +322,7 @@ mod tests {
             let mut spec = json!({"nodes":[node]});
             let original = spec.clone();
             assert!(
-                install(&mut spec, "crate::case", false, None)
+                install(&mut spec, "crate::case", false, None, false)
                     .await
                     .is_err()
             );

@@ -727,6 +727,134 @@ cargo build --locked -p falsim
 FALSIM_BIN="$PWD/target/debug/falsim" cargo test --locked -p falsim-test --test alternatives -- --ignored --nocapture --test-threads=1
 ```
 
+#### Hold a successful response
+
+Use a response point when a specific change must commit before the driver
+chooses the fate of its reply. The service cooperates at the application
+boundary. Enable the hook for the guided test and call it after success,
+after dropping shared locks and before sending any part of the reply.
+For a Tokio handler, the key step looks like this.
+
+```rust
+let reply = head.replace(&request).await?;
+let context = serde_json::json!({
+    "request": request.id, "attempt": request.attempt, "cell": request.cell,
+    "epoch": request.epoch, "backup": reply.backup,
+});
+if sim::response_point_async("head.replace.success", context).await? {
+    stream.send(reply).await?;
+}
+```
+
+Each handler needs its own task or thread. On suppression, withhold the
+reply for that operation only. For a multiplexed protocol, keep unrelated
+streams alive and avoid automatic success or error replies from the
+framework. The service chooses how to finish the affected stream. The hook
+does not reset connections or cancel the committed change. Other requests
+can continue while one reply waits. Propagate control errors.
+
+In the driver, arm the point after setup and before starting the request.
+Keep the request in flight while polling. A driver waiting for the original
+response before polling would deadlock. This example assumes a serializable
+selector and a service context that can deserialize into `Move`.
+
+```rust
+use falsim_test::sim::{self, ResponseAction::*};
+
+let arm = sim::arm_response("head", "head.replace.success",
+    serde_json::json!({"request":17, "attempt":1, "cell":"A", "epoch":5}))?;
+let pending = start_handoff()?;
+let hit = loop {
+    if let Some(hit) = arm.poll::<Move>()? {
+        break hit;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(5));
+};
+assert_eq!(hit.context.backup, "B2");
+let action = sim::explore_alternatives(&[Deliver, DelayMs(50), Suppress])?;
+arm.resolve(action)?;
+check_handoff(pending, action)?;
+```
+
+The checkpoint includes the waiting service call, the driver's connection,
+its pending checks and the matched context. Each continuation can resolve
+the same arm once. `Deliver` resumes the handler immediately. `DelayMs`
+resumes it with a guest sleep of 1 to 60,000 milliseconds before returning
+true. `Suppress` returns false. Resolution records the decision. The
+workload must still check what the client received. Use virtual deadlines
+to bound the workload and the wait for a match. A point alone costs no
+extra branches. The three choices above cost at least three branches.
+
+- The driver names a service VM and an exact site. A filter is a subset of
+  the context, with exact keys, types and values. An empty filter matches
+  any context at that site. The first matching unused arm wins in arming
+  order. Skip arms whose driver boot has ended. Subsequent calls pass
+  through unless another arm matches.
+- Each branch can arm up to 64 responses, counting resolved ones. A
+  context or filter is a flat JSON object with up to 16 fields. Sites and
+  keys are nonempty. Sites, keys and string values are at most 128 UTF-8
+  bytes each. Values can also be booleans or unsigned 64-bit integers.
+  Use strings for identifiers outside JavaScript's safe integer range.
+  The TypeScript host and UI show larger integer fields as objects with
+  a decimal `u64` string. The host writes their original numbers to JSON.
+  Choose stable identifiers and omit secrets. Context appears in reports.
+- Only the arming driver boot can poll or resolve an arm. An invalid
+  decision or early resolve leaves the arm intact. A held reply cannot be
+  released after its service restarts. A branch ending with an unmatched
+  or unresolved arm fails and identifies the site and filter. A global
+  time cutoff reports outstanding arms in `interrupted_interventions`
+  and fails the campaign without manufacturing a guest failure.
+  If a guest failure already occurred, Falsim reruns that prefix before
+  recording, minimizing or exporting. If the rerun cannot confirm the
+  failure and all observed decisions, the report keeps the failure as
+  unverified and omits the reproducer.
+  Check `alternatives[].missing` for unvisited choices.
+- Each outcome's `interventions` lists arms in order. It records the full
+  hit, service boot, switch sequence, cluster times and decision. The
+  reproducer carries the same evidence. Shrinking permits time and sequence
+  changes while keeping the selected alternatives, site, filter, matched
+  context, boots, decision and failure identity. Replay checks the exact
+  recorded evidence. Context values do not create coverage features.
+
+The Rust test API has synchronous and `_async` variants. In Python use
+`sim.arm_response`, `sim.poll_response`, `sim.resolve_response` and
+`sim.response_point`. TypeScript has `armResponse`, `pollResponse`,
+`resolveResponse` and `responsePoint`. Rust's standalone `SimClient` uses
+the Python spellings. These clients use an integer arm ID and return a
+poll object with nullable `hit` and `decision`. All clients use
+`POST http://falsim/sim/intervention` in guided branches after setup.
+
+| JSON action | Other fields | Result |
+| --- | --- | --- |
+| `arm` | `node`, `site`, `filter` | `id` |
+| `point` | `site`, `context` | `decision`, held on a match |
+| `poll` | `id` | `hit` and `decision` |
+| `resolve` | `id`, `decision` | `ok` |
+
+The wire decisions are `"deliver"`, `"suppress"` and `{"delay_ms":50}`.
+Use matching engine, worker and replay binaries locally and on Hotbed.
+
+Run the [two-VM Peer WAL example](../crates/falsim-test/tests/interventions.rs)
+with the same guest images as the alternatives example.
+
+```sh
+FALSIM_BIN="$PWD/target/debug/falsim" cargo test --locked -p falsim-test --test interventions -- --ignored --nocapture --test-threads=1
+```
+
+The mock head holds the B1 to B2 update reply while the bucket lacks two
+acknowledged commits. The driver reads the new head over another connection.
+After a lost reply a rival takes the cell before the old writer retries.
+The test checks each acknowledged ID and its exact bytes on the taker.
+It also runs an intentionally unsafe cleanup that deletes B2 on the fenced
+retry and checks that shrinking and replay preserve the failure.
+
+This fixture models the protocol. To evaluate the live cladefs race, add
+the hook to the real successful head update path, correlate the writer's
+request and attempt with the cell and epoch, and drive a real drain and
+takeover with the bucket unavailable. Observe whether the old writer
+actually requests deletion and whether the backup accepts it. Preserve
+real fencing and verify every acknowledged commit on the new owner.
+
 #### Native Hotbed execution
 
 With a signed-in Hotbed CLI, select a project and run the same test.

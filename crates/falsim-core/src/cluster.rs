@@ -7003,6 +7003,7 @@ impl SyscallTriggerWatch {
 
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
+    pub(crate) interventions: crate::intervention::Controller,
     pub(crate) probe_trace: Option<crate::explore::order::Trace>,
     pub(crate) statuses: Vec<Option<i32>>,
     pub(crate) failed_assertions: Vec<Vec<FailedAssertion>>,
@@ -7059,6 +7060,7 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
+            interventions: Default::default(),
             pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
@@ -7094,6 +7096,7 @@ impl InMemoryJudgeObserver {
             stop_on_signal: None,
             signal_matched: false,
             syscall_trigger_watch: None,
+            interventions: Default::default(),
             pending_guest_control: Default::default(),
             pending_guest_fork: Vec::new(),
             signals,

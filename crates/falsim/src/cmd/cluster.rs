@@ -1716,6 +1716,14 @@ fn print_failure_groups(report: &falsim_core::explore::ExploreReport) {
     } else if report.verdict != "passed" {
         println!("  campaign verdict: {}", report.verdict);
     }
+    for gate in &report.interrupted_interventions {
+        println!("  interrupted by time budget: {gate}");
+    }
+    for (branch, outcome) in report.outcomes.iter().enumerate() {
+        for gate in &outcome.interventions {
+            println!("  branch {branch} intervention on {gate}");
+        }
+    }
     for point in &report.alternatives {
         println!(
             "  alternatives on node {} at {}ns ({})",

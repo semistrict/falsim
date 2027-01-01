@@ -191,6 +191,7 @@ export {
   type ExploreLogDivergence,
   type ExploreMinimizedFailure,
   type ExploreNetDivergence,
+  type ResponseIntervention,
   type ExploreOutcome,
   type ExploreProbeDivergence,
   type ExplorePropertySummary,

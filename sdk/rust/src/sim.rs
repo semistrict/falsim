@@ -331,6 +331,54 @@ impl SimClient {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    /// Arm a one-shot service reply in a guided branch.
+    pub fn arm_response(&self, node: &str, site: &str, filter: Value) -> io::Result<u64> {
+        self.call(
+            "intervention",
+            json!({"action":"arm","node":node,"site":site,"filter":filter}),
+        )?["id"]
+            .as_u64()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid response arm"))
+    }
+
+    /// Query a response arm. The hit is null until a match.
+    pub fn poll_response(&self, id: u64) -> io::Result<Value> {
+        self.call("intervention", json!({"action":"poll","id":id}))
+    }
+
+    /// Choose "deliver", "suppress" or an object with a delay_ms field.
+    pub fn resolve_response(&self, id: u64, decision: Value) -> io::Result<()> {
+        self.call(
+            "intervention",
+            json!({"action":"resolve","id":id,"decision":decision}),
+        )
+        .map(drop)
+    }
+
+    /// After committing the operation, send its reply only if this returns true.
+    pub fn response_point(&self, site: &str, context: Value) -> io::Result<bool> {
+        let reply = self.post_json_with_timeout(
+            "/sim/intervention",
+            &json!({"action":"point","site":site,"context":context}),
+            None,
+        )?;
+        let decision = &reply["decision"];
+        match decision.as_str() {
+            Some("deliver") => Ok(true),
+            Some("suppress") => Ok(false),
+            _ => {
+                let delay = decision["delay_ms"]
+                    .as_u64()
+                    .filter(|ms| (1..=60000).contains(ms))
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::InvalidData, "invalid response decision")
+                    })?;
+                thread::sleep(Duration::from_millis(delay));
+                Ok(true)
+            }
+        }
+    }
+
     /// Select one of the guided continuations from a common checkpoint.
     pub fn explore_alternatives(&self, values: &[Value]) -> io::Result<Value> {
         if !(1..=256).contains(&values.len()) {
@@ -639,7 +687,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
 
         let server = thread::spawn(move || {
-            for expected in 0..5 {
+            for expected in 0..9 {
                 let (mut stream, _) = listener.accept().expect("accept");
                 let mut req_bytes = Vec::new();
                 let mut chunk = [0u8; 1024];
@@ -679,6 +727,20 @@ mod tests {
                         assert!(req.starts_with("POST /signal/db%20ready%3F%251 HTTP/1.1"));
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\n\r\nb\r\n{\"ok\":true}\r\n0\r\n\r\n"
                     }
+                    5..=8 => {
+                        assert!(req.starts_with("POST /sim/intervention HTTP/1.1"));
+                        let sent: serde_json::Value = serde_json::from_str(req.split_once("\r\n\r\n").unwrap().1).unwrap();
+                        let (request, response) = [
+                            (json!({"action":"arm","node":"db","site":"ok","filter":{"id":4}}), json!({"id":2})),
+                            (json!({"action":"poll","id":2}), json!({"hit":null,"decision":null})),
+                            (json!({"action":"resolve","id":2,"decision":"suppress"}), json!({"ok":true})),
+                            (json!({"action":"point","site":"ok","context":{"id":4}}), json!({"decision":"suppress"})),
+                        ][expected-5].clone();
+                        assert_eq!(sent, request);
+                        let body = response.to_string();
+                        write!(stream, "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{body}",body.len()).unwrap();
+                        continue;
+                    }
                     3 => {
                         // Short body relative to declared Content-Length must fail closed.
                         b"HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: 10\r\n\r\nshort"
@@ -701,6 +763,11 @@ mod tests {
         );
         assert!(client.cat("db", "/truncated").is_err());
         assert!(client.fork(&[json!("a")], None, None).is_err());
+
+        let id = client.arm_response("db", "ok", json!({"id":4})).unwrap();
+        assert!(client.poll_response(id).unwrap()["hit"].is_null());
+        client.resolve_response(id, json!("suppress")).unwrap();
+        assert!(!client.response_point("ok", json!({"id":4})).unwrap());
 
         // Oversized request is rejected client-side before connecting.
         let huge = "x".repeat(MAX_REQUEST_BYTES);

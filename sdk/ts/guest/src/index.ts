@@ -108,5 +108,8 @@ export {
   type GuestLinkOptions,
   type GuestLogsResult,
   type GuestMeta,
+  type ResponseAction,
+  type ResponseContext,
+  type ResponseStatus,
   type GuestStepClockOptions,
 } from "./control.js";
