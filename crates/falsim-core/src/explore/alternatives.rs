@@ -30,6 +30,12 @@ pub(super) fn path(lineage: &[LineageStep]) -> &[Choice] {
     lineage.first().map_or(&[], |s| &s.alternatives)
 }
 
+pub(super) fn continuation_start(lineage: &[LineageStep]) -> u64 {
+    path(lineage)
+        .last()
+        .map_or(0, |c| c.at_ns.saturating_add(1))
+}
+
 pub(super) fn validate(lineage: &[LineageStep]) -> Result<()> {
     let choices = path(lineage);
     ensure!(
@@ -97,6 +103,9 @@ pub(super) enum Mode {
     #[default]
     Off,
     Guided,
+    // Imported selections have no live owner in this campaign. Rediscover
+    // their menus and re-enumerate siblings from the current checkpoint.
+    Seed,
     Resume,
     Replay,
     Reduce,
@@ -138,7 +147,7 @@ pub(super) struct Parked {
 
 pub(super) struct Trial<'a> {
     pub plan: Plan,
-    pub observed: Observed,
+    pub observed: &'a mut Observed,
     pub stack: &'a mut Vec<Parked>,
     pub steps: &'a [(u64, String)],
     pub applied: usize,
@@ -170,7 +179,9 @@ impl Trial<'_> {
             .to_hex()
             .to_string();
         let expected = self.plan.choices.get(depth);
-        let index = if let Some(c) = expected {
+        let imported = matches!(self.plan.mode, Mode::Seed);
+        let enumerate = imported || expected.is_none();
+        let index = if let Some(c) = expected.filter(|_| !imported) {
             if !c.matches(sig, &values, &menu_hash)
                 || (!matches!(self.plan.mode, Mode::Reduce)
                     && (c.at_ns != at_ns || c.checkpoint != key))
@@ -179,13 +190,11 @@ impl Trial<'_> {
             }
             c.index
         } else {
-            if !matches!(self.plan.mode, Mode::Guided | Mode::Resume) {
+            if !matches!(self.plan.mode, Mode::Guided | Mode::Resume | Mode::Seed) {
                 return self.mismatch();
             }
-            // Mandatory checkpoints are independent of the opportunistic LRU.
-            // They also work after a reboot, when that cache skips insertion.
             if values.len() > 1 {
-                let checkpoint = cluster.checkpoint()?;
+                let checkpoint = cluster.continuation_checkpoint()?;
                 self.stack.push(Parked {
                     checkpoint,
                     observer: observer.clone(),
@@ -195,7 +204,11 @@ impl Trial<'_> {
                     key: key.clone(),
                 });
             }
-            0
+            // Stale seed coordinates are advisory. Only use its preferred
+            // index when the live request still denotes the same menu.
+            expected
+                .filter(|c| c.matches(sig, &values, &menu_hash))
+                .map_or(0, |c| c.index)
         };
         self.observed.choices.push(Choice {
             node: sig.node,
@@ -205,7 +218,7 @@ impl Trial<'_> {
             menu_hash,
             checkpoint: key,
         });
-        if expected.is_none() {
+        if enumerate {
             self.observed.menus.push((depth, values));
         }
         Ok(reply(index))
@@ -248,7 +261,8 @@ pub struct AlternativeReport {
 struct Pending {
     lineage: Vec<LineageStep>,
     report: usize,
-    next: usize,
+    remaining: std::ops::Range<usize>,
+    first: usize,
 }
 
 #[derive(Default)]
@@ -264,7 +278,7 @@ impl Frontier {
         self.pending
             .values()
             .flatten()
-            .map(|p| self.reports[p.report].choices.len() - p.next)
+            .map(|p| p.remaining.len())
             .sum()
     }
 
@@ -277,6 +291,11 @@ impl Frontier {
     ) {
         for (depth, values) in &obs.menus {
             let c = &obs.choices[*depth];
+            // A different worker can rediscover the exact same prefix.
+            // Only the first owner schedules its siblings.
+            if self.by_key.contains_key(&c.checkpoint) {
+                continue;
+            }
             let report = self.reports.len();
             self.by_key.insert(c.checkpoint.clone(), report);
             self.reports.push(AlternativeReport {
@@ -301,7 +320,8 @@ impl Frontier {
                 self.pending.entry(wid).or_default().push(Pending {
                     lineage,
                     report,
-                    next: 1,
+                    first: c.index,
+                    remaining: 0..values.len() - 1,
                 });
             }
         }
@@ -327,10 +347,10 @@ impl Frontier {
         let report = &self.reports[pending.report];
         let mut lineage = pending.lineage.clone();
         let choice = lineage[0].alternatives.last_mut().expect("pending choice");
-        choice.index = pending.next;
-        choice.value = report.choices[pending.next].value.clone();
-        pending.next += 1;
-        if pending.next == report.choices.len() {
+        let next = pending.remaining.next().expect("pending sibling");
+        choice.index = next + usize::from(next >= pending.first);
+        choice.value = report.choices[choice.index].value.clone();
+        if pending.remaining.is_empty() {
             stack.pop();
         }
         Some(Job {

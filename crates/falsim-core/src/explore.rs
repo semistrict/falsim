@@ -69,7 +69,7 @@ use falsim_trace::cluster::RUST_OPERATIONS_BARRIER;
 pub use operations::Operation;
 pub(crate) use operations::matches_warm_signal;
 
-const FRAME_MAGIC: [u8; 4] = *b"FLE9";
+const FRAME_MAGIC: [u8; 4] = *b"FLA9";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -2895,6 +2895,7 @@ fn run_sampled(
 /// A worker's cluster, warm at its root checkpoint.
 struct WarmCluster {
     parked: Vec<alternatives::Parked>,
+    unfinished: alternatives::Observed,
     cluster: Cluster,
     root: ClusterCheckpointId,
     root_ns: u64,
@@ -3301,7 +3302,7 @@ impl WarmCluster {
             });
 
         let t_rewind = Instant::now();
-        let mut observed = alternatives::Observed::default();
+        let observed = &mut self.unfinished;
         let (stats, mut observer, mut sampler, start_idx) = if let Some(idx) = resume {
             let parked = &self.parked[idx];
             let stats = self.cluster.rewind(parked.checkpoint)?;
@@ -3636,7 +3637,8 @@ impl WarmCluster {
             .and_then(|i| steps.get(i))
             .or_else(|| steps.first())
             .map_or((0, 0), |(_, b)| (b.seed, b.schedule));
-        if trial.observed.choices.len() < trial.plan.choices.len()
+        if !matches!(trial.plan.mode, ChoiceMode::Seed)
+            && trial.observed.choices.len() < trial.plan.choices.len()
             && !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut)
         {
             anyhow::ensure!(
@@ -3646,7 +3648,7 @@ impl WarmCluster {
             trial.observed.mismatch = true;
         }
         Ok(RunResult {
-            alternatives: trial.observed,
+            alternatives: std::mem::take(trial.observed),
             outcome: BranchOutcome {
                 interventions: observer.interventions.records(),
                 seed,
@@ -4415,6 +4417,7 @@ fn load_warm_root(
             node_meta,
             stop_when,
             parked: Vec::new(),
+            unfinished: Default::default(),
             forks: ForkCache::default(),
             sancov_sampling: SancovSampling::default(),
             always_sample: meta.always_sample,
@@ -4539,6 +4542,7 @@ impl WarmCluster {
                 node_meta,
                 stop_when,
                 parked: Vec::new(),
+                unfinished: Default::default(),
                 forks: ForkCache::default(),
                 sancov_sampling: SancovSampling::default(),
                 always_sample,
@@ -4708,6 +4712,13 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 trigger_probes,
                 trigger_window,
             } => {
+                // Keep prior valid menus even when the run ends on a bad
+                // nested request or another recoverable execution error.
+                warm.unfinished = Default::default();
+                let searching = matches!(
+                    plan.mode,
+                    ChoiceMode::Seed | ChoiceMode::Guided | ChoiceMode::Resume
+                );
                 let res = warm
                     .run(
                         &steps,
@@ -4721,6 +4732,16 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                         trigger_window,
                     )
                     .map_err(|e| format!("{e:#}"));
+                let res = match res {
+                    Err(error) if searching && !warm.unfinished.menus.is_empty() => Ok(RunResult {
+                        alternatives: std::mem::take(&mut warm.unfinished),
+                        outcome: BranchOutcome::errored(Vec::new(), error),
+                        coverage: RunCoverage::default(),
+                        trace: None,
+                        executed_steps: None,
+                    }),
+                    other => other,
+                };
                 if falsim_vmm::profile_stats::enabled() {
                     let meta = match &res {
                         Ok(r) => format!(
@@ -8423,11 +8444,6 @@ impl<'a> Search<'a> {
         // Truncate any suffix steps occurring at or after `target_at` so a
         // trigger observed in a parent's prefix injects at the exact hit time
         // instead of sliding forward to the parent's final step (#8343).
-        let target_at = target_at.max(
-            alternatives::path(&lineage)
-                .last()
-                .map_or(0, |c| c.at_ns.saturating_add(1)),
-        );
         while lineage.last().is_some_and(|s| s.from_ns >= target_at) {
             lineage.pop();
         }
@@ -8670,15 +8686,21 @@ impl<'a> Search<'a> {
             trace: _,
             executed_steps,
         } = result;
+        if let Some(error) = outcome.error.take() {
+            self.alternatives
+                .observe(wid, &job.lineage, &alternatives, None);
+            if let Some(first) = job.lineage.first_mut() {
+                first.alternatives = alternatives.choices;
+            }
+            return self.take_error(job, error);
+        }
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
         let is_root = job.parent.is_none();
         self.completed_runs += 1;
         let explicit = job.resume || !alternatives.menus.is_empty();
-        let completed = !matches!(
-            outcome.stop,
-            ClusterStop::MaxVirtualTime | ClusterStop::TimedOut
-        );
+        let completed = outcome.stop != ClusterStop::TimedOut
+            && (outcome.stop != ClusterStop::MaxVirtualTime || outcome.passed);
         self.alternatives.observe(
             wid,
             &job.lineage,
@@ -9278,8 +9300,9 @@ impl<'a> Search<'a> {
         });
         let fault_end = self.cfg.template.fault_window.end;
         let mut trigger_updates: Vec<(TriggerKey, u64)> = Vec::new();
+        let continuation = alternatives::continuation_start(&executed_lineage).max(self.root_ns);
         for &(node, hash, bucket, at_ns) in &coverage.trigger_hits {
-            if at_ns < self.root_ns || at_ns >= fault_end {
+            if at_ns < continuation || at_ns >= fault_end {
                 continue;
             }
             let key = TriggerKey { node, hash, bucket };
@@ -9478,7 +9501,7 @@ impl<'a> Search<'a> {
             if explicit {
                 self.alternatives.parents.push_back(id);
             }
-            self.orders.enqueue(id, &coverage.probe_pairs);
+            self.orders.enqueue(id, &coverage.probe_pairs, continuation);
             let new_probe_orders = new_orders
                 .iter()
                 .map(|p| p.describe(|h| self.names.get(&h).cloned().unwrap_or_else(|| format!("#{h:016x}"))))
@@ -10356,6 +10379,8 @@ impl ExplorePool {
                         }
                         let mode = if job.resume {
                             ChoiceMode::Resume
+                        } else if job.is_seed {
+                            ChoiceMode::Seed
                         } else if cfg.mode == ExploreMode::Guided {
                             ChoiceMode::Guided
                         } else {
@@ -10444,6 +10469,8 @@ impl ExplorePool {
         lineages: &[Vec<LineageStep>],
         template: &BranchConfig,
         wall_timeout: Option<Duration>,
+        deadline: Option<Instant>,
+        verify: bool,
     ) -> BatchEval {
         if lineages.is_empty() {
             return BatchEval {
@@ -10454,7 +10481,6 @@ impl ExplorePool {
         let next_idx = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
         let (tx, rx) = mpsc::channel::<Result<(usize, BranchOutcome)>>();
-        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
         let mut results: Vec<Option<BranchOutcome>> = vec![None; lineages.len()];
         let mut first_err: Option<anyhow::Error> = None;
         std::thread::scope(|s| {
@@ -10464,6 +10490,11 @@ impl ExplorePool {
                 s.spawn(move || {
                     while !stop_ref.load(Ordering::Acquire) {
                         let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                        if deadline_expired(deadline) {
+                            break;
+                        }
+                        let timeout_ms = effective_minimize_timeout(wall_timeout, deadline)
+                            .map(|d| d.as_millis().max(1) as u64);
                         let Some(lineage) = lineages.get(idx) else {
                             break;
                         };
@@ -10474,7 +10505,14 @@ impl ExplorePool {
                         let res = worker
                             .run(
                                 &steps,
-                                ChoicePlan::new(ChoiceMode::Reduce, lineage),
+                                ChoicePlan::new(
+                                    if verify {
+                                        ChoiceMode::Replay
+                                    } else {
+                                        ChoiceMode::Reduce
+                                    },
+                                    lineage,
+                                ),
                                 None,
                                 false,
                                 timeout_ms,
@@ -10518,6 +10556,7 @@ impl ExplorePool {
             }
         });
         if first_err.is_none()
+            && !deadline_expired(deadline)
             && let Some(idx) = results.iter().position(Option::is_none)
         {
             first_err = Some(anyhow!("missing lineage result for candidate {idx}"));
@@ -10586,7 +10625,7 @@ impl ExplorePool {
             on_progress,
             &mut |batch| {
                 let timeout = effective_minimize_timeout(wall_timeout, deadline);
-                self.run_lineages(batch, template, timeout)
+                self.run_lineages(batch, template, timeout, deadline, false)
             },
         );
         if summary.error.is_none()
@@ -10622,7 +10661,7 @@ impl ExplorePool {
                         on_progress,
                         &mut |batch| {
                             let timeout = effective_minimize_timeout(wall_timeout, deadline);
-                            self.run_lineages(batch, template, timeout)
+                            self.run_lineages(batch, template, timeout, deadline, false)
                         },
                     );
                 }
@@ -11579,6 +11618,8 @@ pub fn minimize_reproducer_artifact_with_progress(
         std::slice::from_ref(&repro.lineage),
         &repro.branch_template,
         effective_timeout,
+        None,
+        true,
     );
     if let Some(err) = initial_eval.transport_error {
         bail!("verifying reproducer before minimization: {err}");
@@ -11806,7 +11847,7 @@ fn try_materialize_and_minimize_nemesis_with_progress(
         summary.error = Some(err);
         return summary;
     }
-    let Some(mut mat_out) = batch.outcomes.into_iter().next().flatten() else {
+    let Some(mat_out) = batch.outcomes.into_iter().next().flatten() else {
         return summary;
     };
     summary.trials += 1;
@@ -11821,9 +11862,8 @@ fn try_materialize_and_minimize_nemesis_with_progress(
         // Keep the verified pre-materialization reduction untouched.
         return summary;
     }
-    let mat_mutations = lineage_mutation_count(&materialized);
-    mat_out.lineage = materialized;
-    mat_out.depth = mat_out.lineage.len().saturating_sub(1);
+    // The worker restamps choice keys and times for the explicit faults.
+    let mat_mutations = lineage_mutation_count(&mat_out.lineage);
     let remaining = max_trials.saturating_sub(summary.trials);
     let second = minimize_lineage_with_progress(
         root_ns,
@@ -15239,6 +15279,49 @@ mod tests {
             trace: None,
             executed_steps: None,
         }
+    }
+
+    #[test]
+    fn shared_choice_reports_keep_one_owner_and_ignore_prefix_triggers() {
+        let cfg = config(ExploreMode::Guided);
+        let mut search = Search::new(&cfg, 0, 2, 2);
+        let job = search.next_job().unwrap();
+        let mut run = result(&[(feature(3), 10)], 200);
+        run.outcome.stop = ClusterStop::MaxVirtualTime;
+        run.coverage.trigger_hits.push((0, 3, 1, 10));
+        run.alternatives.choices.push(Choice {
+            node: 0,
+            at_ns: 100,
+            index: 1,
+            value: serde_json::json!("second").into(),
+            menu_hash: "a".repeat(64),
+            checkpoint: "b".repeat(64),
+        });
+        run.alternatives.menus.push((
+            0,
+            vec![
+                serde_json::json!("first").into(),
+                serde_json::json!("second").into(),
+            ],
+        ));
+        search
+            .alternatives
+            .observe(1, &job.lineage, &run.alternatives, None);
+        search.take_on(0, job, run);
+        assert!(search.trigger_frontier.is_empty());
+        assert_eq!(search.alternatives.reports.len(), 1);
+        assert_eq!(search.alternatives.reports[0].missing, [0]);
+        assert_eq!(search.alternatives.reserved(), 1);
+        assert!(search.alternatives.next(0).is_none());
+        let sibling = search.alternatives.next(1).unwrap();
+        assert_eq!(sibling.lineage[0].alternatives[0].index, 0);
+        let mut other = result(&[], 200);
+        other
+            .alternatives
+            .choices
+            .clone_from(&sibling.lineage[0].alternatives);
+        search.take_on(1, sibling, other);
+        assert!(search.alternatives.reports[0].missing.is_empty());
     }
 
     fn feature(probe: u16) -> Feature {

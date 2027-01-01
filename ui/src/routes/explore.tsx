@@ -915,7 +915,8 @@ function ExploreCampaignsPage() {
                           variant={
                             c.status === "running"
                               ? "info"
-                              : c.report?.failed ||
+                              : c.report?.verdict === "failed" ||
+                                  c.report?.failed ||
                                   c.report?.properties_failed ||
                                   c.status === "failed"
                                 ? "fail"
@@ -1010,7 +1011,8 @@ function ExploreCampaignsPage() {
                       variant={
                         selected.status === "running"
                           ? "info"
-                          : report?.failed ||
+                          : report?.verdict === "failed" ||
+                              report?.failed ||
                               report?.properties_failed ||
                               selected.status === "failed"
                             ? "fail"
