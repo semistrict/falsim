@@ -496,6 +496,71 @@ fn pack_initramfs(root: &Path, to: &Path) {
     assert!(status.success(), "packing {} failed: {status}", root.display());
 }
 
+fn build_stock_linux_fixture(
+    guest: &Guest,
+    stock: &Path,
+    vcpus: u32,
+    reboot_mode: &str,
+    loglevel: u32,
+    vmm_script: &str,
+) -> (TempDir, TempDir, ClusterSpecFile) {
+    let sources = repo_root().join("crates/falsim-core/tests/guest");
+    let copy = |from: PathBuf, to: PathBuf, mode: u32| {
+        use std::os::unix::fs::PermissionsExt;
+        fs::copy(&from, &to).unwrap_or_else(|e| panic!("copying {}: {e}", from.display()));
+        fs::set_permissions(&to, fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+
+    let l2 = TempDir::new("stock-l2");
+    install_busybox_from_initrd(&guest.initrd, &l2.0);
+    for dir in ["dev", "proc", "falsim"] {
+        fs::create_dir_all(l2.0.join(dir)).expect("create a mount point");
+    }
+    copy(stock.join("l2_linux_sdk"), l2.0.join("l2_linux_sdk"), 0o755);
+    let mut init = fs::read_to_string(sources.join("l2_linux_init.sh")).expect("l2 init");
+    if vcpus != 2 {
+        init = init.replace(
+            r#"[ "$cpus" = 2 ] || fail "$cpus CPUs came up, not 2""#,
+            &format!(r#"[ "$cpus" = {vcpus} ] || fail "$cpus CPUs came up, not {vcpus}""#),
+        );
+    }
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dst = l2.0.join("init");
+        fs::write(&dst, init).expect("write l2 init");
+        fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod l2 init");
+    }
+    copy(repo_root().join("sdk/sh/falsim.sh"), l2.0.join("falsim.sh"), 0o644);
+
+    let node = TempDir::new("stock-node");
+    install_busybox_from_initrd(&guest.initrd, &node.0);
+    pack_initramfs(&l2.0, &node.0.join("l2-initrd"));
+    copy(stock.join("firecracker"), node.0.join("firecracker"), 0o755);
+    copy(stock.join("vmlinux"), node.0.join("vmlinux"), 0o644);
+    copy(sources.join(vmm_script), node.0.join("vmm.sh"), 0o755);
+    let mut config = fs::read_to_string(sources.join("l2_linux_vm.json")).expect("the VM's config");
+    if vcpus != 2 {
+        config = config.replace("\"vcpu_count\": 2", &format!("\"vcpu_count\": {vcpus}"));
+    }
+    if reboot_mode != "k" {
+        config = config.replace("reboot=k", &format!("reboot={reboot_mode}"));
+    }
+    if loglevel != 4 {
+        config = config.replace("loglevel=4", &format!("loglevel={loglevel}"));
+    }
+    if on_intel() {
+        // What XSAVE writes there depends on the host too: see "An inner VM on
+        // Intel can see the host in `XINUSE`" in docs/design.md.
+        config = config.replace(" rdinit=", " noxsave rdinit=");
+        assert!(config.contains("noxsave"), "the VM's config has no rdinit=");
+    }
+    fs::write(node.0.join("vm.json"), config).expect("write the VM's config");
+
+    let mut spec = l2_spec("stock-linux", &node.0, "/vmm.sh");
+    spec.nodes[0].mem_mib = Some(512);
+    (l2, node, spec)
+}
+
 /// A Linux nobody patched, in a VMM nobody patched, uses the node's SDK with
 /// nothing but a mount: programs in it that know nothing of the VM count
 /// probes and make marks, and a mark made right before a crash still counts,
@@ -511,39 +576,7 @@ fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
     else {
         return;
     };
-    let sources = repo_root().join("crates/falsim-core/tests/guest");
-    let copy = |from: PathBuf, to: PathBuf, mode: u32| {
-        use std::os::unix::fs::PermissionsExt;
-        fs::copy(&from, &to).unwrap_or_else(|e| panic!("copying {}: {e}", from.display()));
-        fs::set_permissions(&to, fs::Permissions::from_mode(mode)).expect("chmod");
-    };
-
-    let l2 = TempDir::new("stock-l2");
-    install_busybox_from_initrd(&guest.initrd, &l2.0);
-    for dir in ["dev", "proc", "falsim"] {
-        fs::create_dir_all(l2.0.join(dir)).expect("create a mount point");
-    }
-    copy(stock.join("l2_linux_sdk"), l2.0.join("l2_linux_sdk"), 0o755);
-    copy(sources.join("l2_linux_init.sh"), l2.0.join("init"), 0o755);
-    copy(repo_root().join("sdk/sh/falsim.sh"), l2.0.join("falsim.sh"), 0o644);
-
-    let node = TempDir::new("stock-node");
-    install_busybox_from_initrd(&guest.initrd, &node.0);
-    pack_initramfs(&l2.0, &node.0.join("l2-initrd"));
-    copy(stock.join("firecracker"), node.0.join("firecracker"), 0o755);
-    copy(stock.join("vmlinux"), node.0.join("vmlinux"), 0o644);
-    copy(sources.join("l2_linux_vmm.sh"), node.0.join("vmm.sh"), 0o755);
-    let mut config = fs::read_to_string(sources.join("l2_linux_vm.json")).expect("the VM's config");
-    if on_intel() {
-        // What XSAVE writes there depends on the host too: see "An inner VM on
-        // Intel can see the host in `XINUSE`" in docs/design.md.
-        config = config.replace(" rdinit=", " noxsave rdinit=");
-        assert!(config.contains("noxsave"), "the VM's config has no rdinit=");
-    }
-    fs::write(node.0.join("vm.json"), config).expect("write the VM's config");
-
-    let mut spec = l2_spec("stock-linux", &node.0, "/vmm.sh");
-    spec.nodes[0].mem_mib = Some(512);
+    let (_l2, _node, spec) = build_stock_linux_fixture(&guest, &stock, 2, "k", 4, "l2_linux_vmm.sh");
     // By then the first VM is gone, and the second one's Linux boots.
     assert_l2_run_is_deterministic(&guest, cpu, &spec, 250_000_000, |session, lines| {
         let all = lines.join("\n");
@@ -561,6 +594,241 @@ fn nested_kvm_x86_stock_linux_uses_the_nodes_sdk() {
             "falsim-sdk 1 sometimes hit l2_linux_log_end",
         ];
         assert_marks(session, &[marks, marks].concat());
+    });
+}
+
+/// Reproduces mid-L2-boot in-RAM checkpoint/rewind (exact WarmCluster
+/// `DirtyLog::Off -> enable_dirty_log() -> checkpoint -> rewind` lifecycle):
+/// boots VM 1 under `DirtyLog::Off`, promotes dirty logging and takes `root`,
+/// rewinds across cold-page re-protection, captures mid-boot checkpoints while
+/// stock Firecracker boots VM 2, records exact `ram_hashes()`, runs to
+/// completion, rewinds in place, verifies bit-for-bit RAM equivalence and
+/// identical L2 completion without `KVM_EXIT_SHUTDOWN`.
+#[test]
+fn nested_kvm_x86_stock_linux_mid_boot_checkpoint_rewind() {
+    use falsim_core::cluster::prepare_cluster;
+    use falsim_vmm::cluster::{Cluster, ClusterObserver, ClusterStop};
+    use falsim_vmm::DirtyLog;
+    use std::time::Instant;
+
+    #[derive(Default)]
+    struct OutputCollector {
+        l1_bytes: Vec<u8>,
+        stop_on_substr: Option<&'static str>,
+        matched_stop: bool,
+    }
+    impl OutputCollector {
+        fn text(&self) -> String {
+            String::from_utf8_lossy(&self.l1_bytes).into_owned()
+        }
+        fn has_line(&self, want: &str) -> bool {
+            self.text().lines().any(|l| l.trim_end() == want)
+        }
+    }
+    impl ClusterObserver for OutputCollector {
+        fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+            if node != 0 {
+                return;
+            }
+            if let Ok(ev) = falsim_trace::Event::decode(step, record)
+                && let falsim_trace::EventKind::Output { fd: 1 | 2, bytes } = ev.kind
+            {
+                self.l1_bytes.extend_from_slice(&bytes);
+                if let Some(needle) = self.stop_on_substr
+                    && self.text().contains(needle)
+                {
+                    self.matched_stop = true;
+                }
+            }
+        }
+        fn stop(&self) -> bool {
+            self.matched_stop
+        }
+        fn stop_mid_slice(&self) -> bool {
+            self.matched_stop
+        }
+    }
+
+    let Some((guest, cpu)) = require_x86_nested_kvm_and_guest() else {
+        return;
+    };
+    let Some(stock) = std::env::var_os("FALSIM_STOCK_VM")
+        .map(PathBuf::from)
+        .or_else(|| skip("FALSIM_STOCK_VM does not name a build of nix/stock-vm.nix"))
+    else {
+        return;
+    };
+    let (_l2, _node, mut spec) =
+        build_stock_linux_fixture(&guest, &stock, 1, "t", 7, "l2_linux_mid_boot_rewind.sh");
+    spec.sched_fuzz_ppm = 100_000;
+
+    let opts = ClusterRunOptions {
+        seed: 42,
+        schedule: 0,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes: Keyframes::Skip,
+        echo: false,
+        ..ClusterRunOptions::default()
+    };
+    let home_dir = TempDir::new("stock-rewind");
+    let home = Home::at(home_dir.0.clone()).expect("home");
+    let spec_json = serde_json::to_string(&spec).expect("serialize spec");
+    let prepared = prepare_cluster(&home, &guest, &spec, Path::new("."), &spec_json, &opts)
+        .expect("prepare cluster");
+
+    // Boot with DirtyLog::Off, matching WarmCluster::boot, then promote dirty
+    // logging before VM 1 finishes so L1 stays alive (EFER.SVME == 1) across
+    // VM 1's `reboot=t` teardown and our in-place rewind.
+    let mut cluster = Cluster::boot(prepared.cluster_config, DirtyLog::Off)
+        .expect("boot cluster DirtyLog::Off");
+    let mut obs = OutputCollector::default();
+    let out = cluster
+        .run(
+            &mut obs,
+            Some(cluster.cluster_ns() + 10_000_000),
+            Some(Instant::now() + HOST_DEADLINE),
+        )
+        .expect("initial L1 boot under DirtyLog::Off");
+    assert_eq!(out.stop, ClusterStop::Paused, "cluster stopped early: {out:?}");
+    assert!(
+        !obs.text().contains("Linux version"),
+        "expected L1 boot checkpoint before VM 1 banner"
+    );
+
+    // Promote DirtyLog::Off -> On and capture root.
+    cluster.enable_dirty_log().expect("enable_dirty_log");
+    let root_cp = cluster.checkpoint().expect("root checkpoint");
+    let root_ns = cluster.cluster_ns();
+    let root_hashes = cluster.ram_hashes().expect("root ram_hashes");
+
+    // Rewind to root once so cold-page re-protection runs before VM 1.
+    {
+        let mut tmp_obs = OutputCollector::default();
+        let _ = cluster
+            .run(
+                &mut tmp_obs,
+                Some(root_ns + 2_000_000),
+                Some(Instant::now() + HOST_DEADLINE),
+            )
+            .expect("warmup run");
+        let _ = cluster.rewind(root_cp).expect("rewind to root");
+        assert_eq!(
+            cluster.ram_hashes().expect("post-root-rewind ram_hashes"),
+            root_hashes,
+            "root rewind corrupted guest RAM"
+        );
+    }
+
+    // Advance until L2 Linux is well past early IDT setup and stop mid-slice
+    // right on L1 serial output events (so L1 is in non-guest mode while
+    // Firecracker's `fc_vcpu 0` has an active `vmcb12` with `VMCB_CLEAN` bits
+    // set, matching how exploration fork checkpoints fire on L1 syscalls/probes).
+    let mut base_obs = OutputCollector::default();
+    let mut mid_cps = Vec::new();
+    for marker in ["Serial: 8250", "loop: module loaded"] {
+        base_obs.stop_on_substr = Some(marker);
+        base_obs.matched_stop = false;
+        let out = cluster
+            .run(&mut base_obs, None, Some(Instant::now() + HOST_DEADLINE))
+            .expect("advance until VM 1 marker");
+        assert!(
+            base_obs.matched_stop,
+            "VM 1 never printed {marker:?} (stop={:?}):\n{}",
+            out.stop,
+            base_obs.text()
+        );
+        base_obs.stop_on_substr = None;
+        base_obs.matched_stop = false;
+        let cp = cluster.checkpoint().expect("mid-vm1 checkpoint");
+        let hashes = cluster.ram_hashes().expect("mid-vm1 ram_hashes");
+        mid_cps.push((marker, cp, hashes, base_obs.l1_bytes.len()));
+    }
+    assert!(!mid_cps.is_empty(), "captured no mid-VM1 checkpoints");
+
+    // Advance through VM 1 completion (`reboot=t` zeroes IDTR in `vmcb02`) and
+    // stop once Firecracker exits while L1 stays alive in `sleep 1` (no second
+    // VM overwriting `last_vmcb12_gpa`, and no L1 poweroff clearing `EFER.SVME`).
+    base_obs.stop_on_substr = Some("L1_VM_ENDED 1");
+    base_obs.matched_stop = false;
+    let out = cluster
+        .run(&mut base_obs, None, Some(Instant::now() + HOST_DEADLINE))
+        .expect("run baseline through VM 1 end");
+    assert!(
+        base_obs.matched_stop && base_obs.has_line("L2_LINUX_OK"),
+        "baseline VM 1 did not finish cleanly (stop={:?}):\n{}",
+        out.stop,
+        base_obs.text()
+    );
+    base_obs.stop_on_substr = None;
+    base_obs.matched_stop = false;
+    let baseline_end_ns = cluster.cluster_ns();
+
+    // Rewind to each mid-VM1 checkpoint twice (including a perturbed branch)
+    // while L1 is live, verifying bit-for-bit RAM equivalence and full L2 boot
+    // through L2_LINUX_OK without an immediate `KVM_EXIT_SHUTDOWN`.
+    for (idx, &(marker, cp, ref expected_hashes, prefix_len)) in mid_cps.iter().enumerate() {
+        for attempt in 1..=2u64 {
+            let stats = cluster
+                .rewind(cp)
+                .unwrap_or_else(|e| panic!("rewind mid-vm1 ({marker}) attempt {attempt}: {e:#}"));
+            let actual_hashes = cluster.ram_hashes().expect("post-rewind ram_hashes");
+            assert_eq!(
+                &actual_hashes, expected_hashes,
+                "RAM mismatch immediately after rewinding to mid-vm1 ({marker}) attempt {attempt} (rewritten={})",
+                stats.pages_rewritten
+            );
+            if attempt == 2 {
+                let branch = falsim_vmm::net::BranchConfig {
+                    seed: 279 + idx as u64,
+                    schedule: 279 + idx as u64,
+                    ..falsim_vmm::net::BranchConfig::default()
+                };
+                cluster.branch_in_place(&branch).expect("branch_in_place");
+            }
+            let mut post_obs = OutputCollector {
+                stop_on_substr: Some("L1_VM_ENDED 1"),
+                ..OutputCollector::default()
+            };
+            let out = cluster
+                .run(&mut post_obs, None, Some(Instant::now() + HOST_DEADLINE))
+                .expect("run after rewind");
+            assert!(
+                post_obs.matched_stop,
+                "mid-vm1 ({marker}) attempt {attempt} never reached L1_VM_ENDED 1 (stop={:?}):\n{}",
+                out.stop,
+                post_obs.text()
+            );
+            assert!(
+                post_obs.has_line("L2_LINUX_OK"),
+                "mid-vm1 ({marker}) attempt {attempt} never reached L2_LINUX_OK (early L2 Shutdown?):\n{}",
+                post_obs.text()
+            );
+            if attempt == 1 {
+                assert_eq!(
+                    cluster.cluster_ns(),
+                    baseline_end_ns,
+                    "mid-vm1 ({marker}) attempt 1 end time diverged from baseline"
+                );
+                assert_eq!(
+                    post_obs.l1_bytes,
+                    base_obs.l1_bytes[prefix_len..],
+                    "mid-vm1 ({marker}) attempt 1 output diverged from baseline"
+                );
+            }
+        }
+    }
+
+    // Confirm the same `reboot=t` stock Linux L2 workload stays deterministic
+    // under `replay(CompareMachine::Every)`.
+    assert_l2_run_is_deterministic(&guest, cpu, &spec, 2_000_000_000, |_session, lines| {
+        assert_eq!(
+            lines.iter().filter(|l| l.trim_end() == "L2_LINUX_OK").count(),
+            1,
+            "VM 1 must reach L2_LINUX_OK:\n{}",
+            lines.join("\n")
+        );
     });
 }
 

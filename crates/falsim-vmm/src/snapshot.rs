@@ -828,8 +828,24 @@ impl Machine {
         // sees a CR4 transition and unconditionally runs both
         // `kvm_mmu_reset_context` and `KVM_REQ_TLB_FLUSH_GUEST`.
         const X86_CR4_PGE: u64 = 1 << 7;
+        // On AMD SVM, `KVM_SET_NESTED_STATE` without `KVM_STATE_NESTED_GUEST_MODE`
+        // calls `svm_leave_nested()`, which does NOT reset `svm->nested.last_vmcb12_gpa`
+        // or free `vmcb02`. If a later branch ran L2 with the same `vmcb12` GPA
+        // (for instance, tearing down L2 via `reboot=t` which zeroes `IDTR`), an
+        // in-place rewind leaves `last_vmcb12_gpa == vmcb12_gpa` and stale `vmcb02`
+        // state; on the next `VMRUN`, KVM honors `vmcb12->control.clean`
+        // (`VMCB_SEG`, `VMCB_DT`, `VMCB_DR`, `VMCB_CET`) and skips reloading those
+        // fields from the rewound `vmcb12`, stamping stale `GDTR`/`IDTR`/`SS` back
+        // into `vmcb12` on exit and immediately triple-faulting L2. Clearing
+        // `EFER.SVME` in the reset pass triggers `svm_set_efer()` ->
+        // `svm_free_nested()`, resetting `last_vmcb12_gpa = INVALID_GPA` and
+        // reallocating a clean `vmcb02` when the target `sregs` restores `EFER.SVME`.
+        const X86_EFER_SVME: u64 = 1 << 12;
         let mut reset_sregs = sregs;
         reset_sregs.cr4 ^= X86_CR4_PGE;
+        if self.config.nested_kvm {
+            reset_sregs.efer &= !X86_EFER_SVME;
+        }
         reset_sregs.interrupt_bitmap = [0; 4];
         v.set_sregs(&reset_sregs)?;
         v.set_sregs(&sregs)?;
