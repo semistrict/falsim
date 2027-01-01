@@ -14399,10 +14399,9 @@ pub fn explore_cluster_spec(
     } else {
         0
     };
-    let minimize_ms = minimized_failure.as_ref().map_or_else(
-        || if minimize_only { completion_ms } else { 0 },
-        |m| m.elapsed_ms,
-    );
+    let minimize_ms = minimized_failure
+        .as_ref()
+        .map_or(if minimize_only { completion_ms } else { 0 }, |m| m.elapsed_ms);
     let failure_groups: Vec<FailureGroup> = grouped.into_iter().map(|(g, _)| g).collect();
     let recorded_run_id = failure_groups
         .first()
