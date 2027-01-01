@@ -15,6 +15,7 @@
 #define __type(name, val) typeof(val) *name
 
 #define BPF_MAP_TYPE_HASH 1
+#define BPF_MAP_TYPE_ARRAY 2
 #define BPF_ANY 0
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
@@ -30,6 +31,15 @@ struct {
 	__type(key, unsigned int);
 	__type(value, unsigned long long);
 } core_hits SEC(".maps");
+
+/* Second global map in `.maps` (nonzero ELF symbol offset in unlinked Clang
+ * output, exercising DATASEC VAR offset fixup). */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 4);
+	__type(key, unsigned int);
+	__type(value, unsigned long long);
+} core_total SEC(".maps");
 
 struct inode {
 	void *i_sb;
@@ -67,8 +77,17 @@ int on_vfs_write(unsigned long long *ctx)
 		next = *cur + 1;
 	bpf_map_update_elem(&core_hits, &tgid, &next, BPF_ANY);
 
+	unsigned int zero = 0;
+	unsigned long long *tot = bpf_map_lookup_elem(&core_total, &zero);
+	unsigned long long total_next = 1;
+	if (tot) {
+		total_next = *tot + 1;
+		*tot = total_next;
+	}
+
 	bpf_falsim_probe("core_btf_maps_write");
 	bpf_falsim_probe_max("core_btf_maps_count", next);
+	bpf_falsim_probe_max("core_btf_maps_total", total_next);
 	return 0;
 }
 

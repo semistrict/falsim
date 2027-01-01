@@ -29,6 +29,19 @@ mod aya_full_detector {
     static PERCPU_BYTES: PerCpuArray<u64> = PerCpuArray::with_max_entries(2, 0);
 
     #[inline(never)]
+    fn add_percpu_bytes(written: u64) -> u64 {
+        if let Some(cpu_bytes) = PERCPU_BYTES.get_ptr_mut(0) {
+            unsafe {
+                *cpu_bytes += written;
+                let total = *cpu_bytes;
+                probe_max(c"aya_percpu_bytes", total);
+                return total;
+            }
+        }
+        0
+    }
+
+    #[inline(never)]
     fn record_tracked_write(tgid: u32, written: u64) -> u64 {
         let prev = unsafe { WRITES_BY_TGID.get(&tgid).copied().unwrap_or(0) };
         let next = prev + 1;
@@ -39,11 +52,9 @@ mod aya_full_detector {
                 *slot += 1;
             }
         }
-        if let Some(cpu_bytes) = PERCPU_BYTES.get_ptr_mut(0) {
-            unsafe {
-                *cpu_bytes += written;
-            }
-        }
+        // Nested static-to-static call in `.text` exercises same-section
+        // unrelocated `BPF_PSEUDO_CALL` linking in `falsim-init`.
+        let _ = add_percpu_bytes(written);
         next
     }
 

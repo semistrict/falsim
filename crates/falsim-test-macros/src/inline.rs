@@ -195,16 +195,17 @@ fn check_tokens(tokens: TokenStream, macro_argument: bool) -> io::Result<()> {
     Ok(())
 }
 
-/// Validates Aya hook attributes in the AST so deferred `RustSource` mode
-/// catches unsupported hooks, `sleepable`, and missing targets at compile time.
+/// Validates Aya hook attributes in the AST for deferred `RustSource` mode so
+/// unsupported hooks, `sleepable`, and missing targets are caught early while
+/// preserving aliased hook attributes (which host ELF validation checks).
 fn check_source_hooks(module: &syn::ItemMod) -> io::Result<()> {
     let Some((_, items)) = &module.content else {
         return Err(Error::other("expected an inline eBPF module"));
     };
     let mut found_hook = false;
-    let mut has_item_macro = false;
-    check_items_hooks(items, &mut found_hook, &mut has_item_macro)?;
-    if !found_hook && !has_item_macro {
+    let mut has_deferred_hook = false;
+    check_items_hooks(items, &mut found_hook, &mut has_deferred_hook)?;
+    if !found_hook && !has_deferred_hook {
         return Err(Error::other(
             "inline eBPF module contains no supported #[fentry], #[fexit], or #[raw_tracepoint] hooks",
         ));
@@ -212,10 +213,35 @@ fn check_source_hooks(module: &syn::ItemMod) -> io::Result<()> {
     Ok(())
 }
 
+fn is_standard_fn_attr(name: &str) -> bool {
+    matches!(
+        name,
+        "allow"
+            | "warn"
+            | "deny"
+            | "forbid"
+            | "expect"
+            | "cfg"
+            | "cfg_attr"
+            | "doc"
+            | "inline"
+            | "cold"
+            | "must_use"
+            | "deprecated"
+            | "track_caller"
+            | "target_feature"
+            | "no_mangle"
+            | "export_name"
+            | "link_section"
+            | "unsafe"
+            | "repr"
+    )
+}
+
 fn check_items_hooks(
     items: &[Item],
     found_hook: &mut bool,
-    has_item_macro: &mut bool,
+    has_deferred_hook: &mut bool,
 ) -> io::Result<()> {
     for item in items {
         match item {
@@ -260,17 +286,23 @@ fn check_items_hooks(
                                 "unsupported inline eBPF hook #[{attr_name}]: falsim-init supports #[fentry], #[fexit], and #[raw_tracepoint]"
                             )));
                         }
+                        other if !is_standard_fn_attr(other) => {
+                            // Could be a renamed/aliased Aya hook macro (e.g.
+                            // `use aya_ebpf::macros::fentry as enter; #[enter(...)]`);
+                            // defer final hook validation to host ELF inspection.
+                            *has_deferred_hook = true;
+                        }
                         _ => {}
                     }
                 }
             }
             Item::Mod(sub) => {
                 if let Some((_, sub_items)) = &sub.content {
-                    check_items_hooks(sub_items, found_hook, has_item_macro)?;
+                    check_items_hooks(sub_items, found_hook, has_deferred_hook)?;
                 }
             }
             Item::Macro(_) => {
-                *has_item_macro = true;
+                *has_deferred_hook = true;
             }
             _ => {}
         }
@@ -357,7 +389,10 @@ pub(super) fn prepare(module: &syn::ItemMod, opts: &EbpfArgs) -> io::Result<Prep
         return Err(Error::other("expected an inline eBPF module"));
     }
     check_inputs(module.to_token_stream())?;
-    check_source_hooks(module)?;
+    let mode = resolve_compile_mode(opts.mode)?;
+    if mode == CompileMode::Source {
+        check_source_hooks(module)?;
+    }
 
     let source = prettyplease::unparse(&syn::File {
         shebang: None,
@@ -365,7 +400,7 @@ pub(super) fn prepare(module: &syn::ItemMod, opts: &EbpfArgs) -> io::Result<Prep
         items: vec![Item::Mod(module.clone())],
     });
 
-    match resolve_compile_mode(opts.mode)? {
+    match mode {
         CompileMode::Source => Ok(PreparedEbpf::RustSource(source)),
         CompileMode::Eager => Ok(PreparedEbpf::Object(compile_eager(
             &module.ident,
@@ -397,6 +432,11 @@ fn compile_eager(ident: &syn::Ident, source: &str) -> io::Result<Vec<u8>> {
         .filter(|o| o.status.success())
         .map(|o| Path::new(String::from_utf8_lossy(&o.stdout).trim()).join("lib"));
 
+    let target_arch = option_env!("FALSIM_BPF_TARGET_ARCH")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(env::consts::ARCH);
+
     let mut cmd = Command::new("rustup");
     cmd.args([
         "run",
@@ -416,6 +456,7 @@ fn compile_eager(ident: &syn::Ident, source: &str) -> io::Result<Vec<u8>> {
     .arg(&target)
     .current_dir(SDK)
     .env("FALSIM_INLINE_MODULE", input)
+    .env("AYA_BPF_TARGET_ARCH", target_arch)
     .env_remove("RUSTC")
     .env_remove("RUSTC_WORKSPACE_WRAPPER")
     .env_remove("RUSTC_WRAPPER")
@@ -438,18 +479,33 @@ fn compile_eager(ident: &syn::Ident, source: &str) -> io::Result<Vec<u8>> {
         }
     }
 
+    let cfg_path = Path::new(SDK).join(".cargo/config.toml");
     if let Some(vdir) = option_env!("FALSIM_BPF_VENDOR_DIR").filter(|s| !s.is_empty()) {
+        let abs_vdir = std::path::absolute(Path::new(vdir))?;
+        if !abs_vdir.is_dir() {
+            return Err(Error::other(format!(
+                "FALSIM_BPF_VENDOR_DIR {} does not exist or is not a directory",
+                abs_vdir.display()
+            )));
+        }
         let cfg_dir = Path::new(SDK).join(".cargo");
         fs::create_dir_all(&cfg_dir)?;
-        let escaped = vdir.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = abs_vdir
+            .to_string_lossy()
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"");
         fs::write(
-            cfg_dir.join("config.toml"),
+            &cfg_path,
             format!(
                 "[source.crates-io]\nreplace-with = \"vendored-sources\"\n\n\
                  [source.vendored-sources]\ndirectory = \"{escaped}\"\n"
             ),
         )?;
         cmd.arg("--offline");
+    } else if let Err(e) = fs::remove_file(&cfg_path)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
     }
 
     let result = cmd
@@ -538,8 +594,18 @@ mod tests {
         .unwrap();
         check_source_hooks(&ok_mod).unwrap();
 
+        let aliased_mod: syn::ItemMod = syn::parse2(quote! {
+            mod aliased {
+                use aya_ebpf::macros::fentry as enter;
+                #[enter(function = "ksys_sync")]
+                pub fn on_sync() -> u32 { 0 }
+            }
+        })
+        .unwrap();
+        check_source_hooks(&aliased_mod).unwrap();
+
         for bad in [
-            quote!(mod empty { fn helper() {} }),
+            quote!(mod empty { #[inline(never)] fn helper() {} }),
             quote!(mod bad { #[kprobe(function = "ksys_sync")] fn a() -> u32 { 0 } }),
             quote!(mod bad { #[fentry(function = "ksys_sync", sleepable)] fn a() -> u32 { 0 } }),
             quote!(mod bad { #[fentry(function = "bad/name")] fn a() -> u32 { 0 } }),

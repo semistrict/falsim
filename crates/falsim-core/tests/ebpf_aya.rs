@@ -315,7 +315,8 @@ fn aya_rust_source_compiles_deterministically_and_runs_end_to_end_with_replay() 
         Ok(b) => b,
         Err(err) => {
             let msg = format!("{err:#}");
-            if msg.contains("unavailable") || msg.contains("bpf-linker not found") {
+            let in_ci = std::env::var_os("CI").is_some();
+            if !in_ci && (msg.contains("unavailable") || msg.contains("bpf-linker not found")) {
                 eprintln!("skipping Aya eBPF KVM test (BPF toolchain absent): {msg}");
                 return;
             }
@@ -391,6 +392,15 @@ fn aya_rust_source_compiles_deterministically_and_runs_end_to_end_with_replay() 
             max_count.hits >= 2,
             "expected HashMap per-TGID count >= 2, got {}",
             max_count.hits
+        );
+        let percpu_bytes = cov
+            .sites
+            .get(&coverage::max_hash(b"aya_percpu_bytes"))
+            .expect("aya_percpu_bytes site");
+        assert!(
+            percpu_bytes.hits >= 384,
+            "expected nested subprogram PerCpuArray bytes >= 384, got {}",
+            percpu_bytes.hits
         );
         let (mask, vals) = node_state_slots(&cluster);
         assert_ne!(mask & (1u64 << 25), 0, "state slot 25 must be active");
@@ -520,15 +530,21 @@ fn clang_btf_dot_maps_and_core_relo_load_and_run_in_kvm() {
     match clang_out {
         Ok(o) if o.status.success() => {}
         Ok(o) => {
-            eprintln!(
-                "skipping clang CO-RE .maps test: clang failed: {}",
+            panic!(
+                "clang failed compiling {}: {}",
+                bpf_src.display(),
                 String::from_utf8_lossy(&o.stderr)
             );
+        }
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && std::env::var_os("CI").is_none() =>
+        {
+            eprintln!("skipping clang CO-RE .maps test: clang unavailable: {e}");
             return;
         }
         Err(e) => {
-            eprintln!("skipping clang CO-RE .maps test: clang unavailable: {e}");
-            return;
+            panic!("failed to invoke clang for {}: {e}", bpf_src.display());
         }
     }
 
@@ -572,5 +588,14 @@ fn clang_btf_dot_maps_and_core_relo_load_and_run_in_kvm() {
         max_count.hits >= 2,
         "expected BTF-defined .maps HashMap count >= 2, got {}",
         max_count.hits
+    );
+    let max_total = cov
+        .sites
+        .get(&coverage::max_hash(b"core_btf_maps_total"))
+        .expect("core_btf_maps_total site");
+    assert!(
+        max_total.hits >= 2,
+        "expected second BTF-defined .maps Array total >= 2, got {}",
+        max_total.hits
     );
 }

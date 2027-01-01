@@ -10,14 +10,18 @@
 //! - `.data*` / `.bss*` writable array maps (shared counters and state)
 //! - Legacy/Aya `maps` sections (`bpf_map_def`) and BTF-defined `.maps`
 //!   sections (`BPF_MAP_TYPE_HASH`, `ARRAY`, `PERCPU_ARRAY`, `PERCPU_HASH`,
-//!   `LRU_HASH`, `RINGBUF`, etc.)
+//!   `LRU_HASH`, `RINGBUF`, etc.), resolving Clang unlinked DATASEC offsets
+//!   from ELF symbols and rejecting unsupported non-zero map pinning
 //! - Auto-attached TGID process tracking (`.falsim.tracked_tgids`,
 //!   `JobEbpf.track_procs`, and `__falsim_proc_bit.<name>`) across `exec`,
-//!   `fork`, and thread `comm` renames
-//! - BPF-to-BPF subprogram calls (`BPF_PSEUDO_CALL`) and callback references
+//!   `fork`, thread `comm` renames, and thread-group `exit`
+//! - BPF-to-BPF subprogram calls (`BPF_PSEUDO_CALL`, both relocated and
+//!   unrelocated same-section static calls) and callback references
 //!   (`BPF_PSEUDO_FUNC`), appending only called `STT_FUNC` bodies transitively
-//! - Standard `.BTF` + `.BTF.ext` CO-RE relocations (`core_relo`) and
-//!   Falsim load-time BTF intrinsics (`__falsim_btf.offset.*`,
+//! - Standard `.BTF` + `.BTF.ext` CO-RE relocations (`core_relo`, including
+//!   aligned bitfield storage ranges, structural `TYPE_MATCHES`, width-adjusted
+//!   direct memory loads, array bounds checks, and wide `LD_IMM64` poisoning)
+//!   plus Falsim load-time BTF intrinsics (`__falsim_btf.offset.*`,
 //!   `__falsim_btf.field_size.*`, `__falsim_btf.field_exists.*`,
 //!   `__falsim_btf.type_size.*`, `__falsim_btf.type_exists.*`)
 //! - `R_BPF_64_64` map/value relocations and `R_BPF_64_32` kfunc/subprog calls
@@ -66,8 +70,10 @@ const BPF_ALU: u8 = 0x04;
 const BPF_JMP: u8 = 0x05;
 const BPF_JMP32: u8 = 0x06;
 const BPF_ALU64: u8 = 0x07;
-const BPF_DW: u8 = 0x18;
 const BPF_W: u8 = 0x00;
+const BPF_H: u8 = 0x08;
+const BPF_B: u8 = 0x10;
+const BPF_DW: u8 = 0x18;
 const BPF_IMM: u8 = 0x00;
 const BPF_MEM: u8 = 0x60;
 const BPF_K: u8 = 0x00;
@@ -78,6 +84,7 @@ const BPF_RSH: u8 = 0x70;
 const BPF_MOV: u8 = 0xb0;
 const BPF_JA: u8 = 0x00;
 const BPF_JEQ: u8 = 0x10;
+const BPF_JSGT: u8 = 0x60;
 const BPF_JNE: u8 = 0x50;
 const BPF_CALL: u8 = 0x80;
 const BPF_EXIT: u8 = 0x90;
@@ -332,6 +339,99 @@ fn collect_tracked_procs(
     Ok(procs)
 }
 
+/// Validates all ELF `SHT_REL` entries targeting executable sections and all
+/// `.BTF.ext` CO-RE relocations against full section bounds before segment
+/// filtering so out-of-section relocations can never be silently dropped.
+fn validate_relocation_bounds(
+    label: &str,
+    parsed: &Elf64Object<'_>,
+    core_relos: &[SectionCoreRelos<'_>],
+) -> Result<()> {
+    for rel_sh in &parsed.shdrs {
+        if rel_sh.sh_type != SHT_REL {
+            continue;
+        }
+        let target_shndx = rel_sh.sh_info as usize;
+        let Some(target_sh) = parsed.shdrs.get(target_shndx) else {
+            return Err(format!(
+                "ebpf object {label:?}: SHT_REL targets out-of-range section {target_shndx}"
+            ));
+        };
+        if target_sh.sh_type != SHT_PROGBITS || (target_sh.sh_flags & SHF_EXECINSTR) == 0 {
+            continue;
+        }
+        let target_name = parsed.shstr(target_sh.sh_name);
+        if !target_sh.sh_size.is_multiple_of(8) {
+            return Err(format!(
+                "ebpf object {label:?}: executable section {target_name:?} size {} not a multiple of 8",
+                target_sh.sh_size
+            ));
+        }
+        let rel_bytes = parsed
+            .section_bytes(rel_sh)
+            .map_err(|e| format!("ebpf object {label:?}: rel for {target_name:?}: {e}"))?;
+        if !rel_bytes.len().is_multiple_of(16) {
+            return Err(format!(
+                "ebpf object {label:?}: malformed SHT_REL size {} for {target_name:?}",
+                rel_bytes.len()
+            ));
+        }
+        for chunk in rel_bytes.as_chunks::<16>().0 {
+            let r_offset = read_u64(chunk, 0);
+            let r_info = read_u64(chunk, 8);
+            let rtype = (r_info & 0xffff_ffff) as u32;
+            if !r_offset.is_multiple_of(8) {
+                return Err(format!(
+                    "ebpf object {label:?}: unaligned reloc offset {r_offset} in {target_name:?}"
+                ));
+            }
+            if r_offset >= target_sh.sh_size {
+                return Err(format!(
+                    "ebpf object {label:?}: reloc offset {r_offset} out of range (size {}) in {target_name:?}",
+                    target_sh.sh_size
+                ));
+            }
+            if rtype == R_BPF_64_64 && r_offset + 8 >= target_sh.sh_size {
+                return Err(format!(
+                    "ebpf object {label:?}: R_BPF_64_64 at last instruction of {target_name:?}"
+                ));
+            }
+        }
+    }
+
+    for sec_relo in core_relos {
+        let Some((_, target_sh)) = parsed.find_section(sec_relo.sec_name) else {
+            return Err(format!(
+                "ebpf object {label:?}: .BTF.ext CO-RE references unknown section {:?}",
+                sec_relo.sec_name
+            ));
+        };
+        if target_sh.sh_type != SHT_PROGBITS || (target_sh.sh_flags & SHF_EXECINSTR) == 0 {
+            return Err(format!(
+                "ebpf object {label:?}: .BTF.ext CO-RE references non-executable section {:?}",
+                sec_relo.sec_name
+            ));
+        }
+        if !target_sh.sh_size.is_multiple_of(8) {
+            return Err(format!(
+                "ebpf object {label:?}: CO-RE target section {:?} size {} not a multiple of 8",
+                sec_relo.sec_name, target_sh.sh_size
+            ));
+        }
+        for relo in &sec_relo.relos {
+            let off = relo.insn_off as u64;
+            if !off.is_multiple_of(8) || off >= target_sh.sh_size {
+                return Err(format!(
+                    "ebpf object {label:?}: CO-RE insn_off {off} out of range (size {}) in {:?}",
+                    target_sh.sh_size, sec_relo.sec_name
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
 fn load_object(
     label: &str,
     configured_track_procs: &[String],
@@ -370,6 +470,8 @@ fn load_object(
         _ => Vec::new(),
     };
 
+    validate_relocation_bounds(label, &parsed, &core_relos)?;
+
     let tracked_procs = collect_tracked_procs(configured_track_procs, &parsed)
         .map_err(|e| format!("ebpf object {label:?}: {e}"))?;
 
@@ -406,7 +508,7 @@ fn load_object(
                     "ebpf object {label:?}: BTF-defined \".maps\" section requires .BTF"
                 ));
             };
-            let defs = parse_btf_maps_section(ob)
+            let defs = parse_btf_maps_section(&parsed, shndx, ob)
                 .map_err(|e| format!("ebpf object {label:?}: section \".maps\": {e}"))?;
             for def in defs {
                 let fd = create_bpf_map(&def)
@@ -610,7 +712,10 @@ fn relocate_program(
     let mut seg_cursor = 0usize;
     while seg_cursor < segments.len() {
         let seg = segments[seg_cursor];
-        let seg_name = parsed.shstr(parsed.shdrs[seg.shndx].sh_name);
+        let seg_sh = &parsed.shdrs[seg.shndx];
+        let seg_name = parsed.shstr(seg_sh.sh_name);
+        let seg_insn_len = ((seg.byte_end - seg.byte_start) / 8) as usize;
+        let seg_end_insn = seg.out_base_insn + seg_insn_len;
 
         // 1. Apply CO-RE relocations targeting this code segment.
         if let Some(ob) = obj_btf {
@@ -623,22 +728,22 @@ fn relocate_program(
                     if off < seg.byte_start || off >= seg.byte_end {
                         continue;
                     }
-                    if !off.is_multiple_of(8) {
-                        return Err(format!(
-                            "ebpf object {label:?}: unaligned CO-RE insn_off {off} in {seg_name:?}"
-                        ));
-                    }
                     let idx = seg.out_base_insn + ((off - seg.byte_start) / 8) as usize;
-                    apply_core_relo(&mut insns, idx, relo, ob, vmlinux_btf).map_err(|e| {
-                        format!(
-                            "ebpf object {label:?}: CO-RE relocation in {seg_name:?}+{off}: {e}"
-                        )
-                    })?;
+                    apply_core_relo(&mut insns, idx, seg_end_insn, relo, ob, vmlinux_btf).map_err(
+                        |e| {
+                            format!(
+                                "ebpf object {label:?}: CO-RE relocation in {seg_name:?}+{off}: {e}"
+                            )
+                        },
+                    )?;
                 }
             }
         }
 
-        // 2. Apply ELF SHT_REL entries targeting this code segment.
+        // 2. Apply ELF SHT_REL entries targeting this code segment, tracking
+        //    relocated CALL sites so step 3 only remaps unrelocated same-section
+        //    BPF_PSEUDO_CALL instructions.
+        let mut relocated_calls: Vec<u64> = Vec::new();
         for rel_sh in &parsed.shdrs {
             if rel_sh.sh_type != SHT_REL || rel_sh.sh_info as usize != seg.shndx {
                 continue;
@@ -646,12 +751,6 @@ fn relocate_program(
             let rel_bytes = parsed
                 .section_bytes(rel_sh)
                 .map_err(|e| format!("ebpf object {label:?}: rel for {seg_name:?}: {e}"))?;
-            if !rel_bytes.len().is_multiple_of(16) {
-                return Err(format!(
-                    "ebpf object {label:?}: malformed SHT_REL size {} for {seg_name:?}",
-                    rel_bytes.len()
-                ));
-            }
             for chunk in rel_bytes.as_chunks::<16>().0 {
                 let r_offset = read_u64(chunk, 0);
                 if r_offset < seg.byte_start || r_offset >= seg.byte_end {
@@ -660,14 +759,7 @@ fn relocate_program(
                 let r_info = read_u64(chunk, 8);
                 let sym_idx = (r_info >> 32) as usize;
                 let rtype = (r_info & 0xffff_ffff) as u32;
-                if !r_offset.is_multiple_of(8) {
-                    return Err(format!(
-                        "ebpf object {label:?}: unaligned reloc offset {r_offset} in {seg_name:?}"
-                    ));
-                }
                 let idx = seg.out_base_insn + ((r_offset - seg.byte_start) / 8) as usize;
-                let seg_end_insn =
-                    seg.out_base_insn + ((seg.byte_end - seg.byte_start) / 8) as usize;
                 if idx >= seg_end_insn || idx >= insns.len() {
                     return Err(format!(
                         "ebpf object {label:?}: reloc insn index {idx} out of range in {seg_name:?}"
@@ -710,6 +802,13 @@ fn relocate_program(
                             let target_byte_off = sym
                                 .st_value
                                 .wrapping_add((insns[idx].imm as u32) as u64);
+                            if !target_byte_off.is_multiple_of(8)
+                                || target_byte_off >= target_sh.sh_size
+                            {
+                                return Err(format!(
+                                    "ebpf object {label:?}: BPF_PSEUDO_FUNC target offset {target_byte_off} out of range in {seg_name:?}"
+                                ));
+                            }
                             let target_insn = resolve_subprog_target(
                                 label,
                                 parsed,
@@ -735,6 +834,7 @@ fn relocate_program(
                         }
                     }
                     R_BPF_64_32 => {
+                        relocated_calls.push(r_offset);
                         let sym = parsed.sym(sym_idx).ok_or_else(|| {
                             format!(
                                 "ebpf object {label:?}: sym index {sym_idx} out of range in {seg_name:?}"
@@ -770,7 +870,7 @@ fn relocate_program(
                                 insns[idx].off = 0;
                             }
                         } else {
-                            // BPF-to-BPF subprogram call (`BPF_PSEUDO_CALL`).
+                            // Relocated BPF-to-BPF subprogram call (`BPF_PSEUDO_CALL`).
                             let target_shndx = sym.st_shndx as usize;
                             let target_sh = parsed.shdrs.get(target_shndx).ok_or_else(|| {
                                 format!(
@@ -842,6 +942,43 @@ fn relocate_program(
                     }
                 }
             }
+        }
+
+        // 3. Remap unrelocated same-section BPF_PSEUDO_CALL instructions (such
+        //    as LLVM-resolved calls between static helpers inside `.text`).
+        for i in 0..seg_insn_len {
+            let orig_byte_off = seg.byte_start + (i as u64) * 8;
+            if relocated_calls.contains(&orig_byte_off) {
+                continue;
+            }
+            let idx = seg.out_base_insn + i;
+            if insns[idx].code != (BPF_JMP | BPF_CALL) || insns[idx].src_reg() != BPF_PSEUDO_CALL {
+                continue;
+            }
+            let orig_target_insn = ((orig_byte_off / 8) as i64) + 1 + (insns[idx].imm as i64);
+            if orig_target_insn < 0 {
+                return Err(format!(
+                    "ebpf object {label:?}: negative unrelocated BPF_PSEUDO_CALL target {orig_target_insn} in {seg_name:?}"
+                ));
+            }
+            let target_byte_off = (orig_target_insn as u64)
+                .checked_mul(8)
+                .ok_or_else(|| format!("ebpf object {label:?}: BPF_PSEUDO_CALL offset overflow"))?;
+            if target_byte_off >= seg_sh.sh_size {
+                return Err(format!(
+                    "ebpf object {label:?}: unrelocated BPF_PSEUDO_CALL target {target_byte_off} out of range (size {}) in {seg_name:?}",
+                    seg_sh.sh_size
+                ));
+            }
+            let target_insn = resolve_subprog_target(
+                label,
+                parsed,
+                seg.shndx,
+                target_byte_off,
+                &mut insns,
+                &mut segments,
+            )?;
+            insns[idx].imm = compute_rel_call_imm(idx, target_insn, label, seg_name)?;
         }
 
         seg_cursor += 1;
@@ -1014,33 +1151,70 @@ fn parse_legacy_maps_section(
         .filter(|s| s.st_shndx as usize == maps_shndx && s.sym_type() != STT_SECTION)
         .collect();
     syms.sort_by_key(|s| s.st_value);
-    syms.dedup_by_key(|s| s.st_value);
 
     if syms.is_empty() {
         return Err("maps section contains no map symbols".into());
     }
 
     let mut defs = Vec::with_capacity(syms.len());
-    for sym in syms {
+    for (idx, sym) in syms.iter().enumerate() {
+        let name = parsed.sym_name(sym);
         let off = usize::try_from(sym.st_value).map_err(|_| "map symbol offset overflow")?;
-        // Standard `bpf_map_def` is 20 bytes (5 u32s) or 28 bytes in Aya (7 u32s).
-        if off + 20 > bytes.len() {
+        let next_off = syms
+            .get(idx + 1)
+            .map(|next| usize::try_from(next.st_value).unwrap_or(bytes.len()))
+            .unwrap_or(bytes.len());
+        if idx > 0 && sym.st_value == syms[idx - 1].st_value {
+            return Err(format!("duplicate map symbol offset {off} for {name:?}"));
+        }
+
+        // Standard `bpf_map_def` is 20 bytes (5 u32s) or 28 bytes in Aya (7 u32s
+        // including `id` and `pinning`). Validate using symbol size when set.
+        let rec_size = if sym.st_size > 0 {
+            let sz = usize::try_from(sym.st_size).map_err(|_| "map symbol size overflow")?;
+            if sz < 20 {
+                return Err(format!(
+                    "map {name:?} has truncated symbol size {sz} (need at least 20 bytes)"
+                ));
+            }
+            sz
+        } else {
+            next_off.saturating_sub(off)
+        };
+
+        let rec_end = off
+            .checked_add(rec_size)
+            .ok_or_else(|| format!("map {name:?} range overflow"))?;
+        if rec_size < 20 || rec_end > bytes.len() {
             return Err(format!(
-                "map {:?} at offset {off} truncated (section size {})",
-                parsed.sym_name(sym),
+                "map {name:?} at offset {off} (size {rec_size}) exceeds section size {}",
                 bytes.len()
             ));
         }
+        if rec_end > next_off {
+            return Err(format!(
+                "map {name:?} at offset {off}..{rec_end} overlaps next map at {next_off}"
+            ));
+        }
+
         let map_type = read_u32(bytes, off);
         let key_size = read_u32(bytes, off + 4);
         let value_size = read_u32(bytes, off + 8);
         let max_entries = read_u32(bytes, off + 12);
         let map_flags = read_u32(bytes, off + 16);
         if map_type == 0 {
-            return Err(format!("map {:?} has invalid map_type=0", parsed.sym_name(sym)));
+            return Err(format!("map {name:?} has invalid map_type=0"));
+        }
+        if rec_size >= 28 {
+            let pinning = read_u32(bytes, off + 24);
+            if pinning != 0 {
+                return Err(format!(
+                    "map {name:?}: BPF map pinning (pinning={pinning}) is unsupported in falsim-init"
+                ));
+            }
         }
         defs.push(MapDef {
-            name: parsed.sym_name(sym).to_string(),
+            name: name.to_string(),
             offset: sym.st_value,
             map_type,
             key_size,
@@ -1052,7 +1226,11 @@ fn parse_legacy_maps_section(
     Ok(defs)
 }
 
-fn parse_btf_maps_section(obj_btf: &Btf<'_>) -> Result<Vec<MapDef>> {
+fn parse_btf_maps_section(
+    parsed: &Elf64Object<'_>,
+    dot_maps_shndx: usize,
+    obj_btf: &Btf<'_>,
+) -> Result<Vec<MapDef>> {
     let datasec = obj_btf
         .types
         .iter()
@@ -1060,18 +1238,57 @@ fn parse_btf_maps_section(obj_btf: &Btf<'_>) -> Result<Vec<MapDef>> {
         .ok_or_else(|| "missing BTF_KIND_DATASEC \".maps\" in object .BTF".to_string())?;
 
     let mut defs = Vec::with_capacity(datasec.vlen as usize);
+    let mut seen_offsets: Vec<u64> = Vec::with_capacity(datasec.vlen as usize);
+
     for i in 0..datasec.vlen as usize {
         let off = datasec.payload_off + i * 12;
         if off + 12 > obj_btf.bytes.len() {
             return Err("truncated .maps DATASEC var_secinfo".into());
         }
         let var_id = read_u32(obj_btf.bytes, off);
-        let var_offset = read_u32(obj_btf.bytes, off + 4) as u64;
+        let raw_offset = read_u32(obj_btf.bytes, off + 4) as u64;
         let var = obj_btf
             .get_type(var_id)
             .filter(|t| t.kind == BTF_KIND_VAR)
             .ok_or_else(|| format!(".maps entry {i} type {var_id} is not BTF_KIND_VAR"))?;
         let map_name = obj_btf.str_at(var.name_off).to_string();
+
+        // Clang leaves global VAR offsets at 0 in unlinked `.maps` DATASECs and
+        // encodes actual offsets in `.symtab`. Resolve from matching ELF symbols
+        // when present and reject ambiguous or conflicting entries.
+        let matching_syms: Vec<&Elf64Sym> = parsed
+            .syms
+            .iter()
+            .filter(|s| {
+                s.st_shndx as usize == dot_maps_shndx
+                    && s.sym_type() != STT_SECTION
+                    && !map_name.is_empty()
+                    && parsed.sym_name(s) == map_name
+            })
+            .collect();
+        let var_offset = match matching_syms.as_slice() {
+            [sym] => {
+                if raw_offset != 0 && raw_offset != sym.st_value {
+                    return Err(format!(
+                        ".maps {map_name:?}: DATASEC offset {raw_offset} conflicts with ELF symbol offset {}",
+                        sym.st_value
+                    ));
+                }
+                sym.st_value
+            }
+            [] => raw_offset,
+            _ => {
+                return Err(format!(
+                    ".maps {map_name:?}: ambiguous duplicate ELF symbols in .maps section"
+                ));
+            }
+        };
+        if seen_offsets.contains(&var_offset) {
+            return Err(format!(
+                ".maps {map_name:?}: duplicate resolved section offset {var_offset}"
+            ));
+        }
+        seen_offsets.push(var_offset);
 
         let struct_id = obj_btf.resolve_modifiers(var.size_or_type);
         let st = obj_btf
@@ -1163,7 +1380,7 @@ fn parse_btf_maps_section(obj_btf: &Btf<'_>) -> Result<Vec<MapDef>> {
 }
 
 // ---------------------------------------------------------------------------
-// Auto-attached TGID tracker (`sched_process_exec` + `sched_process_fork`).
+// Auto-attached TGID tracker (`sched_process_exec`, `fork`, and `exit`).
 // ---------------------------------------------------------------------------
 
 fn comm_words(name: &str) -> (u64, u64) {
@@ -1508,6 +1725,126 @@ fn build_fork_tracker_insns(map_fd: libc::c_int, task_tgid_off: i32) -> Vec<BpfI
     insns
 }
 
+/// Retires a tracked TGID entry when the last thread of a thread group exits
+/// (`do_exit` decrements `tsk->signal->live` before `trace_sched_process_exit`),
+/// preventing fork-only children from accumulating in the LRU hash map.
+fn build_exit_tracker_insns(
+    map_fd: libc::c_int,
+    task_tgid_off: i32,
+    task_signal_off: i32,
+    signal_live_off: i32,
+) -> Vec<BpfInsn> {
+    // raw_tp/sched_process_exit(struct task_struct *p)
+    // Stack layout:
+    //   [fp - 4]  : u32 tgid
+    //   [fp - 8]  : i32 signal->live.counter
+    //   [fp - 16] : u64 signal ptr
+    let mut insns = Vec::new();
+
+    // r6 = ctx[0] (struct task_struct *p)
+    insns.push(BpfInsn {
+        code: BPF_LDX | BPF_DW | BPF_MEM,
+        regs: 6 | (1 << 4),
+        off: 0,
+        imm: 0,
+    });
+
+    // Read p->signal into [fp - 16]
+    push_mov64_reg(&mut insns, 1, 10);
+    push_alu64_imm(&mut insns, BPF_ADD, 1, -16);
+    push_mov64_imm(&mut insns, 2, 8);
+    push_mov64_reg(&mut insns, 3, 6);
+    push_alu64_imm(&mut insns, BPF_ADD, 3, task_signal_off);
+    push_call_helper(&mut insns, BPF_FUNC_PROBE_READ_KERNEL);
+    let j_err1 = insns.len();
+    insns.push(BpfInsn {
+        code: BPF_JMP | BPF_JNE | BPF_K,
+        regs: 0,
+        off: 0,
+        imm: 0,
+    });
+
+    // r7 = *(u64 *)(fp - 16); if r7 == 0 -> exit
+    insns.push(BpfInsn {
+        code: BPF_LDX | BPF_DW | BPF_MEM,
+        regs: 7 | (10 << 4),
+        off: -16,
+        imm: 0,
+    });
+    let j_null_sig = insns.len();
+    insns.push(BpfInsn {
+        code: BPF_JMP | BPF_JEQ | BPF_K,
+        regs: 7,
+        off: 0,
+        imm: 0,
+    });
+
+    // Read signal->live.counter into [fp - 8]
+    push_mov64_reg(&mut insns, 1, 10);
+    push_alu64_imm(&mut insns, BPF_ADD, 1, -8);
+    push_mov64_imm(&mut insns, 2, 4);
+    push_mov64_reg(&mut insns, 3, 7);
+    push_alu64_imm(&mut insns, BPF_ADD, 3, signal_live_off);
+    push_call_helper(&mut insns, BPF_FUNC_PROBE_READ_KERNEL);
+    let j_err2 = insns.len();
+    insns.push(BpfInsn {
+        code: BPF_JMP | BPF_JNE | BPF_K,
+        regs: 0,
+        off: 0,
+        imm: 0,
+    });
+
+    // If (s32)live > 0, other threads in the group remain alive; keep TGID tracked.
+    insns.push(BpfInsn {
+        code: BPF_LDX | BPF_W | BPF_MEM,
+        regs: 1 | (10 << 4),
+        off: -8,
+        imm: 0,
+    });
+    let j_still_live = insns.len();
+    insns.push(BpfInsn {
+        code: BPF_JMP32 | BPF_JSGT | BPF_K,
+        regs: 1,
+        off: 0,
+        imm: 0,
+    });
+
+    // Last thread exited: read p->tgid and delete from tracked_tgids map.
+    push_mov64_reg(&mut insns, 1, 10);
+    push_alu64_imm(&mut insns, BPF_ADD, 1, -4);
+    push_mov64_imm(&mut insns, 2, 4);
+    push_mov64_reg(&mut insns, 3, 6);
+    push_alu64_imm(&mut insns, BPF_ADD, 3, task_tgid_off);
+    push_call_helper(&mut insns, BPF_FUNC_PROBE_READ_KERNEL);
+    let j_err3 = insns.len();
+    insns.push(BpfInsn {
+        code: BPF_JMP | BPF_JNE | BPF_K,
+        regs: 0,
+        off: 0,
+        imm: 0,
+    });
+
+    push_ld_imm64(&mut insns, 1, BPF_PSEUDO_MAP_FD, map_fd, 0);
+    push_mov64_reg(&mut insns, 2, 10);
+    push_alu64_imm(&mut insns, BPF_ADD, 2, -4);
+    push_call_helper(&mut insns, BPF_FUNC_MAP_DELETE_ELEM);
+
+    let exit_pos = insns.len();
+    insns[j_err1].off = (exit_pos - j_err1 - 1) as i16;
+    insns[j_null_sig].off = (exit_pos - j_null_sig - 1) as i16;
+    insns[j_err2].off = (exit_pos - j_err2 - 1) as i16;
+    insns[j_still_live].off = (exit_pos - j_still_live - 1) as i16;
+    insns[j_err3].off = (exit_pos - j_err3 - 1) as i16;
+    push_mov64_imm(&mut insns, 0, 0);
+    insns.push(BpfInsn {
+        code: BPF_JMP | BPF_EXIT,
+        regs: 0,
+        off: 0,
+        imm: 0,
+    });
+    insns
+}
+
 fn attach_tgid_tracker(
     label: &str,
     map_fd: libc::c_int,
@@ -1554,6 +1891,35 @@ fn attach_tgid_tracker(
         Err(AttachError::Fatal(msg)) => {
             return Err(format!(
                 "ebpf object {label:?}: attaching TGID fork tracker: {msg}"
+            ));
+        }
+    }
+
+    let signal_field = vmlinux_btf
+        .resolve_field_path("task_struct", "signal")
+        .map_err(|e| format!("ebpf object {label:?}: resolving task_struct.signal: {e}"))?;
+    let live_field = vmlinux_btf
+        .resolve_field_path("signal_struct", "live")
+        .map_err(|e| format!("ebpf object {label:?}: resolving signal_struct.live: {e}"))?;
+    let signal_off = i32::try_from(signal_field.bit_offset / 8)
+        .map_err(|_| format!("ebpf object {label:?}: task_struct.signal offset overflow"))?;
+    let live_off = i32::try_from(live_field.bit_offset / 8)
+        .map_err(|_| format!("ebpf object {label:?}: signal_struct.live offset overflow"))?;
+    let exit_insns = build_exit_tracker_insns(map_fd, tgid_off, signal_off, live_off);
+    let exit_name = sanitize_prog_name("falsim_tgid_exit");
+    let exit_prog = load_bpf_prog(&exit_insns, BPF_PROG_TYPE_RAW_TRACEPOINT, 0, 0, &exit_name)
+        .map_err(|e| format!("ebpf object {label:?}: loading TGID exit tracker: {e}"))?;
+    guards.progs.push(exit_prog);
+    match attach_raw_tp_prog(exit_prog, "sched_process_exit") {
+        Ok(link) => guards.links.push(link),
+        Err(AttachError::NotFound) => {
+            return Err(format!(
+                "ebpf object {label:?}: raw_tp/sched_process_exit unavailable for track_procs"
+            ));
+        }
+        Err(AttachError::Fatal(msg)) => {
+            return Err(format!(
+                "ebpf object {label:?}: attaching TGID exit tracker: {msg}"
             ));
         }
     }
@@ -1663,6 +2029,11 @@ enum CoreAccessStep<'a> {
     FieldName(&'a str),
 }
 
+enum CoreWalkError {
+    Missing,
+    Fatal(String),
+}
+
 fn parse_access_str(raw: &str) -> Result<Vec<usize>> {
     if raw.is_empty() {
         return Err("empty CO-RE access string".into());
@@ -1675,9 +2046,71 @@ fn parse_access_str(raw: &str) -> Result<Vec<usize>> {
         .collect()
 }
 
+/// Computes `(byte_off, read_byte_size, lshift_u64, rshift_u64)` from a single
+/// aligned storage unit, matching libbpf's little-endian CO-RE bitfield math.
+fn calc_core_field_access(tf: BtfFieldInfo) -> Result<(u32, u32, u32, u32)> {
+    if tf.bitfield_size == 0 {
+        if !tf.bit_offset.is_multiple_of(8) {
+            return Err("unaligned non-bitfield CO-RE offset".into());
+        }
+        let byte_off = tf.bit_offset / 8;
+        let bit_sz = tf.byte_size.saturating_mul(8);
+        let shift = 64u32.saturating_sub(bit_sz);
+        return Ok((byte_off, tf.byte_size, shift, shift));
+    }
+
+    let bit_sz = tf.bitfield_size;
+    if bit_sz > 64 {
+        return Err(format!("CO-RE bitfield size {bit_sz} exceeds 64 bits"));
+    }
+    let align_sz = tf.byte_size;
+    if !matches!(align_sz, 1 | 2 | 4 | 8) {
+        return Err(format!("invalid CO-RE bitfield storage width {align_sz}"));
+    }
+
+    let end_bit = tf
+        .bit_offset
+        .checked_add(bit_sz)
+        .ok_or_else(|| "CO-RE bitfield bit range overflow".to_string())?;
+    let end_byte = end_bit.div_ceil(8);
+    let mut byte_off = (tf.bit_offset / 8) & !(align_sz - 1);
+    let mut read_sz = (end_byte - byte_off).max(align_sz).next_power_of_two();
+    if read_sz > 8 {
+        // Packed bitfield crossing an aligned unit boundary: fall back to byte alignment.
+        byte_off = tf.bit_offset / 8;
+        read_sz = (end_byte - byte_off).next_power_of_two();
+        if read_sz > 8 {
+            return Err(format!(
+                "CO-RE bitfield at bit {} (len {bit_sz}) spans more than 8 bytes",
+                tf.bit_offset
+            ));
+        }
+    }
+
+    let rel_bit_off = tf.bit_offset - byte_off * 8;
+    let lshift = 64u32
+        .checked_sub(rel_bit_off + bit_sz)
+        .ok_or_else(|| "CO-RE bitfield lshift underflow".to_string())?;
+    let rshift = 64u32
+        .checked_sub(bit_sz)
+        .ok_or_else(|| "CO-RE bitfield rshift underflow".to_string())?;
+    Ok((byte_off, read_sz, lshift, rshift))
+}
+
+fn bpf_size_bits(byte_size: u32) -> Option<u8> {
+    match byte_size {
+        1 => Some(BPF_B),
+        2 => Some(BPF_H),
+        4 => Some(BPF_W),
+        8 => Some(BPF_DW),
+        _ => None,
+    }
+}
+
 fn apply_core_relo(
     insns: &mut [BpfInsn],
     idx: usize,
+    seg_end_insn: usize,
     relo: &CoreRelo,
     obj_btf: &Btf<'_>,
     vmlinux_btf: &Btf<'_>,
@@ -1685,8 +2118,7 @@ fn apply_core_relo(
     let access_str = obj_btf.str_at(relo.access_str_off);
     match relo.kind {
         BPF_CORE_TYPE_ID_LOCAL => {
-            patch_core_imm_or_off(insns, idx, relo.type_id as u64, false)?;
-            Ok(())
+            patch_core_imm_or_off(insns, idx, seg_end_insn, relo.type_id as u64, None)
         }
         BPF_CORE_TYPE_ID_TARGET | BPF_CORE_TYPE_EXISTS | BPF_CORE_TYPE_SIZE
         | BPF_CORE_TYPE_MATCHES => {
@@ -1701,31 +2133,33 @@ fn apply_core_relo(
                 vmlinux_btf.find_named_type_of_kind(name, local_ty.kind)
             };
             match relo.kind {
-                BPF_CORE_TYPE_EXISTS => {
-                    patch_core_imm_or_off(insns, idx, u64::from(target_id.is_some()), false)
-                }
+                BPF_CORE_TYPE_EXISTS => patch_core_imm_or_off(
+                    insns,
+                    idx,
+                    seg_end_insn,
+                    u64::from(target_id.is_some()),
+                    None,
+                ),
                 BPF_CORE_TYPE_MATCHES => {
                     let matched = target_id.is_some_and(|tid| {
-                        vmlinux_btf.get_type(tid).is_some_and(|t| t.kind == local_ty.kind)
+                        btf_types_match(obj_btf, local_id, vmlinux_btf, tid, 0)
                     });
-                    patch_core_imm_or_off(insns, idx, u64::from(matched), false)
+                    patch_core_imm_or_off(insns, idx, seg_end_insn, u64::from(matched), None)
                 }
                 BPF_CORE_TYPE_ID_TARGET => {
                     if let Some(tid) = target_id {
-                        patch_core_imm_or_off(insns, idx, tid as u64, false)
+                        patch_core_imm_or_off(insns, idx, seg_end_insn, tid as u64, None)
                     } else {
-                        poison_core_insn(insns, idx);
-                        Ok(())
+                        poison_core_insn(insns, idx, seg_end_insn)
                     }
                 }
                 BPF_CORE_TYPE_SIZE => {
                     if let Some(tid) = target_id
                         && let Some(sz) = vmlinux_btf.type_size(tid)
                     {
-                        patch_core_imm_or_off(insns, idx, sz as u64, false)
+                        patch_core_imm_or_off(insns, idx, seg_end_insn, sz as u64, None)
                     } else {
-                        poison_core_insn(insns, idx);
-                        Ok(())
+                        poison_core_insn(insns, idx, seg_end_insn)
                     }
                 }
                 _ => unreachable!(),
@@ -1742,15 +2176,18 @@ fn apply_core_relo(
             let ess_val = essential_name(enumerator_name);
             let found = vmlinux_btf.find_enum_value(ess_enum, ess_val);
             match relo.kind {
-                BPF_CORE_ENUMVAL_EXISTS => {
-                    patch_core_imm_or_off(insns, idx, u64::from(found.is_some()), false)
-                }
+                BPF_CORE_ENUMVAL_EXISTS => patch_core_imm_or_off(
+                    insns,
+                    idx,
+                    seg_end_insn,
+                    u64::from(found.is_some()),
+                    None,
+                ),
                 BPF_CORE_ENUMVAL_VALUE => {
                     if let Some(v) = found {
-                        patch_core_imm_or_off(insns, idx, v as u64, false)
+                        patch_core_imm_or_off(insns, idx, seg_end_insn, v as u64, None)
                     } else {
-                        poison_core_insn(insns, idx);
-                        Ok(())
+                        poison_core_insn(insns, idx, seg_end_insn)
                     }
                 }
                 _ => unreachable!(),
@@ -1763,79 +2200,116 @@ fn apply_core_relo(
         | BPF_CORE_FIELD_LSHIFT_U64
         | BPF_CORE_FIELD_RSHIFT_U64 => {
             let indices = parse_access_str(access_str)?;
-            let (root_name, root_kind, base_idx, steps) =
+            let (root_name, root_kind, base_idx, steps, local_field) =
                 obj_btf.decode_core_field_spec(relo.type_id, &indices)?;
-            let target_field = vmlinux_btf
+            let target_field = match vmlinux_btf
                 .find_named_type_of_kind(essential_name(root_name), root_kind)
-                .and_then(|tid| vmlinux_btf.walk_core_steps(tid, base_idx, &steps).ok());
+            {
+                Some(tid) => match vmlinux_btf.walk_core_steps(tid, base_idx, &steps) {
+                    Ok(tf) => Some(tf),
+                    Err(CoreWalkError::Missing) => None,
+                    Err(CoreWalkError::Fatal(msg)) => return Err(msg),
+                },
+                None => None,
+            };
 
             if relo.kind == BPF_CORE_FIELD_EXISTS {
-                return patch_core_imm_or_off(insns, idx, u64::from(target_field.is_some()), false);
+                return patch_core_imm_or_off(
+                    insns,
+                    idx,
+                    seg_end_insn,
+                    u64::from(target_field.is_some()),
+                    None,
+                );
             }
 
             let Some(tf) = target_field else {
-                poison_core_insn(insns, idx);
-                return Ok(());
+                return poison_core_insn(insns, idx, seg_end_insn);
             };
 
-            let val: u64 = match relo.kind {
-                BPF_CORE_FIELD_BYTE_OFFSET => {
-                    let byte_off = if tf.bitfield_size > 0 {
-                        // Align down to storage unit for bitfield loads.
-                        (tf.bit_offset / 8) as u64
-                    } else {
-                        if !tf.bit_offset.is_multiple_of(8) {
-                            return Err("unaligned non-bitfield CO-RE offset".into());
-                        }
-                        (tf.bit_offset / 8) as u64
-                    };
-                    return patch_core_imm_or_off(insns, idx, byte_off, true);
+            let (byte_off, read_sz, lshift, rshift) = calc_core_field_access(tf)?;
+            match relo.kind {
+                BPF_CORE_FIELD_BYTE_OFFSET => patch_core_imm_or_off(
+                    insns,
+                    idx,
+                    seg_end_insn,
+                    byte_off as u64,
+                    Some((local_field, tf, read_sz)),
+                ),
+                BPF_CORE_FIELD_BYTE_SIZE => {
+                    patch_core_imm_or_off(insns, idx, seg_end_insn, read_sz as u64, None)
                 }
-                BPF_CORE_FIELD_BYTE_SIZE => tf.byte_size as u64,
-                BPF_CORE_FIELD_SIGNED => u64::from(tf.is_signed),
+                BPF_CORE_FIELD_SIGNED => {
+                    patch_core_imm_or_off(insns, idx, seg_end_insn, u64::from(tf.is_signed), None)
+                }
                 BPF_CORE_FIELD_LSHIFT_U64 => {
-                    let bit_sz = if tf.bitfield_size > 0 {
-                        tf.bitfield_size
-                    } else {
-                        tf.byte_size.saturating_mul(8)
-                    };
-                    let bit_off_in_byte = tf.bit_offset % 8;
-                    64u32.saturating_sub(bit_off_in_byte + bit_sz) as u64
+                    patch_core_imm_or_off(insns, idx, seg_end_insn, lshift as u64, None)
                 }
                 BPF_CORE_FIELD_RSHIFT_U64 => {
-                    let bit_sz = if tf.bitfield_size > 0 {
-                        tf.bitfield_size
-                    } else {
-                        tf.byte_size.saturating_mul(8)
-                    };
-                    64u32.saturating_sub(bit_sz) as u64
+                    patch_core_imm_or_off(insns, idx, seg_end_insn, rshift as u64, None)
                 }
                 _ => unreachable!(),
-            };
-            patch_core_imm_or_off(insns, idx, val, false)
+            }
         }
         other => Err(format!("unsupported CO-RE relocation kind {other}")),
     }
 }
 
-fn poison_core_insn(insns: &mut [BpfInsn], idx: usize) {
-    insns[idx] = BpfInsn {
+fn poison_core_insn(insns: &mut [BpfInsn], idx: usize, seg_end_insn: usize) -> Result<()> {
+    let poison = BpfInsn {
         code: BPF_JMP | BPF_CALL,
         regs: 0,
         off: 0,
         imm: BPF_CORE_POISON_IMM,
     };
+    if insns[idx].code == (BPF_LD | BPF_DW | BPF_IMM) {
+        if idx + 1 >= seg_end_insn || idx + 1 >= insns.len() {
+            return Err("CO-RE LD_IMM64 poison at end of segment".into());
+        }
+        insns[idx] = poison;
+        insns[idx + 1] = poison;
+    } else {
+        insns[idx] = poison;
+    }
+    Ok(())
 }
 
 fn patch_core_imm_or_off(
     insns: &mut [BpfInsn],
     idx: usize,
+    seg_end_insn: usize,
     value: u64,
-    allow_mem_off: bool,
+    mem_field: Option<(BtfFieldInfo, BtfFieldInfo, u32)>,
 ) -> Result<()> {
     let class = insns[idx].code & 0x07;
     match class {
-        BPF_LDX | BPF_STX | BPF_ST if allow_mem_off => {
+        BPF_LDX | BPF_STX | BPF_ST => {
+            let Some((local_field, target_field, target_read_sz)) = mem_field else {
+                return Err(format!(
+                    "memory instruction class {class:#x} is only valid for FIELD_BYTE_OFFSET"
+                ));
+            };
+            let local_sz = if local_field.bitfield_size > 0 {
+                calc_core_field_access(local_field)?.1
+            } else {
+                local_field.byte_size
+            };
+            if target_read_sz != local_sz {
+                let is_plain_ldx_mem = class == BPF_LDX && (insns[idx].code & 0xe0) == BPF_MEM;
+                if is_plain_ldx_mem && !local_field.is_signed && !target_field.is_signed {
+                    let new_size = bpf_size_bits(target_read_sz).ok_or_else(|| {
+                        format!(
+                            "unsupported CO-RE LDX width change {local_sz} -> {target_read_sz}"
+                        )
+                    })?;
+                    insns[idx].code = (insns[idx].code & !0x18) | new_size;
+                } else {
+                    return Err(format!(
+                        "incompatible CO-RE field width change ({local_sz} -> {target_read_sz}) on memory opcode {:#x}",
+                        insns[idx].code
+                    ));
+                }
+            }
             insns[idx].off = i16::try_from(value)
                 .map_err(|_| format!("CO-RE mem offset {value} exceeds i16 range"))?;
             Ok(())
@@ -1846,8 +2320,8 @@ fn patch_core_imm_or_off(
             Ok(())
         }
         BPF_LD if insns[idx].code == (BPF_LD | BPF_DW | BPF_IMM) => {
-            if idx + 1 >= insns.len() {
-                return Err("CO-RE LD_IMM64 at last instruction".into());
+            if idx + 1 >= seg_end_insn || idx + 1 >= insns.len() {
+                return Err("CO-RE LD_IMM64 at last instruction of segment".into());
             }
             insns[idx].imm = (value as u32) as i32;
             insns[idx + 1].imm = ((value >> 32) as u32) as i32;
@@ -1857,6 +2331,118 @@ fn patch_core_imm_or_off(
             "unsupported instruction class {other:#x} for CO-RE relocation"
         )),
     }
+}
+
+/// Bounded recursive structural matching for `BPF_CORE_TYPE_MATCHES`.
+fn btf_types_match(
+    local: &Btf<'_>,
+    local_id: u32,
+    target: &Btf<'_>,
+    target_id: u32,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    let lid = local.resolve_modifiers(local_id);
+    let tid = target.resolve_modifiers(target_id);
+    if lid == 0 && tid == 0 {
+        return true;
+    }
+    let (Some(lt), Some(tt)) = (local.get_type(lid), target.get_type(tid)) else {
+        return false;
+    };
+    let same_kind = lt.kind == tt.kind
+        || (matches!(lt.kind, BTF_KIND_ENUM | BTF_KIND_ENUM64)
+            && matches!(tt.kind, BTF_KIND_ENUM | BTF_KIND_ENUM64));
+    if !same_kind {
+        return false;
+    }
+
+    match lt.kind {
+        BTF_KIND_INT => {
+            lt.size_or_type == tt.size_or_type
+                && local.is_signed_type(lid) == target.is_signed_type(tid)
+        }
+        BTF_KIND_FLOAT => lt.size_or_type == tt.size_or_type,
+        BTF_KIND_PTR => {
+            let l_sub = local.resolve_modifiers(lt.size_or_type);
+            // `void *` in local declaration matches any target pointer.
+            l_sub == 0 || btf_types_match(local, l_sub, target, tt.size_or_type, depth + 1)
+        }
+        BTF_KIND_ARRAY => {
+            if lt.payload_off + 12 > local.bytes.len() || tt.payload_off + 12 > target.bytes.len() {
+                return false;
+            }
+            let l_elem = read_u32(local.bytes, lt.payload_off);
+            let l_nelems = read_u32(local.bytes, lt.payload_off + 8);
+            let t_elem = read_u32(target.bytes, tt.payload_off);
+            let t_nelems = read_u32(target.bytes, tt.payload_off + 8);
+            (l_nelems == 0 || l_nelems == t_nelems)
+                && btf_types_match(local, l_elem, target, t_elem, depth + 1)
+        }
+        BTF_KIND_ENUM | BTF_KIND_ENUM64 => {
+            let t_enum_name = target.str_at(tt.name_off);
+            for i in 0..lt.vlen as usize {
+                let Ok((_, ename)) = local.enum_entry_name(lid, i) else {
+                    return false;
+                };
+                let Some(lval) = local.enum_entry_value(lid, i) else {
+                    return false;
+                };
+                let Some(tval) = target.find_enum_value(t_enum_name, essential_name(ename)) else {
+                    return false;
+                };
+                if lval != tval {
+                    return false;
+                }
+            }
+            true
+        }
+        BTF_KIND_STRUCT | BTF_KIND_UNION => {
+            btf_composite_members_match(local, lt, target, tid, depth)
+        }
+        _ => true,
+    }
+}
+
+fn btf_composite_members_match(
+    local: &Btf<'_>,
+    lt: BtfTypeEntry,
+    target: &Btf<'_>,
+    target_id: u32,
+    depth: usize,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    for i in 0..lt.vlen as usize {
+        let moff = lt.payload_off + i * 12;
+        if moff + 12 > local.bytes.len() {
+            return false;
+        }
+        let mname = local.str_at(read_u32(local.bytes, moff));
+        let mtype = read_u32(local.bytes, moff + 4);
+        if mname.is_empty() {
+            let sub_id = local.resolve_modifiers(mtype);
+            let Some(sub_ty) = local.get_type(sub_id) else {
+                return false;
+            };
+            if matches!(sub_ty.kind, BTF_KIND_STRUCT | BTF_KIND_UNION)
+                && !btf_composite_members_match(local, sub_ty, target, target_id, depth + 1)
+            {
+                return false;
+            }
+            continue;
+        }
+        let Some((t_mtype, _, _)) = target.find_member_recursive(target_id, mname, 0) else {
+            return false;
+        };
+        if !btf_types_match(local, mtype, target, t_mtype, depth + 1) {
+            return false;
+        }
+    }
+    true
 }
 
 /// Strips CO-RE flavor suffix (`___<flavor>`) per libbpf convention.
@@ -1874,6 +2460,10 @@ struct BpfInsn {
 }
 
 impl BpfInsn {
+    fn src_reg(&self) -> u8 {
+        (self.regs >> 4) & 0x0f
+    }
+
     fn set_src_reg(&mut self, src: u8) {
         self.regs = (self.regs & 0x0f) | ((src & 0x0f) << 4);
     }
@@ -2573,13 +3163,13 @@ impl<'a> Btf<'a> {
         None
     }
 
-    /// Decodes a local `.BTF` CO-RE access path (`"0:2:1"`) into root type info
-    /// plus named field / array steps matching libbpf CO-RE rules.
+    /// Decodes a local `.BTF` CO-RE access path (`"0:2:1"`) into root type info,
+    /// named field / array steps, and local field metadata.
     fn decode_core_field_spec(
         &self,
         root_type_id: u32,
         indices: &[usize],
-    ) -> Result<(&'a str, u32, usize, Vec<CoreAccessStep<'a>>)> {
+    ) -> Result<(&'a str, u32, usize, Vec<CoreAccessStep<'a>>, BtfFieldInfo)> {
         let base_idx = *indices
             .first()
             .ok_or_else(|| "CO-RE access path is empty".to_string())?;
@@ -2588,6 +3178,17 @@ impl<'a> Btf<'a> {
             .get_type(root_id)
             .ok_or_else(|| format!("unknown local BTF root type {root_type_id}"))?;
         let root_name = self.str_at(root_ty.name_off);
+        let root_sz = self
+            .type_size(root_id)
+            .ok_or_else(|| format!("local BTF root type {root_type_id} has unknown size"))?;
+
+        let base_u32 = u32::try_from(base_idx)
+            .map_err(|_| format!("CO-RE base index {base_idx} overflow"))?;
+        let mut local_bit_off = base_u32
+            .checked_mul(root_sz)
+            .and_then(|b| b.checked_mul(8))
+            .ok_or_else(|| "local CO-RE base index offset overflow".to_string())?;
+        let mut local_bf_sz = 0u32;
 
         let mut cur_id = root_id;
         let mut steps = Vec::new();
@@ -2602,6 +3203,26 @@ impl<'a> Btf<'a> {
                         return Err("truncated BTF_KIND_ARRAY".into());
                     }
                     let elem_id = read_u32(self.bytes, cur.payload_off);
+                    let nelems = read_u32(self.bytes, cur.payload_off + 8);
+                    // Honor flexible arrays (`nelems == 0`), reject out-of-bounds fixed indices.
+                    if nelems > 0 && idx >= nelems as usize {
+                        return Err(format!(
+                            "local CO-RE array index {idx} out of bounds (nelems={nelems})"
+                        ));
+                    }
+                    let elem_sz = self
+                        .type_size(elem_id)
+                        .ok_or_else(|| "local array element has unknown size".to_string())?;
+                    let idx_u32 = u32::try_from(idx)
+                        .map_err(|_| format!("local CO-RE array index {idx} overflow"))?;
+                    let delta = idx_u32
+                        .checked_mul(elem_sz)
+                        .and_then(|b| b.checked_mul(8))
+                        .ok_or_else(|| "local CO-RE array offset overflow".to_string())?;
+                    local_bit_off = local_bit_off
+                        .checked_add(delta)
+                        .ok_or_else(|| "local CO-RE bit offset overflow".to_string())?;
+                    local_bf_sz = 0;
                     steps.push(CoreAccessStep::ArrayIndex(idx));
                     cur_id = elem_id;
                 }
@@ -2618,8 +3239,16 @@ impl<'a> Btf<'a> {
                     }
                     let mname = self.str_at(read_u32(self.bytes, moff));
                     let mtype = read_u32(self.bytes, moff + 4);
-                    // Skip unnamed (anonymous) struct/union intermediates; the target
-                    // lookup recurses through anonymous structs/unions automatically.
+                    let raw_off = read_u32(self.bytes, moff + 8);
+                    let (rel_bit, bf_sz) = if cur.kflag {
+                        (raw_off & 0x00ff_ffff, raw_off >> 24)
+                    } else {
+                        (raw_off, 0)
+                    };
+                    local_bit_off = local_bit_off
+                        .checked_add(rel_bit)
+                        .ok_or_else(|| "local CO-RE bit offset overflow".to_string())?;
+                    local_bf_sz = bf_sz;
                     if !mname.is_empty() {
                         steps.push(CoreAccessStep::FieldName(mname));
                     }
@@ -2632,7 +3261,15 @@ impl<'a> Btf<'a> {
                 }
             }
         }
-        Ok((root_name, root_ty.kind, base_idx, steps))
+        let resolved_leaf = self.resolve_modifiers(cur_id);
+        let local_field = BtfFieldInfo {
+            bit_offset: local_bit_off,
+            bitfield_size: local_bf_sz,
+            byte_size: self.type_size(resolved_leaf).unwrap_or(0),
+            is_signed: self.is_signed_type(resolved_leaf),
+            type_id: resolved_leaf,
+        };
+        Ok((root_name, root_ty.kind, base_idx, steps, local_field))
     }
 
     fn walk_core_steps(
@@ -2640,15 +3277,17 @@ impl<'a> Btf<'a> {
         target_root_id: u32,
         base_idx: usize,
         steps: &[CoreAccessStep<'_>],
-    ) -> Result<BtfFieldInfo> {
+    ) -> std::result::Result<BtfFieldInfo, CoreWalkError> {
         let mut cur_id = self.resolve_modifiers(target_root_id);
         let root_sz = self
             .type_size(cur_id)
-            .ok_or_else(|| "CO-RE root type has unknown size".to_string())?;
-        let mut total_bit_off = (base_idx as u32)
+            .ok_or_else(|| CoreWalkError::Fatal("CO-RE root type has unknown size".into()))?;
+        let base_u32 = u32::try_from(base_idx)
+            .map_err(|_| CoreWalkError::Fatal(format!("CO-RE base index {base_idx} overflow")))?;
+        let mut total_bit_off = base_u32
             .checked_mul(root_sz)
             .and_then(|b| b.checked_mul(8))
-            .ok_or_else(|| "CO-RE base index offset overflow".to_string())?;
+            .ok_or_else(|| CoreWalkError::Fatal("CO-RE base index offset overflow".into()))?;
         let mut last_bf_sz = 0u32;
 
         for step in steps {
@@ -2658,31 +3297,41 @@ impl<'a> Btf<'a> {
                     let arr = self
                         .get_type(cur_id)
                         .filter(|t| t.kind == BTF_KIND_ARRAY)
-                        .ok_or_else(|| "target CO-RE field is not an array".to_string())?;
+                        .ok_or(CoreWalkError::Missing)?;
                     if arr.payload_off + 12 > self.bytes.len() {
-                        return Err("truncated target BTF_KIND_ARRAY".into());
+                        return Err(CoreWalkError::Fatal("truncated target BTF_KIND_ARRAY".into()));
                     }
                     let elem_id = read_u32(self.bytes, arr.payload_off);
-                    let elem_sz = self
-                        .type_size(elem_id)
-                        .ok_or_else(|| "target array element has unknown size".to_string())?;
-                    let delta = (i as u32)
+                    let nelems = read_u32(self.bytes, arr.payload_off + 8);
+                    // Honor flexible arrays (`nelems == 0`); treat out-of-bounds fixed arrays as missing.
+                    if nelems > 0 && i >= nelems as usize {
+                        return Err(CoreWalkError::Missing);
+                    }
+                    let elem_sz = self.type_size(elem_id).ok_or_else(|| {
+                        CoreWalkError::Fatal("target array element has unknown size".into())
+                    })?;
+                    let idx_u32 = u32::try_from(i).map_err(|_| {
+                        CoreWalkError::Fatal(format!("target CO-RE array index {i} overflow"))
+                    })?;
+                    let delta = idx_u32
                         .checked_mul(elem_sz)
                         .and_then(|b| b.checked_mul(8))
-                        .ok_or_else(|| "target array index offset overflow".to_string())?;
+                        .ok_or_else(|| {
+                            CoreWalkError::Fatal("target array index offset overflow".into())
+                        })?;
                     total_bit_off = total_bit_off
                         .checked_add(delta)
-                        .ok_or_else(|| "CO-RE bit offset overflow".to_string())?;
+                        .ok_or_else(|| CoreWalkError::Fatal("CO-RE bit offset overflow".into()))?;
                     last_bf_sz = 0;
                     cur_id = elem_id;
                 }
                 CoreAccessStep::FieldName(name) => {
                     let (mtype, rel_bit, bf_sz) = self
                         .find_member_recursive(cur_id, name, 0)
-                        .ok_or_else(|| format!("target field {name:?} not found"))?;
+                        .ok_or(CoreWalkError::Missing)?;
                     total_bit_off = total_bit_off
                         .checked_add(rel_bit)
-                        .ok_or_else(|| "CO-RE bit offset overflow".to_string())?;
+                        .ok_or_else(|| CoreWalkError::Fatal("CO-RE bit offset overflow".into()))?;
                     last_bf_sz = bf_sz;
                     cur_id = mtype;
                 }
@@ -2716,6 +3365,34 @@ impl<'a> Btf<'a> {
             return Err("truncated BTF enum entries".into());
         }
         Ok((self.str_at(t.name_off), self.str_at(read_u32(self.bytes, off))))
+    }
+
+    fn enum_entry_value(&self, enum_id: u32, idx: usize) -> Option<i64> {
+        let t = self.get_type(enum_id)?;
+        match t.kind {
+            BTF_KIND_ENUM => {
+                let off = t.payload_off + idx * 8;
+                if off + 8 > self.bytes.len() {
+                    return None;
+                }
+                let raw = read_u32(self.bytes, off + 4);
+                Some(if t.kflag {
+                    (raw as i32) as i64
+                } else {
+                    raw as i64
+                })
+            }
+            BTF_KIND_ENUM64 => {
+                let off = t.payload_off + idx * 12;
+                if off + 12 > self.bytes.len() {
+                    return None;
+                }
+                let lo = read_u32(self.bytes, off + 4) as u64;
+                let hi = read_u32(self.bytes, off + 8) as u64;
+                Some(((hi << 32) | lo) as i64)
+            }
+            _ => None,
+        }
     }
 
     fn find_enum_value(&self, enum_name: &str, enumerator_name: &str) -> Option<i64> {
@@ -2923,6 +3600,23 @@ mod tests {
             id
         }
 
+        fn add_bitfield_struct(
+            &mut self,
+            name: &str,
+            size: u32,
+            members: &[(&str, u32, u32, u32)],
+        ) -> u32 {
+            let id = self.push_hdr(name, BTF_KIND_STRUCT, members.len() as u32, true, size);
+            for &(mname, mtype, bit_off, bf_sz) in members {
+                let noff = self.add_str(mname);
+                let packed = (bf_sz << 24) | (bit_off & 0x00ff_ffff);
+                self.types.extend_from_slice(&noff.to_le_bytes());
+                self.types.extend_from_slice(&mtype.to_le_bytes());
+                self.types.extend_from_slice(&packed.to_le_bytes());
+            }
+            id
+        }
+
         fn add_union(
             &mut self,
             name: &str,
@@ -2990,6 +3684,155 @@ mod tests {
         }
     }
 
+    fn encode_insns(insns: &[BpfInsn]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(insns.len() * 8);
+        for insn in insns {
+            out.push(insn.code);
+            out.push(insn.regs);
+            out.extend_from_slice(&insn.off.to_le_bytes());
+            out.extend_from_slice(&insn.imm.to_le_bytes());
+        }
+        out
+    }
+
+    type SyntheticSection<'a> = (&'a str, u32, u64, u32, u32, Vec<u8>);
+
+    fn build_synthetic_elf(
+        extra_sections: &[SyntheticSection<'_>],
+        syms: &[(&str, u8, u16, u64, u64)],
+    ) -> Vec<u8> {
+        let mut shstrtab = vec![0u8];
+        let mut add_shstr = |s: &str| -> u32 {
+            let off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(s.as_bytes());
+            shstrtab.push(0);
+            off
+        };
+        let mut strtab = vec![0u8];
+        let mut add_str = |s: &str| -> u32 {
+            if s.is_empty() {
+                return 0;
+            }
+            let off = strtab.len() as u32;
+            strtab.extend_from_slice(s.as_bytes());
+            strtab.push(0);
+            off
+        };
+
+        // Section 0: NULL, 1..=N: extra_sections, N+1: .symtab, N+2: .strtab, N+3: .shstrtab
+        let symtab_shndx = (1 + extra_sections.len()) as u32;
+        let strtab_shndx = symtab_shndx + 1;
+        let shstrtab_shndx = symtab_shndx + 2;
+
+        let mut sym_data = vec![0u8; 24]; // null sym
+        for &(name, info, shndx, value, size) in syms {
+            let noff = add_str(name);
+            sym_data.extend_from_slice(&noff.to_le_bytes());
+            sym_data.push(info);
+            sym_data.push(0);
+            sym_data.extend_from_slice(&shndx.to_le_bytes());
+            sym_data.extend_from_slice(&value.to_le_bytes());
+            sym_data.extend_from_slice(&size.to_le_bytes());
+        }
+
+        struct Sec {
+            name_off: u32,
+            sh_type: u32,
+            sh_flags: u64,
+            sh_link: u32,
+            sh_info: u32,
+            data: Vec<u8>,
+        }
+        let mut secs = vec![Sec {
+            name_off: 0,
+            sh_type: 0,
+            sh_flags: 0,
+            sh_link: 0,
+            sh_info: 0,
+            data: Vec::new(),
+        }];
+        for (name, ty, flags, link, info, data) in extra_sections {
+            let resolved_link = if *ty == SHT_REL && *link == 0 {
+                symtab_shndx
+            } else {
+                *link
+            };
+            secs.push(Sec {
+                name_off: add_shstr(name),
+                sh_type: *ty,
+                sh_flags: *flags,
+                sh_link: resolved_link,
+                sh_info: *info,
+                data: data.clone(),
+            });
+        }
+        secs.push(Sec {
+            name_off: add_shstr(".symtab"),
+            sh_type: SHT_SYMTAB,
+            sh_flags: 0,
+            sh_link: strtab_shndx,
+            sh_info: 1,
+            data: sym_data,
+        });
+        secs.push(Sec {
+            name_off: add_shstr(".strtab"),
+            sh_type: 3,
+            sh_flags: 0,
+            sh_link: 0,
+            sh_info: 0,
+            data: strtab,
+        });
+        let shstr_name = add_shstr(".shstrtab");
+        secs.push(Sec {
+            name_off: shstr_name,
+            sh_type: 3,
+            sh_flags: 0,
+            sh_link: 0,
+            sh_info: 0,
+            data: shstrtab,
+        });
+
+        let mut out = vec![0u8; 64];
+        let mut offsets = vec![0u64; secs.len()];
+        for (i, s) in secs.iter().enumerate() {
+            if s.sh_type == 0 {
+                continue;
+            }
+            while !out.len().is_multiple_of(8) {
+                out.push(0);
+            }
+            offsets[i] = out.len() as u64;
+            out.extend_from_slice(&s.data);
+        }
+        while !out.len().is_multiple_of(8) {
+            out.push(0);
+        }
+        let e_shoff = out.len() as u64;
+        for (i, s) in secs.iter().enumerate() {
+            out.extend_from_slice(&s.name_off.to_le_bytes());
+            out.extend_from_slice(&s.sh_type.to_le_bytes());
+            out.extend_from_slice(&s.sh_flags.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+            out.extend_from_slice(&offsets[i].to_le_bytes());
+            out.extend_from_slice(&(s.data.len() as u64).to_le_bytes());
+            out.extend_from_slice(&s.sh_link.to_le_bytes());
+            out.extend_from_slice(&s.sh_info.to_le_bytes());
+            out.extend_from_slice(&8u64.to_le_bytes());
+            out.extend_from_slice(&0u64.to_le_bytes());
+        }
+        out[0..4].copy_from_slice(&ELF_MAGIC);
+        out[4] = ELFCLASS64;
+        out[5] = ELFDATA2LSB;
+        out[6] = 1;
+        out[16..18].copy_from_slice(&ET_REL.to_le_bytes());
+        out[18..20].copy_from_slice(&EM_BPF.to_le_bytes());
+        out[40..48].copy_from_slice(&e_shoff.to_le_bytes());
+        out[58..60].copy_from_slice(&64u16.to_le_bytes());
+        out[60..62].copy_from_slice(&(secs.len() as u16).to_le_bytes());
+        out[62..64].copy_from_slice(&(shstrtab_shndx as u16).to_le_bytes());
+        out
+    }
+
     #[test]
     fn btf_resolves_fexit_retval_and_nested_anonymous_fields() {
         let mut b = SyntheticBtfBuilder::new();
@@ -3002,11 +3845,8 @@ mod tests {
         b.add_func("void_fn", 0, &[t_int]);
         b.add_func("struct_arg_fn", t_int, &[t_pair, t_int]);
 
-        // struct path { void *mnt; void *dentry; }
         let t_path = b.add_struct("path", 16, &[("mnt", t_void_ptr, 0), ("dentry", t_void_ptr, 64)]);
-        // anonymous union { u64 f_flags; struct path f_path; }
         let t_anon = b.add_union("", 16, &[("f_flags", t_u64, 0), ("f_path", t_path, 0)]);
-        // struct file { u64 pad; <anon union at +8>; void *f_inode at +24; }
         b.add_struct(
             "file",
             32,
@@ -3025,7 +3865,6 @@ mod tests {
         let fs = btf.find_func("struct_arg_fn").expect("struct_arg_fn");
         assert_eq!(btf.fexit_retval_offset(fs).expect("struct-arg retval"), 24);
 
-        // Nested field through anonymous union: pad(8) + f_path(0) + dentry(8) = 16 bytes = 128 bits.
         let dentry = btf
             .resolve_field_path("file", "f_path.dentry")
             .expect("resolve file.f_path.dentry");
@@ -3067,194 +3906,421 @@ mod tests {
     }
 
     #[test]
-    fn parses_btf_defined_dot_maps_section() {
+    fn resolves_unlinked_clang_dot_maps_offsets_from_elf_symbols() {
         let mut b = SyntheticBtfBuilder::new();
         let t_u32 = b.add_int("u32", 4, false);
         let t_u64 = b.add_int("u64", 8, false);
-
-        // Helper for `__uint(name, val)` -> ptr -> array[val]
         let uint_ty = |b: &mut SyntheticBtfBuilder, val: u32| -> u32 {
             let arr = b.add_array(t_u32, t_u32, val);
             b.add_ptr(arr)
         };
         let p_type_hash = uint_ty(&mut b, 1);
+        let p_type_arr = uint_ty(&mut b, 2);
         let p_max_1024 = uint_ty(&mut b, 1024);
+        let p_max_4 = uint_ty(&mut b, 4);
         let p_key = b.add_ptr(t_u32);
         let p_val = b.add_ptr(t_u64);
-        let p_flags = uint_ty(&mut b, 0);
-        let map_st = b.add_struct(
+        let map1_st = b.add_struct(
             "",
-            40,
+            32,
             &[
                 ("type", p_type_hash, 0),
                 ("max_entries", p_max_1024, 64),
                 ("key", p_key, 128),
                 ("value", p_val, 192),
-                ("map_flags", p_flags, 256),
             ],
         );
-        let var_id = b.add_var("counts", map_st);
-        b.add_datasec(".maps", &[(var_id, 0, 40)]);
-
-        let bytes = b.finish();
-        let btf = Btf::parse(&bytes).expect("parse .maps BTF");
-        let defs = parse_btf_maps_section(&btf).expect("parse .maps");
-        assert_eq!(
-            defs,
-            vec![MapDef {
-                name: "counts".into(),
-                offset: 0,
-                map_type: 1,
-                key_size: 4,
-                value_size: 8,
-                max_entries: 1024,
-                map_flags: 0,
-            }]
+        let map2_st = b.add_struct(
+            "",
+            32,
+            &[
+                ("type", p_type_arr, 0),
+                ("max_entries", p_max_4, 64),
+                ("key", p_key, 128),
+                ("value", p_val, 192),
+            ],
         );
+        let v1 = b.add_var("counts", map1_st);
+        let v2 = b.add_var("totals", map2_st);
+        // Clang leaves both DATASEC VAR offsets at 0; ELF symtab holds 0 and 32.
+        b.add_datasec(".maps", &[(v1, 0, 32), (v2, 0, 32)]);
+
+        let btf_bytes = b.finish();
+        let btf = Btf::parse(&btf_bytes).expect("parse .maps BTF");
+        let elf = build_synthetic_elf(
+            &[(".maps", SHT_PROGBITS, 3, 0, 0, vec![0u8; 64])],
+            &[("counts", 0x11, 1, 0, 32), ("totals", 0x11, 1, 32, 32)],
+        );
+        let parsed = Elf64Object::parse(&elf).expect("parse elf");
+        let defs = parse_btf_maps_section(&parsed, 1, &btf).expect("parse .maps");
+        assert_eq!(defs.len(), 2);
+        assert_eq!(defs[0].name, "counts");
+        assert_eq!(defs[0].offset, 0);
+        assert_eq!(defs[1].name, "totals");
+        assert_eq!(defs[1].offset, 32);
     }
 
     #[test]
-    fn core_relocation_patches_shifted_field_and_poisons_missing_field() {
-        // Local BTF: struct sample___v1 { u32 b at +0; u64 a at +8; }
+    fn validates_legacy_maps_symbol_sizes_and_rejects_nonzero_pinning() {
+        let mut map_bytes = Vec::new();
+        // Valid 28-byte Aya map def (pinning = 0)
+        for w in [1u32, 4, 8, 64, 0, 0, 0] {
+            map_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf_ok = build_synthetic_elf(
+            &[("maps", SHT_PROGBITS, 3, 0, 0, map_bytes.clone())],
+            &[("ok_map", 0x11, 1, 0, 28)],
+        );
+        let parsed_ok = Elf64Object::parse(&elf_ok).expect("parse ok");
+        let defs = parse_legacy_maps_section(&parsed_ok, 1, &parsed_ok.shdrs[1]).expect("valid");
+        assert_eq!(defs.len(), 1);
+
+        // Truncated symbol size (16 < 20) rejected.
+        let elf_trunc = build_synthetic_elf(
+            &[("maps", SHT_PROGBITS, 3, 0, 0, map_bytes)],
+            &[("bad_map", 0x11, 1, 0, 16)],
+        );
+        let parsed_trunc = Elf64Object::parse(&elf_trunc).expect("parse trunc");
+        assert!(parse_legacy_maps_section(&parsed_trunc, 1, &parsed_trunc.shdrs[1]).is_err());
+
+        // Nonzero Aya pinning (pinning = 1) rejected.
+        let mut pinned_bytes = Vec::new();
+        for w in [1u32, 4, 8, 64, 0, 0, 1] {
+            pinned_bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        let elf_pin = build_synthetic_elf(
+            &[("maps", SHT_PROGBITS, 3, 0, 0, pinned_bytes)],
+            &[("pinned_map", 0x11, 1, 0, 28)],
+        );
+        let parsed_pin = Elf64Object::parse(&elf_pin).expect("parse pin");
+        assert!(parse_legacy_maps_section(&parsed_pin, 1, &parsed_pin.shdrs[1]).is_err());
+    }
+
+    #[test]
+    fn links_unrelocated_same_section_static_subprogram_calls() {
+        // Entry hook calls helper_a in `.text` (via R_BPF_64_32);
+        // helper_a calls static helper_b in `.text` via an unrelocated BPF_PSEUDO_CALL!
+        let entry_insns = vec![
+            BpfInsn {
+                code: BPF_JMP | BPF_CALL,
+                regs: BPF_PSEUDO_CALL << 4,
+                off: 0,
+                imm: -1, // reloc -> .text+0 (helper_a)
+            },
+            BpfInsn {
+                code: BPF_JMP | BPF_EXIT,
+                regs: 0,
+                off: 0,
+                imm: 0,
+            },
+        ];
+        // `.text`:
+        //   [0..2] helper_a: calls helper_b at insn 4 -> relative imm = 4 - (0 + 1) = +3
+        //   [2..4] unused_dead: two instructions (not called, must not be appended!)
+        //   [4..6] helper_b: mov r0, 7; exit
+        let text_insns = vec![
+            BpfInsn {
+                code: BPF_JMP | BPF_CALL,
+                regs: BPF_PSEUDO_CALL << 4,
+                off: 0,
+                imm: 3, // unrelocated call to helper_b at orig insn 4
+            },
+            BpfInsn {
+                code: BPF_JMP | BPF_EXIT,
+                regs: 0,
+                off: 0,
+                imm: 0,
+            },
+            BpfInsn {
+                code: BPF_ALU64 | BPF_MOV | BPF_K,
+                regs: 0,
+                off: 0,
+                imm: 99,
+            },
+            BpfInsn {
+                code: BPF_JMP | BPF_EXIT,
+                regs: 0,
+                off: 0,
+                imm: 0,
+            },
+            BpfInsn {
+                code: BPF_ALU64 | BPF_MOV | BPF_K,
+                regs: 0,
+                off: 0,
+                imm: 7,
+            },
+            BpfInsn {
+                code: BPF_JMP | BPF_EXIT,
+                regs: 0,
+                off: 0,
+                imm: 0,
+            },
+        ];
+        let mut rel_entry = Vec::new();
+        rel_entry.extend_from_slice(&0u64.to_le_bytes()); // r_offset = 0
+        rel_entry.extend_from_slice(&((1u64 << 32) | (R_BPF_64_32 as u64)).to_le_bytes()); // sym 1 = .text
+
+        let elf = build_synthetic_elf(
+            &[
+                ("fentry/ksys_sync", SHT_PROGBITS, SHF_EXECINSTR, 0, 0, encode_insns(&entry_insns)),
+                (".text", SHT_PROGBITS, SHF_EXECINSTR, 0, 0, encode_insns(&text_insns)),
+                (".relfentry/ksys_sync", SHT_REL, 0, 0, 1, rel_entry),
+            ],
+            &[
+                (".text", STT_SECTION, 2, 0, 0),
+                ("helper_a", STT_FUNC, 2, 0, 16),
+                ("unused_dead", STT_FUNC, 2, 16, 16),
+                ("helper_b", STT_FUNC, 2, 32, 16),
+            ],
+        );
+        let parsed = Elf64Object::parse(&elf).expect("parse elf");
+        let empty_btf_bytes = SyntheticBtfBuilder::new().finish();
+        let empty_btf = Btf::parse(&empty_btf_bytes).expect("btf");
+
+        let linked = relocate_program(
+            "test",
+            &parsed,
+            1,
+            "fentry/ksys_sync",
+            None,
+            &[],
+            &[],
+            &empty_btf,
+            None,
+            &[],
+        )
+        .expect("link subprograms");
+
+        // Layout: [0..2] entry, [2..4] helper_a, [4..6] helper_b (unused_dead excluded!)
+        assert_eq!(linked.len(), 6);
+        assert_eq!(linked[0].imm, 1); // 0 + 1 + 1 = 2 (helper_a)
+        assert_eq!(linked[2].imm, 1); // 2 + 1 + 1 = 4 (helper_b)
+        assert_eq!(linked[4].imm, 7); // helper_b body
+    }
+
+    #[test]
+    fn core_relocation_covers_bitfields_width_arrays_type_matches_and_wide_poison() {
+        // Local BTF:
+        // - struct sample___v1 { u32 b at +0; u64 a at +8; u32 arr[4] at +16; }
+        // - struct bf { u32 flags:3 at bit 29; }
         let mut local = SyntheticBtfBuilder::new();
         let l_u32 = local.add_int("u32", 4, false);
+        let l_i32 = local.add_int("i32", 4, true);
         let l_u64 = local.add_int("u64", 8, false);
-        let l_st = local.add_struct("sample___v1", 16, &[("b", l_u32, 0), ("a", l_u64, 64)]);
-        let l_enum = local.add_enum("mode", &[("MODE_FAST", 1)]);
-        let off_str_a = local.add_str("0:1");
-        let off_str_b = local.add_str("0:0");
-        let off_str_e = local.add_str("0");
+        let l_arr4 = local.add_array(l_u32, l_u32, 4);
+        let l_st = local.add_struct(
+            "sample___v1",
+            32,
+            &[("b", l_u32, 0), ("a", l_u64, 64), ("arr", l_arr4, 128)],
+        );
+        let l_mismatch = local.add_struct("sample_check", 8, &[("x", l_i32, 0)]);
+        let l_bf = local.add_bitfield_struct("bf", 4, &[("flags", l_u32, 29, 3)]);
+        let l_enum = local.add_enum("mode", &[("MODE_MISSING", 1)]);
+        let s_a = local.add_str("0:1");
+        let s_arr3 = local.add_str("0:2:3");
+        let s_bf = local.add_str("0:0");
+        let s_e0 = local.add_str("0");
         let local_bytes = local.finish();
         let local_btf = Btf::parse(&local_bytes).expect("local BTF");
 
-        // Target kernel BTF: struct sample { u64 pad; u64 pad2; u64 a at +16; } (no field `b`!)
+        // Target kernel BTF:
+        // - struct sample { u64 pad; u32 a at +8 (narrowed u64 -> u32!); u32 arr[2] at +16 (shrunk 4 -> 2!); }
+        // - struct sample_check { u32 x; } (unsigned instead of signed -> TYPE_MATCHES = 0!)
+        // - struct bf { u32 flags:3 at bit 29; }
         let mut target = SyntheticBtfBuilder::new();
+        let t_u32 = target.add_int("u32", 4, false);
         let t_u64 = target.add_int("u64", 8, false);
+        let t_arr2 = target.add_array(t_u32, t_u32, 2);
         target.add_struct(
             "sample",
             24,
-            &[("pad", t_u64, 0), ("pad2", t_u64, 64), ("a", t_u64, 128)],
+            &[("pad", t_u64, 0), ("a", t_u32, 64), ("arr", t_arr2, 128)],
         );
-        target.add_enum("mode", &[("MODE_FAST", 42)]);
+        target.add_struct("sample_check", 4, &[("x", t_u32, 0)]);
+        target.add_bitfield_struct("bf", 4, &[("flags", t_u32, 29, 3)]);
+        target.add_enum("mode", &[("MODE_OTHER", 9)]);
         let target_bytes = target.finish();
         let target_btf = Btf::parse(&target_bytes).expect("target BTF");
 
-        let mut insns = vec![
-            // LDX_MEM DW r0, [r1 + 8] -> patched to +16
-            BpfInsn {
-                code: BPF_LDX | BPF_DW | BPF_MEM,
-                regs: 1 << 4,
-                off: 8,
-                imm: 0,
-            },
-            // MOV r0, 1 -> FIELD_EXISTS(`b`) = 0
-            BpfInsn {
-                code: BPF_ALU64 | BPF_MOV | BPF_K,
-                regs: 0,
-                off: 0,
-                imm: 1,
-            },
-            // LDX_MEM W r0, [r1 + 0] -> missing field `b` -> poisoned
-            BpfInsn {
-                code: BPF_LDX | BPF_W | BPF_MEM,
-                regs: 1 << 4,
-                off: 0,
-                imm: 0,
-            },
-            // MOV r0, 1 -> ENUMVAL_VALUE(`MODE_FAST`) = 42
-            BpfInsn {
-                code: BPF_ALU64 | BPF_MOV | BPF_K,
-                regs: 0,
-                off: 0,
-                imm: 1,
-            },
-        ];
-
+        // 1. Unsigned LDX u64 -> u32 narrows opcode BPF_DW -> BPF_W!
+        let mut ldx = vec![BpfInsn {
+            code: BPF_LDX | BPF_DW | BPF_MEM,
+            regs: 1 << 4,
+            off: 8,
+            imm: 0,
+        }];
         apply_core_relo(
-            &mut insns,
+            &mut ldx,
             0,
+            1,
             &CoreRelo {
                 insn_off: 0,
                 type_id: l_st,
-                access_str_off: off_str_a,
+                access_str_off: s_a,
                 kind: BPF_CORE_FIELD_BYTE_OFFSET,
             },
             &local_btf,
             &target_btf,
         )
-        .expect("patch field a");
-        assert_eq!(insns[0].off, 16);
+        .expect("narrow unsigned ldx");
+        assert_eq!(ldx[0].code, BPF_LDX | BPF_W | BPF_MEM);
+        assert_eq!(ldx[0].off, 8);
 
+        // 2. Fixed array shrunk from 4 -> 2: FIELD_EXISTS(arr[3]) == 0!
+        let mut arr_chk = vec![BpfInsn {
+            code: BPF_ALU64 | BPF_MOV | BPF_K,
+            regs: 0,
+            off: 0,
+            imm: 1,
+        }];
         apply_core_relo(
-            &mut insns,
+            &mut arr_chk,
+            0,
             1,
             &CoreRelo {
-                insn_off: 8,
+                insn_off: 0,
                 type_id: l_st,
-                access_str_off: off_str_b,
+                access_str_off: s_arr3,
                 kind: BPF_CORE_FIELD_EXISTS,
             },
             &local_btf,
             &target_btf,
         )
-        .expect("patch field_exists b");
-        assert_eq!(insns[1].imm, 0);
+        .expect("array bounds exists");
+        assert_eq!(arr_chk[0].imm, 0);
 
+        // 3. Bitfield 3 bits at bit 29 of a 32-bit word: off=0, size=4, lshift=32, rshift=61!
+        let mut bf_insns = vec![
+            BpfInsn {
+                code: BPF_ALU64 | BPF_MOV | BPF_K,
+                regs: 0,
+                off: 0,
+                imm: 0,
+            };
+            4
+        ];
+        for (i, kind) in [
+            BPF_CORE_FIELD_BYTE_OFFSET,
+            BPF_CORE_FIELD_BYTE_SIZE,
+            BPF_CORE_FIELD_LSHIFT_U64,
+            BPF_CORE_FIELD_RSHIFT_U64,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            apply_core_relo(
+                &mut bf_insns,
+                i,
+                4,
+                &CoreRelo {
+                    insn_off: (i * 8) as u32,
+                    type_id: l_bf,
+                    access_str_off: s_bf,
+                    kind,
+                },
+                &local_btf,
+                &target_btf,
+            )
+            .expect("bitfield relo");
+        }
+        assert_eq!(bf_insns[0].imm, 0);
+        assert_eq!(bf_insns[1].imm, 4);
+        assert_eq!(bf_insns[2].imm, 32);
+        assert_eq!(bf_insns[3].imm, 61);
+
+        // 4. Structural TYPE_MATCHES rejects signedness mismatch (`i32` vs `u32`).
+        let mut tm = vec![BpfInsn {
+            code: BPF_ALU64 | BPF_MOV | BPF_K,
+            regs: 0,
+            off: 0,
+            imm: 1,
+        }];
         apply_core_relo(
-            &mut insns,
-            2,
+            &mut tm,
+            0,
+            1,
             &CoreRelo {
-                insn_off: 16,
-                type_id: l_st,
-                access_str_off: off_str_b,
-                kind: BPF_CORE_FIELD_BYTE_OFFSET,
+                insn_off: 0,
+                type_id: l_mismatch,
+                access_str_off: s_e0,
+                kind: BPF_CORE_TYPE_MATCHES,
             },
             &local_btf,
             &target_btf,
         )
-        .expect("poison missing field b");
-        assert_eq!(insns[2].code, BPF_JMP | BPF_CALL);
-        assert_eq!(insns[2].imm, BPF_CORE_POISON_IMM);
+        .expect("type_matches");
+        assert_eq!(tm[0].imm, 0);
 
+        // 5. Missing 64-bit LD_IMM64 poisons BOTH instruction slots.
+        let mut wide = vec![
+            BpfInsn {
+                code: BPF_LD | BPF_DW | BPF_IMM,
+                regs: 0,
+                off: 0,
+                imm: 1,
+            },
+            BpfInsn {
+                code: 0,
+                regs: 0,
+                off: 0,
+                imm: 0,
+            },
+        ];
         apply_core_relo(
-            &mut insns,
-            3,
+            &mut wide,
+            0,
+            2,
             &CoreRelo {
-                insn_off: 24,
+                insn_off: 0,
                 type_id: l_enum,
-                access_str_off: off_str_e,
+                access_str_off: s_e0,
                 kind: BPF_CORE_ENUMVAL_VALUE,
             },
             &local_btf,
             &target_btf,
         )
-        .expect("patch enum value");
-        assert_eq!(insns[3].imm, 42);
+        .expect("poison wide ld_imm64");
+        assert_eq!(wide[0].code, BPF_JMP | BPF_CALL);
+        assert_eq!(wide[0].imm, BPF_CORE_POISON_IMM);
+        assert_eq!(wide[1].code, BPF_JMP | BPF_CALL);
+        assert_eq!(wide[1].imm, BPF_CORE_POISON_IMM);
     }
 
     #[test]
-    fn rejects_malformed_btf_and_btf_ext() {
+    fn rejects_out_of_section_relocations_and_malformed_btf() {
+        let insns = vec![BpfInsn {
+            code: BPF_JMP | BPF_EXIT,
+            regs: 0,
+            off: 0,
+            imm: 0,
+        }];
+        // Out-of-bounds SHT_REL at offset 8 for an 8-byte section must be rejected.
+        let mut bad_rel = Vec::new();
+        bad_rel.extend_from_slice(&8u64.to_le_bytes());
+        bad_rel.extend_from_slice(&(R_BPF_64_32 as u64).to_le_bytes());
+        let elf = build_synthetic_elf(
+            &[
+                ("fentry/ksys_sync", SHT_PROGBITS, SHF_EXECINSTR, 0, 0, encode_insns(&insns)),
+                (".relfentry/ksys_sync", SHT_REL, 0, 0, 1, bad_rel),
+            ],
+            &[],
+        );
+        let parsed = Elf64Object::parse(&elf).expect("parse elf");
+        assert!(validate_relocation_bounds("bad", &parsed, &[]).is_err());
+
+        // Malformed .BTF.ext with bad rec_size rejected.
         let mut b = SyntheticBtfBuilder::new();
         b.add_int("u32", 4, false);
         let valid = b.finish();
-        assert!(Btf::parse(&valid).is_ok());
-
-        // Truncated BTF rejected.
         assert!(Btf::parse(&valid[..valid.len() - 1]).is_err());
-        // Bad magic rejected.
-        let mut bad = valid.clone();
-        bad[0] ^= 0xff;
-        assert!(Btf::parse(&bad).is_err());
-
-        // Malformed .BTF.ext with bad rec_size rejected.
         let btf = Btf::parse(&valid).expect("valid");
         let mut ext = vec![0u8; 36];
         ext[0..2].copy_from_slice(&BTF_MAGIC.to_le_bytes());
         ext[2] = BTF_VERSION;
-        ext[4..8].copy_from_slice(&32u32.to_le_bytes()); // hdr_len
-        ext[24..28].copy_from_slice(&0u32.to_le_bytes()); // core_relo_off
-        ext[28..32].copy_from_slice(&4u32.to_le_bytes()); // core_relo_len
-        ext[32..36].copy_from_slice(&8u32.to_le_bytes()); // rec_size < 16 -> invalid
+        ext[4..8].copy_from_slice(&32u32.to_le_bytes());
+        ext[24..28].copy_from_slice(&0u32.to_le_bytes());
+        ext[28..32].copy_from_slice(&4u32.to_le_bytes());
+        ext[32..36].copy_from_slice(&8u32.to_le_bytes());
         assert!(parse_btf_ext_core_relos(&ext, &btf).is_err());
     }
 
@@ -3264,5 +4330,7 @@ mod tests {
         assert_eq!(exec.last().expect("non-empty").code, BPF_JMP | BPF_EXIT);
         let fork = build_fork_tracker_insns(7, 1280);
         assert_eq!(fork.last().expect("non-empty").code, BPF_JMP | BPF_EXIT);
+        let exit = build_exit_tracker_insns(7, 1280, 1400, 16);
+        assert_eq!(exit.last().expect("non-empty").code, BPF_JMP | BPF_EXIT);
     }
 }

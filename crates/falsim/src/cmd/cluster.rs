@@ -77,8 +77,9 @@ struct SpecOverrides {
     /// Enable BUGGIFY sites in the guest.
     #[arg(long, requires = "spec")]
     pub(crate) buggify: bool,
-    /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
-    /// every node in the cluster (repeatable).
+    /// Attach a declarative eBPF JSON spec, precompiled `.bpf.o` object, or
+    /// Aya `.rs` source file (compiled on the host) to every node in the
+    /// cluster (repeatable).
     #[arg(long = "ebpf", requires = "spec", value_name = "PATH")]
     pub(crate) ebpf: Vec<PathBuf>,
 }
@@ -301,8 +302,9 @@ pub(crate) struct ClusterExploreArgs {
     /// timestamp (repeatable).
     #[arg(long = "trigger-probe", value_name = "NAME")]
     pub(crate) trigger_probes: Vec<String>,
-    /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
-    /// every node in the cluster (repeatable).
+    /// Attach a declarative eBPF JSON spec, precompiled `.bpf.o` object, or
+    /// Aya `.rs` source file (compiled on the host) to every node in the
+    /// cluster (repeatable).
     #[arg(long = "ebpf", value_name = "PATH")]
     pub(crate) ebpf: Vec<PathBuf>,
     /// Evaluate all branches instead of stopping at the first failure.
