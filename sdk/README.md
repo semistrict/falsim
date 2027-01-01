@@ -537,10 +537,9 @@ warmup signals and HTML reports.
 #### Explore typed operations
 
 Use `Explore::operations()` when a test should vary its requests along
-with the schedule, faults and BUGGIFY choices. The
-[credit journal example](../crates/falsim-test/tests/operations/mod.rs)
-tracks a balance independently, then rebuilds it from the journal and
-checks that replaying a retried credit only adds it once.
+with the schedule, faults and BUGGIFY choices. Try the
+[replicated credit journal](../examples/structured-operations-rust/README.md)
+to find, shrink and replay a recovery bug with Cargo or nextest.
 
 ```rust
 use falsim_test::{Explore, Suite, sdk, sim};
@@ -592,18 +591,18 @@ must also fit the guest control limit. A mutation or minimization can
 return an empty vector. Always run the final recovery checks.
 
 With a matching Falsim build and guest images, run the example from the
-repository root. The second command checks discovery, shrinking and replay.
+repository root. The first command checks correct recovery. The second
+deliberately fails when two replicas each contribute the same credit.
 
 ```sh
-cargo nextest run -p falsim-test --test rust_suite --run-ignored all -E 'test(=operations::credits)'
-cargo test -p falsim-test --test rust_suite operations::discovers_and_replays_retry -- --exact --ignored
+cd examples/structured-operations-rust
+cargo nextest run --locked -E 'test(=recovers_once)'
+cargo test --locked --test credits -- --ignored --exact double_counts --nocapture
 ```
 
-To keep the failing report, set `TEST_MUTATE_RETRIES=1` and select
-`operations::broken_credits` with `--exact --ignored --nocapture`.
-The first two inputs pass. A generated retry breaks recovery and
-minimizes to two credits with the same ID. Follow the printed replay
-command. The report, reproducer and engine corpus store the actual
+The two seeds pass. Exploration finds a failing sequence and shrinks it
+to a credit followed by replication. Follow the printed replay command.
+The report, reproducer and engine corpus store the actual
 sequence in `lineage[0].operations` alongside the schedule and faults.
 Imported corpus entries are eligible only if every operation still
 occurs in the current seeds. Replay uses the exported sequence directly.
