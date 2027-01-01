@@ -274,18 +274,19 @@ describe("in-guest /dev/falsim-cov region", () => {
     assert.equal(buf[EVENTS_OFFSET + 3 * EVENT_SIZE + EV_BUCKET], 8);
 
     // Dynamic synchronous probe points fire point() only when armed in header.
-    const markPath = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "falsim-pt-")), "mark");
+    const markPath = path.join(makeTempDir("falsim-pt-"), "mark");
     fs.writeFileSync(markPath, "");
     let pointWrites = 0;
     const origWriteSync = fs.writeSync;
     fs.writeSync = ((...args: Parameters<typeof fs.writeSync>) => {
-      if (args[1] instanceof Uint8Array && args[1].length === 0) {
+      const bufArg: unknown = args[1];
+      if (bufArg instanceof Uint8Array && bufArg.length === 0) {
         pointWrites += 1;
       }
       return origWriteSync(...args);
     }) as typeof fs.writeSync;
     try {
-      _setMarkFdForTest(fs.openSync(markPath, "a"));
+      _setMarkDevicesForTest([markPath]);
       probe("recovery-done");
       assert.equal(pointWrites, 0);
 
@@ -301,7 +302,7 @@ describe("in-guest /dev/falsim-cov region", () => {
       assert.equal(pointWrites, 1);
     } finally {
       fs.writeSync = origWriteSync;
-      _setMarkFdForTest(-1);
+      _setMarkDevicesForTest(null);
     }
 
     // Continuous progress probes (probeMax & probeMin).
