@@ -3,7 +3,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use falsim_vmm::cluster::{ClusterOutcome, NodeRole};
 use falsim_vmm::control::ControlSignal;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Deserialize)]
@@ -143,16 +143,74 @@ pub(crate) fn check(
     check_prefix(at, outcome, signals, true, reasons);
 }
 
+// The first member of an overlapping group can change when a pending
+// update is later rejected. Confirm the exact switch history before
+// accepting a changed diagnostic during cutoff completion.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+pub(crate) struct Prefix {
+    count: usize,
+    digest: [u8; 32],
+}
+
+fn recovery_events(signals: &[ControlSignal]) -> impl Iterator<Item = &ControlSignal> {
+    signals
+        .iter()
+        .filter(|s| s.seq < crate::guest_control::SYNTHETIC_MARK_SEQ_BASE && s.is_recovery_event())
+}
+
+impl Prefix {
+    pub(crate) fn capture(signals: &[ControlSignal], limit: usize) -> Self {
+        let mut hash = blake3::Hasher::new();
+        let mut count = 0;
+        for signal in recovery_events(signals).take(limit) {
+            hash.update(&signal.seq.to_le_bytes());
+            hash.update(&signal.ns.to_le_bytes());
+            hash.update(&(signal.node as u64).to_le_bytes());
+            for field in [&signal.name, &signal.payload] {
+                hash.update(&(field.len() as u64).to_le_bytes());
+                hash.update(field.as_bytes());
+            }
+            count += 1;
+        }
+        Self {
+            count,
+            digest: *hash.finalize().as_bytes(),
+        }
+    }
+
+    pub(crate) fn confirm(self, signals: &[ControlSignal]) -> Result<()> {
+        let actual = Self::capture(signals, self.count);
+        ensure!(
+            actual.count == self.count && actual.digest == self.digest,
+            "recovery history differs before campaign cutoff"
+        );
+        Ok(())
+    }
+}
+
+pub(crate) fn conflict_key(reason: &str) -> Option<&str> {
+    let (key, time) = reason
+        .strip_prefix("recovery: ")?
+        .rsplit_once(": no linearizable register history at ")?;
+    time.strip_suffix(" ns")?.parse::<u64>().ok()?;
+    Some(key)
+}
+
 pub(crate) fn check_prefix(
     at: u64,
     outcome: &ClusterOutcome,
     signals: &[ControlSignal],
     complete: bool,
     reasons: &mut Vec<String>,
-) {
+) -> Option<Prefix> {
     if let Err(e) = verify(at, outcome, signals, complete) {
-        reasons.push(format!("recovery: {e:#}"));
+        let reason = format!("recovery: {e:#}");
+        let prefix = (!complete && conflict_key(&reason).is_some())
+            .then(|| Prefix::capture(signals, usize::MAX));
+        reasons.push(reason);
+        return prefix;
     }
+    None
 }
 
 fn verify(
@@ -167,10 +225,7 @@ fn verify(
     let mut observed = BTreeMap::new();
     let mut logs = BTreeMap::<String, Vec<Call>>::new();
     // Only the switch assigns operation IDs and stamps the issuing boot.
-    let mut events: Vec<_> = signals
-        .iter()
-        .filter(|s| s.seq < crate::guest_control::SYNTHETIC_MARK_SEQ_BASE && s.is_recovery_event())
-        .collect();
+    let mut events: Vec<_> = recovery_events(signals).collect();
     events.sort_by_key(|s| (s.ns, s.seq));
     for s in events {
         let stamp: Stamp = serde_json::from_str(&s.payload).context("invalid recovery stamp")?;
@@ -294,7 +349,20 @@ fn verify(
             _ => unreachable!(),
         }
     }
-    if !complete {
+    // A driver cannot report another return once it has verified, nor
+    // can any driver complete an operation after the key was observed.
+    let unverified = outcome
+        .nodes
+        .iter()
+        .enumerate()
+        .find(|(idx, node)| node.role == NodeRole::Driver && !verified.contains(idx));
+    let closed = complete || unverified.is_none();
+    for (id, (start, _, req)) in &starts {
+        if closed || verified.contains(&start.node) || observed.contains_key(&req.key) {
+            bail!("{}: invocation {id} never completed", req.key);
+        }
+    }
+    if !closed {
         // Reads that already returned must be feasible. A pending update
         // could have taken effect at any point since its invocation.
         for (_, (start, _, req)) in starts {
@@ -315,17 +383,8 @@ fn verify(
         }
         return Ok(());
     }
-    if let Some((id, (_, _, req))) = starts.first_key_value() {
-        bail!("{}: invocation {id} never completed", req.key);
-    }
-    for (idx, node) in outcome.nodes.iter().enumerate() {
-        if node.role == NodeRole::Driver {
-            ensure!(
-                verified.contains(&idx),
-                "{}: missing falsim.verified after {at} ns",
-                node.name
-            );
-        }
+    if let Some((_, node)) = unverified {
+        bail!("{}: missing falsim.verified after {at} ns", node.name);
     }
     for (key, calls) in &mut logs {
         let final_value = observed
@@ -361,7 +420,11 @@ mod tests {
     }
 
     fn judge_prefix(events: &[ControlSignal], complete: bool) -> Result<()> {
-        let outcome = ClusterOutcome {
+        verify(5_000_000, &outcome(), events, complete)
+    }
+
+    fn outcome() -> ClusterOutcome {
+        ClusterOutcome {
             stop: ClusterStop::Completed,
             cluster_ns: 20_000_000,
             cluster_step: 10,
@@ -377,8 +440,7 @@ mod tests {
             }],
             net_stats: Default::default(),
             replacements: 0,
-        };
-        verify(5_000_000, &outcome, events, complete)
+        }
     }
 
     fn history(status: &str, value: Option<&str>) -> Vec<ControlSignal> {
@@ -454,6 +516,69 @@ mod tests {
         judge_prefix(&events, false).unwrap();
         events.last_mut().unwrap().ns = 6_000_000;
         assert!(judge_prefix(&events, false).is_err());
+    }
+
+    #[test]
+    fn verified_drivers_cannot_repair_incomplete_histories_at_cutoff() {
+        let mut events = history("ok", Some("a"));
+        events.remove(2);
+        judge_prefix(&events[..2], false).unwrap();
+        for complete in [false, true] {
+            let err = judge_prefix(&events, complete).unwrap_err();
+            assert_eq!(err.to_string(), "k: missing final observation");
+        }
+        let mut two = outcome();
+        let mut second = outcome().nodes.pop().unwrap();
+        second.name = "second".into();
+        two.nodes.push(second);
+        verify(5_000_000, &two, &events, false).unwrap();
+        let mut observation = event(7, "observe", json!({"key":"k","value":"a"}));
+        observation.node = 1;
+        let mut verified = event(8, "verified", Value::Null);
+        verified.node = 1;
+        events.extend([observation, verified]);
+        verify(5_000_000, &two, &events, true).unwrap();
+
+        let mut pending = history("ok", Some("a"));
+        pending.remove(1);
+        judge_prefix(&pending[..1], false).unwrap();
+        for closed_by in [1, 2] {
+            let mut events = pending.clone();
+            events.remove(closed_by);
+            let err = verify(5_000_000, &two, &events, false).unwrap_err();
+            assert_eq!(err.to_string(), "k: invocation 1 never completed");
+        }
+    }
+
+    #[test]
+    fn rejected_write_changes_diagnostic_but_preserves_impossible_read_prefix() {
+        let mut events = vec![
+            event(1, "invoke", json!({"key":"k","op":"write","value":"a"})),
+            event(2, "invoke", json!({"key":"k","op":"read"})),
+            event(3, "return", json!({"id":2,"status":"ok","value":"b"})),
+        ];
+        let mut reasons = Vec::new();
+        let prefix = check_prefix(5_000_000, &outcome(), &events, false, &mut reasons).unwrap();
+        assert_eq!(
+            reasons,
+            ["recovery: k: no linearizable register history at 1000000 ns"]
+        );
+        assert!(prefix.confirm(&events[..2]).is_err());
+
+        events.extend([
+            event(4, "return", json!({"id":1,"status":"rejected"})),
+            event(5, "observe", json!({"key":"k","value":null})),
+            event(6, "verified", Value::Null),
+        ]);
+        prefix.confirm(&events).unwrap();
+        reasons.clear();
+        check(Some(5_000_000), &outcome(), &events, &mut reasons);
+        assert_eq!(
+            reasons,
+            ["recovery: k: no linearizable register history at 2000000 ns"]
+        );
+        events[2] = event(3, "return", json!({"id":2,"status":"ok","value":"c"}));
+        assert!(prefix.confirm(&events).is_err());
     }
 
     #[test]

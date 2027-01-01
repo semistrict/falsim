@@ -478,6 +478,7 @@ pub fn explore_via_hotbed(
 
     let mut report = final_report
         .context("Hotbed explore stream ended without a terminal `result` event")?;
+    report.finalize_verdict();
 
     if let Some(html_dest) = report_html {
         if let Some(html_ref) = artifact_ref(&final_artifacts, "report.html", "report_html") {
@@ -798,6 +799,11 @@ mod tests {
         assert_eq!(report.total_branches, 10);
         assert_eq!(report.passed, 9);
         assert_eq!(report.failed, 1);
+        // This bridge fixture predates the campaign verdict field.
+        assert_eq!(report.verdict, "failed");
+        let saved: ExploreReport =
+            serde_json::from_slice(&std::fs::read(&report_out).unwrap()).unwrap();
+        assert_eq!(saved.verdict, "failed");
         assert_eq!(
             std::fs::read_to_string(&html_out).unwrap(),
             "<html>scorecard</html>"

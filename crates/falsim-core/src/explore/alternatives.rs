@@ -113,6 +113,7 @@ pub(super) enum Mode {
 
 #[derive(Default, Debug, Serialize, Deserialize)]
 pub(super) struct Plan {
+    pub recovery_prefix: Option<crate::recovery::Prefix>,
     pub mode: Mode,
     pub choices: Vec<Choice>,
 }
@@ -121,6 +122,7 @@ impl Plan {
     pub(super) fn new(mode: Mode, lineage: &[LineageStep]) -> Self {
         Self {
             mode,
+            recovery_prefix: None,
             choices: path(lineage).to_vec(),
         }
     }
@@ -128,6 +130,7 @@ impl Plan {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(super) struct Observed {
+    pub recovery_prefix: Option<crate::recovery::Prefix>,
     pub choices: Vec<Choice>,
     // Only newly encountered calls need to transmit the other possible values.
     pub menus: Vec<(usize, Vec<Operation>)>,
