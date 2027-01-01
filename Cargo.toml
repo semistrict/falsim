@@ -15,7 +15,7 @@ members = [
 exclude = ["crates/falsim-init", "crates/falsim-swcount", "sdk/rust"]
 
 [workspace.package]
-version = "0.11.1"
+version = "0.11.2"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/semistrict/falsim"

@@ -1,6 +1,6 @@
 {
   "name": "falsim-sdk",
-  "version": "0.11.1",
+  "version": "0.11.2",
   "private": true,
   "description": "Async TypeScript host orchestrator SDK, declarative workload DSL, and Docker Compose codegen for Falsim",
   "license": "MIT",
