@@ -445,4 +445,346 @@ mod tests {
         assert_eq!(res2[1].status, LtlPropertyStatus::Fail);
         assert_eq!(res2[1].violations[0].violation_ns, 400_000_000);
     }
+
+    #[test]
+    fn outer_time_bound_preserves_nested_evaluations_opened_within_window() {
+        let props = vec![
+            // Always[0,5ms](next(false)) opened at 0ms must fail when step 2 runs at 6ms.
+            LtlProperty::new(
+                "always_bound_nested_next_fails",
+                always_within(Duration::from_millis(5), next(pure(false))),
+            ),
+            // Eventually[0,5ms](next(true)) opened at 0ms must pass when step 2 runs at 6ms.
+            LtlProperty::new(
+                "eventually_bound_nested_next_passes",
+                eventually_within(Duration::from_millis(5), next(pure(true))),
+            ),
+        ];
+
+        let mut mon = LtlMonitor::new(vec!["n0".into()], props, true);
+        mon.observe("n0", "tick", serde_json::json!(1), 0, Some(1));
+        mon.observe("n0", "tick", serde_json::json!(2), 6_000_000, Some(2));
+        let res = mon.finalize(6_000_000);
+        assert_eq!(res[0].status, LtlPropertyStatus::Fail);
+        assert_eq!(res[1].status, LtlPropertyStatus::Pass);
+    }
+
+    #[test]
+    fn next_negation_is_sound_on_single_event_trace() {
+        let props = vec![
+            LtlProperty::new("weak_next", next(pure(true))),
+            LtlProperty::new("negated_next", not(next(pure(true)))),
+            LtlProperty::new(
+                "next_and_not_next",
+                next(pure(true)).and(not(next(pure(true)))),
+            ),
+        ];
+        let mut mon = LtlMonitor::new(vec!["n0".into()], props, true);
+        mon.observe("n0", "tick", serde_json::json!(1), 1_000_000, Some(1));
+        let res = mon.finalize(1_000_000);
+        assert_eq!(res[0].status, LtlPropertyStatus::Pass);
+        assert_eq!(res[1].status, LtlPropertyStatus::Fail);
+        assert_eq!(res[2].status, LtlPropertyStatus::Fail);
+    }
+
+    #[test]
+    fn resource_exhaustion_is_never_swallowed_by_implies_or_eventually_or_until() {
+        // Capped Always inside Implies antecedent must fail (never return vacuous Pass).
+        let imp_prop = LtlProperty::new(
+            "implies_antecedent_exhaustion",
+            always(|s: &SnapshotView<'_>| {
+                if let Some(id) = s.obs_i64("n0", "k") {
+                    eventually_within(
+                        Duration::from_secs(1),
+                        thunk("never_seen", move |s: &SnapshotView<'_>| {
+                            s.obs_i64("n0", "done") == Some(id)
+                        }),
+                    )
+                } else {
+                    pure(true)
+                }
+            })
+            .implies(pure(true)),
+        )
+        .max_pending_residuals(Some(4));
+
+        // Capped Always inside Eventually must fail (never discard child error).
+        let ev_prop = LtlProperty::new(
+            "eventually_child_exhaustion",
+            eventually(always(|s: &SnapshotView<'_>| {
+                if let Some(id) = s.obs_i64("n0", "k") {
+                    eventually_within(
+                        Duration::from_secs(1),
+                        thunk("never_seen", move |s: &SnapshotView<'_>| {
+                            s.obs_i64("n0", "done") == Some(id)
+                        }),
+                    )
+                } else {
+                    pure(true)
+                }
+            })),
+        )
+        .max_pending_residuals(Some(4));
+
+        // Tree-wide Until growth (always(true) U false) must trip max_pending_residuals.
+        let until_prop = LtlProperty::new(
+            "until_tree_growth_exhaustion",
+            until(always(pure(true)), pure(false)),
+        )
+        .max_pending_residuals(Some(8));
+
+        let mut mon = LtlMonitor::new(
+            vec!["n0".into()],
+            vec![imp_prop, ev_prop, until_prop],
+            true,
+        );
+        for i in 1..=20i64 {
+            mon.observe("n0", "k", serde_json::json!(i), (i as u64) * 1_000_000, Some(i as u64));
+        }
+        let res = mon.finalize(20_000_000);
+        for r in &res {
+            assert_eq!(r.status, LtlPropertyStatus::Fail, "property {} should fail", r.id);
+            assert!(
+                r.violations[0].summary.contains("resource exhausted"),
+                "property {} unexpected violation: {}",
+                r.id,
+                r.violations[0].summary
+            );
+        }
+    }
+
+    #[test]
+    fn per_obligation_deadlines_and_disjunction_definitiveness() {
+        let props = vec![
+            LtlProperty::new(
+                "conjunction_two_deadlines",
+                eventually_within(
+                    Duration::from_millis(5),
+                    thunk("fast", |s: &SnapshotView<'_>| s.obs_bool("n0", "fast") == Some(true)),
+                )
+                .and(eventually_within(
+                    Duration::from_millis(20),
+                    thunk("slow", |s: &SnapshotView<'_>| s.obs_bool("n0", "slow") == Some(true)),
+                )),
+            ),
+            LtlProperty::new(
+                "disjunction_two_deadlines",
+                eventually_within(
+                    Duration::from_millis(5),
+                    thunk("alt_a", |s: &SnapshotView<'_>| s.obs_bool("n0", "a") == Some(true)),
+                )
+                .or(eventually_within(
+                    Duration::from_millis(20),
+                    thunk("alt_b", |s: &SnapshotView<'_>| s.obs_bool("n0", "b") == Some(true)),
+                )),
+            ),
+        ];
+
+        let mut mon = LtlMonitor::new(vec!["n0".into()], props, true);
+        mon.observe("n0", "start", serde_json::json!(true), 0, Some(1));
+        let evs = mon.drain_obligation_events();
+
+        let conj_opens: Vec<_> = evs
+            .iter()
+            .filter(|e| e.property_id == "conjunction_two_deadlines" && e.opened)
+            .collect();
+        assert_eq!(conj_opens.len(), 2);
+        let mut conj_dls: Vec<Option<u64>> = conj_opens.iter().map(|e| e.deadline_ns).collect();
+        conj_dls.sort();
+        assert_eq!(conj_dls, vec![Some(5_000_000), Some(20_000_000)]);
+        assert!(conj_opens.iter().all(|e| e.definitive_on_expiry));
+
+        let disj_opens: Vec<_> = evs
+            .iter()
+            .filter(|e| e.property_id == "disjunction_two_deadlines" && e.opened)
+            .collect();
+        assert_eq!(disj_opens.len(), 2);
+        assert!(disj_opens.iter().all(|e| !e.definitive_on_expiry));
+    }
+
+    #[test]
+    fn pending_antecedent_and_require_antecedent_false_vacuity() {
+        let props = vec![
+            LtlProperty::new(
+                "next_antecedent_true",
+                next(thunk("p", |s: &SnapshotView<'_>| {
+                    s.obs_bool("n0", "p") == Some(true)
+                }))
+                .implies(pure(true)),
+            ),
+            LtlProperty::new(
+                "always_antecedent_stop_default",
+                always(thunk("ok", |s: &SnapshotView<'_>| {
+                    s.obs_bool("n0", "ok") == Some(true)
+                }))
+                .implies(pure(true)),
+            ),
+            LtlProperty::new(
+                "optional_vacuity",
+                named("never_fires", false).implies(pure(true)),
+            )
+            .require_antecedent(false),
+        ];
+
+        let mut mon = LtlMonitor::new(vec!["n0".into()], props, true);
+        mon.observe("n0", "ok", serde_json::json!(true), 1_000_000, Some(1));
+        mon.observe("n0", "p", serde_json::json!(true), 2_000_000, Some(2));
+        let res = mon.finalize(2_000_000);
+        assert_eq!(res[0].status, LtlPropertyStatus::Pass);
+        assert!(res[0].antecedent_hits >= 1);
+        assert_eq!(res[1].status, LtlPropertyStatus::Pass);
+        assert!(res[1].antecedent_hits >= 1);
+        assert_eq!(res[2].status, LtlPropertyStatus::Pass);
+        assert!(!res[2].require_antecedent);
+    }
+
+    #[test]
+    fn eventually_timeout_proof_preserves_mismatching_facts() {
+        let prop = LtlProperty::new(
+            "recovery_commit_proof",
+            always(|s: &SnapshotView<'_>| {
+                if let Some(commit) = s.obs_i64("driver", "ack_commit") {
+                    named("writer_lost", s.obs_bool("driver", "writer_lost") == Some(true))
+                        .implies(eventually_within(
+                            Duration::from_millis(100),
+                            thunk("recovered", move |s: &SnapshotView<'_>| {
+                                s.obs_i64("store", "recovered_commit") == Some(commit)
+                            }),
+                        ))
+                } else {
+                    pure(true)
+                }
+            }),
+        );
+
+        let mut mon = LtlMonitor::new(vec!["driver".into(), "store".into()], vec![prop], true);
+        mon.observe("driver", "ack_commit", serde_json::json!(7), 10_000_000, Some(1));
+        mon.observe("driver", "writer_lost", serde_json::json!(true), 20_000_000, Some(2));
+        mon.observe("store", "recovered_commit", serde_json::json!(0), 50_000_000, Some(3));
+        mon.advance_time(130_000_000);
+        let res = mon.finalize(130_000_000);
+        assert_eq!(res[0].status, LtlPropertyStatus::Fail);
+        let proof = &res[0].violations[0].proof;
+        assert!(
+            proof
+                .iter()
+                .any(|f| f.key == "obs.recovered_commit" && f.value == serde_json::json!(0)),
+            "expected mismatching recovered_commit=0 fact in timeout proof, got: {proof:?}"
+        );
+    }
+
+    fn monitor(props: Vec<LtlProperty>) -> LtlMonitor {
+        LtlMonitor::new(vec!["n0".into()], props, true)
+    }
+
+    fn tick(mon: &mut LtlMonitor, key: &str, ms: u64) {
+        mon.observe("n0", key, serde_json::json!(ms), ms * 1_000_000, None);
+    }
+
+    fn holds(key: &'static str) -> LtlFormula {
+        thunk(key, move |s: &SnapshotView<'_>| {
+            s.obs_i64("n0", key).is_some()
+        })
+    }
+
+    #[test]
+    fn an_expired_window_never_asks_for_a_wake_in_the_past() {
+        let ms = Duration::from_millis;
+        for outer in [
+            always_within(ms(5), eventually_within(ms(50), holds("p"))),
+            eventually_within(ms(5), eventually_within(ms(50), holds("p"))),
+        ] {
+            let mut mon = monitor(vec![LtlProperty::new("nested", outer)]);
+            tick(&mut mon, "start", 0);
+            let mut wakes = 0;
+            while let Some(wake) = mon.next_wake_ns() {
+                assert!(wake > mon.snapshot().now_ns, "wake {wake} is not ahead");
+                mon.advance_time(wake);
+                wakes += 1;
+                assert!(wakes < 10, "the monitor keeps waking");
+            }
+            assert!(mon.has_any_violation());
+        }
+    }
+
+    #[test]
+    fn expiry_is_definitive_only_without_a_live_nested_candidate() {
+        let ms = Duration::from_millis;
+        let nested = eventually_within(ms(5), eventually_within(ms(50), holds("p")));
+        let mut mon = monitor(vec![LtlProperty::new("nested", nested)]);
+        tick(&mut mon, "start", 0);
+        let opens = mon.drain_obligation_events();
+        assert!(!opens.is_empty());
+        assert!(opens.iter().all(|e| !e.definitive_on_expiry), "{opens:?}");
+        tick(&mut mon, "p", 20);
+        assert_eq!(mon.finalize(20_000_000)[0].status, LtlPropertyStatus::Pass);
+    }
+
+    #[test]
+    fn until_and_release_stay_bounded_while_they_only_learn_facts() {
+        let mut mon = monitor(vec![
+            LtlProperty::new("until", until(holds("k"), holds("never")))
+                .max_pending_residuals(Some(8)),
+            LtlProperty::new("release", release(holds("never"), holds("k")))
+                .max_pending_residuals(Some(8)),
+        ]);
+        for i in 1..=2_000 {
+            tick(&mut mon, "k", i);
+        }
+        assert!(!mon.has_any_violation());
+        let res = mon.finalize(2_000_000_000);
+        assert_eq!(res[0].status, LtlPropertyStatus::Fail);
+        assert!(!res[0].violations[0].summary.contains("exhausted"));
+        assert_eq!(res[1].status, LtlPropertyStatus::Pass);
+    }
+
+    #[test]
+    fn a_violated_always_keeps_one_evaluator_per_window() {
+        let prop = LtlProperty::new(
+            "pairs",
+            always(holds("never").and(eventually_within(Duration::from_secs(9), holds("later")))),
+        )
+        .max_pending_residuals(Some(64));
+        let mut mon = LtlMonitor::new(vec!["n0".into()], vec![prop], false);
+        for i in 1..=20 {
+            tick(&mut mon, "k", i);
+        }
+        // One violation per step, never one per duplicated evaluator, and no
+        // growth beyond the twenty obligations that are really open.
+        let res = mon.results(20_000_000);
+        assert_eq!(res[0].violations.len(), 20);
+        assert!(
+            res[0]
+                .violations
+                .iter()
+                .all(|v| !v.summary.contains("exhausted"))
+        );
+    }
+
+    #[test]
+    fn budget_cutoff_leaves_undetermined_properties_inconclusive() {
+        let props = || {
+            vec![
+                LtlProperty::new("open_antecedent", always(pure(true)).implies(pure(false))),
+                LtlProperty::new(
+                    "open_alternative",
+                    next(pure(false))
+                        .implies(pure(false))
+                        .or(eventually(pure(false))),
+                ),
+                LtlProperty::new("already_false", pure(false).and(eventually(pure(false)))),
+            ]
+        };
+        let statuses = |cutoff: bool| {
+            let mut mon = monitor(props());
+            tick(&mut mon, "k", 1);
+            mon.finalize_with_cutoff(1_000_000, cutoff)
+                .into_iter()
+                .map(|r| r.status)
+                .collect::<Vec<_>>()
+        };
+        use LtlPropertyStatus::{Fail, Inconclusive};
+        assert_eq!(statuses(true), [Inconclusive, Inconclusive, Fail]);
+        assert_eq!(statuses(false), [Fail, Fail, Fail]);
+    }
 }

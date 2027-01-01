@@ -7,7 +7,7 @@
 //! residuals and [`ClusterSnapshot`] state directly to child branches without
 //! replaying from `t = 0`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 
@@ -16,8 +16,8 @@ use crate::{Event, Trace};
 
 use super::dsl::{LtlProperty, RustDomain, ThunkFn};
 use super::engine::{
-    Evaluator, EventuallyViolation, Formula, Residual, StopDefault, Syntax, UntilViolation, Value,
-    Violation, stop_default,
+    EvalError, Evaluator, EventuallyViolation, Formula, Residual, StopDefault, Syntax,
+    UntilViolation, Value, Violation, stop_default, stop_default_antecedent_hits,
 };
 use super::snapshot::{
     ClusterSnapshot, SnapshotEvent, VirtualTime, decode_guest_event, decode_net_event,
@@ -43,6 +43,7 @@ pub struct ObligationEvent {
     pub obligation_hash: u64,
     pub at_ns: u64,
     pub deadline_ns: Option<u64>,
+    pub definitive_on_expiry: bool,
     pub scenario: Option<String>,
     pub opened: bool,
 }
@@ -64,7 +65,7 @@ struct ActiveProperty {
     antecedent_hits: u64,
     steps_evaluated: usize,
     violations: Vec<LtlViolation>,
-    active_obligations: BTreeSet<u64>,
+    active_obligations: BTreeMap<u64, (Option<u64>, bool)>,
     seen_obligations: BTreeSet<u64>,
     new_obligations: Vec<ObligationFrontier>,
     obligation_events: Vec<ObligationEvent>,
@@ -112,7 +113,7 @@ impl LtlMonitor {
                 antecedent_hits: 0,
                 steps_evaluated: 0,
                 violations: Vec::new(),
-                active_obligations: BTreeSet::new(),
+                active_obligations: BTreeMap::new(),
                 seen_obligations: BTreeSet::new(),
                 new_obligations: Vec::new(),
                 obligation_events: Vec::new(),
@@ -165,6 +166,13 @@ impl LtlMonitor {
             .iter()
             .filter_map(|p| p.residual.as_ref()?.next_deadline().map(|t| t.0))
             .min()
+    }
+
+    /// First instant at which [`Self::advance_time`] can expire an obligation.
+    /// Bounds are inclusive, so a monitor woken at the deadline itself would
+    /// find nothing to do and ask for the same instant again.
+    pub fn next_wake_ns(&self) -> Option<u64> {
+        self.next_deadline_ns().map(|d| d.saturating_add(1))
     }
 
     /// Drain newly opened pending obligations (`OrEventually` / `Until` / active
@@ -354,22 +362,28 @@ impl LtlMonitor {
             self.finalized = true;
             let cutoff = VirtualTime(final_ns);
             for prop in &mut self.properties {
-                if let Some(res) = prop.residual.take()
-                    && !(self.stop_on_first_violation && !prop.violations.is_empty())
-                    && let Some(StopDefault::False(violation)) = stop_default(&res, cutoff)
-                {
-                    if budget_cutoff && violation.is_budget_cutoff_only(cutoff) {
-                        if prop.violations.is_empty() {
-                            prop.inconclusive = true;
+                if let Some(res) = prop.residual.take() {
+                    prop.antecedent_hits = prop
+                        .antecedent_hits
+                        .saturating_add(stop_default_antecedent_hits(&res, cutoff));
+                    if !(self.stop_on_first_violation && !prop.violations.is_empty())
+                        && let Some(StopDefault::False(violation)) = stop_default(&res, cutoff)
+                    {
+                        if budget_cutoff {
+                            // Anything already decided left the residual when it
+                            // was decided, so what remains is undetermined.
+                            if prop.violations.is_empty() {
+                                prop.inconclusive = true;
+                            }
+                        } else {
+                            prop.violations.push(build_violation(
+                                &prop.id,
+                                prop.description.as_deref(),
+                                prop.scenario.as_deref(),
+                                &violation,
+                                cutoff,
+                            ));
                         }
-                    } else {
-                        prop.violations.push(build_violation(
-                            &prop.id,
-                            prop.description.as_deref(),
-                            prop.scenario.as_deref(),
-                            &violation,
-                            cutoff,
-                        ));
                     }
                 }
             }
@@ -397,6 +411,7 @@ impl LtlMonitor {
                     description: p.description.clone(),
                     status,
                     has_implication: p.has_implication,
+                    require_antecedent: p.require_antecedent,
                     antecedent_hits: p.antecedent_hits,
                     steps_evaluated: p.steps_evaluated,
                     end_ns: final_ns,
@@ -515,9 +530,9 @@ impl LtlMonitor {
 
             let mut evaluator = Evaluator::new(&mut thunk)
                 .with_max_pending_residuals(prop.max_pending_residuals);
-            let value = match &prop.residual {
-                None => evaluator.evaluate(&prop.formula, time).unwrap(),
-                Some(res) => evaluator.step(res, time).unwrap(),
+            let eval_res = match &prop.residual {
+                None => evaluator.evaluate(&prop.formula, time),
+                Some(res) => evaluator.step(res, time),
             };
             let ant_hits = evaluator.antecedent_hits();
             if saw_dynamic_implication {
@@ -525,19 +540,32 @@ impl LtlMonitor {
             }
             prop.antecedent_hits = prop.antecedent_hits.saturating_add(ant_hits);
 
+            let value = match eval_res {
+                Ok(v) => v,
+                Err(EvalError::ResourceExhausted { limit, active }) => {
+                    let violation = Violation::ResourceExhausted {
+                        time,
+                        limit,
+                        active,
+                    };
+                    prop.violations.push(build_violation(
+                        &prop.id,
+                        prop.description.as_deref(),
+                        prop.scenario.as_deref(),
+                        &violation,
+                        time,
+                    ));
+                    close_all_obligations(prop, time);
+                    prop.residual = None;
+                    prop.terminated = true;
+                    continue;
+                }
+                Err(EvalError::Thunk(never)) => match never {},
+            };
+
             match value {
                 Value::True(_) => {
-                    for closed in std::mem::take(&mut prop.active_obligations) {
-                        prop.obligation_events.push(ObligationEvent {
-                            property_id: prop.id.clone(),
-                            property_hash: prop.property_hash,
-                            obligation_hash: closed,
-                            at_ns: time.0,
-                            deadline_ns: None,
-                            scenario: prop.scenario.clone(),
-                            opened: false,
-                        });
-                    }
+                    close_all_obligations(prop, time);
                     prop.residual = None;
                     prop.terminated = true;
                 }
@@ -549,67 +577,86 @@ impl LtlMonitor {
                         &violation,
                         time,
                     ));
-                    prop.residual = next_residual;
-                    if stop_on_first || prop.residual.is_none() {
-                        for closed in std::mem::take(&mut prop.active_obligations) {
-                            prop.obligation_events.push(ObligationEvent {
-                                property_id: prop.id.clone(),
-                                property_hash: prop.property_hash,
-                                obligation_hash: closed,
-                                at_ns: time.0,
-                                deadline_ns: None,
-                                scenario: prop.scenario.clone(),
-                                opened: false,
-                            });
-                        }
+                    if stop_on_first || next_residual.is_none() {
+                        close_all_obligations(prop, time);
+                        prop.residual = None;
                         prop.terminated = true;
+                    } else if let Some(next_residual) = next_residual {
+                        sync_active_obligations(prop, &next_residual, time);
+                        prop.residual = Some(next_residual);
                     }
                 }
                 Value::Residual(next_residual) => {
-                    let current: BTreeSet<u64> = next_residual
-                        .active_obligation_hashes()
-                        .into_iter()
-                        .collect();
-                    let next_deadline = next_residual.next_deadline().map(|t| t.0);
-                    for &ob_hash in &current {
-                        if prop.seen_obligations.insert(ob_hash) {
-                            prop.new_obligations.push(ObligationFrontier {
-                                property_hash: prop.property_hash,
-                                obligation_hash: ob_hash,
-                                at_ns: time.0,
-                            });
-                        }
-                        if !prop.active_obligations.contains(&ob_hash) {
-                            prop.obligation_events.push(ObligationEvent {
-                                property_id: prop.id.clone(),
-                                property_hash: prop.property_hash,
-                                obligation_hash: ob_hash,
-                                at_ns: time.0,
-                                deadline_ns: next_deadline,
-                                scenario: prop.scenario.clone(),
-                                opened: true,
-                            });
-                        }
-                    }
-                    for &prev in &prop.active_obligations {
-                        if !current.contains(&prev) {
-                            prop.obligation_events.push(ObligationEvent {
-                                property_id: prop.id.clone(),
-                                property_hash: prop.property_hash,
-                                obligation_hash: prev,
-                                at_ns: time.0,
-                                deadline_ns: None,
-                                scenario: prop.scenario.clone(),
-                                opened: false,
-                            });
-                        }
-                    }
-                    prop.active_obligations = current;
+                    sync_active_obligations(prop, &next_residual, time);
                     prop.residual = Some(next_residual);
                 }
             }
         }
     }
+}
+
+fn close_all_obligations(prop: &mut ActiveProperty, time: VirtualTime) {
+    for closed in std::mem::take(&mut prop.active_obligations).into_keys() {
+        prop.obligation_events.push(ObligationEvent {
+            property_id: prop.id.clone(),
+            property_hash: prop.property_hash,
+            obligation_hash: closed,
+            at_ns: time.0,
+            deadline_ns: None,
+            definitive_on_expiry: false,
+            scenario: prop.scenario.clone(),
+            opened: false,
+        });
+    }
+}
+
+fn sync_active_obligations(
+    prop: &mut ActiveProperty,
+    next_residual: &Residual<RustDomain>,
+    time: VirtualTime,
+) {
+    let current: BTreeMap<u64, (Option<u64>, bool)> = next_residual
+        .active_obligations()
+        .into_iter()
+        .map(|o| (o.hash, (o.deadline.map(|t| t.0), o.definitive_on_expiry)))
+        .collect();
+    for (&ob_hash, &(deadline_ns, definitive_on_expiry)) in &current {
+        if prop.seen_obligations.insert(ob_hash) {
+            prop.new_obligations.push(ObligationFrontier {
+                property_hash: prop.property_hash,
+                obligation_hash: ob_hash,
+                at_ns: time.0,
+            });
+        }
+        let prev_meta = prop.active_obligations.get(&ob_hash).copied();
+        if prev_meta != Some((deadline_ns, definitive_on_expiry)) {
+            prop.obligation_events.push(ObligationEvent {
+                property_id: prop.id.clone(),
+                property_hash: prop.property_hash,
+                obligation_hash: ob_hash,
+                at_ns: time.0,
+                deadline_ns,
+                definitive_on_expiry,
+                scenario: prop.scenario.clone(),
+                opened: true,
+            });
+        }
+    }
+    for &prev in prop.active_obligations.keys() {
+        if !current.contains_key(&prev) {
+            prop.obligation_events.push(ObligationEvent {
+                property_id: prop.id.clone(),
+                property_hash: prop.property_hash,
+                obligation_hash: prev,
+                at_ns: time.0,
+                deadline_ns: None,
+                definitive_on_expiry: false,
+                scenario: prop.scenario.clone(),
+                opened: false,
+            });
+        }
+    }
+    prop.active_obligations = current;
 }
 
 fn format_formula(f: &Formula<RustDomain>) -> String {
@@ -625,7 +672,13 @@ fn format_formula(f: &Formula<RustDomain>) -> String {
         Formula::And(l, r) => format!("({} && {})", format_formula(l), format_formula(r)),
         Formula::Or(l, r) => format!("({} || {})", format_formula(l), format_formula(r)),
         Formula::Implies(l, r) => format!("({} -> {})", format_formula(l), format_formula(r)),
-        Formula::Next(sub) => format!("next({})", format_formula(sub)),
+        Formula::Next { subformula, strong } => {
+            if *strong {
+                format!("strong_next({})", format_formula(subformula))
+            } else {
+                format!("next({})", format_formula(subformula))
+            }
+        }
         Formula::Always(sub, None) => format!("always({})", format_formula(sub)),
         Formula::Always(sub, Some(d)) => format!("always[{d}]({})", format_formula(sub)),
         Formula::Eventually(sub, None) => format!("eventually({})", format_formula(sub)),
@@ -692,6 +745,21 @@ fn describe_violation(
             push_unique_facts(proof, &state.facts);
             (*time, *time, format!("{condition} was false at {time}"))
         }
+        Violation::NextEnded {
+            subformula,
+            start,
+            state,
+        } => {
+            push_unique_facts(proof, &state.facts);
+            (
+                *start,
+                fallback,
+                format!(
+                    "strong_next({}) opened at {start} had no subsequent step before trace ended at {fallback}",
+                    format_formula(subformula)
+                ),
+            )
+        }
         Violation::ResourceExhausted {
             time,
             limit,
@@ -710,67 +778,75 @@ fn describe_violation(
             subformula,
             start,
             reason,
+            state,
             ..
-        } => match reason {
-            EventuallyViolation::TimedOut(at) => (
-                *start,
-                *at,
-                format!(
-                    "eventually({}) opened at {start} timed out by {at}",
-                    format_formula(subformula)
+        } => {
+            push_unique_facts(proof, &state.facts);
+            match reason {
+                EventuallyViolation::TimedOut(at) => (
+                    *start,
+                    *at,
+                    format!(
+                        "eventually({}) opened at {start} timed out by {at}",
+                        format_formula(subformula)
+                    ),
                 ),
-            ),
-            EventuallyViolation::TraceEnded => (
-                *start,
-                fallback,
-                format!(
-                    "eventually({}) opened at {start} never held before trace ended at {fallback}",
-                    format_formula(subformula)
+                EventuallyViolation::TraceEnded => (
+                    *start,
+                    fallback,
+                    format!(
+                        "eventually({}) opened at {start} never held before trace ended at {fallback}",
+                        format_formula(subformula)
+                    ),
                 ),
-            ),
-        },
+            }
+        }
         Violation::Until {
             left,
             right,
             start,
             reason,
+            state,
             ..
-        } => match reason {
-            UntilViolation::LeftViolated {
-                time,
-                left_violation,
-            } => {
-                let (_, _, l_msg) =
-                    describe_violation(left_violation, *time, proof, derived_scenario);
-                (
+        } => {
+            push_unique_facts(proof, &state.facts);
+            match reason {
+                UntilViolation::LeftViolated {
+                    time,
+                    left_violation,
+                } => {
+                    let (_, _, l_msg) =
+                        describe_violation(left_violation, *time, proof, derived_scenario);
+                    (
+                        *start,
+                        *time,
+                        format!(
+                            "until({}, {}) opened at {start} failed at {time}: {l_msg}",
+                            format_formula(left),
+                            format_formula(right)
+                        ),
+                    )
+                }
+                UntilViolation::TimedOut(at) => (
                     *start,
-                    *time,
+                    *at,
                     format!(
-                        "until({}, {}) opened at {start} failed at {time}: {l_msg}",
+                        "until({}, {}) opened at {start} timed out by {at}",
                         format_formula(left),
                         format_formula(right)
                     ),
-                )
+                ),
+                UntilViolation::TraceEnded => (
+                    *start,
+                    fallback,
+                    format!(
+                        "until({}, {}) opened at {start} never resolved before trace ended at {fallback}",
+                        format_formula(left),
+                        format_formula(right)
+                    ),
+                ),
             }
-            UntilViolation::TimedOut(at) => (
-                *start,
-                *at,
-                format!(
-                    "until({}, {}) opened at {start} timed out by {at}",
-                    format_formula(left),
-                    format_formula(right)
-                ),
-            ),
-            UntilViolation::TraceEnded => (
-                *start,
-                fallback,
-                format!(
-                    "until({}, {}) opened at {start} never resolved before trace ended at {fallback}",
-                    format_formula(left),
-                    format_formula(right)
-                ),
-            ),
-        },
+        }
         Violation::Always {
             violation,
             start,

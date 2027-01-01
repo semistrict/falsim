@@ -884,6 +884,23 @@ analysis. The runner rejects the old live handlers and `autoStart` so that
 test code cannot silently go missing. Use `signal` for trace annotations and
 exploration warmup. Replace explicit `vsock://` URLs with `http://falsim`.
 
+### Temporal properties from inside a guest
+
+A guest can check properties that span time, such as "an acknowledged write
+is readable within 300 ms of losing its writer". Three operations are shared
+by the Rust, Python and TypeScript guest SDKs:
+
+| Operation     | Purpose                                                                                                    |
+| ------------- | ---------------------------------------------------------------------------------------------------------- |
+| `sim.feed`    | Read crashes, partitions, disk faults, signals and observations in one order, or park until a cluster time. |
+| `sim.observe` | Add a value from the test to that order.                                                                   |
+| `sim.ltl`     | Report pending obligations, violations and final verdicts to the host.                                     |
+
+Rust tests normally use `falsim_test::ltl::GuestMonitor`, which drives all
+three from properties written as closures. See the
+[recovery example](../examples/ltl-recovery-rust/README.md). The host fails
+a run whose registered monitor never finishes, so a dead driver cannot pass.
+
 ### Snapshot reuse
 
 `runFalsimForkSuite({ compose, cache: true })` caches the first branch-list fork.

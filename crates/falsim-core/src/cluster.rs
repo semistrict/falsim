@@ -7287,7 +7287,7 @@ impl InMemoryJudgeObserver {
         };
         out.extend(
             self.guest_ltl
-                .finalize(end_ns, budget_cutoff, &self.node_names),
+                .finalize(end_ns, budget_cutoff, &self.sim_events, &self.node_names),
         );
         out
     }
@@ -7563,7 +7563,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
         let ltl_wake = self
             .ltl
             .as_ref()
-            .and_then(falsim_trace::ltl::LtlMonitor::next_deadline_ns);
+            .and_then(falsim_trace::ltl::LtlMonitor::next_wake_ns);
         [feed_wake, ltl_wake].into_iter().flatten().min()
     }
 
@@ -12199,6 +12199,13 @@ mod keyframe_file_tests {
 
         // Branch 2 never heals; advancing slice time past the 700ms deadline triggers fail-fast.
         let mut branch_timeout = root.clone_for_branch();
+        // An idle cluster jumps straight to the requested wake, so that instant
+        // must expire the inclusive bound instead of asking for it again.
+        let mut idle = root.clone_for_branch();
+        assert_eq!(idle.next_wake_ns(), Some(700_000_001));
+        idle.on_clock_advance(700_000_001);
+        assert!(idle.stop());
+        assert_eq!(idle.next_wake_ns(), None);
         branch_timeout.node_slice_time(0, 750_000_000);
         assert!(branch_timeout.stop());
         let fail_res = branch_timeout.finalize_ltl(750_000_000);

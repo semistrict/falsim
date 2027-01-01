@@ -1,4 +1,4 @@
-//! Host-side deterministic event feed (`POST /sim/events`, `POST /sim/observe`)
+//! Host-side deterministic event feed (`POST /sim/feed`, `POST /sim/observe`)
 //! and guest-driven LTL reporting (`POST /sim/ltl`) shared across both
 //! `ClusterSession` (`falsim run` / `falsim test` / `falsim serve`) and
 //! `WarmCluster` (`falsim explore` / local and Hotbed workers).
@@ -23,15 +23,15 @@ use serde_json::{Value, json};
 /// silently dropping events).
 pub(crate) const MAX_SIM_EVENTS: usize = 65_536;
 
-/// Default maximum events returned in a single `POST /sim/events` response.
+/// Default maximum events returned in a single `POST /sim/feed` response.
 pub(crate) const DEFAULT_MAX_EVENTS_BATCH: usize = 256;
 
-/// Hard upper bound on a single `POST /sim/events` batch to keep HTTP responses
+/// Hard upper bound on a single `POST /sim/feed` batch to keep HTTP responses
 /// bounded.
 pub(crate) const MAX_EVENTS_BATCH: usize = 2048;
 
 /// One deterministically ordered cluster infrastructure or guest observation
-/// event delivered to an in-guest driver via `POST http://falsim/sim/events`.
+/// event delivered to an in-guest driver via `POST http://falsim/sim/feed`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct SimEvent {
     /// Strictly monotonic 1-based sequence number. Repeated events always
@@ -55,7 +55,7 @@ pub(crate) struct SimEventGap {
     pub first_available_seq: u64,
 }
 
-/// A parked `POST http://falsim/sim/events` long-poll waiting for either a new
+/// A parked `POST http://falsim/sim/feed` long-poll waiting for either a new
 /// event (`seq > since_seq`) or canonical virtual time `wait_until_ns`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ParkedEventWaiter {
@@ -82,9 +82,7 @@ pub(crate) struct SimEventLog {
     first_available_seq: u64,
     max_retained: usize,
     events: VecDeque<SimEvent>,
-    #[serde(default)]
     waiters: Vec<ParkedEventWaiter>,
-    #[serde(default)]
     last_clock_ns: u64,
 }
 
@@ -112,6 +110,34 @@ impl SimEventLog {
 
     pub(crate) fn latest_seq(&self) -> u64 {
         self.next_seq.saturating_sub(1)
+    }
+
+    /// Rejects restored state that could not have come from a live log.
+    pub(crate) fn validate(&self, node_count: usize) -> Result<(), String> {
+        let first = self.events.front().map_or(self.next_seq, |e| e.seq);
+        let contiguous = self.events.iter().zip(first..).all(|(e, seq)| e.seq == seq);
+        if self.max_retained == 0
+            || self.events.len() > self.max_retained
+            || first != self.first_available_seq
+            || !contiguous
+            || first.checked_add(self.events.len() as u64) != Some(self.next_seq)
+        {
+            return Err("event feed sequence numbers are inconsistent".to_string());
+        }
+        match self.waiters.iter().find(|w| w.node >= node_count) {
+            Some(w) => Err(format!("event feed waiter references node {}", w.node)),
+            None => Ok(()),
+        }
+    }
+
+    /// True once a consumer that acknowledged `acked_seq` has seen every event
+    /// stamped at or before `cluster_ns`.
+    fn consumed_through(&self, acked_seq: u64, cluster_ns: u64) -> bool {
+        self.gap_for(acked_seq).is_none()
+            && self
+                .events
+                .iter()
+                .all(|e| e.seq <= acked_seq || e.cluster_ns > cluster_ns)
     }
 
     /// Appends one event, preserving repeated occurrences with unique monotonic
@@ -373,7 +399,7 @@ impl SimEventLog {
         }
     }
 
-    /// Builds a `POST /sim/events` response immediately if events/gap/deadline
+    /// Builds a `POST /sim/feed` response immediately if events/gap/deadline
     /// are already ready; otherwise returns `None` (caller should park the
     /// waiter).
     pub(crate) fn try_poll_now(
@@ -467,16 +493,17 @@ impl SimEventLog {
 /// Active obligation reported by an in-guest LTL driver so the host can:
 /// 1. emit `Point::LtlObligation` coverage feedback,
 /// 2. schedule high-priority targeted fault forks while recovery is pending, and
-/// 3. detect budget cutoffs (`Inconclusive`) or expired deadlines if the branch
-///    stops before the guest finalizes.
+/// 3. classify the property if the branch stops before the guest finalizes.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OpenGuestObligation {
-    pub(crate) node: usize,
-    pub(crate) property_id: String,
-    pub(crate) obligation_hash: u64,
-    pub(crate) onset_ns: u64,
-    pub(crate) deadline_ns: Option<u64>,
-    pub(crate) scenario: Option<String>,
+    property_id: String,
+    obligation_hash: u64,
+    onset_ns: u64,
+    deadline_ns: Option<u64>,
+    /// Whether missing the deadline alone fails the property. False for one
+    /// alternative of an `or`, where another can still hold.
+    definitive_on_expiry: bool,
+    scenario: Option<String>,
 }
 
 /// High-priority targeted fork trigger emitted whenever a guest driver opens a
@@ -488,39 +515,80 @@ pub(crate) struct ObligationTrigger {
     pub(crate) at_ns: u64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct RegisteredPropMeta {
+fn required_antecedent() -> bool {
+    true
+}
+
+/// One property declared by `action: "register"`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct RegisteredProperty {
+    id: String,
+    #[serde(default)]
     description: Option<String>,
+    #[serde(default)]
     scenario: Option<String>,
+    #[serde(default)]
     has_implication: bool,
+    #[serde(default = "required_antecedent")]
+    require_antecedent: bool,
+}
+
+impl RegisteredProperty {
+    fn result(
+        &self,
+        status: LtlPropertyStatus,
+        end_ns: u64,
+        violations: Vec<LtlViolation>,
+    ) -> LtlPropertyResult {
+        LtlPropertyResult {
+            id: self.id.clone(),
+            description: self.description.clone(),
+            status,
+            has_implication: self.has_implication,
+            require_antecedent: self.require_antecedent,
+            antecedent_hits: 0,
+            steps_evaluated: 0,
+            end_ns,
+            violations,
+        }
+    }
+}
+
+/// A registered monitor that has not finished. A finished one is removed, so
+/// a later monitor on the same node is checked for liveness in its own right.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct LiveMonitor {
+    node: usize,
+    properties: BTreeMap<String, RegisteredProperty>,
+    /// Keyed by `(property_id, obligation_hash)`.
+    open: Vec<OpenGuestObligation>,
+    /// Last feed event whose verdicts this monitor has already reported.
+    acked_seq: u64,
 }
 
 /// Host-side tracker for guest-owned live LTL properties reported over
 /// `POST http://falsim/sim/ltl`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct GuestLtlTracker {
-    #[serde(default)]
-    registered_nodes: BTreeSet<usize>,
-    #[serde(default)]
-    finalized_nodes: BTreeSet<usize>,
-    #[serde(default)]
-    registered_props: BTreeMap<String, RegisteredPropMeta>,
-    #[serde(default)]
-    open_obligations: BTreeMap<String, OpenGuestObligation>,
-    #[serde(default)]
+    last_monitor: u64,
+    live: BTreeMap<u64, LiveMonitor>,
     seen_obligations: BTreeSet<(u64, u64)>,
-    #[serde(default)]
     new_obligations: Vec<ObligationFrontier>,
-    #[serde(default)]
     obligation_triggers: Vec<ObligationTrigger>,
-    #[serde(default)]
     results: BTreeMap<String, LtlPropertyResult>,
-    #[serde(default)]
     fail_fast_triggered: bool,
 }
 
-fn open_obligation_key(node: usize, property_id: &str, obligation_hash: u64) -> String {
-    format!("{node}:{property_id}:{obligation_hash}")
+fn required_str<'a>(body: &'a Value, action: &str, key: &str) -> Result<&'a str, String> {
+    body.get(key)
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("{action} requires string field {key:?}"))
+}
+
+fn required_u64(body: &Value, action: &str, key: &str) -> Result<u64, String> {
+    body.get(key)
+        .and_then(Value::as_u64)
+        .ok_or_else(|| format!("{action} requires unsigned integer field {key:?}"))
 }
 
 impl GuestLtlTracker {
@@ -543,13 +611,50 @@ impl GuestLtlTracker {
         std::mem::take(&mut self.obligation_triggers)
     }
 
-    pub(crate) fn is_active(&self) -> bool {
-        !self.registered_nodes.is_empty()
-            || !self.results.is_empty()
-            || !self.open_obligations.is_empty()
+    /// Rejects restored state that could not have come from a live tracker.
+    pub(crate) fn validate(&self, node_count: usize) -> Result<(), String> {
+        for (id, monitor) in &self.live {
+            if *id > self.last_monitor || monitor.node >= node_count {
+                return Err(format!("LTL monitor {id} on node {} is invalid", monitor.node));
+            }
+            if let Some(ob) = monitor
+                .open
+                .iter()
+                .find(|ob| !monitor.properties.contains_key(&ob.property_id))
+            {
+                return Err(format!(
+                    "LTL monitor {id} has an obligation for unregistered property {:?}",
+                    ob.property_id
+                ));
+            }
+        }
+        Ok(())
     }
 
-    /// Handles one `POST http://falsim/sim/ltl` payload from `src_node`.
+    /// Resolves the live monitor a message belongs to. A caller that runs one
+    /// monitor per node can omit `monitor`.
+    fn monitor_id(&self, src_node: usize, action: &str, body: &Value) -> Result<u64, String> {
+        let on_node = |id: &u64| self.live.get(id).is_some_and(|m| m.node == src_node);
+        if body.get("monitor").is_some_and(|m| !m.is_null()) {
+            let id = required_u64(body, action, "monitor")?;
+            return if on_node(&id) {
+                Ok(id)
+            } else {
+                Err(format!("{action}: monitor {id} is not live on this node"))
+            };
+        }
+        let mut ids = self.live.keys().copied().filter(|id| on_node(id));
+        match (ids.next(), ids.next()) {
+            (Some(id), None) => Ok(id),
+            (None, _) => Err(format!("{action} requires a registered monitor")),
+            (Some(_), Some(_)) => Err(format!(
+                "{action} requires \"monitor\" when a node has several live monitors"
+            )),
+        }
+    }
+
+    /// Handles one `POST http://falsim/sim/ltl` payload from `src_node`. An
+    /// error leaves the tracker unchanged.
     pub(crate) fn handle_action(
         &mut self,
         src_node: usize,
@@ -560,212 +665,212 @@ impl GuestLtlTracker {
             .get("action")
             .and_then(Value::as_str)
             .ok_or_else(|| "sim/ltl requires string field \"action\"".to_string())?;
-        match action {
-            "register" => {
-                self.registered_nodes.insert(src_node);
-                if let Some(props) = body.get("properties").and_then(Value::as_array) {
-                    for item in props {
-                        if let Some(id) = item.get("id").and_then(Value::as_str) {
-                            let meta = self.registered_props.entry(id.to_string()).or_default();
-                            if let Some(d) = item.get("description").and_then(Value::as_str) {
-                                meta.description = Some(d.to_string());
-                            }
-                            if let Some(sc) = item.get("scenario").and_then(Value::as_str) {
-                                meta.scenario = Some(sc.to_string());
-                            }
-                            if let Some(imp) = item.get("has_implication").and_then(Value::as_bool)
-                            {
-                                meta.has_implication = imp;
-                            }
-                        }
-                    }
+        if action == "register" {
+            let declared = body
+                .get("properties")
+                .ok_or_else(|| "register requires \"properties\" array".to_string())?;
+            let declared: Vec<RegisteredProperty> = serde_json::from_value(declared.clone())
+                .map_err(|e| format!("invalid register properties: {e}"))?;
+            let mut properties = BTreeMap::new();
+            for prop in declared {
+                if let Some(dup) = properties.insert(prop.id.clone(), prop) {
+                    return Err(format!("register repeats property {:?}", dup.id));
                 }
-                Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
+            }
+            self.last_monitor += 1;
+            self.live.insert(
+                self.last_monitor,
+                LiveMonitor {
+                    node: src_node,
+                    properties,
+                    open: Vec::new(),
+                    acked_seq: 0,
+                },
+            );
+            return Ok(json!({
+                "ok": true,
+                "cluster_ns": cluster_ns,
+                "monitor": self.last_monitor,
+            }));
+        }
+
+        let id = self.monitor_id(src_node, action, body)?;
+        let monitor = self.live.get_mut(&id).expect("live monitor");
+        match action {
+            "ack" => {
+                let seq = required_u64(body, action, "seq")?;
+                monitor.acked_seq = monitor.acked_seq.max(seq);
             }
             "obligation_open" => {
-                let property_id = body
-                    .get("property_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "obligation_open requires \"property_id\"".to_string())?
-                    .to_string();
-                let obligation_hash = body
-                    .get("obligation_hash")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(|| hash_str(&property_id));
-                let onset_ns = body
-                    .get("onset_ns")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(cluster_ns);
-                let deadline_ns = body.get("deadline_ns").and_then(Value::as_u64);
-                let scenario = body
-                    .get("scenario")
-                    .and_then(Value::as_str)
-                    .map(str::to_string);
-                let property_hash = hash_str(&property_id);
-                if self
-                    .seen_obligations
-                    .insert((property_hash, obligation_hash))
-                {
-                    self.new_obligations.push(ObligationFrontier {
-                        property_hash,
-                        obligation_hash,
-                        at_ns: onset_ns,
-                    });
+                let property_id = required_str(body, action, "property_id")?;
+                if !monitor.properties.contains_key(property_id) {
+                    return Err(format!("{action}: unregistered property {property_id:?}"));
                 }
-                self.obligation_triggers.push(ObligationTrigger {
-                    property_id: property_id.clone(),
-                    scenario: scenario.clone(),
-                    at_ns: onset_ns,
-                });
-                self.open_obligations.insert(
-                    open_obligation_key(src_node, &property_id, obligation_hash),
-                    OpenGuestObligation {
-                        node: src_node,
-                        property_id,
-                        obligation_hash,
-                        onset_ns,
-                        deadline_ns,
-                        scenario,
-                    },
-                );
-                Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
+                let property_hash = hash_str(property_id);
+                let obligation = OpenGuestObligation {
+                    property_id: property_id.to_string(),
+                    obligation_hash: required_u64(body, action, "obligation_hash")?,
+                    onset_ns: body
+                        .get("onset_ns")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(cluster_ns),
+                    deadline_ns: body.get("deadline_ns").and_then(Value::as_u64),
+                    definitive_on_expiry: body
+                        .get("definitive_on_expiry")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    scenario: body
+                        .get("scenario")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                };
+                let hash = obligation.obligation_hash;
+                if let Some(live) = monitor
+                    .open
+                    .iter_mut()
+                    .find(|o| o.property_id == property_id && o.obligation_hash == hash)
+                {
+                    // A later deadline for the same obligation is an update,
+                    // not a new window to branch from.
+                    *live = obligation;
+                } else {
+                    if self.seen_obligations.insert((property_hash, hash)) {
+                        self.new_obligations.push(ObligationFrontier {
+                            property_hash,
+                            obligation_hash: hash,
+                            at_ns: obligation.onset_ns,
+                        });
+                    }
+                    self.obligation_triggers.push(ObligationTrigger {
+                        property_id: property_id.to_string(),
+                        scenario: obligation.scenario.clone(),
+                        at_ns: obligation.onset_ns,
+                    });
+                    monitor.open.push(obligation);
+                }
             }
             "obligation_close" => {
-                let property_id = body
-                    .get("property_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| "obligation_close requires \"property_id\"".to_string())?
-                    .to_string();
-                let obligation_hash = body
-                    .get("obligation_hash")
-                    .and_then(Value::as_u64)
-                    .unwrap_or_else(|| hash_str(&property_id));
-                self.open_obligations
-                    .remove(&open_obligation_key(src_node, &property_id, obligation_hash));
-                Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
+                let property_id = required_str(body, action, "property_id")?;
+                let hash = required_u64(body, action, "obligation_hash")?;
+                monitor
+                    .open
+                    .retain(|o| o.property_id != property_id || o.obligation_hash != hash);
             }
             "violation" => {
-                let v_val = body
+                let violation = body
                     .get("violation")
                     .ok_or_else(|| "violation requires \"violation\" object".to_string())?;
-                let violation: LtlViolation = serde_json::from_value(v_val.clone())
+                let violation: LtlViolation = serde_json::from_value(violation.clone())
                     .map_err(|e| format!("invalid LtlViolation payload: {e}"))?;
-                let fail_fast = body
+                let prop = monitor
+                    .properties
+                    .get(&violation.property_id)
+                    .ok_or_else(|| {
+                        format!("{action}: unregistered property {:?}", violation.property_id)
+                    })?;
+                let end_ns = violation.violation_ns.max(cluster_ns);
+                let result = prop.result(LtlPropertyStatus::Fail, end_ns, vec![violation]);
+                self.merge_result(result);
+                if body
                     .get("fail_fast")
                     .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                let entry = self
-                    .results
-                    .entry(violation.property_id.clone())
-                    .or_insert_with(|| LtlPropertyResult {
-                        id: violation.property_id.clone(),
-                        description: violation.description.clone(),
-                        status: LtlPropertyStatus::Fail,
-                        has_implication: self
-                            .registered_props
-                            .get(&violation.property_id)
-                            .is_some_and(|m| m.has_implication),
-                        antecedent_hits: 0,
-                        steps_evaluated: 0,
-                        end_ns: cluster_ns,
-                        violations: Vec::new(),
-                    });
-                entry.status = LtlPropertyStatus::Fail;
-                entry.end_ns = entry.end_ns.max(violation.violation_ns).max(cluster_ns);
-                if !entry.violations.contains(&violation) {
-                    entry.violations.push(violation);
-                }
-                if fail_fast {
+                    .unwrap_or(true)
+                {
                     self.fail_fast_triggered = true;
                 }
-                Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
             }
             "finish" => {
-                self.finalized_nodes.insert(src_node);
-                // Clear open obligations owned by this node now that it reported final verdicts.
-                self.open_obligations.retain(|_, ob| ob.node != src_node);
-                let res_val = body
+                let results = body
                     .get("results")
                     .ok_or_else(|| "finish requires \"results\" array".to_string())?;
-                let incoming: Vec<LtlPropertyResult> = serde_json::from_value(res_val.clone())
+                let results: Vec<LtlPropertyResult> = serde_json::from_value(results.clone())
                     .map_err(|e| format!("invalid LtlPropertyResult array: {e}"))?;
-                for res in incoming {
+                let reported: BTreeSet<&String> = results.iter().map(|r| &r.id).collect();
+                if reported.len() != results.len()
+                    || !reported.iter().copied().eq(monitor.properties.keys())
+                {
+                    return Err(format!(
+                        "finish must report each registered property once: expected {:?}, got {:?}",
+                        monitor.properties.keys().collect::<Vec<_>>(),
+                        results.iter().map(|r| &r.id).collect::<Vec<_>>(),
+                    ));
+                }
+                self.live.remove(&id);
+                for res in results {
                     self.merge_result(res);
                 }
-                Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
             }
-            other => Err(format!("unknown sim/ltl action {other:?}")),
+            other => return Err(format!("unknown sim/ltl action {other:?}")),
         }
+        Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
     }
 
     fn merge_result(&mut self, incoming: LtlPropertyResult) {
-        match self.results.get_mut(&incoming.id) {
-            Some(existing) => {
-                if existing.description.is_none() {
-                    existing.description = incoming.description;
-                }
-                existing.has_implication |= incoming.has_implication;
-                existing.antecedent_hits = existing.antecedent_hits.max(incoming.antecedent_hits);
-                existing.steps_evaluated = existing.steps_evaluated.max(incoming.steps_evaluated);
-                existing.end_ns = existing.end_ns.max(incoming.end_ns);
-                for v in incoming.violations {
-                    if !existing.violations.contains(&v) {
-                        existing.violations.push(v);
-                    }
-                }
-                // Preserve Fail above everything else; never let Pass/Inconclusive mask Fail.
-                if !existing.violations.is_empty()
-                    || existing.status == LtlPropertyStatus::Fail
-                    || incoming.status == LtlPropertyStatus::Fail
-                {
-                    existing.status = LtlPropertyStatus::Fail;
-                } else if incoming.status == LtlPropertyStatus::Inconclusive
-                    || existing.status == LtlPropertyStatus::Inconclusive
-                {
-                    existing.status = LtlPropertyStatus::Inconclusive;
-                } else if incoming.status == LtlPropertyStatus::Unmet {
-                    existing.status = LtlPropertyStatus::Unmet;
-                } else {
-                    existing.status = LtlPropertyStatus::Pass;
-                }
-            }
-            None => {
-                self.results.insert(incoming.id.clone(), incoming);
+        use LtlPropertyStatus::{Fail, Inconclusive, Pass, Unmet};
+        let Some(existing) = self.results.get_mut(&incoming.id) else {
+            self.results.insert(incoming.id.clone(), incoming);
+            return;
+        };
+        if existing.description.is_none() {
+            existing.description = incoming.description;
+        }
+        existing.has_implication |= incoming.has_implication;
+        existing.require_antecedent &= incoming.require_antecedent;
+        existing.antecedent_hits = existing.antecedent_hits.max(incoming.antecedent_hits);
+        existing.steps_evaluated = existing.steps_evaluated.max(incoming.steps_evaluated);
+        existing.end_ns = existing.end_ns.max(incoming.end_ns);
+        for v in incoming.violations {
+            if !existing.violations.contains(&v) {
+                existing.violations.push(v);
             }
         }
+        // One monitor that saw the antecedent is enough to meet the property.
+        existing.status = match (existing.status, incoming.status) {
+            (Fail, _) | (_, Fail) => Fail,
+            (Inconclusive, _) | (_, Inconclusive) => Inconclusive,
+            (Unmet, Unmet) => Unmet,
+            _ => Pass,
+        };
     }
 
-    /// Finalizes guest-reported LTL outcomes at the end of a run or branch,
-    /// performing independent host-side driver-liveness detection and
-    /// budget-cutoff `Inconclusive` classification while preserving all real
-    /// failures.
+    /// Finalizes guest-reported LTL outcomes at the end of a run or branch.
+    /// An unfinished monitor fails only for what it has itself observed: an
+    /// obligation is overdue once the monitor has acknowledged every event up
+    /// to the deadline and still holds it open. Otherwise a budget cutoff
+    /// leaves its properties inconclusive, and any other stop means the driver
+    /// died or stalled.
     pub(crate) fn finalize(
         &mut self,
         end_ns: u64,
         budget_cutoff: bool,
+        feed: &SimEventLog,
         node_names: &[String],
     ) -> Vec<LtlPropertyResult> {
-        if !self.is_active() {
-            return Vec::new();
-        }
-        // Any still-open obligation whose deadline already passed is a real failure;
-        // any still-open obligation cut off before its deadline is Inconclusive.
-        let remaining_open: Vec<OpenGuestObligation> =
-            self.open_obligations.values().cloned().collect();
-        for ob in &remaining_open {
-            if let Some(deadline) = ob.deadline_ns
-                && end_ns > deadline
-            {
-                let v = LtlViolation {
+        let unfinished = std::mem::take(&mut self.live);
+        let node_name = |node: usize| {
+            node_names
+                .get(node)
+                .cloned()
+                .unwrap_or_else(|| format!("node{node}"))
+        };
+        for monitor in unfinished.values() {
+            for ob in &monitor.open {
+                let Some(deadline) = ob.deadline_ns.filter(|d| {
+                    ob.definitive_on_expiry
+                        && end_ns > *d
+                        && feed.consumed_through(monitor.acked_seq, *d)
+                }) else {
+                    continue;
+                };
+                let prop = &monitor.properties[&ob.property_id];
+                let node = node_name(monitor.node);
+                let violation = LtlViolation {
                     property_id: ob.property_id.clone(),
-                    description: self
-                        .registered_props
-                        .get(&ob.property_id)
-                        .and_then(|m| m.description.clone()),
+                    description: prop.description.clone(),
                     scenario: ob.scenario.clone(),
                     onset_ns: ob.onset_ns,
                     violation_ns: end_ns,
-                    node: node_names.get(ob.node).cloned(),
+                    node: Some(node.clone()),
                     step: None,
                     summary: format!(
                         "pending obligation opened at {:.3}ms exceeded deadline {:.3}ms (run ended at {:.3}ms)",
@@ -774,101 +879,52 @@ impl GuestLtlTracker {
                         end_ns as f64 / 1_000_000.0,
                     ),
                     proof: vec![LtlFact {
-                        node: node_names
-                            .get(ob.node)
-                            .cloned()
-                            .unwrap_or_else(|| format!("node{}", ob.node)),
+                        node,
                         step: None,
                         ns: ob.onset_ns,
                         key: "ltl.obligation_deadline_ns".to_string(),
                         value: json!(deadline),
                     }],
                 };
-                self.merge_result(LtlPropertyResult {
-                    id: ob.property_id.clone(),
-                    description: v.description.clone(),
-                    status: LtlPropertyStatus::Fail,
-                    has_implication: self
-                        .registered_props
-                        .get(&ob.property_id)
-                        .is_some_and(|m| m.has_implication),
-                    antecedent_hits: 1,
-                    steps_evaluated: 1,
-                    end_ns,
-                    violations: vec![v],
-                });
-            } else if budget_cutoff {
-                self.merge_result(LtlPropertyResult {
-                    id: ob.property_id.clone(),
-                    description: self
-                        .registered_props
-                        .get(&ob.property_id)
-                        .and_then(|m| m.description.clone()),
-                    status: LtlPropertyStatus::Inconclusive,
-                    has_implication: self
-                        .registered_props
-                        .get(&ob.property_id)
-                        .is_some_and(|m| m.has_implication),
-                    antecedent_hits: 1,
-                    steps_evaluated: 1,
-                    end_ns,
-                    violations: Vec::new(),
-                });
+                let mut result = prop.result(LtlPropertyStatus::Fail, end_ns, vec![violation]);
+                result.antecedent_hits = 1;
+                self.merge_result(result);
+            }
+            if budget_cutoff {
+                for prop in monitor.properties.values() {
+                    self.merge_result(prop.result(
+                        LtlPropertyStatus::Inconclusive,
+                        end_ns,
+                        Vec::new(),
+                    ));
+                }
             }
         }
 
-        // Independent host driver-liveness check: if a registered driver node
-        // died, exited, or stalled without calling `finish` (and we were NOT
-        // interrupted solely by a budget cutoff or an already-confirmed fail-fast
-        // violation), fail the branch explicitly so a dead driver can never mask
-        // a violation as Pass.
-        let has_real_failure = self
+        // A confirmed failure can stop the run before its driver finishes, so
+        // only an otherwise clean stop proves the driver itself went missing.
+        let has_failure = self
             .results
             .values()
-            .any(|r| r.status == LtlPropertyStatus::Fail || !r.violations.is_empty());
-        for &node_idx in &self.registered_nodes.clone() {
-            if self.finalized_nodes.contains(&node_idx) {
-                continue;
-            }
-            let node_name = node_names
-                .get(node_idx)
-                .cloned()
-                .unwrap_or_else(|| format!("node{node_idx}"));
-            if budget_cutoff {
-                // Ensure any registered property without a verdict yet is
-                // marked Inconclusive rather than silently omitted.
-                for (id, meta) in self.registered_props.clone() {
-                    if !self.results.contains_key(&id) {
-                        self.results.insert(
-                            id.clone(),
-                            LtlPropertyResult {
-                                id,
-                                description: meta.description,
-                                status: LtlPropertyStatus::Inconclusive,
-                                has_implication: meta.has_implication,
-                                antecedent_hits: 0,
-                                steps_evaluated: 0,
-                                end_ns,
-                                violations: Vec::new(),
-                            },
-                        );
-                    }
-                }
-            } else if !has_real_failure {
-                let v = LtlViolation {
+            .any(|r| r.status == LtlPropertyStatus::Fail);
+        if !budget_cutoff && !has_failure {
+            let nodes: BTreeSet<usize> = unfinished.values().map(|m| m.node).collect();
+            for node in nodes.into_iter().map(node_name) {
+                let description = "registered LTL driver must finalize before stop";
+                let violation = LtlViolation {
                     property_id: "driver_liveness".to_string(),
-                    description: Some("registered LTL driver must finalize before stop".into()),
+                    description: Some(description.to_string()),
                     scenario: Some("driver_not_finalized".to_string()),
                     onset_ns: 0,
                     violation_ns: end_ns,
-                    node: Some(node_name.clone()),
+                    node: Some(node.clone()),
                     step: None,
                     summary: format!(
-                        "LTL driver node {node_name:?} stopped at {:.3}ms without finalizing registered properties",
+                        "LTL driver node {node:?} stopped at {:.3}ms without finalizing registered properties",
                         end_ns as f64 / 1_000_000.0
                     ),
                     proof: vec![LtlFact {
-                        node: node_name,
+                        node,
                         step: None,
                         ns: end_ns,
                         key: "ltl.driver_finalized".to_string(),
@@ -877,13 +933,14 @@ impl GuestLtlTracker {
                 };
                 self.merge_result(LtlPropertyResult {
                     id: "driver_liveness".to_string(),
-                    description: v.description.clone(),
+                    description: Some(description.to_string()),
                     status: LtlPropertyStatus::Fail,
                     has_implication: false,
+                    require_antecedent: false,
                     antecedent_hits: 0,
                     steps_evaluated: 1,
                     end_ns,
-                    violations: vec![v],
+                    violations: vec![violation],
                 });
             }
         }
@@ -951,47 +1008,58 @@ mod tests {
         assert!(woke[0].body["events"].as_array().unwrap().is_empty());
     }
 
-    #[test]
-    fn guest_ltl_tracker_detects_dead_driver_and_preserves_same_tick_fail() {
-        let nodes = vec!["driver".to_string(), "store".to_string()];
+    fn nodes() -> Vec<String> {
+        vec!["driver".to_string(), "store".to_string()]
+    }
 
-        // Case 1: driver registers and stops without finalizing (no budget cutoff) -> driver_liveness FAIL.
-        let mut dead = GuestLtlTracker::default();
-        dead.handle_action(
+    fn register(t: &mut GuestLtlTracker, node: usize, ids: &[&str]) -> u64 {
+        let props: Vec<Value> = ids.iter().map(|id| json!({ "id": id })).collect();
+        t.handle_action(node, 10, &json!({ "action": "register", "properties": props }))
+            .unwrap()["monitor"]
+            .as_u64()
+            .unwrap()
+    }
+
+    fn open(t: &mut GuestLtlTracker, id: &str, hash: u64, deadline: u64, definitive: bool) {
+        t.handle_action(
             0,
-            10,
-            &json!({ "action": "register", "properties": [{ "id": "recovery" }] }),
+            100,
+            &json!({
+                "action": "obligation_open",
+                "property_id": id,
+                "obligation_hash": hash,
+                "onset_ns": 100,
+                "deadline_ns": deadline,
+                "definitive_on_expiry": definitive,
+                "scenario": "writer_loss",
+            }),
         )
         .unwrap();
-        let res_dead = dead.finalize(100, false, &nodes);
-        assert_eq!(res_dead.len(), 1);
-        assert_eq!(res_dead[0].id, "driver_liveness");
-        assert_eq!(res_dead[0].status, LtlPropertyStatus::Fail);
+    }
 
-        // Case 2: budget cutoff while obligation pending before deadline -> Inconclusive,
-        // while a real confirmed failure on another property is preserved as Fail.
+    fn passed(id: &str) -> Value {
+        json!({
+            "id": id, "status": "pass", "has_implication": false,
+            "antecedent_hits": 0, "steps_evaluated": 1, "end_ns": 1, "violations": [],
+        })
+    }
+
+    fn status(results: &[LtlPropertyResult], id: &str) -> LtlPropertyStatus {
+        results.iter().find(|r| r.id == id).unwrap().status
+    }
+
+    #[test]
+    fn dead_driver_fails_and_cutoff_preserves_a_confirmed_failure() {
+        let feed = SimEventLog::default();
+        let mut dead = GuestLtlTracker::default();
+        register(&mut dead, 0, &["recovery"]);
+        let res = dead.finalize(100, false, &feed, &nodes());
+        assert_eq!(res.len(), 1);
+        assert_eq!(status(&res, "driver_liveness"), LtlPropertyStatus::Fail);
+
         let mut cutoff = GuestLtlTracker::default();
-        cutoff
-            .handle_action(
-                0,
-                10,
-                &json!({ "action": "register", "properties": [{ "id": "recovery" }, { "id": "safety" }] }),
-            )
-            .unwrap();
-        cutoff
-            .handle_action(
-                0,
-                100,
-                &json!({
-                    "action": "obligation_open",
-                    "property_id": "recovery",
-                    "obligation_hash": 42,
-                    "onset_ns": 100,
-                    "deadline_ns": 800,
-                    "scenario": "writer_loss",
-                }),
-            )
-            .unwrap();
+        register(&mut cutoff, 0, &["recovery", "safety"]);
+        open(&mut cutoff, "recovery", 42, 800, true);
         cutoff
             .handle_action(
                 0,
@@ -1009,10 +1077,114 @@ mod tests {
                 }),
             )
             .unwrap();
-        let res_cut = cutoff.finalize(400, true, &nodes);
-        let rec = res_cut.iter().find(|r| r.id == "recovery").unwrap();
-        let saf = res_cut.iter().find(|r| r.id == "safety").unwrap();
-        assert_eq!(rec.status, LtlPropertyStatus::Inconclusive);
-        assert_eq!(saf.status, LtlPropertyStatus::Fail);
+        let res = cutoff.finalize(400, true, &feed, &nodes());
+        assert_eq!(status(&res, "recovery"), LtlPropertyStatus::Inconclusive);
+        assert_eq!(status(&res, "safety"), LtlPropertyStatus::Fail);
+    }
+
+    #[test]
+    fn rejected_finish_keeps_the_driver_live() {
+        let mut t = GuestLtlTracker::default();
+        register(&mut t, 0, &["a", "b"]);
+        open(&mut t, "a", 1, 50, true);
+        for body in [
+            json!({ "action": "finish" }),
+            json!({ "action": "finish", "results": "nope" }),
+            json!({ "action": "finish", "results": [passed("a")] }),
+            json!({ "action": "finish", "results": [passed("a"), passed("a")] }),
+            json!({ "action": "finish", "results": [passed("a"), passed("other")] }),
+        ] {
+            let before = serde_json::to_value(&t).unwrap();
+            assert!(t.handle_action(0, 20, &body).is_err(), "{body}");
+            assert_eq!(serde_json::to_value(&t).unwrap(), before, "{body}");
+        }
+        let finish = json!({ "action": "finish", "results": [passed("a"), passed("b")] });
+        t.handle_action(0, 30, &finish).unwrap();
+        let res = t.finalize(100, false, &SimEventLog::default(), &nodes());
+        assert!(res.iter().all(|r| r.status == LtlPropertyStatus::Pass));
+    }
+
+    #[test]
+    fn an_earlier_finish_does_not_exempt_the_next_driver() {
+        let mut t = GuestLtlTracker::default();
+        let first = register(&mut t, 0, &["a"]);
+        let second = register(&mut t, 0, &["b"]);
+        let finish = |id: u64, prop: &str| {
+            json!({ "action": "finish", "monitor": id, "results": [passed(prop)] })
+        };
+        // With two live monitors the sender has to say which one it means.
+        let unnamed = json!({ "action": "finish", "results": [passed("a")] });
+        assert!(t.handle_action(0, 20, &unnamed).is_err());
+        // Another node cannot finish this one's monitor.
+        assert!(t.handle_action(1, 20, &finish(first, "a")).is_err());
+        t.handle_action(0, 20, &finish(first, "a")).unwrap();
+        assert!(t.handle_action(0, 20, &finish(first, "a")).is_err());
+
+        let res = t.clone().finalize(100, false, &SimEventLog::default(), &nodes());
+        assert_eq!(status(&res, "driver_liveness"), LtlPropertyStatus::Fail);
+        t.handle_action(0, 20, &finish(second, "b")).unwrap();
+        let res = t.finalize(100, false, &SimEventLog::default(), &nodes());
+        assert!(res.iter().all(|r| r.status == LtlPropertyStatus::Pass));
+    }
+
+    #[test]
+    fn overdue_obligation_fails_only_when_expiry_decides_it_and_the_feed_was_read() {
+        let mut feed = SimEventLog::default();
+        feed.push_observation(400, "store".into(), None, "recovered".into(), json!(true));
+        feed.push_observation(900, "store".into(), None, "later".into(), json!(true));
+        let run = |definitive: bool, acked: u64| {
+            let mut t = GuestLtlTracker::default();
+            register(&mut t, 0, &["recovery"]);
+            open(&mut t, "recovery", 1, 500, definitive);
+            t.handle_action(0, 0, &json!({ "action": "ack", "seq": acked }))
+                .unwrap();
+            status(&t.finalize(1_000, true, &feed, &nodes()), "recovery")
+        };
+        // The driver never read the event at 400 that might satisfy it.
+        assert_eq!(run(true, 0), LtlPropertyStatus::Inconclusive);
+        assert_eq!(run(true, 1), LtlPropertyStatus::Fail);
+        // One expired alternative of an `or` decides nothing.
+        assert_eq!(run(false, 1), LtlPropertyStatus::Inconclusive);
+    }
+
+    #[test]
+    fn a_moved_deadline_updates_the_obligation_without_a_new_trigger() {
+        let mut feed = SimEventLog::default();
+        feed.note_clock(1_000);
+        let mut t = GuestLtlTracker::default();
+        register(&mut t, 0, &["both"]);
+        open(&mut t, "both", 7, 500, true);
+        assert_eq!(t.drain_obligation_triggers().len(), 1);
+        open(&mut t, "both", 7, 2_000, true);
+        assert!(t.drain_obligation_triggers().is_empty());
+        let res = t.finalize(1_000, true, &feed, &nodes());
+        assert_eq!(status(&res, "both"), LtlPropertyStatus::Inconclusive);
+    }
+
+    #[test]
+    fn restored_state_is_validated() {
+        let mut log = SimEventLog::with_capacity(2);
+        for i in 0..3 {
+            log.push_observation(i, "n".into(), None, "k".into(), json!(i));
+        }
+        assert!(log.validate(1).is_ok());
+        assert!(SimEventLog::default().validate(1).is_ok());
+        let mut skipped = log.clone();
+        skipped.next_seq += 1;
+        assert!(skipped.validate(1).is_err());
+        log.park_waiter(ParkedEventWaiter {
+            barrier_name: "b".into(),
+            node: 1,
+            since_seq: 3,
+            wait_until_ns: Some(9),
+            max_events: 1,
+        });
+        assert!(log.validate(1).is_err());
+        assert!(log.validate(2).is_ok());
+
+        let mut t = GuestLtlTracker::default();
+        register(&mut t, 1, &["a"]);
+        assert!(t.validate(1).is_err());
+        assert!(t.validate(2).is_ok());
     }
 }

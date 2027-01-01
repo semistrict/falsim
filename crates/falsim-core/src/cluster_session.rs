@@ -233,7 +233,7 @@ impl SessionRecorder {
         let ltl_wake = self
             .ltl
             .as_ref()
-            .and_then(falsim_trace::ltl::LtlMonitor::next_deadline_ns);
+            .and_then(falsim_trace::ltl::LtlMonitor::next_wake_ns);
         [feed_wake, ltl_wake].into_iter().flatten().min()
     }
 
@@ -1000,6 +1000,8 @@ struct ValidatedSavedSnapshot {
     consumed_signals: BTreeSet<u64>,
     guest_reports: Vec<serde_json::Value>,
     pending_guest_fork: Vec<ControlSignal>,
+    sim_events: crate::guest_ltl::SimEventLog,
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
 }
 
 /// Ready-to-restore saved snapshot with any legacy v3 inline disk blocks
@@ -1052,6 +1054,7 @@ struct RawSavedSnapshot {
     consumed_signals: BTreeSet<u64>,
     guest_reports_json: Option<String>,
     pending_guest_fork: Vec<ControlSignal>,
+    guest_feed: SavedGuestFeed,
 }
 
 fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSavedSnapshot> {
@@ -1128,6 +1131,12 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
         }
     }
 
+    raw.guest_feed
+        .sim_events
+        .validate(node_count)
+        .and_then(|()| raw.guest_feed.guest_ltl.validate(node_count))
+        .map_err(|e| anyhow::anyhow!("saved cluster snapshot guest feed: {e}"))?;
+
     Ok(ValidatedSavedSnapshot {
         manifest,
         manifest_images,
@@ -1145,6 +1154,8 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
         consumed_signals: raw.consumed_signals,
         guest_reports,
         pending_guest_fork: raw.pending_guest_fork,
+        sim_events: raw.guest_feed.sim_events,
+        guest_ltl: raw.guest_feed.guest_ltl,
     })
 }
 
@@ -1383,6 +1394,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json,
                 pending_guest_fork,
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V10 | SAVED_SNAP_VERSION_V9 => {
@@ -1456,6 +1468,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V8 => {
@@ -1513,6 +1526,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V7 => {
@@ -1550,6 +1564,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V4 => {
@@ -1571,6 +1586,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V3 => {
@@ -1592,6 +1608,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: legacy.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         v if v > SAVED_SNAP_VERSION => {
@@ -1643,8 +1660,8 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSaved
         consumed_signals: validated.consumed_signals,
         guest_reports: validated.guest_reports,
         pending_guest_fork: validated.pending_guest_fork,
-        sim_events: crate::guest_ltl::SimEventLog::default(),
-        guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
+        sim_events: validated.sim_events,
+        guest_ltl: validated.guest_ltl,
     })
 }
 
@@ -1672,6 +1689,61 @@ struct SavedSessionState {
     pending_guest_fork: Vec<ControlSignal>,
 }
 
+/// Event feed and guest monitor registrations, so a restored guest keeps its
+/// feed cursor, parked `/sim/feed` request and liveness check.
+#[derive(Default)]
+struct SavedGuestFeed {
+    sim_events: crate::guest_ltl::SimEventLog,
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
+}
+
+/// Leading byte of a session state that carries a [`SavedGuestFeed`]. Older
+/// payloads start with the `manifest_json` option tag, which is 0 or 1, and
+/// older readers reject this byte as an invalid tag.
+const SESSION_STATE_WITH_FEED: u8 = 2;
+
+fn encode_session_state(
+    state: &SavedSessionState,
+    sim_events: &crate::guest_ltl::SimEventLog,
+    guest_ltl: &crate::guest_ltl::GuestLtlTracker,
+) -> Result<Vec<u8>> {
+    let mut out = vec![SESSION_STATE_WITH_FEED];
+    bincode::serialize_into(&mut out, state)?;
+    bincode::serialize_into(
+        &mut out,
+        &(
+            serde_json::to_string(sim_events)?,
+            serde_json::to_string(guest_ltl)?,
+        ),
+    )?;
+    Ok(out)
+}
+
+fn decode_session_state(payload: &[u8]) -> Result<(SavedSessionState, SavedGuestFeed)> {
+    let Some((&SESSION_STATE_WITH_FEED, mut rest)) = payload.split_first() else {
+        let state = crate::cluster::bincode_deserialize_exact(payload)?;
+        return Ok((state, SavedGuestFeed::default()));
+    };
+    let state: SavedSessionState = bincode::deserialize_from(&mut rest)?;
+    let (sim_events, guest_ltl): (String, String) =
+        crate::cluster::bincode_deserialize_exact(rest)?;
+    let feed = SavedGuestFeed {
+        sim_events: serde_json::from_str(&sim_events).context("decoding saved event feed")?,
+        guest_ltl: serde_json::from_str(&guest_ltl).context("decoding saved guest monitors")?,
+    };
+    Ok((state, feed))
+}
+
+/// In-process properties are Rust closures, so a file cannot carry them.
+fn ensure_no_host_ltl(branch: &SessionBranchState) -> Result<()> {
+    if branch.ltl.is_some() {
+        bail!(
+            "cannot save a snapshot while in-process LTL properties are attached; use a guest monitor or an in-memory checkpoint"
+        );
+    }
+    Ok(())
+}
+
 fn parse_and_validate_saved_snapshot_sqlite(
     path: &Path,
     verify_chunks: bool,
@@ -1686,7 +1758,7 @@ fn parse_and_validate_saved_snapshot_sqlite(
                 path.display()
             )
         })?;
-    let state: SavedSessionState = crate::cluster::bincode_deserialize_exact(&saved_row.payload)
+    let (state, guest_feed) = decode_session_state(&saved_row.payload)
         .with_context(|| {
             format!(
                 "decoding saved session state from snapshot {}",
@@ -1746,6 +1818,7 @@ fn parse_and_validate_saved_snapshot_sqlite(
         consumed_signals: state.consumed_signals,
         guest_reports_json: Some(state.guest_reports_json),
         pending_guest_fork: state.pending_guest_fork,
+        guest_feed,
     };
     let validated = validate_saved_snapshot_fields(raw)?;
     crate::cluster::visit_sources(
@@ -1837,8 +1910,7 @@ pub(crate) fn read_tree_snapshot(
         ))
         .context(payload);
     }
-    let state: SavedSessionState =
-        crate::cluster::bincode_deserialize_exact(&saved_row.payload).context(payload)?;
+    let (state, guest_feed) = decode_session_state(&saved_row.payload).context(payload)?;
     let manifest_json = match state.manifest_json {
         Some(json) => json,
         None => serde_json::to_string(&db.read_cluster_manifest()?)?,
@@ -1894,6 +1966,7 @@ pub(crate) fn read_tree_snapshot(
         consumed_signals: state.consumed_signals,
         guest_reports_json: Some(state.guest_reports_json),
         pending_guest_fork: state.pending_guest_fork,
+        guest_feed,
     };
     let validated = validate_saved_snapshot_fields(raw).context(payload)?;
     crate::cluster::check_source_roots(
@@ -1924,8 +1997,8 @@ pub(crate) fn read_tree_snapshot(
         consumed_signals: validated.consumed_signals,
         guest_reports: validated.guest_reports,
         pending_guest_fork: validated.pending_guest_fork,
-        sim_events: crate::guest_ltl::SimEventLog::default(),
-        guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
+        sim_events: validated.sim_events,
+        guest_ltl: validated.guest_ltl,
     })
 }
 
@@ -1975,8 +2048,8 @@ fn decode_saved_snapshot_sqlite(path: &Path) -> Result<(DecodedSavedSnapshot, Op
             consumed_signals: validated.consumed_signals,
             guest_reports: validated.guest_reports,
             pending_guest_fork: validated.pending_guest_fork,
-            sim_events: crate::guest_ltl::SimEventLog::default(),
-            guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
+            sim_events: validated.sim_events,
+            guest_ltl: validated.guest_ltl,
         },
         ancestor_store,
     ))
@@ -2503,8 +2576,8 @@ impl ClusterSession {
             pending_echo: None,
             echo,
             last_clock_ns: cluster.cluster_ns(),
-            sim_events: crate::guest_ltl::SimEventLog::default(),
-            guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
+            sim_events: saved.sim_events,
+            guest_ltl: saved.guest_ltl.clone_for_branch(),
             ltl: None,
         };
         let prepared = PreparedCluster {
@@ -4343,6 +4416,7 @@ impl ClusterSession {
     ) -> Result<(u64, u64)> {
         static SNAP_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+        ensure_no_host_ltl(&snap.branch)?;
         if let Some(store) = self.store.as_ref() {
             store.sync()?;
         }
@@ -4406,7 +4480,7 @@ impl ClusterSession {
             guest_reports_json: serde_json::to_string(&b.guest_reports)?,
             pending_guest_fork: b.pending_guest_fork.iter().cloned().collect(),
         };
-        let state_bytes = bincode::serialize(&state)?;
+        let state_bytes = encode_session_state(&state, &b.sim_events, &b.guest_ltl)?;
 
         {
             let mut db = SessionDb::create(&staged_db, "snapshot")?;
@@ -4548,6 +4622,7 @@ impl ClusterSession {
         let parent_snap_id = if kind == SNAPSHOT_KIND_STARTUP {
             None
         } else {
+            ensure_no_host_ltl(branch)?;
             self.parent_snap_id
         };
         let manifest_json = serde_json::to_string(&manifest)?;
@@ -4565,7 +4640,7 @@ impl ClusterSession {
             guest_reports_json: serde_json::to_string(&branch.guest_reports)?,
             pending_guest_fork: branch.pending_guest_fork.iter().cloned().collect(),
         };
-        let state_bytes = bincode::serialize(&state)?;
+        let state_bytes = encode_session_state(&state, &branch.sim_events, &branch.guest_ltl)?;
 
         let encoded = branch
             .keyframes
@@ -5009,6 +5084,7 @@ impl ClusterSession {
         ltl_results.extend(self.recorder.guest_ltl.finalize(
             final_ns,
             budget_cutoff,
+            &self.recorder.sim_events,
             &self.node_names,
         ));
         for res in &ltl_results {
@@ -7490,6 +7566,100 @@ mod saved_snapshot_tests {
         assert_eq!(n1.parent, None);
         assert_eq!(n1.pages, vec![(0, h4)]);
         assert!(compacted.nodes[2].keyframe.is_none());
+    }
+
+    #[test]
+    fn saved_session_state_keeps_the_guest_feed_and_rejects_damage() {
+        let legacy = test_encode_saved_session_state(1, "[]");
+        let (state, feed) = decode_session_state(&legacy).expect("legacy state");
+        assert_eq!(feed.sim_events.latest_seq(), 0);
+
+        let mut sim_events = crate::guest_ltl::SimEventLog::default();
+        for i in 0..3u64 {
+            sim_events.push_observation(i, "n0".into(), Some(i), "k".into(), i.into());
+        }
+        sim_events.park_waiter(crate::guest_ltl::ParkedEventWaiter {
+            barrier_name: "feed".into(),
+            node: 0,
+            since_seq: 3,
+            wait_until_ns: Some(500),
+            max_events: 10,
+        });
+        let mut guest_ltl = crate::guest_ltl::GuestLtlTracker::default();
+        let register = serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] });
+        guest_ltl.handle_action(0, 2, &register).unwrap();
+
+        let bytes = encode_session_state(&state, &sim_events, &guest_ltl).unwrap();
+        let (_, mut feed) = decode_session_state(&bytes).expect("state with feed");
+        assert_eq!(feed.sim_events.latest_seq(), 3);
+        assert_eq!(feed.sim_events.next_wake_ns(), Some(500));
+        let results = feed
+            .guest_ltl
+            .finalize(900, false, &feed.sim_events, &["n0".into()]);
+        assert_eq!(results[0].id, "driver_liveness");
+
+        // A build without the feed refuses it instead of dropping it.
+        assert!(
+            crate::cluster::bincode_deserialize_exact::<SavedSessionState>(&bytes).is_err()
+        );
+        for len in 0..bytes.len() {
+            assert!(decode_session_state(&bytes[..len]).is_err(), "cut at {len}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode_session_state(&trailing).is_err());
+    }
+
+    #[test]
+    fn restore_and_gc_both_read_and_reject_the_saved_guest_feed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let path = cluster_db_path(dir);
+        let mut db = SessionDb::create(&path, "fork_tree")?;
+        db.write_cluster_manifest(&test_cluster_manifest(&["n0"]))?;
+        let snapshot = sample_snapshot(vec![sample_node_kf(None)]);
+        let keyframe = encode_keyframe(&snapshot.keyframes[0])?;
+        let (state, _) = decode_session_state(&test_encode_saved_session_state(1, "[]"))?;
+        let save = |db: &mut SessionDb, node: usize| {
+            let mut guest_ltl = crate::guest_ltl::GuestLtlTracker::default();
+            let register =
+                serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] });
+            guest_ltl.handle_action(node, 2, &register).unwrap();
+            let mut sim_events = crate::guest_ltl::SimEventLog::default();
+            sim_events.push_observation(1, "n0".into(), None, "k".into(), 1.into());
+            let payload = encode_session_state(&state, &sim_events, &guest_ltl)?;
+            db.snapshot_transaction(|writer| {
+                writer.write_fork_snapshot(
+                    ForkSnapshot {
+                        kind: SNAPSHOT_KIND_SAVED,
+                        cache: None,
+                        parent_id: None,
+                        label: None,
+                        ns: 10,
+                        step: 1,
+                        payload: &payload,
+                    },
+                    &[(10, 1, keyframe.clone())],
+                    &[],
+                    &[vec![]],
+                )
+            })
+        };
+        let good = save(&mut db, 0)?;
+        let mut restored = decode_tree_snapshot(dir, good)?;
+        assert_eq!(restored.sim_events.latest_seq(), 1);
+        let results =
+            restored
+                .guest_ltl
+                .finalize(900, false, &restored.sim_events, &["n0".into()]);
+        assert_eq!(results[0].id, "driver_liveness");
+        crate::cluster::scan_cluster_dir_assets(dir)?;
+
+        // The manifest has one node, so a monitor on node 7 is damage.
+        let bad = save(&mut db, 7)?;
+        assert!(decode_tree_snapshot(dir, bad).is_err());
+        assert!(crate::cluster::scan_cluster_dir_assets(dir).is_err());
+        Ok(())
     }
 
     #[test]

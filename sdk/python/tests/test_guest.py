@@ -78,6 +78,36 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
             ],
         )
 
+    async def test_event_feed_and_temporal_property_reports(self) -> None:
+        calls = []
+
+        async def fake_call(op, payload=None, *, timeout=30.0):
+            calls.append((op, payload, timeout))
+            return {"ok": True}
+
+        sim = guest.GuestSimClient("http://falsim")
+        with mock.patch.object(sim, "call", side_effect=fake_call):
+            await sim.feed()
+            await sim.feed(since_seq=4, wait_until_ns=90_000_000_000, max_events=2)
+            await sim.observe("commit", None)
+            await sim.observe("commit", 7, node="db")
+            await sim.ltl({"action": "register", "properties": [{"id": "p"}]})
+
+        self.assertEqual(
+            calls,
+            [
+                ("feed", {"since_seq": 0}, 30.0),
+                (
+                    "feed",
+                    {"since_seq": 4, "wait_until_ns": 90_000_000_000, "max_events": 2},
+                    None,
+                ),
+                ("observe", {"key": "commit", "value": None}, 30.0),
+                ("observe", {"key": "commit", "value": 7, "node": "db"}, 30.0),
+                ("ltl", {"action": "register", "properties": [{"id": "p"}]}, 30.0),
+            ],
+        )
+
     async def test_http_request_rejects_truncated_content_length(self) -> None:
         reader = asyncio.StreamReader()
         reader.feed_data(

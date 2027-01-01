@@ -111,11 +111,19 @@ pub struct LtlPropertyResult {
     pub description: Option<String>,
     pub status: LtlPropertyStatus,
     pub has_implication: bool,
+    /// Whether an implication with zero antecedent hits should be treated as
+    /// `Unmet` (vacuous) rather than `Pass` (defaults to `true`).
+    #[serde(default = "default_true")]
+    pub require_antecedent: bool,
     pub antecedent_hits: u64,
     pub steps_evaluated: usize,
     pub end_ns: u64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub violations: Vec<LtlViolation>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl fmt::Display for LtlPropertyResult {

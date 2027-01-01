@@ -219,7 +219,7 @@ pub trait ClusterObserver {
         false
     }
     /// Optional earliest cluster virtual time (ns) at which the observer must
-    /// wake up (for example a parked guest `/sim/events` deadline waiter or
+    /// wake up (for example a parked guest `/sim/feed` deadline waiter or
     /// host LTL bound), even when every node is idle.
     fn next_wake_ns(&self) -> Option<u64> {
         None

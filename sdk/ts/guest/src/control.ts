@@ -426,6 +426,41 @@ export interface GuestDiskFaultsOptions {
   [key: string]: unknown;
 }
 
+export interface GuestFeedOptions {
+  /** Return events after this sequence number (default: `0`). */
+  sinceSeq?: number;
+  /** Park until an event arrives or cluster time reaches this many nanoseconds. */
+  waitUntilNs?: number;
+  /** Page size. */
+  maxEvents?: number;
+}
+
+export interface GuestFeedEvent {
+  seq: number;
+  cluster_ns: number;
+  node?: string;
+  step?: number;
+  kind: string;
+  payload: Record<string, unknown>;
+}
+
+export interface GuestFeedBatch {
+  ok: true;
+  cluster_ns: number;
+  next_seq: number;
+  latest_seq: number;
+  woke_reason: "events" | "deadline" | "gap";
+  /** Present when the host no longer has the next event. */
+  gap?: { expected_seq: number; first_available_seq: number };
+  events: GuestFeedEvent[];
+}
+
+export interface GuestLtlReport extends Record<string, unknown> {
+  action: "register" | "obligation_open" | "obligation_close" | "violation" | "finish";
+  /** Id returned by `register`. Optional while the node has one live monitor. */
+  monitor?: number;
+}
+
 export interface GuestForkOptions {
   /** Optional human-readable label for this fork snapshot. */
   name?: string;
@@ -1101,6 +1136,41 @@ export class GuestSimClient {
   /** Attaches a structured JSON report (e.g. Playwright results) to this branch's ForkBranchResult. */
   report(data: unknown): Promise<{ ok: true }> {
     return this.call("report", { data });
+  }
+
+  /**
+   * Reads faults, signals and observations after `sinceSeq` in order. With
+   * `waitUntilNs` the call parks until an event arrives or cluster time reaches
+   * it. Read again from `next_seq` while it is below `latest_seq`.
+   */
+  feed(opts: GuestFeedOptions = {}): Promise<GuestFeedBatch> {
+    const body: Record<string, unknown> = { since_seq: Math.trunc(opts.sinceSeq ?? 0) };
+    if (opts.waitUntilNs !== undefined) body.wait_until_ns = Math.trunc(opts.waitUntilNs);
+    if (opts.maxEvents !== undefined) body.max_events = Math.trunc(opts.maxEvents);
+    // A parked read lasts as long as the caller asked for.
+    return this.call("feed", body, {
+      timeoutMs: opts.waitUntilNs === undefined ? 30_000 : null,
+    });
+  }
+
+  /** Adds one observation to the feed, attributed to `node` or this guest. */
+  observe(
+    key: string,
+    value: unknown,
+    opts: { node?: string } = {},
+  ): Promise<{ ok: true; seq: number; cluster_ns: number }> {
+    const body: Record<string, unknown> = { key, value: value ?? null };
+    if (opts.node !== undefined) body.node = opts.node;
+    return this.call("observe", body);
+  }
+
+  /**
+   * Sends one temporal-property report from a monitor in this guest. `register`
+   * returns the `monitor` id that later reports carry. A run fails if a
+   * registered monitor never finishes.
+   */
+  ltl(report: GuestLtlReport): Promise<{ ok: true; cluster_ns: number; monitor?: number }> {
+    return this.call("ltl", report);
   }
 }
 

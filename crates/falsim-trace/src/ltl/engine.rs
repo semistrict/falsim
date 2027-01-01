@@ -3,19 +3,27 @@
 //! Copyright (c) 2024 Antithesis, MIT License), extended for Falsim with:
 //!
 //! - `Until` and its NNF dual `Release` (with optional virtual-time bounds),
-//! - exact pending-residual deduplication with optional fail-loud capacity caps
-//!   (never silently dropping distinct obligations),
-//! - implication vacuity tracking (`antecedent_hits`),
+//! - strong/weak `Next` duality under NNF (`!Next(p) <=> StrongNext(!p)`),
+//! - exact pending-residual deduplication with optional fail-loud tree-wide
+//!   capacity caps (`EvalError::ResourceExhausted`, propagated independently of
+//!   logical falsity so capacity failure can never certify a property),
+//! - implication vacuity tracking (`antecedent_hits`, including pending
+//!   antecedents whose consequent is already true and antecedents resolved at
+//!   `stop_default`),
+//! - outer time-bound expiry that stops spawning new candidates while still
+//!   resolving nested evaluations opened within the window,
+//! - bounded causal fact retention on `Eventually`/`Until` timeout violations,
 //! - earliest active deadline inspection (`next_deadline`) for event-driven
-//!   timer advancement without stepping on every VM slice, and
-//! - active-obligation fingerprinting for coverage-guided exploration.
+//!   timer advancement, and
+//! - per-obligation deadline & disjunction-aware fingerprinting for coverage
+//!   guidance and host tracking.
 
 use std::fmt::Debug;
 use std::hash::{Hash, Hasher};
 use std::ops::Add;
 
 /// Optional default limit constant exposed for callers that want an explicit
-/// hard cap on pending residuals per operator (default is unbounded so distinct
+/// hard cap on residual tree size (default is unbounded so distinct
 /// obligations are never silently dropped).
 pub const DEFAULT_MAX_PENDING_RESIDUALS: Option<usize> = None;
 
@@ -39,6 +47,16 @@ pub trait Domain: Clone + Debug + PartialEq {
     type Time: Copy + Ord + Debug + PartialEq + Add<Self::Duration, Output = Self::Time>;
     type Duration: Copy + Debug + PartialEq;
     type State: State;
+}
+
+/// Error returned by [`Evaluator::evaluate`] or [`Evaluator::step`].
+/// Capacity exhaustion is returned out-of-band as an error (never as logical
+/// `Value::False`) so it cannot be inverted by `Implies` or discarded by `Or` /
+/// `Eventually`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvalError<E> {
+    Thunk(E),
+    ResourceExhausted { limit: usize, active: usize },
 }
 
 /// Syntactic LTL formula prior to negation normal form (NNF) conversion.
@@ -76,7 +94,8 @@ impl<D: Domain> Syntax<D> {
     }
 
     /// Convert to negation normal form, pushing negations down to thunks while
-    /// preserving `Implies` for clear counterexamples.
+    /// preserving `Implies` for clear counterexamples and strong/weak `Next`
+    /// duality (`!WeakNext(p) <=> StrongNext(!p)`).
     pub fn nnf(&self) -> Formula<D> {
         fn go<D: Domain>(node: &Syntax<D>, negated: bool) -> Formula<D> {
             match node {
@@ -110,7 +129,10 @@ impl<D: Domain> Syntax<D> {
                         Formula::Implies(Box::new(go(left, false)), Box::new(go(right, false)))
                     }
                 }
-                Syntax::Next(sub) => Formula::Next(Box::new(go(sub, negated))),
+                Syntax::Next(sub) => Formula::Next {
+                    subformula: Box::new(go(sub, negated)),
+                    strong: negated,
+                },
                 Syntax::Always(sub, bound) => {
                     if negated {
                         Formula::Eventually(Box::new(go(sub, true)), *bound)
@@ -126,7 +148,6 @@ impl<D: Domain> Syntax<D> {
                     }
                 }
                 Syntax::Until(left, right, bound) => {
-                    // !(l U r) <=> (!l R !r)
                     if negated {
                         Formula::Release(
                             Box::new(go(left, true)),
@@ -142,7 +163,6 @@ impl<D: Domain> Syntax<D> {
                     }
                 }
                 Syntax::Release(left, right, bound) => {
-                    // !(l R r) <=> (!l U !r)
                     if negated {
                         Formula::Until(
                             Box::new(go(left, true)),
@@ -171,7 +191,12 @@ pub enum Formula<D: Domain> {
     And(Box<Formula<D>>, Box<Formula<D>>),
     Or(Box<Formula<D>>, Box<Formula<D>>),
     Implies(Box<Formula<D>>, Box<Formula<D>>),
-    Next(Box<Formula<D>>),
+    Next {
+        subformula: Box<Formula<D>>,
+        /// `false` = weak next (defaults true at trace end);
+        /// `true` = strong next (negation of weak next; defaults false at trace end).
+        strong: bool,
+    },
     Always(Box<Formula<D>>, Option<D::Duration>),
     Eventually(Box<Formula<D>>, Option<D::Duration>),
     Until(Box<Formula<D>>, Box<Formula<D>>, Option<D::Duration>),
@@ -194,11 +219,17 @@ pub enum Violation<D: Domain> {
         condition: String,
         state: D::State,
     },
+    NextEnded {
+        subformula: Box<Formula<D>>,
+        start: D::Time,
+        state: D::State,
+    },
     Eventually {
         subformula: Box<Formula<D>>,
         start: D::Time,
         end: Option<D::Time>,
         reason: EventuallyViolation<D::Time>,
+        state: D::State,
     },
     Always {
         violation: Box<Violation<D>>,
@@ -213,6 +244,7 @@ pub enum Violation<D: Domain> {
         start: D::Time,
         end: Option<D::Time>,
         reason: UntilViolation<D>,
+        state: D::State,
     },
     And {
         left: Box<Violation<D>>,
@@ -238,27 +270,25 @@ pub enum Violation<D: Domain> {
 }
 
 impl<D: Domain> Violation<D> {
-    /// Returns true if every leaf of this violation is a `TraceEnded` liveness
-    /// obligation whose time bound (if any) had not yet expired at `cutoff`.
-    /// Used when an exploration budget cuts off a branch before a pending
-    /// obligation's deadline so it can be classified `Inconclusive` while
-    /// preserving any real or same-tick confirmed violation as `Fail`.
-    pub fn is_budget_cutoff_only(&self, cutoff: D::Time) -> bool {
+    /// Collects the merged accessed causal state carried anywhere in this
+    /// violation tree.
+    pub fn collect_state(&self) -> D::State {
         match self {
-            Violation::Eventually { end, reason, .. } => {
-                matches!(reason, EventuallyViolation::TraceEnded)
-                    && end.is_none_or(|deadline| cutoff <= deadline)
-            }
-            Violation::Until { end, reason, .. } => {
-                matches!(reason, UntilViolation::TraceEnded)
-                    && end.is_none_or(|deadline| cutoff <= deadline)
-            }
-            Violation::Always { violation, .. } => violation.is_budget_cutoff_only(cutoff),
-            Violation::Implies { right, .. } => right.is_budget_cutoff_only(cutoff),
+            Violation::False { state, .. }
+            | Violation::NextEnded { state, .. }
+            | Violation::Eventually { state, .. } => state.clone(),
+            Violation::Until { reason, state, .. } => match reason {
+                UntilViolation::LeftViolated { left_violation, .. } => {
+                    state.merge(&left_violation.collect_state())
+                }
+                UntilViolation::TimedOut(_) | UntilViolation::TraceEnded => state.clone(),
+            },
+            Violation::Always { violation, .. } => violation.collect_state(),
+            Violation::Implies { state, right, .. } => state.merge(&right.collect_state()),
             Violation::And { left, right } | Violation::Or { left, right } => {
-                left.is_budget_cutoff_only(cutoff) && right.is_budget_cutoff_only(cutoff)
+                left.collect_state().merge(&right.collect_state())
             }
-            Violation::False { .. } | Violation::ResourceExhausted { .. } => false,
+            Violation::ResourceExhausted { .. } => D::State::default(),
         }
     }
 }
@@ -292,11 +322,28 @@ pub enum Leaning<D: Domain> {
     AssumeFalse(Violation<D>),
 }
 
+/// Per-instance active obligation metadata extracted from a [`Residual`] tree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActiveObligation<Time> {
+    pub hash: u64,
+    pub deadline: Option<Time>,
+    /// True if this obligation is conjunctive/top-level (not inside an `Or`
+    /// disjunction), meaning its expiry definitively fails the property.
+    pub definitive_on_expiry: bool,
+}
+
 /// Unresolved formula state carried from one trace step to the next.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Residual<D: Domain> {
     True(D::State),
     False(Violation<D>),
+    /// Preserves a pending implication antecedent after the consequent already
+    /// evaluated to `True`, purely so vacuity tracking (`antecedent_hits`) still
+    /// records whether the antecedent ever held.
+    TrackAntecedent {
+        left: Box<Residual<D>>,
+        state: D::State,
+    },
     Derived(Derived<D>, Leaning<D>),
     And {
         left: Box<Residual<D>>,
@@ -317,6 +364,7 @@ pub enum Residual<D: Domain> {
         start: D::Time,
         end: Option<D::Time>,
         pending: Vec<Residual<D>>,
+        evidence: D::State,
     },
     AndAlways {
         subformula: Box<Formula<D>>,
@@ -332,32 +380,76 @@ pub enum Derived<D: Domain> {
     Once {
         start: D::Time,
         subformula: Box<Formula<D>>,
+        strong: bool,
+        state: D::State,
     },
     Always {
         start: D::Time,
         end: Option<D::Time>,
         subformula: Box<Formula<D>>,
+        state: D::State,
     },
     Eventually {
         start: D::Time,
         end: Option<D::Time>,
         subformula: Box<Formula<D>>,
+        evidence: D::State,
     },
     Until {
         start: D::Time,
         end: Option<D::Time>,
         left: Box<Formula<D>>,
         right: Box<Formula<D>>,
+        evidence: D::State,
     },
     Release {
         start: D::Time,
         end: Option<D::Time>,
         left: Box<Formula<D>>,
         right: Box<Formula<D>>,
+        state: D::State,
     },
 }
 
+impl<D: Domain> Derived<D> {
+    fn state_mut(&mut self) -> &mut D::State {
+        match self {
+            Derived::Once { state, .. }
+            | Derived::Always { state, .. }
+            | Derived::Release { state, .. } => state,
+            Derived::Eventually { evidence, .. } | Derived::Until { evidence, .. } => evidence,
+        }
+    }
+}
+
 impl<D: Domain> Residual<D> {
+    /// Total number of nodes in this residual tree (used to enforce tree-wide
+    /// `max_pending_residuals` limits across `And`, `Or`, `Until`, `Release`,
+    /// `AndAlways`, and `OrEventually`).
+    pub fn node_count(&self) -> usize {
+        let mut count = 0usize;
+        let mut stack = vec![self];
+        while let Some(res) = stack.pop() {
+            count = count.saturating_add(1);
+            match res {
+                Residual::True(_) | Residual::False(_) | Residual::Derived(_, _) => {}
+                Residual::TrackAntecedent { left, .. } => stack.push(left),
+                Residual::And { left, right }
+                | Residual::Or { left, right }
+                | Residual::Implies { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                Residual::OrEventually { pending, .. } | Residual::AndAlways { pending, .. } => {
+                    for child in pending {
+                        stack.push(child);
+                    }
+                }
+            }
+        }
+        count
+    }
+
     /// Earliest active time bound (`end`) anywhere in this residual tree, so
     /// event-driven callers only wake up on relevant events or deadline expiry.
     pub fn next_deadline(&self) -> Option<D::Time> {
@@ -374,6 +466,7 @@ impl<D: Domain> Residual<D> {
         while let Some(res) = stack.pop() {
             match res {
                 Residual::True(_) | Residual::False(_) => {}
+                Residual::TrackAntecedent { left, .. } => stack.push(left),
                 Residual::Derived(derived, _) => match derived {
                     Derived::Once { .. } => {}
                     Derived::Always { end, .. }
@@ -387,9 +480,9 @@ impl<D: Domain> Residual<D> {
                     stack.push(left);
                     stack.push(right);
                 }
-                Residual::OrEventually { end, pending, .. }
-                | Residual::AndAlways { end, pending, .. } => {
-                    update(*end);
+                // The operator's own `Derived` child carries its bound while the
+                // window is open. Once expired, only nested bounds can wake.
+                Residual::OrEventually { pending, .. } | Residual::AndAlways { pending, .. } => {
                     for child in pending {
                         stack.push(child);
                     }
@@ -399,28 +492,45 @@ impl<D: Domain> Residual<D> {
         min_time
     }
 
-    /// Collect structural hashes of active recovery/liveness obligations
-    /// (`Eventually`, `Until`, or active `Implies` with true LHS) so guided
-    /// exploration can score branches that enter active obligation windows.
-    pub fn active_obligation_hashes(&self) -> Vec<u64> {
-        let mut out = Vec::new();
-        let mut stack = vec![self];
-        while let Some(res) = stack.pop() {
+    /// Collect active recovery/liveness obligations with each obligation's own
+    /// deadline and disjunction status (`definitive_on_expiry`).
+    pub fn active_obligations(&self) -> Vec<ActiveObligation<D::Time>> {
+        let mut out: Vec<ActiveObligation<D::Time>> = Vec::new();
+        let mut stack = vec![(self, false)];
+        while let Some((res, in_disjunction)) = stack.pop() {
             match res {
-                Residual::Derived(Derived::Eventually { subformula, .. }, _) => {
-                    out.push(hash_debug("eventually", subformula));
+                Residual::Derived(Derived::Eventually { subformula, end, .. }, _) => {
+                    out.push(ActiveObligation {
+                        hash: hash_debug("eventually", subformula),
+                        deadline: *end,
+                        definitive_on_expiry: !in_disjunction,
+                    });
                 }
-                Residual::Derived(Derived::Until { left, right, .. }, _) => {
-                    out.push(hash_debug("until", &(left, right)));
+                Residual::Derived(Derived::Until { left, right, end, .. }, _) => {
+                    out.push(ActiveObligation {
+                        hash: hash_debug("until", &(left, right)),
+                        deadline: *end,
+                        definitive_on_expiry: !in_disjunction,
+                    });
                 }
                 Residual::OrEventually {
                     subformula,
+                    start,
+                    end,
                     pending,
                     ..
                 } => {
-                    out.push(hash_debug("or_eventually", subformula));
+                    // A candidate opened inside the window can still hold after
+                    // `end`, so expiry alone decides nothing while one is live.
+                    let is_own =
+                        |r: &Residual<D>| is_own_eventually_derived(r, subformula, *start, *end);
+                    out.push(ActiveObligation {
+                        hash: hash_debug("or_eventually", subformula),
+                        deadline: if pending.iter().any(is_own) { *end } else { None },
+                        definitive_on_expiry: !in_disjunction && pending.iter().all(is_own),
+                    });
                     for child in pending {
-                        stack.push(child);
+                        stack.push((child, true));
                     }
                 }
                 Residual::Implies {
@@ -429,27 +539,54 @@ impl<D: Domain> Residual<D> {
                     right,
                     ..
                 } => {
-                    if matches!(left.as_ref(), Residual::True(_)) {
-                        out.push(hash_debug("implies_active", left_formula));
+                    let antecedent_held = matches!(left.as_ref(), Residual::True(_));
+                    if antecedent_held {
+                        out.push(ActiveObligation {
+                            hash: hash_debug("implies_active", left_formula),
+                            deadline: right.next_deadline(),
+                            definitive_on_expiry: false,
+                        });
                     }
-                    stack.push(left);
-                    stack.push(right);
+                    stack.push((left, true));
+                    stack.push((right, in_disjunction || !antecedent_held));
                 }
-                Residual::And { left, right } | Residual::Or { left, right } => {
-                    stack.push(left);
-                    stack.push(right);
+                Residual::And { left, right } => {
+                    stack.push((left, in_disjunction));
+                    stack.push((right, in_disjunction));
+                }
+                Residual::Or { left, right } => {
+                    stack.push((left, true));
+                    stack.push((right, true));
                 }
                 Residual::AndAlways { pending, .. } => {
                     for child in pending {
-                        stack.push(child);
+                        stack.push((child, in_disjunction));
                     }
                 }
-                Residual::True(_) | Residual::False(_) | Residual::Derived(_, _) => {}
+                Residual::TrackAntecedent { .. }
+                | Residual::True(_)
+                | Residual::False(_)
+                | Residual::Derived(_, _) => {}
             }
         }
-        out.sort_unstable();
-        out.dedup();
-        out
+        // Instances sharing a hash merge into the one that decides first: the
+        // earliest definitive deadline, or the earliest of any when none is.
+        out.sort_by_key(|o| {
+            (
+                o.hash,
+                !o.definitive_on_expiry,
+                o.deadline.is_none(),
+                o.deadline,
+            )
+        });
+        let mut merged = out;
+        merged.dedup_by_key(|o| o.hash);
+        merged
+    }
+
+    /// Collect structural hashes of active recovery/liveness obligations.
+    pub fn active_obligation_hashes(&self) -> Vec<u64> {
+        self.active_obligations().into_iter().map(|o| o.hash).collect()
     }
 }
 
@@ -467,7 +604,7 @@ pub type EvaluateThunk<'a, D, Error> = &'a mut dyn FnMut(
 ) -> Result<(Formula<D>, <D as Domain>::State), Error>;
 
 /// Streaming LTL evaluator with implication vacuity tracking and optional
-/// fail-loud pending-obligation limits.
+/// fail-loud tree-wide pending-obligation limits.
 pub struct Evaluator<'a, D: Domain, Error> {
     evaluate_thunk: EvaluateThunk<'a, D, Error>,
     antecedent_hits: u64,
@@ -492,9 +629,9 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         }
     }
 
-    /// Configures a hard cap on distinct pending obligations per temporal
-    /// operator. When exceeded, the evaluator fails with
-    /// [`Violation::ResourceExhausted`] instead of silently dropping obligations.
+    /// Configures a hard cap on residual tree size. When exceeded, `evaluate` /
+    /// `step` returns `Err(EvalError::ResourceExhausted { .. })` instead of
+    /// silently dropping obligations or returning logical falsity.
     pub fn with_max_pending_residuals(mut self, limit: Option<usize>) -> Self {
         self.max_pending_residuals = limit;
         self
@@ -506,7 +643,37 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         self.antecedent_hits
     }
 
-    pub fn evaluate(&mut self, formula: &Formula<D>, time: D::Time) -> Result<Value<D>, Error> {
+    fn check_value_budget(&self, value: Value<D>) -> Result<Value<D>, EvalError<Error>> {
+        if let Some(limit) = self.max_pending_residuals {
+            let count = match &value {
+                Value::Residual(r) => r.node_count(),
+                Value::False(_, Some(r)) => r.node_count(),
+                Value::True(_) | Value::False(_, None) => 0,
+            };
+            if count > limit {
+                return Err(EvalError::ResourceExhausted {
+                    limit,
+                    active: count,
+                });
+            }
+        }
+        Ok(value)
+    }
+
+    pub fn evaluate(
+        &mut self,
+        formula: &Formula<D>,
+        time: D::Time,
+    ) -> Result<Value<D>, EvalError<Error>> {
+        let val = self.evaluate_inner(formula, time)?;
+        self.check_value_budget(val)
+    }
+
+    fn evaluate_inner(
+        &mut self,
+        formula: &Formula<D>,
+        time: D::Time,
+    ) -> Result<Value<D>, EvalError<Error>> {
         match formula {
             Formula::Pure { value, pretty } => Ok(if *value {
                 Value::True(D::State::default())
@@ -521,73 +688,122 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 )
             }),
             Formula::Thunk { function, negated } => {
-                let (formula, state) = (self.evaluate_thunk)(function, *negated)?;
-                let mut value = self.evaluate(&formula, time)?;
+                let (formula, state) =
+                    (self.evaluate_thunk)(function, *negated).map_err(EvalError::Thunk)?;
+                let mut value = self.evaluate_inner(&formula, time)?;
                 attach_state(&mut value, state);
                 Ok(value)
             }
             Formula::And(left, right) => {
-                let left = self.evaluate(left.as_ref(), time)?;
-                let right = self.evaluate(right.as_ref(), time)?;
+                let left = self.evaluate_inner(left.as_ref(), time)?;
+                let right = self.evaluate_inner(right.as_ref(), time)?;
                 Ok(self.evaluate_and(left, right))
             }
             Formula::Or(left, right) => {
-                let left = self.evaluate(left.as_ref(), time)?;
-                let right = self.evaluate(right.as_ref(), time)?;
+                let left = self.evaluate_inner(left.as_ref(), time)?;
+                let right = self.evaluate_inner(right.as_ref(), time)?;
                 Ok(self.evaluate_or(left, right))
             }
             Formula::Implies(left_formula, right) => {
-                let left = self.evaluate(left_formula.as_ref(), time)?;
-                // Short-circuit RHS when LHS is already definitively false:
-                // avoids allocating unnecessary pending obligations and keeps
-                // `Always(A -> B)` O(1) when `A` is false.
+                let left = self.evaluate_inner(left_formula.as_ref(), time)?;
                 if matches!(left, Value::False(_, _)) {
                     return Ok(Value::True(D::State::default()));
                 }
                 if matches!(left, Value::True(_)) {
                     self.antecedent_hits = self.antecedent_hits.saturating_add(1);
                 }
-                let right = self.evaluate(right.as_ref(), time)?;
+                let right = self.evaluate_inner(right.as_ref(), time)?;
                 Ok(self.evaluate_implies(left_formula, time, &left, &right))
             }
-            Formula::Next(formula) => Ok(Value::Residual(Residual::Derived(
-                Derived::Once {
-                    start: time,
-                    subformula: formula.clone(),
-                },
-                Leaning::AssumeTrue,
-            ))),
+            Formula::Next { subformula, strong } => {
+                let leaning = if *strong {
+                    Leaning::AssumeFalse(Violation::NextEnded {
+                        subformula: subformula.clone(),
+                        start: time,
+                        state: D::State::default(),
+                    })
+                } else {
+                    Leaning::AssumeTrue
+                };
+                Ok(Value::Residual(Residual::Derived(
+                    Derived::Once {
+                        start: time,
+                        subformula: subformula.clone(),
+                        strong: *strong,
+                        state: D::State::default(),
+                    },
+                    leaning,
+                )))
+            }
             Formula::Always(formula, bound) => {
                 let end = bound.map(|duration| time + duration);
-                self.evaluate_always(formula.clone(), time, end, time)
+                self.evaluate_always(formula.clone(), time, end, time, D::State::default())
             }
             Formula::Eventually(formula, bound) => {
                 let end = bound.map(|duration| time + duration);
-                self.evaluate_eventually(formula.clone(), time, end, time)
+                self.evaluate_eventually(formula.clone(), time, end, time, D::State::default())
             }
             Formula::Until(left, right, bound) => {
                 let end = bound.map(|duration| time + duration);
-                self.evaluate_until(left.clone(), right.clone(), time, end, time)
+                self.evaluate_until(
+                    left.clone(),
+                    right.clone(),
+                    time,
+                    end,
+                    time,
+                    D::State::default(),
+                )
             }
             Formula::Release(left, right, bound) => {
                 let end = bound.map(|duration| time + duration);
-                self.evaluate_release(left.clone(), right.clone(), time, end, time)
+                self.evaluate_release(
+                    left.clone(),
+                    right.clone(),
+                    time,
+                    end,
+                    time,
+                    D::State::default(),
+                )
             }
         }
     }
 
-    pub fn step(&mut self, residual: &Residual<D>, time: D::Time) -> Result<Value<D>, Error> {
+    pub fn step(
+        &mut self,
+        residual: &Residual<D>,
+        time: D::Time,
+    ) -> Result<Value<D>, EvalError<Error>> {
+        let val = self.step_inner(residual, time)?;
+        self.check_value_budget(val)
+    }
+
+    fn step_inner(
+        &mut self,
+        residual: &Residual<D>,
+        time: D::Time,
+    ) -> Result<Value<D>, EvalError<Error>> {
         Ok(match residual {
             Residual::True(state) => Value::True(state.clone()),
             Residual::False(violation) => Value::False(violation.clone(), None),
+            Residual::TrackAntecedent { left, state } => match self.step_inner(left, time)? {
+                Value::True(l_state) => {
+                    self.antecedent_hits = self.antecedent_hits.saturating_add(1);
+                    Value::True(l_state.merge(state))
+                }
+                Value::False(_, _) => Value::True(state.clone()),
+                Value::Residual(next_left) => Value::Residual(Residual::TrackAntecedent {
+                    left: Box::new(next_left),
+                    state: state.clone(),
+                }),
+            },
             Residual::And { left, right } => {
-                let left = self.step(left, time)?;
-                let right = self.step(right, time)?;
+                let left = self.step_inner(left, time)?;
+                let right = self.step_inner(right, time)?;
                 self.evaluate_and(left, right)
             }
             Residual::Or { left, right } => {
-                let left = self.step(left, time)?;
-                let right = self.step(right, time)?;
+                let left = self.step_inner(left, time)?;
+                let right = self.step_inner(right, time)?;
                 self.evaluate_or(left, right)
             }
             Residual::Implies {
@@ -597,49 +813,101 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 right,
             } => {
                 let was_true = matches!(left.as_ref(), Residual::True(_));
-                let left_val = self.step(left, time)?;
+                let left_val = self.step_inner(left, time)?;
                 if !was_true && matches!(left_val, Value::True(_)) {
                     self.antecedent_hits = self.antecedent_hits.saturating_add(1);
                 }
-                let right_val = self.step(right, time)?;
+                let right_val = self.step_inner(right, time)?;
                 self.evaluate_implies(left_formula, *onset, &left_val, &right_val)
             }
             Residual::Derived(derived, _) => match derived {
-                Derived::Once { subformula, .. } => self.evaluate(subformula, time)?,
+                Derived::Once {
+                    subformula, state, ..
+                } => {
+                    let mut val = self.evaluate_inner(subformula, time)?;
+                    attach_state(&mut val, state.clone());
+                    val
+                }
                 Derived::Always {
                     start,
                     end,
                     subformula,
-                } => self.evaluate_always(subformula.clone(), *start, *end, time)?,
+                    state,
+                } => self.evaluate_always(subformula.clone(), *start, *end, time, state.clone())?,
                 Derived::Eventually {
                     start,
                     end,
                     subformula,
-                } => self.evaluate_eventually(subformula.clone(), *start, *end, time)?,
+                    evidence,
+                } => self.evaluate_eventually(
+                    subformula.clone(),
+                    *start,
+                    *end,
+                    time,
+                    evidence.clone(),
+                )?,
                 Derived::Until {
                     start,
                     end,
                     left,
                     right,
-                } => self.evaluate_until(left.clone(), right.clone(), *start, *end, time)?,
+                    evidence,
+                } => self.evaluate_until(
+                    left.clone(),
+                    right.clone(),
+                    *start,
+                    *end,
+                    time,
+                    evidence.clone(),
+                )?,
                 Derived::Release {
                     start,
                     end,
                     left,
                     right,
-                } => self.evaluate_release(left.clone(), right.clone(), *start, *end, time)?,
+                    state,
+                } => self.evaluate_release(
+                    left.clone(),
+                    right.clone(),
+                    *start,
+                    *end,
+                    time,
+                    state.clone(),
+                )?,
             },
             Residual::OrEventually {
                 subformula,
                 start,
                 end,
                 pending,
+                evidence,
             } => {
-                let pending: Vec<Value<D>> = pending
-                    .iter()
-                    .map(|r| self.step(r, time))
-                    .collect::<Result<_, _>>()?;
-                self.evaluate_or_eventually(subformula.clone(), *start, *end, time, pending)?
+                let expired = end.is_some_and(|e| e < time);
+                let mut evidence = evidence.clone();
+                let mut stepped = Vec::with_capacity(pending.len());
+                for r in pending {
+                    if expired && is_own_eventually_derived(r, subformula, *start, *end) {
+                        if let Residual::Derived(
+                            Derived::Eventually {
+                                evidence: observed, ..
+                            },
+                            _,
+                        ) = r
+                        {
+                            evidence = evidence.merge(observed);
+                        }
+                        continue;
+                    }
+                    stepped.push(self.step_inner(r, time)?);
+                }
+                self.evaluate_or_eventually(
+                    subformula.clone(),
+                    *start,
+                    *end,
+                    time,
+                    stepped,
+                    evidence,
+                )?
             }
             Residual::AndAlways {
                 subformula,
@@ -648,11 +916,15 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 onset,
                 pending,
             } => {
-                let pending: Vec<Value<D>> = pending
-                    .iter()
-                    .map(|r| self.step(r, time))
-                    .collect::<Result<_, _>>()?;
-                self.evaluate_and_always(subformula.clone(), *start, *end, *onset, time, pending)?
+                let expired = end.is_some_and(|e| e < time);
+                let mut stepped = Vec::with_capacity(pending.len());
+                for r in pending {
+                    if expired && is_own_always_derived(r, subformula, *start, *end) {
+                        continue;
+                    }
+                    stepped.push(self.step_inner(r, time)?);
+                }
+                self.evaluate_and_always(subformula.clone(), *start, *end, *onset, time, stepped)?
             }
         })
     }
@@ -665,15 +937,32 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
             }
         }
 
+        // Fold a resolved side into an enclosing resolved side so `Until` and
+        // `Release` stay the same size when each step adds only known facts.
+        fn with_true<D: Domain>(state: D::State, residual: Residual<D>) -> Residual<D> {
+            match residual {
+                Residual::And { left, right } => match *left {
+                    Residual::True(inner) => combine_and(Residual::True(state.merge(&inner)), *right),
+                    left => combine_and(
+                        Residual::True(state),
+                        Residual::And {
+                            left: Box::new(left),
+                            right,
+                        },
+                    ),
+                },
+                other if state.is_empty() => other,
+                other => combine_and(Residual::True(state), other),
+            }
+        }
+
         match (left, right) {
             (Value::True(left_state), Value::True(right_state)) => {
                 Value::True(left_state.merge(&right_state))
             }
-            (Value::True(state), Value::Residual(residual)) => {
-                Value::Residual(combine_and(Residual::True(state), residual))
-            }
-            (Value::Residual(residual), Value::True(state)) => {
-                Value::Residual(combine_and(residual, Residual::True(state)))
+            (Value::True(state), Value::Residual(residual))
+            | (Value::Residual(residual), Value::True(state)) => {
+                Value::Residual(with_true(state, residual))
             }
             (Value::True(_), right) => right,
             (left, Value::True(_)) => left,
@@ -763,7 +1052,14 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                     right: Box::new(right.clone()),
                 })
             }
-            (Value::Residual(_), Value::True(state)) => Value::True(state.clone()),
+            // Keep tracking the pending antecedent for vacuity counting while
+            // never failing the implication at trace end.
+            (Value::Residual(left), Value::True(state)) => {
+                Value::Residual(Residual::TrackAntecedent {
+                    left: Box::new(left.clone()),
+                    state: state.clone(),
+                })
+            }
             (Value::Residual(left), Value::False(violation, _)) => {
                 Value::Residual(Residual::Implies {
                     left_formula: left_formula.clone(),
@@ -787,7 +1083,8 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         start: D::Time,
         end: Option<D::Time>,
         time: D::Time,
-    ) -> Result<Value<D>, Error> {
+        captured: D::State,
+    ) -> Result<Value<D>, EvalError<Error>> {
         if let Some(end) = end
             && end < time
         {
@@ -799,11 +1096,14 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 subformula: subformula.clone(),
                 start,
                 end,
+                state: captured.clone(),
             },
             Leaning::AssumeTrue,
         );
 
-        Ok(match self.evaluate(&subformula, time)? {
+        let mut inner_val = self.evaluate_inner(&subformula, time)?;
+        attach_state(&mut inner_val, captured);
+        Ok(match inner_val {
             Value::True(_) => Value::Residual(residual),
             Value::False(violation, continuation) => {
                 let continuation = match continuation {
@@ -845,42 +1145,22 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         onset: D::Time,
         time: D::Time,
         pending: Vec<Value<D>>,
-    ) -> Result<Value<D>, Error> {
-        if let Some(end) = end
-            && end < time
-        {
-            return Ok(Value::True(D::State::default()));
-        }
-
+    ) -> Result<Value<D>, EvalError<Error>> {
+        let expired = end.is_some_and(|e| e < time);
         let mut pending_updated = Vec::with_capacity(pending.len());
         let mut has_own_derived_residual = false;
-
-        fn is_own_derived<D: Domain>(
-            residual: &Residual<D>,
-            subformula: &Formula<D>,
-            start: D::Time,
-            end: Option<D::Time>,
-        ) -> bool {
-            matches!(
-                residual,
-                Residual::Derived(
-                    Derived::Always {
-                        subformula: subformula_other,
-                        start: start_other,
-                        end: end_other,
-                    },
-                    _
-                ) if **subformula_other == *subformula && *start_other == start && *end_other == end
-            )
-        }
-
         let mut first_violation: Option<(Violation<D>, D::Time)> = None;
-        let mut resource_exhausted: Option<(usize, usize)> = None;
 
         for value in pending {
-            match value {
-                Value::True(_) => {}
-                Value::Residual(Residual::AndAlways {
+            let (violation, residual) = match value {
+                Value::True(_) => (None, None),
+                Value::Residual(residual) => (None, Some(residual)),
+                Value::False(violation, continuation) => (Some(violation), continuation),
+            };
+            // Flatten this operator's own continuation so its window is never
+            // evaluated twice on the next step.
+            let items = match residual {
+                Some(Residual::AndAlways {
                     subformula: subformula_inner,
                     start: start_inner,
                     end: end_inner,
@@ -890,99 +1170,67 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                     && start_inner == start
                     && end_inner == end =>
                 {
-                    for item in pending_inner {
-                        if is_own_derived(&item, &subformula, start, end) {
-                            has_own_derived_residual = true;
-                        }
-                        if let Err((limit, active)) = push_dedup_checked(
-                            &mut pending_updated,
-                            item,
-                            self.max_pending_residuals,
-                        ) {
-                            resource_exhausted.get_or_insert((limit, active));
-                        }
-                    }
+                    pending_inner
                 }
-                Value::Residual(residual) => {
-                    if is_own_derived(&residual, &subformula, start, end) {
-                        has_own_derived_residual = true;
-                    }
-                    if let Err((limit, active)) = push_dedup_checked(
-                        &mut pending_updated,
-                        residual,
-                        self.max_pending_residuals,
-                    ) {
-                        resource_exhausted.get_or_insert((limit, active));
-                    }
+                other => other.into_iter().collect(),
+            };
+            for item in items {
+                if is_own_always_derived(&item, &subformula, start, end) {
+                    has_own_derived_residual = true;
                 }
-                Value::False(violation, residual) => {
-                    if let Some(residual) = residual
-                        && let Err((limit, active)) = push_dedup_checked(
-                            &mut pending_updated,
-                            residual,
-                            self.max_pending_residuals,
-                        )
-                    {
-                        resource_exhausted.get_or_insert((limit, active));
-                    }
-                    if first_violation.is_none() {
-                        let mut current = &violation;
-                        let mut violation_time = time;
-                        while let Violation::Always {
-                            violation: violation_inner,
-                            time: time_inner,
-                            ..
-                        } = current
-                        {
-                            violation_time = *time_inner;
-                            current = violation_inner.as_ref();
-                        }
-                        first_violation = Some((current.clone(), violation_time));
-                    }
+                push_dedup_checked(&mut pending_updated, item, self.max_pending_residuals)?;
+            }
+            if let Some(violation) = violation
+                && first_violation.is_none()
+            {
+                let mut current = &violation;
+                let mut violation_time = time;
+                while let Violation::Always {
+                    violation: violation_inner,
+                    time: time_inner,
+                    ..
+                } = current
+                {
+                    violation_time = *time_inner;
+                    current = violation_inner.as_ref();
                 }
+                first_violation = Some((current.clone(), violation_time));
             }
         }
 
-        if let Some((limit, active)) = resource_exhausted {
-            return Ok(Value::False(
-                Violation::ResourceExhausted {
-                    time,
-                    limit,
-                    active,
-                },
-                None,
-            ));
-        }
-
-        let residual = Residual::Derived(
-            Derived::Always {
-                subformula: subformula.clone(),
-                start,
-                end,
-            },
-            Leaning::AssumeTrue,
-        );
-        if !has_own_derived_residual {
-            pending_updated.push(residual);
-        }
-
-        Ok(match first_violation {
-            Some((violation, violation_time)) => Value::False(
-                Violation::Always {
-                    violation: Box::new(violation),
+        if !expired && !has_own_derived_residual {
+            let residual = Residual::Derived(
+                Derived::Always {
                     subformula: subformula.clone(),
                     start,
                     end,
-                    time: violation_time,
+                    state: D::State::default(),
                 },
-                Some(Residual::AndAlways {
-                    subformula,
+                Leaning::AssumeTrue,
+            );
+            push_dedup_checked(&mut pending_updated, residual, self.max_pending_residuals)?;
+        }
+
+        Ok(match first_violation {
+            Some((violation, violation_time)) => {
+                let continuation = (!pending_updated.is_empty()).then_some(Residual::AndAlways {
+                    subformula: subformula.clone(),
                     start,
                     end,
                     onset,
                     pending: pending_updated,
-                }),
-            ),
+                });
+                Value::False(
+                    Violation::Always {
+                        violation: Box::new(violation),
+                        subformula,
+                        start,
+                        end,
+                        time: violation_time,
+                    },
+                    continuation,
+                )
+            }
             None if pending_updated.is_empty() => Value::True(D::State::default()),
             None => Value::Residual(Residual::AndAlways {
                 subformula,
@@ -1000,7 +1248,8 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         start: D::Time,
         end: Option<D::Time>,
         time: D::Time,
-    ) -> Result<Value<D>, Error> {
+        prior_evidence: D::State,
+    ) -> Result<Value<D>, EvalError<Error>> {
         if let Some(end) = end
             && end < time
         {
@@ -1010,35 +1259,58 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                     start,
                     end: Some(end),
                     reason: EventuallyViolation::TimedOut(time),
+                    state: prior_evidence,
                 },
                 None,
             ));
         }
 
-        let residual = Residual::Derived(
-            Derived::Eventually {
-                subformula: subformula.clone(),
-                start,
-                end,
-            },
-            Leaning::AssumeFalse(Violation::Eventually {
-                subformula: subformula.clone(),
-                start,
-                end,
-                reason: EventuallyViolation::TraceEnded,
-            }),
-        );
-
-        Ok(match self.evaluate(&subformula, time)? {
-            Value::True(state) => Value::True(state),
-            Value::False(_, _) => Value::Residual(residual),
-            Value::Residual(left) => Value::Residual(Residual::OrEventually {
-                subformula,
-                end,
-                start,
-                pending: vec![left, residual],
-            }),
-        })
+        match self.evaluate_inner(&subformula, time)? {
+            Value::True(state) => Ok(Value::True(state)),
+            Value::False(violation, _) => {
+                let evidence = prior_evidence.merge(&violation.collect_state());
+                let residual = Residual::Derived(
+                    Derived::Eventually {
+                        subformula: subformula.clone(),
+                        start,
+                        end,
+                        evidence: evidence.clone(),
+                    },
+                    Leaning::AssumeFalse(Violation::Eventually {
+                        subformula,
+                        start,
+                        end,
+                        reason: EventuallyViolation::TraceEnded,
+                        state: evidence,
+                    }),
+                );
+                Ok(Value::Residual(residual))
+            }
+            Value::Residual(left) => {
+                let residual = Residual::Derived(
+                    Derived::Eventually {
+                        subformula: subformula.clone(),
+                        start,
+                        end,
+                        evidence: prior_evidence.clone(),
+                    },
+                    Leaning::AssumeFalse(Violation::Eventually {
+                        subformula: subformula.clone(),
+                        start,
+                        end,
+                        reason: EventuallyViolation::TraceEnded,
+                        state: prior_evidence.clone(),
+                    }),
+                );
+                Ok(Value::Residual(Residual::OrEventually {
+                    subformula,
+                    end,
+                    start,
+                    pending: vec![left, residual],
+                    evidence: prior_evidence,
+                }))
+            }
+        }
     }
 
     fn evaluate_or_eventually(
@@ -1048,45 +1320,14 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         end: Option<D::Time>,
         time: D::Time,
         pending: Vec<Value<D>>,
-    ) -> Result<Value<D>, Error> {
-        if let Some(end) = end
-            && end < time
-        {
-            return Ok(Value::False(
-                Violation::Eventually {
-                    subformula,
-                    start,
-                    end: Some(end),
-                    reason: EventuallyViolation::TimedOut(time),
-                },
-                None,
-            ));
-        }
-
+        prior_evidence: D::State,
+    ) -> Result<Value<D>, EvalError<Error>> {
+        let expired = end.is_some_and(|e| e < time);
         let mut pending_updated = Vec::with_capacity(pending.len());
         let mut witness_found: Option<D::State> = None;
         let mut has_own_derived_residual = false;
+        let mut evidence = prior_evidence;
 
-        fn is_own_derived_residual<D: Domain>(
-            r: &Residual<D>,
-            subformula: &Formula<D>,
-            start: D::Time,
-            end: Option<D::Time>,
-        ) -> bool {
-            matches!(
-                r,
-                Residual::Derived(
-                    Derived::Eventually {
-                        subformula: subformula_other,
-                        start: start_other,
-                        end: end_other,
-                    },
-                    _
-                ) if **subformula_other == *subformula && *start_other == start && *end_other == end
-            )
-        }
-
-        let mut resource_exhausted: Option<(usize, usize)> = None;
         for value in pending {
             match value {
                 Value::True(state) => {
@@ -1100,34 +1341,35 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                     start: sti,
                     end: ei,
                     pending: pi,
-                    ..
+                    evidence: evi,
                 }) if si == subformula && sti == start && ei == end => {
+                    evidence = evidence.merge(&evi);
                     for r in pi {
-                        if is_own_derived_residual(&r, &subformula, start, end) {
+                        if is_own_eventually_derived(&r, &subformula, start, end) {
+                            if expired {
+                                continue;
+                            }
                             has_own_derived_residual = true;
                         }
-                        if let Err((limit, active)) = push_dedup_checked(
+                        push_dedup_checked(
                             &mut pending_updated,
                             r,
                             self.max_pending_residuals,
-                        ) {
-                            resource_exhausted.get_or_insert((limit, active));
-                        }
+                        )?;
                     }
                 }
                 Value::Residual(r) => {
-                    if is_own_derived_residual(&r, &subformula, start, end) {
+                    if is_own_eventually_derived(&r, &subformula, start, end) {
+                        if expired {
+                            continue;
+                        }
                         has_own_derived_residual = true;
                     }
-                    if let Err((limit, active)) = push_dedup_checked(
-                        &mut pending_updated,
-                        r,
-                        self.max_pending_residuals,
-                    ) {
-                        resource_exhausted.get_or_insert((limit, active));
-                    }
+                    push_dedup_checked(&mut pending_updated, r, self.max_pending_residuals)?;
                 }
-                Value::False(_, _) => {}
+                Value::False(v, _) => {
+                    evidence = evidence.merge(&v.collect_state());
+                }
             }
         }
 
@@ -1135,32 +1377,23 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
             return Ok(Value::True(state));
         }
 
-        if let Some((limit, active)) = resource_exhausted {
-            return Ok(Value::False(
-                Violation::ResourceExhausted {
-                    time,
-                    limit,
-                    active,
+        if !expired && !has_own_derived_residual {
+            let residual = Residual::Derived(
+                Derived::Eventually {
+                    subformula: subformula.clone(),
+                    start,
+                    end,
+                    evidence: evidence.clone(),
                 },
-                None,
-            ));
-        }
-
-        let residual = Residual::Derived(
-            Derived::Eventually {
-                subformula: subformula.clone(),
-                start,
-                end,
-            },
-            Leaning::AssumeFalse(Violation::Eventually {
-                subformula: subformula.clone(),
-                start,
-                end,
-                reason: EventuallyViolation::TraceEnded,
-            }),
-        );
-        if !has_own_derived_residual {
-            pending_updated.push(residual);
+                Leaning::AssumeFalse(Violation::Eventually {
+                    subformula: subformula.clone(),
+                    start,
+                    end,
+                    reason: EventuallyViolation::TraceEnded,
+                    state: evidence.clone(),
+                }),
+            );
+            push_dedup_checked(&mut pending_updated, residual, self.max_pending_residuals)?;
         }
 
         Ok(if pending_updated.is_empty() {
@@ -1169,7 +1402,12 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                     subformula,
                     start,
                     end,
-                    reason: EventuallyViolation::TraceEnded,
+                    reason: if expired {
+                        EventuallyViolation::TimedOut(time)
+                    } else {
+                        EventuallyViolation::TraceEnded
+                    },
+                    state: evidence,
                 },
                 None,
             )
@@ -1179,6 +1417,7 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 start,
                 end,
                 pending: pending_updated,
+                evidence,
             })
         })
     }
@@ -1192,7 +1431,8 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         start: D::Time,
         end: Option<D::Time>,
         time: D::Time,
-    ) -> Result<Value<D>, Error> {
+        prior_evidence: D::State,
+    ) -> Result<Value<D>, EvalError<Error>> {
         if let Some(end) = end
             && end < time
         {
@@ -1203,10 +1443,20 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                     start,
                     end: Some(end),
                     reason: UntilViolation::TimedOut(time),
+                    state: prior_evidence,
                 },
                 None,
             ));
         }
+
+        let right_val = self.evaluate_inner(&right, time)?;
+        if let Value::True(state) = right_val {
+            return Ok(Value::True(state));
+        }
+        let evidence = match &right_val {
+            Value::False(v, _) => prior_evidence.merge(&v.collect_state()),
+            _ => prior_evidence,
+        };
 
         let next_step = Residual::Derived(
             Derived::Until {
@@ -1214,6 +1464,7 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 end,
                 left: left.clone(),
                 right: right.clone(),
+                evidence: evidence.clone(),
             },
             Leaning::AssumeFalse(Violation::Until {
                 left: left.clone(),
@@ -1221,28 +1472,15 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                 start,
                 end,
                 reason: UntilViolation::TraceEnded,
+                state: evidence.clone(),
             }),
         );
 
-        let right_val = self.evaluate(&right, time)?;
-        if let Value::True(state) = right_val {
-            return Ok(Value::True(state));
-        }
-
-        let left_val = self.evaluate(&left, time)?;
+        let left_val = self.evaluate_inner(&left, time)?;
         let cont_val = match left_val {
-            Value::True(l_state) => Value::Residual(if l_state.is_empty() {
-                next_step
-            } else {
-                Residual::And {
-                    left: Box::new(Residual::True(l_state)),
-                    right: Box::new(next_step),
-                }
-            }),
-            Value::Residual(l_res) => Value::Residual(Residual::And {
-                left: Box::new(l_res),
-                right: Box::new(next_step),
-            }),
+            left @ (Value::True(_) | Value::Residual(_)) => {
+                self.evaluate_and(left, Value::Residual(next_step))
+            }
             Value::False(l_viol, _) => Value::False(
                 Violation::Until {
                     left,
@@ -1253,6 +1491,7 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
                         time,
                         left_violation: Box::new(l_viol),
                     },
+                    state: evidence,
                 },
                 None,
             ),
@@ -1275,31 +1514,74 @@ impl<'a, D: Domain, Error> Evaluator<'a, D, Error> {
         start: D::Time,
         end: Option<D::Time>,
         time: D::Time,
-    ) -> Result<Value<D>, Error> {
+        captured: D::State,
+    ) -> Result<Value<D>, EvalError<Error>> {
         if let Some(end) = end
             && end < time
         {
             return Ok(Value::True(D::State::default()));
         }
 
-        let right_val = self.evaluate(&right, time)?;
+        let mut right_val = self.evaluate_inner(&right, time)?;
+        attach_state(&mut right_val, captured.clone());
         if matches!(right_val, Value::False(_, _)) {
             return Ok(right_val);
         }
 
-        let left_val = self.evaluate(&left, time)?;
+        let left_val = self.evaluate_inner(&left, time)?;
         let next_step = Value::Residual(Residual::Derived(
             Derived::Release {
                 start,
                 end,
                 left,
                 right,
+                state: captured,
             },
             Leaning::AssumeTrue,
         ));
         let release_or_next = self.evaluate_or(left_val, next_step);
         Ok(self.evaluate_and(right_val, release_or_next))
     }
+}
+
+fn is_own_always_derived<D: Domain>(
+    residual: &Residual<D>,
+    subformula: &Formula<D>,
+    start: D::Time,
+    end: Option<D::Time>,
+) -> bool {
+    matches!(
+        residual,
+        Residual::Derived(
+            Derived::Always {
+                subformula: subformula_other,
+                start: start_other,
+                end: end_other,
+                ..
+            },
+            _
+        ) if **subformula_other == *subformula && *start_other == start && *end_other == end
+    )
+}
+
+fn is_own_eventually_derived<D: Domain>(
+    residual: &Residual<D>,
+    subformula: &Formula<D>,
+    start: D::Time,
+    end: Option<D::Time>,
+) -> bool {
+    matches!(
+        residual,
+        Residual::Derived(
+            Derived::Eventually {
+                subformula: subformula_other,
+                start: start_other,
+                end: end_other,
+                ..
+            },
+            _
+        ) if **subformula_other == *subformula && *start_other == start && *end_other == end
+    )
 }
 
 /// Resolution of a remaining residual when the trace ends.
@@ -1309,12 +1591,42 @@ pub enum StopDefault<D: Domain> {
     False(Violation<D>),
 }
 
+/// Counts any pending implication antecedents (`Residual::Implies` with
+/// unresolved `left`, or `Residual::TrackAntecedent`) that resolve to `True`
+/// under [`stop_default`] at trace end.
+pub fn stop_default_antecedent_hits<D: Domain>(residual: &Residual<D>, time: D::Time) -> u64 {
+    use Residual::*;
+    match residual {
+        True(_) | False(_) | Derived(_, _) => 0,
+        TrackAntecedent { left, .. } => {
+            let own = u64::from(matches!(stop_default(left, time), Some(StopDefault::True(_))));
+            own.saturating_add(stop_default_antecedent_hits(left, time))
+        }
+        Implies { left, right, .. } => {
+            let own = if matches!(left.as_ref(), True(_)) {
+                0
+            } else {
+                u64::from(matches!(stop_default(left, time), Some(StopDefault::True(_))))
+            };
+            own.saturating_add(stop_default_antecedent_hits(left, time))
+                .saturating_add(stop_default_antecedent_hits(right, time))
+        }
+        And { left, right } | Or { left, right } => stop_default_antecedent_hits(left, time)
+            .saturating_add(stop_default_antecedent_hits(right, time)),
+        AndAlways { pending, .. } | OrEventually { pending, .. } => pending
+            .iter()
+            .map(|r| stop_default_antecedent_hits(r, time))
+            .fold(0u64, u64::saturating_add),
+    }
+}
+
 /// Finalize any unresolved temporal obligations at the end of a finite trace.
 pub fn stop_default<D: Domain>(residual: &Residual<D>, time: D::Time) -> Option<StopDefault<D>> {
     use Residual::*;
     match residual {
         True(state) => Some(StopDefault::True(state.clone())),
         False(violation) => Some(StopDefault::False(violation.clone())),
+        TrackAntecedent { state, .. } => Some(StopDefault::True(state.clone())),
         Derived(_, leaning) => match leaning {
             Leaning::AssumeFalse(violation) => Some(StopDefault::False(violation.clone())),
             Leaning::AssumeTrue => Some(StopDefault::True(D::State::default())),
@@ -1354,18 +1666,21 @@ pub fn stop_default<D: Domain>(residual: &Residual<D>, time: D::Time) -> Option<
     }
 }
 
-fn push_dedup_checked<D: Domain>(
+fn push_dedup_checked<D: Domain, E>(
     dst: &mut Vec<Residual<D>>,
     item: Residual<D>,
     max_pending_residuals: Option<usize>,
-) -> Result<(), (usize, usize)> {
+) -> Result<(), EvalError<E>> {
     if dst.contains(&item) {
         return Ok(());
     }
     if let Some(limit) = max_pending_residuals
         && dst.len() >= limit
     {
-        return Err((limit, dst.len().saturating_add(1)));
+        return Err(EvalError::ResourceExhausted {
+            limit,
+            active: dst.len().saturating_add(1),
+        });
     }
     dst.push(item);
     Ok(())
@@ -1479,7 +1794,12 @@ fn attach_state<D: Domain>(value: &mut Value<D>, resolved: D::State) {
                 state.merge(&resolved)
             };
         }
-        Value::False(violation, _) => attach_to_violation(violation, &resolved),
+        Value::False(violation, residual) => {
+            attach_to_violation(violation, &resolved);
+            if let Some(r) = residual {
+                attach_to_residual(r, &resolved);
+            }
+        }
         Value::Residual(residual) => attach_to_residual(residual, &resolved),
     }
 }
@@ -1488,7 +1808,9 @@ fn attach_to_violation<D: Domain>(violation: &mut Violation<D>, resolved: &D::St
     let mut queue = vec![violation];
     while let Some(v) = queue.pop() {
         match v {
-            Violation::False { state, .. } => *state = state.merge(resolved),
+            Violation::False { state, .. }
+            | Violation::NextEnded { state, .. }
+            | Violation::Eventually { state, .. } => *state = state.merge(resolved),
             Violation::Implies { state, right, .. } => {
                 *state = state.merge(resolved);
                 queue.push(right.as_mut());
@@ -1498,13 +1820,13 @@ fn attach_to_violation<D: Domain>(violation: &mut Violation<D>, resolved: &D::St
                 queue.push(right.as_mut());
             }
             Violation::Always { violation, .. } => queue.push(violation.as_mut()),
-            Violation::Until {
-                reason: UntilViolation::LeftViolated { left_violation, .. },
-                ..
-            } => queue.push(left_violation.as_mut()),
-            Violation::Eventually { .. }
-            | Violation::Until { .. }
-            | Violation::ResourceExhausted { .. } => {}
+            Violation::Until { reason, state, .. } => {
+                *state = state.merge(resolved);
+                if let UntilViolation::LeftViolated { left_violation, .. } = reason {
+                    queue.push(left_violation.as_mut());
+                }
+            }
+            Violation::ResourceExhausted { .. } => {}
         }
     }
 }
@@ -1515,11 +1837,27 @@ fn attach_to_residual<D: Domain>(residual: &mut Residual<D>, resolved: &D::State
         match r {
             Residual::True(state) => *state = state.merge(resolved),
             Residual::False(violation) => attach_to_violation(violation, resolved),
+            Residual::TrackAntecedent { state, .. } => *state = state.merge(resolved),
+            Residual::Derived(derived, leaning) => {
+                let st = derived.state_mut();
+                *st = st.merge(resolved);
+                if let Leaning::AssumeFalse(v) = leaning {
+                    attach_to_violation(v, resolved);
+                }
+            }
             Residual::And { left, right } | Residual::Or { left, right } => {
                 queue.push(left.as_mut());
                 queue.push(right.as_mut());
             }
-            Residual::AndAlways { pending, .. } | Residual::OrEventually { pending, .. } => {
+            Residual::AndAlways { pending, .. } => {
+                for child in pending {
+                    queue.push(child);
+                }
+            }
+            Residual::OrEventually {
+                pending, evidence, ..
+            } => {
+                *evidence = evidence.merge(resolved);
                 for child in pending {
                     queue.push(child);
                 }
@@ -1528,19 +1866,18 @@ fn attach_to_residual<D: Domain>(residual: &mut Residual<D>, resolved: &D::State
                 queue.push(left.as_mut());
                 queue.push(right.as_mut());
             }
-            Residual::Derived(_, _) => {}
         }
     }
 }
 
-fn combine_options<T: Clone>(
-    left: Option<T>,
-    right: Option<T>,
-    combine: fn(T, T) -> T,
-) -> Option<T> {
+fn combine_options<T, F>(left: Option<T>, right: Option<T>, f: F) -> Option<T>
+where
+    F: FnOnce(T, T) -> T,
+{
     match (left, right) {
-        (Some(l), Some(r)) => Some(combine(l, r)),
-        (Some(v), None) | (None, Some(v)) => Some(v),
+        (Some(left), Some(right)) => Some(f(left, right)),
+        (Some(left), None) => Some(left),
+        (None, Some(right)) => Some(right),
         (None, None) => None,
     }
 }

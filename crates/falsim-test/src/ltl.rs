@@ -6,7 +6,7 @@
 //! `sim::fork`, `sim::branches`, and `ExplorePool` rewinds on both local and
 //! Hotbed workers without closure serialization or string grammars.
 
-use std::collections::BTreeMap;
+use std::collections::VecDeque;
 
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
@@ -65,28 +65,33 @@ pub struct FeedBatch {
 /// - Obligation openings/closings and confirmed violations are automatically
 ///   reported to `POST /sim/ltl` for coverage guidance, targeted fault forks,
 ///   fail-fast stopping, and scorecard/reproducer reporting.
+///
+/// A failed call can be retried. Reports stay queued until the host
+/// acknowledges them, and the host ignores ones it already has.
 #[derive(Clone, Debug)]
 pub struct GuestMonitor {
     monitor: LtlMonitor,
     self_node: Option<String>,
-    fail_fast_by_id: BTreeMap<String, bool>,
+    fail_fast: Vec<bool>,
     registered_meta: Vec<Value>,
     cursor_seq: u64,
     last_ns: u64,
-    reported_violations: usize,
-    registered: bool,
+    /// Violations already queued for the host, per property.
+    queued_violations: Vec<usize>,
+    /// Reports the host has not acknowledged yet, oldest first.
+    outbox: VecDeque<Value>,
+    /// Host-assigned id, present once registered.
+    host_id: Option<u64>,
+    /// Final verdicts, kept so a failed `finish` can be sent again.
+    verdicts: Option<Vec<LtlPropertyResult>>,
     finished: bool,
 }
 
 impl GuestMonitor {
     /// Builds a guest monitor with explicit cluster `node_names` and native
-    /// Rust [`LtlProperty`] formulas. Call [`GuestMonitor::register`] (or use
-    /// [`GuestMonitor::start`]) to register with the host coordinator.
+    /// Rust [`LtlProperty`] formulas. The first call that talks to the host
+    /// registers it. Use [`GuestMonitor::start`] to register immediately.
     pub fn new(node_names: Vec<String>, properties: Vec<LtlProperty>) -> Self {
-        let fail_fast_by_id: BTreeMap<String, bool> = properties
-            .iter()
-            .map(|p| (p.id.clone(), p.fail_fast))
-            .collect();
         let registered_meta = properties
             .iter()
             .map(|p| {
@@ -95,19 +100,21 @@ impl GuestMonitor {
                     "description": p.description,
                     "scenario": p.scenario,
                     "has_implication": p.formula.has_implication(),
+                    "require_antecedent": p.require_antecedent,
                 })
             })
             .collect();
-        let self_node = node_names.first().cloned();
         Self {
+            self_node: node_names.first().cloned(),
+            fail_fast: properties.iter().map(|p| p.fail_fast).collect(),
+            queued_violations: vec![0; properties.len()],
             monitor: LtlMonitor::new(node_names, properties, true),
-            self_node,
-            fail_fast_by_id,
             registered_meta,
             cursor_seq: 0,
             last_ns: 0,
-            reported_violations: 0,
-            registered: false,
+            outbox: VecDeque::new(),
+            host_id: None,
+            verdicts: None,
             finished: false,
         }
     }
@@ -133,39 +140,24 @@ impl GuestMonitor {
 
     /// Registers this driver and its properties with `POST /sim/ltl`.
     pub fn register(&mut self) -> Result<()> {
-        if self.registered {
-            return Ok(());
+        if self.host_id.is_none() {
+            let resp = crate::sim::ltl(self.registration())?;
+            self.accept_registration(&resp)?;
         }
-        let resp = crate::sim::ltl(json!({
-            "action": "register",
-            "properties": self.registered_meta,
-        }))?;
-        if let Some(ns) = resp.get("cluster_ns").and_then(Value::as_u64) {
-            self.last_ns = self.last_ns.max(ns);
-        }
-        self.registered = true;
         Ok(())
     }
 
     /// Async version of [`GuestMonitor::register`].
     pub async fn register_async(&mut self) -> Result<()> {
-        if self.registered {
-            return Ok(());
+        if self.host_id.is_none() {
+            let resp = crate::sim::ltl_async(self.registration()).await?;
+            self.accept_registration(&resp)?;
         }
-        let resp = crate::sim::ltl_async(json!({
-            "action": "register",
-            "properties": self.registered_meta,
-        }))
-        .await?;
-        if let Some(ns) = resp.get("cluster_ns").and_then(Value::as_u64) {
-            self.last_ns = self.last_ns.max(ns);
-        }
-        self.registered = true;
         Ok(())
     }
 
     /// Emits one structured observation `(node, key, value)` to the host feed
-    /// (`POST /sim/observe`) and immediately polls the feed so all preceding
+    /// (`POST /sim/observe`) and drains the feed through it, so all preceding
     /// infrastructure events and this observation are evaluated in canonical
     /// `(seq, cluster_ns)` order.
     pub fn observe(
@@ -175,13 +167,8 @@ impl GuestMonitor {
         value: impl Serialize,
     ) -> Result<u64> {
         let resp = crate::sim::observe(node, key, value)?;
-        let at_ns = resp
-            .get("cluster_ns")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.last_ns);
-        self.last_ns = self.last_ns.max(at_ns);
         self.poll()?;
-        Ok(self.last_ns)
+        self.ensure_consumed(&resp)
     }
 
     /// Async version of [`GuestMonitor::observe`].
@@ -192,63 +179,34 @@ impl GuestMonitor {
         value: impl Serialize,
     ) -> Result<u64> {
         let resp = crate::sim::observe_async(node, key, value).await?;
-        let at_ns = resp
-            .get("cluster_ns")
-            .and_then(Value::as_u64)
-            .unwrap_or(self.last_ns);
-        self.last_ns = self.last_ns.max(at_ns);
         self.poll_async().await?;
-        Ok(self.last_ns)
+        self.ensure_consumed(&resp)
     }
 
-    /// Non-blocking drain of all newly available ordered events from
+    /// Non-blocking drain of every ordered event available from
     /// `POST /sim/feed`. Errors loudly if the host reports a delivery gap.
     pub fn poll(&mut self) -> Result<FeedBatch> {
-        let raw = crate::sim::feed(self.cursor_seq, None, None)?;
-        let batch: FeedBatch = serde_json::from_value(raw).context("decoding /sim/feed batch")?;
-        self.ingest_batch(&batch)?;
-        self.flush_host_reports()?;
-        Ok(batch)
+        self.drain(None)
     }
 
     /// Async version of [`GuestMonitor::poll`].
     pub async fn poll_async(&mut self) -> Result<FeedBatch> {
-        let raw = crate::sim::feed_async(self.cursor_seq, None, None).await?;
-        let batch: FeedBatch = serde_json::from_value(raw).context("decoding /sim/feed batch")?;
-        self.ingest_batch(&batch)?;
-        self.flush_host_reports_async().await?;
-        Ok(batch)
+        self.drain_async(None).await
     }
 
     /// Long-polls `POST /sim/feed` until either a new event arrives or canonical
-    /// cluster virtual time reaches the earliest of `until_ns` and any active
-    /// property's `next_deadline_ns()` (waking deterministically even during
-    /// completely quiet intervals).
+    /// cluster virtual time reaches the earliest of `until_ns` and the next
+    /// instant a pending obligation can expire (waking deterministically even
+    /// during completely quiet intervals).
     pub fn wait_next(&mut self, until_ns: Option<u64>) -> Result<FeedBatch> {
-        let monitor_wake = self
-            .monitor
-            .next_deadline_ns()
-            .map(|d| d.saturating_add(1));
-        let deadline = [until_ns, monitor_wake].into_iter().flatten().min();
-        let raw = crate::sim::feed(self.cursor_seq, deadline, None)?;
-        let batch: FeedBatch = serde_json::from_value(raw).context("decoding /sim/feed batch")?;
-        self.ingest_batch(&batch)?;
-        self.flush_host_reports()?;
-        Ok(batch)
+        let wake = self.wake_ns(until_ns);
+        self.drain(wake)
     }
 
     /// Async version of [`GuestMonitor::wait_next`].
     pub async fn wait_next_async(&mut self, until_ns: Option<u64>) -> Result<FeedBatch> {
-        let monitor_wake = self
-            .monitor
-            .next_deadline_ns()
-            .map(|d| d.saturating_add(1));
-        let deadline = [until_ns, monitor_wake].into_iter().flatten().min();
-        let raw = crate::sim::feed_async(self.cursor_seq, deadline, None).await?;
-        let batch: FeedBatch = serde_json::from_value(raw).context("decoding /sim/feed batch")?;
-        self.ingest_batch(&batch)?;
-        self.flush_host_reports_async().await?;
-        Ok(batch)
+        let wake = self.wake_ns(until_ns);
+        self.drain_async(wake).await
     }
 
     /// Finalizes all open temporal obligations at the current canonical cluster
@@ -261,18 +219,21 @@ impl GuestMonitor {
     /// Finalizes with an explicit `budget_cutoff` flag: when `true`, pending
     /// obligations whose deadlines have not yet expired are classified
     /// `Inconclusive` while any real or same-tick confirmed failure stays `Fail`.
+    ///
+    /// Fails without deciding anything if the feed cannot be drained. Once
+    /// verdicts exist they are fixed, and calling again resends them until the
+    /// host acknowledges.
     pub fn finish_with_cutoff(&mut self, budget_cutoff: bool) -> Result<Vec<LtlPropertyResult>> {
-        if !self.finished {
-            let _ = self.poll();
-            let results = self.monitor.finalize_with_cutoff(self.last_ns, budget_cutoff);
-            self.finished = true;
-            crate::sim::ltl(json!({
-                "action": "finish",
-                "results": results,
-            }))?;
-            return Ok(results);
+        if self.verdicts.is_none() {
+            self.poll()?;
         }
-        Ok(self.monitor.results(self.last_ns))
+        let verdicts = self.decide(budget_cutoff);
+        if !self.finished {
+            self.flush()?;
+            crate::sim::ltl(self.addressed(json!({ "action": "finish", "results": verdicts })))?;
+            self.finished = true;
+        }
+        Ok(verdicts)
     }
 
     /// Async version of [`GuestMonitor::finish`].
@@ -285,18 +246,17 @@ impl GuestMonitor {
         &mut self,
         budget_cutoff: bool,
     ) -> Result<Vec<LtlPropertyResult>> {
-        if !self.finished {
-            let _ = self.poll_async().await;
-            let results = self.monitor.finalize_with_cutoff(self.last_ns, budget_cutoff);
-            self.finished = true;
-            crate::sim::ltl_async(json!({
-                "action": "finish",
-                "results": results,
-            }))
-            .await?;
-            return Ok(results);
+        if self.verdicts.is_none() {
+            self.poll_async().await?;
         }
-        Ok(self.monitor.results(self.last_ns))
+        let verdicts = self.decide(budget_cutoff);
+        if !self.finished {
+            self.flush_async().await?;
+            let report = self.addressed(json!({ "action": "finish", "results": verdicts }));
+            crate::sim::ltl_async(report).await?;
+            self.finished = true;
+        }
+        Ok(verdicts)
     }
 
     /// Earliest active bounded deadline across all open obligations (ns).
@@ -324,7 +284,68 @@ impl GuestMonitor {
         &self.monitor
     }
 
-    fn ingest_batch(&mut self, batch: &FeedBatch) -> Result<()> {
+    fn registration(&self) -> Value {
+        json!({ "action": "register", "properties": self.registered_meta })
+    }
+
+    fn accept_registration(&mut self, resp: &Value) -> Result<()> {
+        let id = resp.get("monitor").and_then(Value::as_u64);
+        self.host_id = Some(id.context("/sim/ltl register returned no monitor id")?);
+        Ok(())
+    }
+
+    fn addressed(&self, mut body: Value) -> Value {
+        body["monitor"] = json!(self.host_id);
+        body
+    }
+
+    fn wake_ns(&self, until_ns: Option<u64>) -> Option<u64> {
+        [until_ns, self.monitor.next_wake_ns()]
+            .into_iter()
+            .flatten()
+            .min()
+    }
+
+    fn feed_request(&self, wait_until_ns: Option<u64>) -> Value {
+        self.addressed(json!({ "since_seq": self.cursor_seq, "wait_until_ns": wait_until_ns }))
+    }
+
+    /// Reads pages until this monitor has caught up with the host. Reports for
+    /// a page go out before the next request acknowledges it.
+    fn drain(&mut self, mut wait_until_ns: Option<u64>) -> Result<FeedBatch> {
+        self.register()?;
+        self.flush()?;
+        let mut drained: Option<FeedBatch> = None;
+        loop {
+            let raw = crate::sim::call("feed", self.feed_request(wait_until_ns.take()))?;
+            let caught_up = self.ingest(raw, &mut drained)?;
+            self.flush()?;
+            if caught_up {
+                return drained.context("/sim/feed returned no batch");
+            }
+        }
+    }
+
+    async fn drain_async(&mut self, mut wait_until_ns: Option<u64>) -> Result<FeedBatch> {
+        self.register_async().await?;
+        self.flush_async().await?;
+        let mut drained: Option<FeedBatch> = None;
+        loop {
+            let request = self.feed_request(wait_until_ns.take());
+            let raw = crate::sim::call_async("feed", request).await?;
+            let caught_up = self.ingest(raw, &mut drained)?;
+            self.flush_async().await?;
+            if caught_up {
+                return drained.context("/sim/feed returned no batch");
+            }
+        }
+    }
+
+    /// Applies one page and folds it into `drained`. Returns whether it was the
+    /// last one. Time advances past the final event only then, because an event
+    /// on a later page may satisfy an obligation that would otherwise expire.
+    fn ingest(&mut self, raw: Value, drained: &mut Option<FeedBatch>) -> Result<bool> {
+        let batch: FeedBatch = serde_json::from_value(raw).context("decoding /sim/feed batch")?;
         if let Some(gap) = batch.gap {
             bail!(
                 "LTL event feed delivery gap detected: expected seq {}, oldest available seq {}",
@@ -332,84 +353,105 @@ impl GuestMonitor {
                 gap.first_available_seq
             );
         }
-        self.last_ns = self.last_ns.max(batch.cluster_ns);
         for ev in &batch.events {
-            if ev.seq <= self.cursor_seq {
-                continue;
-            }
-            if ev.seq != self.cursor_seq.saturating_add(1) {
-                bail!(
-                    "LTL event feed sequence gap: expected seq {}, got seq {}",
-                    self.cursor_seq.saturating_add(1),
-                    ev.seq
-                );
+            let expected = self.cursor_seq.saturating_add(1);
+            if ev.seq != expected {
+                bail!("LTL event feed sequence gap: expected seq {expected}, got seq {}", ev.seq);
             }
             self.cursor_seq = ev.seq;
             self.last_ns = self.last_ns.max(ev.cluster_ns);
             apply_feed_event(&mut self.monitor, ev);
         }
-        if batch.next_seq > self.cursor_seq {
-            self.cursor_seq = batch.next_seq;
+        let caught_up = self.cursor_seq >= batch.latest_seq;
+        if caught_up {
+            self.last_ns = self.last_ns.max(batch.cluster_ns);
+            self.monitor.advance_time(self.last_ns);
+        } else if batch.events.is_empty() {
+            bail!(
+                "LTL event feed stalled at seq {} of {}",
+                self.cursor_seq,
+                batch.latest_seq
+            );
         }
-        self.monitor.advance_time(self.last_ns);
-        Ok(())
+        self.queue_reports();
+        match drained {
+            Some(all) => {
+                all.events.extend(batch.events);
+                all.cluster_ns = batch.cluster_ns;
+                all.next_seq = batch.next_seq;
+                all.latest_seq = batch.latest_seq;
+            }
+            None => *drained = Some(batch),
+        }
+        Ok(caught_up)
     }
 
-    fn collect_host_messages(&mut self) -> Vec<Value> {
-        let mut msgs = Vec::new();
+    fn ensure_consumed(&self, observed: &Value) -> Result<u64> {
+        let seq = observed
+            .get("seq")
+            .and_then(Value::as_u64)
+            .context("/sim/observe returned no sequence number")?;
+        if self.cursor_seq < seq {
+            bail!(
+                "LTL event feed ended at seq {} before observation {seq}",
+                self.cursor_seq
+            );
+        }
+        Ok(self.last_ns)
+    }
+
+    fn decide(&mut self, budget_cutoff: bool) -> Vec<LtlPropertyResult> {
+        let (monitor, now) = (&mut self.monitor, self.last_ns);
+        self.verdicts
+            .get_or_insert_with(|| monitor.finalize_with_cutoff(now, budget_cutoff))
+            .clone()
+    }
+
+    fn queue_reports(&mut self) {
         for ob in self.monitor.drain_obligation_events() {
-            if ob.opened {
-                msgs.push(json!({
+            self.outbox.push_back(if ob.opened {
+                json!({
                     "action": "obligation_open",
                     "property_id": ob.property_id,
                     "obligation_hash": ob.obligation_hash,
                     "onset_ns": ob.at_ns,
                     "deadline_ns": ob.deadline_ns,
+                    "definitive_on_expiry": ob.definitive_on_expiry,
                     "scenario": ob.scenario,
-                }));
+                })
             } else {
-                msgs.push(json!({
+                json!({
                     "action": "obligation_close",
                     "property_id": ob.property_id,
                     "obligation_hash": ob.obligation_hash,
-                    "at_ns": ob.at_ns,
-                }));
-            }
+                })
+            });
         }
-        let all_violations: Vec<LtlViolation> = self
-            .monitor
-            .results(self.last_ns)
-            .into_iter()
-            .flat_map(|r| r.violations)
-            .collect();
-        if all_violations.len() > self.reported_violations {
-            for v in &all_violations[self.reported_violations..] {
-                let fail_fast = self
-                    .fail_fast_by_id
-                    .get(&v.property_id)
-                    .copied()
-                    .unwrap_or(true);
-                msgs.push(json!({
+        let results = self.monitor.results(self.last_ns);
+        for (idx, result) in results.iter().enumerate() {
+            for violation in &result.violations[self.queued_violations[idx]..] {
+                self.outbox.push_back(json!({
                     "action": "violation",
-                    "violation": v,
-                    "fail_fast": fail_fast,
+                    "violation": violation,
+                    "fail_fast": self.fail_fast[idx],
                 }));
             }
-            self.reported_violations = all_violations.len();
+            self.queued_violations[idx] = result.violations.len();
         }
-        msgs
     }
 
-    fn flush_host_reports(&mut self) -> Result<()> {
-        for msg in self.collect_host_messages() {
-            crate::sim::ltl(msg)?;
+    fn flush(&mut self) -> Result<()> {
+        while let Some(report) = self.outbox.front() {
+            crate::sim::ltl(self.addressed(report.clone()))?;
+            self.outbox.pop_front();
         }
         Ok(())
     }
 
-    async fn flush_host_reports_async(&mut self) -> Result<()> {
-        for msg in self.collect_host_messages() {
-            crate::sim::ltl_async(msg).await?;
+    async fn flush_async(&mut self) -> Result<()> {
+        while let Some(report) = self.outbox.front() {
+            crate::sim::ltl_async(self.addressed(report.clone())).await?;
+            self.outbox.pop_front();
         }
         Ok(())
     }
@@ -612,5 +654,109 @@ fn apply_feed_event(monitor: &mut LtlMonitor, ev: &FeedEvent) {
         _ => {
             monitor.advance_time(ev.cluster_ns);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::Duration;
+
+    use super::*;
+
+    fn seen(key: &'static str) -> LtlFormula {
+        thunk(key, move |s: &SnapshotView<'_>| s.obs_i64("n", key).is_some())
+    }
+
+    fn never(key: &'static str) -> LtlFormula {
+        always(not(seen(key)))
+    }
+
+    fn page(events: &[(u64, u64, &str)], latest_seq: u64, cluster_ns: u64) -> Value {
+        let events: Vec<Value> = events
+            .iter()
+            .map(|(seq, ns, key)| {
+                json!({
+                    "seq": seq, "cluster_ns": ns, "node": "n", "kind": "observe",
+                    "payload": { "key": key, "value": 1 },
+                })
+            })
+            .collect();
+        json!({
+            "cluster_ns": cluster_ns, "next_seq": 0, "latest_seq": latest_seq,
+            "woke_reason": "events", "events": events,
+        })
+    }
+
+    fn violations(mon: &GuestMonitor) -> Vec<(String, bool)> {
+        mon.outbox
+            .iter()
+            .filter(|m| m["action"] == "violation")
+            .map(|m| {
+                let id = m["violation"]["property_id"].as_str().unwrap();
+                (id.to_string(), m["fail_fast"] == true)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_later_page_can_satisfy_an_obligation_before_its_deadline() {
+        let prop = || {
+            let recovers = eventually_within(Duration::from_nanos(100), seen("recovered"));
+            LtlProperty::new("recovers", always(seen("lost").implies(recovers)))
+        };
+        // The host is already at 500 when it returns the first of two pages.
+        let mut mon = GuestMonitor::new(vec!["n".into()], vec![prop()]);
+        let mut drained = None;
+        assert!(!mon.ingest(page(&[(1, 10, "lost")], 2, 500), &mut drained).unwrap());
+        assert!(!mon.has_violation());
+        assert!(mon.ingest(page(&[(2, 50, "recovered")], 2, 510), &mut drained).unwrap());
+        assert!(!mon.has_violation());
+        assert_eq!(mon.cluster_ns(), 510);
+        assert_eq!(drained.unwrap().events.len(), 2);
+
+        let mut late = GuestMonitor::new(vec!["n".into()], vec![prop()]);
+        late.ingest(page(&[(1, 10, "lost")], 2, 500), &mut None).unwrap();
+        late.ingest(page(&[(2, 400, "recovered")], 2, 510), &mut None).unwrap();
+        assert!(late.has_violation());
+    }
+
+    #[test]
+    fn gaps_and_stalls_are_errors() {
+        let mut mon = GuestMonitor::new(vec!["n".into()], vec![]);
+        assert!(mon.ingest(page(&[(2, 10, "k")], 2, 20), &mut None).is_err());
+        assert!(mon.ingest(page(&[], 2, 20), &mut None).is_err());
+        let mut gap = page(&[], 9, 20);
+        gap["gap"] = json!({ "expected_seq": 1, "first_available_seq": 5 });
+        assert!(mon.ingest(gap, &mut None).is_err());
+    }
+
+    #[test]
+    fn each_propertys_violation_is_queued_once_whatever_the_order() {
+        let mut mon = GuestMonitor::new(
+            vec!["n".into()],
+            vec![
+                LtlProperty::new("first", never("a")),
+                LtlProperty::new("second", never("b")).fail_fast(false),
+            ],
+        );
+        mon.ingest(page(&[(1, 10, "b")], 1, 10), &mut None).unwrap();
+        assert_eq!(violations(&mon), [("second".to_string(), false)]);
+        // Still queued because the host has not acknowledged it.
+        mon.ingest(page(&[(2, 20, "a")], 2, 20), &mut None).unwrap();
+        assert_eq!(
+            violations(&mon),
+            [("second".to_string(), false), ("first".to_string(), true)]
+        );
+    }
+
+    #[test]
+    fn verdicts_are_fixed_once_decided() {
+        let pending = LtlProperty::new("pending", eventually(seen("never")));
+        let mut mon = GuestMonitor::new(vec!["n".into()], vec![pending]);
+        mon.ingest(page(&[(1, 10, "k")], 1, 10), &mut None).unwrap();
+        let first = mon.decide(true);
+        assert_eq!(first[0].status, LtlPropertyStatus::Inconclusive);
+        assert!(!mon.finished);
+        assert_eq!(mon.decide(false), first);
     }
 }

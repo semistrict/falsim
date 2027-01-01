@@ -96,6 +96,11 @@ impl AccessedFacts {
     }
 }
 
+/// Maximum accessed proof facts retained in a single merged [`AccessedFacts`]
+/// snapshot so long-running `Eventually` obligations stay bounded while keeping
+/// both earliest trigger facts and latest mismatching facts.
+const MAX_PROOF_FACTS: usize = 32;
+
 impl State for AccessedFacts {
     fn merge(&self, other: &Self) -> Self {
         let mut facts = self.facts.clone();
@@ -103,6 +108,13 @@ impl State for AccessedFacts {
             if !facts.contains(f) {
                 facts.push(f.clone());
             }
+        }
+        if facts.len() > MAX_PROOF_FACTS {
+            // Preserve the earliest trigger facts (first half) and most recent
+            // failure evidence (second half).
+            let keep_head = MAX_PROOF_FACTS / 2;
+            let drop_count = facts.len().saturating_sub(MAX_PROOF_FACTS);
+            facts.drain(keep_head..keep_head + drop_count);
         }
         Self { facts }
     }

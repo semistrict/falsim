@@ -3541,7 +3541,7 @@ impl WarmCluster {
                 .entry(res.id.clone())
                 .or_insert(PropertyBranchObs {
                     kind: falsim_trace::sdk::PropertyKind::Ltl,
-                    must_hit: res.has_implication,
+                    must_hit: res.has_implication && res.require_antecedent,
                     registered: true,
                     hits: 0,
                     true_hits: 0,
