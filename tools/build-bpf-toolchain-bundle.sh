@@ -156,7 +156,7 @@ if [[ -n "$OUT_DIR" && ( -e "$OUT_DIR" || -L "$OUT_DIR" ) ]]; then
     exit 1
   fi
   if [[ ! -f "$OUT_DIR/$BUNDLE_MARKER" ]]; then
-    out_dir_entries="$(ls -A "$OUT_DIR")"
+    out_dir_entries="$(ls -Aq "$OUT_DIR")"
     if [[ -n "$out_dir_entries" ]]; then
       echo "refusing to overwrite populated unmanaged directory --out-dir: $OUT_DIR" >&2
       exit 1
@@ -533,7 +533,7 @@ if [[ -n "$OUT_DIR" ]]; then
       # inode, permissions, ownership, and ACLs, then verify it is still empty.
       OUT_DIR_BACKUP_KIND="empty"
       mv "$OUT_DIR" "$OUT_DIR_BACKUP"
-      backup_entries="$(ls -A "$OUT_DIR_BACKUP")"
+      backup_entries="$(ls -Aq "$OUT_DIR_BACKUP")"
       if [[ -n "$backup_entries" ]]; then
         echo "refusing to overwrite populated unmanaged directory --out-dir: $OUT_DIR" >&2
         exit 1
