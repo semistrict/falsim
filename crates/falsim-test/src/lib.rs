@@ -23,7 +23,7 @@ pub use falsim_test_macros::{ebpf, test};
 pub use falsim_trace::cluster as spec;
 pub use falsim_trace::ebpf;
 pub use falsim_trace::verdict;
-pub use spec::{ClusterSpecFile, ForkBranchResult};
+pub use spec::{ClusterSpecFile, ForkBranchResult, SourceMount};
 
 /// The server keeps the root recording on disk. Its ID appears in the report.
 pub type Report = spec::ForkRunReport;
@@ -32,6 +32,7 @@ mod bridge;
 mod driver;
 mod explore;
 mod hotbed;
+mod inputs;
 pub use explore::{Coverage, DiskFaults, Explore};
 mod server;
 pub mod sim;
@@ -105,7 +106,9 @@ struct NodeOverrides {
 #[must_use]
 pub struct Suite {
     workload: Option<Workload>,
-    test_node: Option<(String, PathBuf)>,
+    test_node: Option<String>,
+    runtime: Option<PathBuf>,
+    mounts: Vec<(Option<String>, SourceMount)>,
     overrides: BTreeMap<String, NodeOverrides>,
     entry_point: Option<PathBuf>,
     seed: Option<u64>,
@@ -133,11 +136,27 @@ impl Suite {
         }
     }
 
-    /// Run the annotated case on an existing node whose image contains this
-    /// test executable. The node keeps its identity, disk, files and network.
-    /// Leave its command empty. Other nodes must be services.
-    pub fn test_node(mut self, node: impl Into<String>, program: impl Into<PathBuf>) -> Self {
-        self.test_node = Some((node.into(), program.into()));
+    /// Use an existing node for the guest test. Leave its command empty.
+    pub fn test_node(mut self, node: impl Into<String>) -> Self {
+        self.test_node = Some(node.into());
+        self
+    }
+
+    /// Mount this application's files and the guest test read-only at /app on every node.
+    pub fn runtime_dir(mut self, directory: impl Into<PathBuf>) -> Self {
+        self.runtime = Some(directory.into());
+        self
+    }
+
+    /// Attach a file or directory to each node, including the default test node.
+    pub fn mount(mut self, mount: SourceMount) -> Self {
+        self.mounts.push((None, mount));
+        self
+    }
+
+    /// Attach a file or directory to one node.
+    pub fn mount_on(mut self, node: impl Into<String>, mount: SourceMount) -> Self {
+        self.mounts.push((Some(node.into()), mount));
         self
     }
 
@@ -304,7 +323,15 @@ impl Suite {
         &mut self,
         server: Option<&mut Server>,
         test: Option<&str>,
+        remote: bool,
     ) -> Result<Value> {
+        let base = match &self.workload {
+            Some(Workload::Path(path)) => std::path::absolute(path)?
+                .parent()
+                .context("missing spec directory")?
+                .to_owned(),
+            _ => std::env::current_dir()?,
+        };
         let mut workload: ClusterSpecFile = match self.workload.take() {
             Some(Workload::Path(path)) if path.extension().is_some_and(|e| e == "json") => {
                 let data = tokio::fs::read(&path)
@@ -343,21 +370,53 @@ impl Suite {
             }
             node.ebpf.extend(overrides.ebpf);
         }
-        let mut spec = serde_json::to_value(workload)?;
-        if let Some(name) = test {
-            driver::install(
+        let driver = if let Some(name) = test {
+            let mut spec = serde_json::to_value(workload)?;
+            let exe = driver::install(
                 &mut spec,
                 name,
                 self.explore.is_some(),
-                self.test_node.as_ref(),
+                self.test_node.as_deref(),
             )
             .await?;
+            workload = serde_json::from_value(spec)?;
+            Some((self.test_node.as_deref().unwrap_or(driver::DRIVER), exe))
         } else {
             ensure!(
                 self.test_node.is_none(),
                 "test_node requires #[falsim_test::test]"
             );
+            None
+        };
+        for (target, mut mount) in self.mounts.drain(..) {
+            if !mount
+                .source
+                .to_string_lossy()
+                .starts_with("cladefs-snap://")
+            {
+                mount.source = std::path::absolute(mount.source)?;
+            }
+            let mut matched = false;
+            for node in &mut workload.nodes {
+                if target.as_ref().is_none_or(|name| *name == node.name) {
+                    node.mounts.push(mount.clone());
+                    matched = true;
+                }
+            }
+            ensure!(matched, "no nodes for mount {target:?}");
         }
+        let runtime = self
+            .runtime
+            .take()
+            .or_else(|| std::env::var_os("FALSIM_RUNTIME_DIR").map(PathBuf::from));
+        inputs::prepare(
+            &mut workload,
+            &base,
+            runtime.as_deref(),
+            driver.as_ref().map(|(node, exe)| (*node, exe.as_path())),
+            remote,
+        )?;
+        let mut spec = serde_json::to_value(workload)?;
         spec["entry_point"] = serde_json::to_value(&self.entry_point)?;
         spec["wall_timeout_ms"] = json!(self.request.wall_timeout_ms);
         Ok(spec)
@@ -384,7 +443,7 @@ impl Suite {
                 ),
             "Replay::Every requires keyframes. Remove the FALSIM_KEYFRAMES override"
         );
-        let mut spec = self.workload_spec(Some(server), test).await?;
+        let mut spec = self.workload_spec(Some(server), test, false).await?;
         spec["seed"] = json!(self.seed);
         spec["schedule"] = json!(self.schedule);
         let nodes = spec["nodes"].as_array().context("missing nodes")?;

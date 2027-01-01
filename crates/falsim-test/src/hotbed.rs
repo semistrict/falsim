@@ -1,5 +1,5 @@
-//! Pin the driver to a Hotbed rootfs snapshot before submitting a bare-metal search.
-use std::path::{Component, Path};
+//! Publish mounted inputs and submit a bare-metal search.
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
@@ -24,10 +24,10 @@ fn validate(spec: &ClusterSpecFile) -> Result<()> {
     );
     for node in &spec.nodes {
         ensure!(
-            node.mounts.is_empty()
+            node.mounts.iter().all(|m| pinned(&m.source))
                 && node.packages.is_empty()
                 && node.build.is_none()
-                && node.disk_image.is_none()
+                && node.disk_image.as_deref().is_none_or(pinned)
                 && node.root.as_ref().is_none_or(|p| p
                     .to_str()
                     .is_some_and(|s| s.starts_with("cladefs-snap://fsnap-")))
@@ -42,68 +42,46 @@ fn validate(spec: &ClusterSpecFile) -> Result<()> {
     Ok(())
 }
 
-async fn stage_driver(
-    spec: &mut ClusterSpecFile,
-    project: &str,
-    arch: &str,
-    dir: &Path,
-) -> Result<()> {
-    let mut driver = spec.nodes.pop().context("missing Rust driver")?;
-    validate(spec)?;
-    let root = dir.join("root");
-    for mount in driver.mounts.drain(..) {
-        let relative = Path::new(&mount.target).strip_prefix("/")?;
+fn pinned(path: &Path) -> bool {
+    path.to_str()
+        .is_some_and(|s| s.starts_with("cladefs-snap://fsnap-"))
+}
+
+pub(super) fn publish_mount(path: &Path, digest: &str) -> Result<PathBuf> {
+    let (reference, hash) = if let Ok(url) = std::env::var("HOTBED_FALSIM_URL")
+        && !url.is_empty()
+    {
+        let response = crate::bridge::mount(&url, path, digest)?;
+        (response["root_ref"].clone(), response["root_hash"].clone())
+    } else {
+        let project = std::env::var("HOTBED_PROJECT")
+            .context("set HOTBED_PROJECT for Rust test snapshots")?;
+        let upload = std::process::Command::new("hotbed")
+            .args(["falsim", "mount", "--json", "--project", &project, "--tar"])
+            .arg(path)
+            .output()
+            .context("running hotbed falsim mount")?;
         ensure!(
-            relative
-                .components()
-                .all(|c| matches!(c, Component::Normal(_))),
-            "invalid driver path"
+            upload.status.success(),
+            "Hotbed mount failed: {}",
+            String::from_utf8_lossy(&upload.stderr)
         );
-        let dest = root.join(relative);
-        fs::create_dir_all(dest.parent().context("missing driver directory")?).await?;
-        fs::copy(mount.source, dest).await?;
-    }
-    // Serialize publication for this binary across libtest threads and nextest
-    // processes. Hotbed reuses an unchanged snapshot on the next sync.
-    let binary = std::fs::File::open(std::env::current_exe()?)?;
-    binary.lock()?;
-    let sync = Command::new("hotbed")
-        .args([
-            "falsim",
-            "rootfs",
-            "sync",
-            "--json",
-            "--project",
-            project,
-            "--arch",
-            arch,
-            "--name",
-            &format!("falsim-rust-{arch}"),
-            "--dir",
-        ])
-        .arg(&root)
-        .kill_on_drop(true)
-        .output()
-        .await
-        .context("running hotbed falsim rootfs sync")?;
-    drop(binary);
-    ensure!(
-        sync.status.success(),
-        "Hotbed rootfs sync failed: {}",
-        String::from_utf8_lossy(&sync.stderr)
+        let response: Value = serde_json::from_slice(&upload.stdout)?;
+        (
+            response["data"]["rootRef"].clone(),
+            response["data"]["rootHash"].clone(),
+        )
+    };
+    let source = PathBuf::from(
+        reference
+            .as_str()
+            .context("missing Hotbed mount reference")?,
     );
-    let snapshot: Value = serde_json::from_slice(&sync.stdout)?;
-    let reference = snapshot["data"]["rootRef"]
-        .as_str()
-        .context("missing Hotbed rootRef")?;
     ensure!(
-        reference.starts_with("cladefs-snap://fsnap-"),
-        "expected immutable Hotbed root"
+        pinned(&source) && hash == digest,
+        "invalid Hotbed mount reference or SHA-256: {source:?} {hash}"
     );
-    driver.root = Some(reference.into());
-    spec.nodes.push(driver);
-    fs::remove_dir_all(root).await?;
-    Ok(())
+    Ok(source)
 }
 
 pub(super) struct Placement {
@@ -134,8 +112,10 @@ impl Placement {
                     let (url, sha) = raw.rsplit_once('#').context("expected URL#SHA256")?;
                     json!({"url":url, "sha256":sha})
                 };
+                let has_source = value["url"].as_str().is_some_and(|u| !u.is_empty())
+                    || value["path"].as_str().is_some_and(|p| !p.is_empty());
                 ensure!(
-                    value["url"].as_str().is_some_and(|url| !url.is_empty())
+                    has_source
                         && value["sha256"].as_str().is_some_and(
                             |sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit())
                         ),
@@ -160,34 +140,21 @@ impl Placement {
     }
 }
 
-pub(super) async fn search(
-    spec: Value,
-    mut options: Value,
-    dir: &Path,
-    staged: bool,
-) -> Result<Value> {
-    let mut spec: ClusterSpecFile = serde_json::from_value(spec)?;
+pub(super) async fn search(spec: Value, mut options: Value, dir: &Path) -> Result<Value> {
+    let spec: ClusterSpecFile = serde_json::from_value(spec)?;
     let arch = arch()?;
     let placement = Placement::new(&spec, options["jobs"].as_u64().unwrap_or(1))?;
     options["sched_fuzz_ppm"] = json!(spec.sched_fuzz_ppm);
     if let Ok(url) = std::env::var("HOTBED_FALSIM_URL")
         && !url.is_empty()
     {
-        ensure!(
-            staged,
-            "Hotbed workspace exploration requires a prepared test_node snapshot"
-        );
         validate(&spec)?;
         return crate::bridge::search(&url, &spec, &options, dir, &placement);
     }
     let project =
         std::env::var("HOTBED_PROJECT").context("set HOTBED_PROJECT for Rust test snapshots")?;
     ensure!(!project.trim().is_empty(), "empty HOTBED_PROJECT");
-    if staged {
-        validate(&spec)?;
-    } else {
-        stage_driver(&mut spec, &project, arch, dir).await?;
-    }
+    validate(&spec)?;
     let spec_path = dir.join("spec.json");
     // Bound the worker even if the harness is killed before it can cancel.
     let timeout = std::env::var_os("FALSIM_HOTBED_TIMEOUT").unwrap_or_else(|| {
@@ -214,7 +181,10 @@ pub(super) async fn search(
         .as_object()
         .context("missing overrides")?
     {
-        let url = value["url"].as_str().context("missing override URL")?;
+        let location = value["url"]
+            .as_str()
+            .or_else(|| value["path"].as_str())
+            .context("missing override URL or path")?;
         let sha = value["sha256"]
             .as_str()
             .context("missing override checksum")?;
@@ -224,7 +194,7 @@ pub(super) async fn search(
             .unwrap_or_default();
         cmd.args([
             format!("--{name}-override"),
-            format!("{version}{url},{sha}"),
+            format!("{version}{location},{sha}"),
         ]);
     }
     let output = cmd

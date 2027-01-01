@@ -51,6 +51,34 @@ fn events(input: impl Read) -> Result<(String, Value, Value)> {
     }
 }
 
+fn agent() -> ureq::Agent {
+    ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .build()
+        .into()
+}
+
+pub(super) fn mount(url: &str, path: &Path, digest: &str) -> Result<Value> {
+    let base = format!("{}/mounts", url.trim_end_matches('/'));
+    let agent = agent();
+    let response = match agent.get(format!("{base}/{digest}")).call() {
+        Ok(hit) => hit,
+        Err(ureq::Error::StatusCode(404)) => {
+            let file = std::fs::File::open(path)?;
+            agent
+                .post(&base)
+                .content_type("application/x-tar")
+                .send(&file)
+                .context("uploading Hotbed mount")?
+        }
+        Err(error) => return Err(error).context("looking up Hotbed mount"),
+    };
+    Ok(serde_json::from_slice(
+        &response.into_body().read_to_vec()?,
+    )?)
+}
+
 pub(super) fn search(
     url: &str,
     spec: &ClusterSpecFile,
@@ -79,11 +107,7 @@ pub(super) fn search(
                     .div_ceil(1000)
         );
     }
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .max_redirects(0)
-        .build()
-        .into();
+    let agent = agent();
     let response = agent
         .post(format!("{url}/explore"))
         .content_type("application/json")

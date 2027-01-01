@@ -9,9 +9,9 @@ use tokio::process::Command;
 
 use crate::{ForkBranchResult, Report, Suite, sim};
 
-const DRIVER: &str = "falsim-test";
+pub(super) const DRIVER: &str = "falsim-test";
 const CASE: &str = "FALSIM_RUST_TEST";
-const PROGRAM: &str = "/opt/falsim-test";
+const PROGRAM: &str = "/app/.falsim-test";
 
 pub(super) fn completion_site(name: &str) -> String {
     format!("__falsim_test/{DRIVER}/{name}/completed")
@@ -87,69 +87,57 @@ pub(super) async fn install(
     spec: &mut Value,
     name: &str,
     explore: bool,
-    target: Option<&(String, std::path::PathBuf)>,
-) -> Result<()> {
+    target: Option<&str>,
+) -> Result<std::path::PathBuf> {
     let nodes = spec["nodes"]
         .as_array_mut()
         .context("missing workload nodes")?;
     let filter = name.split_once("::").context("missing Rust crate name")?.1;
-    let mut env = vec![format!("{CASE}={name}")];
-    if explore {
-        env.push("FALSIM_RUST_EXPLORE=1".into());
-    }
-    let command = |program: &str| {
-        json!([
-            program,
-            "--exact",
-            filter,
-            "--include-ignored",
-            "--nocapture",
-            "--test-threads=1"
-        ])
-    };
-    if let Some((node, program)) = target {
-        let program = program.to_str().context("non-UTF8 test path")?;
-        ensure!(program.starts_with('/'), "guest test path must be absolute");
-        ensure!(
-            nodes.iter().filter(|n| n["name"] == *node).count() == 1,
-            "expected one test node named {node}"
-        );
-        ensure!(
-            nodes
-                .iter()
-                .all(|n| n["name"] == *node || n["role"] != "driver"),
-            "another node already supplies a driver"
-        );
-        let driver = nodes
-            .iter_mut()
-            .find(|n| n["name"] == *node)
-            .context("missing test node")?;
-        ensure!(
-            driver["command"].as_array().is_some_and(Vec::is_empty)
-                && driver["entrypoint"].is_null(),
-            "test node must have no command or entrypoint"
-        );
-        let vars = driver["env"]
-            .as_array_mut()
-            .context("missing test node environment")?;
-        ensure!(
-            !vars.iter().filter_map(Value::as_str).any(
-                |s| s.starts_with("FALSIM_RUST_TEST=") || s.starts_with("FALSIM_RUST_EXPLORE=")
-            ),
-            "test node reserves the Rust harness environment"
-        );
-        vars.extend(env.into_iter().map(Value::String));
-        driver["role"] = json!("driver");
-        driver["command"] = command(program);
-        spec["stop_when"] = json!("driver");
-        return Ok(());
-    }
+    let node = target.unwrap_or(DRIVER);
+    ensure!(
+        nodes.iter().filter(|n| n["name"] == node).count() == usize::from(target.is_some()),
+        "missing or conflicting test node {node}"
+    );
     ensure!(
         nodes
             .iter()
-            .all(|n| n["role"] != "driver" && n["name"] != DRIVER),
-        "a Rust test provides its own driver. Use Suite::run for a workload with an existing driver"
+            .all(|n| n["name"] == node || n["role"] != "driver"),
+        "another node already supplies a driver"
     );
+    if target.is_none() {
+        nodes.push(json!({"name": node, "command": [], "env": []}));
+    }
+    let driver = nodes
+        .iter_mut()
+        .find(|n| n["name"] == node)
+        .context("missing test node")?;
+    ensure!(
+        driver["command"].as_array().is_some_and(Vec::is_empty) && driver["entrypoint"].is_null(),
+        "test node must have no command or entrypoint"
+    );
+    let vars = driver["env"]
+        .as_array_mut()
+        .context("missing test node environment")?;
+    ensure!(
+        !vars
+            .iter()
+            .filter_map(Value::as_str)
+            .any(|s| s.starts_with("FALSIM_RUST_TEST=") || s.starts_with("FALSIM_RUST_EXPLORE=")),
+        "test node reserves the Rust harness environment"
+    );
+    vars.push(json!(format!("{CASE}={name}")));
+    if explore {
+        vars.push(json!("FALSIM_RUST_EXPLORE=1"));
+    }
+    driver["role"] = json!("driver");
+    driver["command"] = json!([
+        PROGRAM,
+        "--exact",
+        filter,
+        "--include-ignored",
+        "--nocapture",
+        "--test-threads=1"
+    ]);
     let mut mounts = Vec::new();
     let override_bin = std::env::var_os("FALSIM_TEST_BINARY");
     let exe = match override_bin {
@@ -169,14 +157,18 @@ pub(super) async fn install(
             exe
         }
     };
-    mounts.push(json!({"source": exe, "target": PROGRAM, "read_only": true}));
-    nodes.push(json!({
-        "name": DRIVER, "role": "driver", "mounts": mounts,
-        "command": command(PROGRAM),
-        "env": env,
-    }));
+    if !mounts.is_empty() {
+        driver
+            .as_object_mut()
+            .context("missing test node")?
+            .entry("mounts")
+            .or_insert_with(|| json!([]))
+            .as_array_mut()
+            .context("invalid mounts")?
+            .extend(mounts);
+    }
     spec["stop_when"] = json!("driver");
-    Ok(())
+    Ok(exe)
 }
 
 // Only inspect the currently running Linux executable. A supplied cross-build
@@ -225,15 +217,15 @@ mod tests {
         let original = json!({"nodes":[{"name":"peer","role":"service"},
             {"name":"client","command":[],"env":["PORT=42"],"disk_mib":64,
              "ip":"10.0.0.3","root":"disk.erofs","nested_kvm":true}]});
-        let target = ("client".into(), "/bin/driver".into());
+        let target = "client";
         let mut spec = original.clone();
-        install(&mut spec, "tests::module::one", true, Some(&target)).await?;
+        install(&mut spec, "tests::module::one", true, Some(target)).await?;
         assert_eq!(spec["nodes"].as_array().unwrap().len(), 2);
         let client = &spec["nodes"][1];
         for field in ["disk_mib", "ip", "root", "nested_kvm"] {
             assert_eq!(client[field], original["nodes"][1][field]);
         }
-        assert_eq!(client["command"][0], "/bin/driver");
+        assert_eq!(client["command"][0], PROGRAM);
         assert_eq!(client["command"][2], "module::one");
         assert_eq!(
             client["env"],
@@ -258,7 +250,7 @@ mod tests {
             invalid["nodes"][idx][key] = value;
             let before = invalid.clone();
             assert!(
-                install(&mut invalid, "tests::one", true, Some(&target))
+                install(&mut invalid, "tests::one", true, Some(target))
                     .await
                     .is_err()
             );

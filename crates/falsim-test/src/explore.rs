@@ -279,7 +279,7 @@ impl Suite {
         mut server: Option<&mut Server>,
     ) -> Result<()> {
         let mut spec = self
-            .workload_spec(server.as_deref_mut(), Some(name))
+            .workload_spec(server.as_deref_mut(), Some(name), remote)
             .await?;
         ensure!(
             spec["corpus_out"].is_null(),
@@ -296,6 +296,18 @@ impl Suite {
             spec["corpus_out"] = json!(file);
         }
         let mut options = serde_json::to_value(&search)?;
+        let mut probes = Vec::new();
+        for probe in spec["trigger_probes"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .chain(options["trigger_probes"].as_array().into_iter().flatten())
+        {
+            if !probes.contains(probe) {
+                probes.push(probe.clone());
+            }
+        }
+        options["trigger_probes"] = Value::Array(probes);
         if let Some(nodes) = &search.sancov_nodes {
             for node in nodes {
                 ensure!(
@@ -330,7 +342,7 @@ impl Suite {
             temp.tempdir()?
         };
         let result = if remote {
-            hotbed::search(spec, options, dir.path(), self.test_node.is_some()).await
+            hotbed::search(spec, options, dir.path()).await
         } else {
             if search.artifacts.is_some() {
                 spec["report_html"] = json!(dir.path().join("report.html"));
@@ -346,7 +358,9 @@ impl Suite {
         let result = result.and_then(|report| {
             check_report(&report, name, seed, search.allow_virtual_timeouts)?;
             if let Some(check) = search.check {
-                check(&serde_json::from_value(report)?)?;
+                let coverage = serde_json::from_value(report)?;
+                std::panic::catch_unwind(|| check(&coverage))
+                    .map_err(|_| anyhow::anyhow!("coverage assertion panicked"))??;
             }
             Ok(())
         });
