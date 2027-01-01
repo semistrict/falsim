@@ -335,8 +335,8 @@ impl ControlPlane {
         self.state.vsock_barriers.retain(|&(n, _), _| n != node);
     }
 
-    /// Removes pending vsock barrier waiters whose connections were reset by
-    /// the guest (or cleared by a device reset).
+    /// Removes pending vsock barrier waiters whose guests can no longer
+    /// receive replies, including after a device reset.
     pub(crate) fn prune_vsock_conns(&mut self, node: usize, closed_conns: &[u64]) {
         for &conn_id in closed_conns {
             self.state.vsock_barriers.remove(&(node, conn_id));
