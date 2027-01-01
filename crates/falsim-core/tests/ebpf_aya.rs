@@ -634,3 +634,230 @@ fn clang_btf_dot_maps_and_core_relo_load_and_run_in_kvm() {
         max_total.hits
     );
 }
+
+#[cfg(unix)]
+fn set_tree_readonly(root: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn walk(path: &Path) -> std::io::Result<()> {
+        let meta = fs::symlink_metadata(path)?;
+        if meta.file_type().is_symlink() {
+            return Ok(());
+        }
+        if meta.is_dir() {
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                walk(&entry.path())?;
+            }
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() & !0o222);
+            fs::set_permissions(path, perms)?;
+        } else {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() & !0o222);
+            fs::set_permissions(path, perms)?;
+        }
+        Ok(())
+    }
+
+    walk(root)
+}
+
+#[cfg(unix)]
+fn set_tree_writable_best_effort(root: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fn walk(path: &Path) {
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() {
+            return;
+        }
+        if meta.is_dir() {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o200);
+            let _ = fs::set_permissions(path, perms);
+            if let Ok(entries) = fs::read_dir(path) {
+                for entry in entries.flatten() {
+                    walk(&entry.path());
+                }
+            }
+        } else {
+            let mut perms = meta.permissions();
+            perms.set_mode(perms.mode() | 0o200);
+            let _ = fs::set_permissions(path, perms);
+        }
+    }
+
+    walk(root);
+}
+
+#[test]
+#[ignore = "helper invoked by relocated_readonly_bpf_toolchain_dir_compiles_offline_deterministically under env_clear()"]
+fn compile_rust_source_child_probe() {
+    let cache_dir = PathBuf::from(
+        std::env::var_os("FALSIM_EBPF_CACHE_DIR").expect("FALSIM_EBPF_CACHE_DIR set"),
+    );
+    let out_path = PathBuf::from(
+        std::env::var_os("FALSIM_TEST_ELF_OUT").expect("FALSIM_TEST_ELF_OUT set"),
+    );
+    let source = aya_detector_source();
+    let elf = compile_rust_source(&source, &cache_dir).expect("offline compile_rust_source");
+    fs::write(&out_path, &elf).expect("write compiled ELF");
+}
+
+#[cfg(unix)]
+#[test]
+fn relocated_readonly_bpf_toolchain_dir_compiles_offline_deterministically() {
+    let tar_path = std::env::var_os("FALSIM_TEST_BPF_TOOLCHAIN_TAR").filter(|v| !v.is_empty());
+    let dir_path = std::env::var_os("FALSIM_BPF_TOOLCHAIN_DIR").filter(|v| !v.is_empty());
+    if tar_path.is_none() && dir_path.is_none() {
+        eprintln!(
+            "skipping relocated toolchain test: neither FALSIM_TEST_BPF_TOOLCHAIN_TAR nor FALSIM_BPF_TOOLCHAIN_DIR is set"
+        );
+        return;
+    }
+
+    // When only FALSIM_BPF_TOOLCHAIN_DIR is set, skip cleanly if it points to
+    // a split custom sysroot (separate FALSIM_BPF_LINKER / FALSIM_BPF_VENDOR_DIR)
+    // rather than a self-contained bundle.
+    let bundle_dir = if tar_path.is_none() {
+        let src = PathBuf::from(dir_path.as_ref().expect("dir_path checked"));
+        let inner = if src.join("falsim-bpf-toolchain/bin/rustc").is_file() {
+            src.join("falsim-bpf-toolchain")
+        } else {
+            src
+        };
+        let is_complete_bundle = inner.join(".falsim-bpf-toolchain").is_file()
+            || (inner.join("bin/cargo").is_file()
+                && inner.join("bin/rustc").is_file()
+                && inner.join("bin/bpf-linker").is_file()
+                && inner.join("vendor").is_dir());
+        if !is_complete_bundle {
+            eprintln!(
+                "skipping relocated bundle test: FALSIM_BPF_TOOLCHAIN_DIR {} is not a self-contained bundle",
+                inner.display()
+            );
+            return;
+        }
+        Some(inner)
+    } else {
+        None
+    };
+
+    struct RoCleanup(PathBuf);
+    impl Drop for RoCleanup {
+        fn drop(&mut self) {
+            set_tree_writable_best_effort(&self.0);
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let tmp = TempDir::new("reloc-ro");
+    let _cleanup = RoCleanup(tmp.0.clone());
+
+    let wrapped_dir = tmp.0.join("moved-wrapped-alpha");
+    let direct_dir = tmp.0.join("moved-direct-beta");
+    fs::create_dir_all(&wrapped_dir).expect("mkdir wrapped_dir");
+    fs::create_dir_all(&direct_dir).expect("mkdir direct_dir");
+
+    if let Some(tar) = tar_path {
+        let status = Command::new("tar")
+            .args(["-xzf"])
+            .arg(&tar)
+            .arg("-C")
+            .arg(&wrapped_dir)
+            .status()
+            .expect("extract wrapped tarball");
+        assert!(status.success(), "tar extract (wrapped) failed");
+
+        let status = Command::new("tar")
+            .args(["-xzf"])
+            .arg(&tar)
+            .arg("-C")
+            .arg(&direct_dir)
+            .arg("--strip-components=1")
+            .status()
+            .expect("extract direct tarball");
+        assert!(status.success(), "tar extract (direct) failed");
+    } else if let Some(inner) = bundle_dir {
+        let status = Command::new("cp")
+            .args(["-pR"])
+            .arg(&inner)
+            .arg(wrapped_dir.join("falsim-bpf-toolchain"))
+            .status()
+            .expect("copy wrapped dir");
+        assert!(status.success(), "cp (wrapped) failed");
+
+        let status = Command::new("cp")
+            .args(["-pR"])
+            .arg(inner.join("."))
+            .arg(&direct_dir)
+            .status()
+            .expect("copy direct dir");
+        assert!(status.success(), "cp (direct) failed");
+    }
+
+    set_tree_readonly(&wrapped_dir).expect("mark wrapped_dir read-only");
+    set_tree_readonly(&direct_dir).expect("mark direct_dir read-only");
+
+    // Create a poisoned host library directory with truncated dummy LLVM/rustc
+    // shared libraries matching the bundle's filenames; direct-mode probes and
+    // builds must ignore parent LD_LIBRARY_PATH / DYLD_LIBRARY_PATH completely.
+    let poisoned_lib_dir = tmp.0.join("poisoned-host-libs");
+    fs::create_dir_all(&poisoned_lib_dir).expect("mkdir poisoned_lib_dir");
+    if let Ok(entries) = fs::read_dir(direct_dir.join("lib")) {
+        for entry in entries.flatten() {
+            if entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
+                fs::write(poisoned_lib_dir.join(entry.file_name()), b"corrupt-lib")
+                    .expect("write poisoned dummy shared library");
+            }
+        }
+    }
+    let lib_env_key = if cfg!(target_os = "macos") {
+        "DYLD_LIBRARY_PATH"
+    } else {
+        "LD_LIBRARY_PATH"
+    };
+
+    let exe = std::env::current_exe().expect("current test binary");
+    let run_child = |tc_dir: &Path, label: &str, poison_lib: bool| -> Vec<u8> {
+        let cache = tmp.0.join(format!("cache-{label}"));
+        let elf_out = tmp.0.join(format!("out-{label}.bpf.o"));
+        let mut cmd = Command::new(&exe);
+        cmd.args([
+            "--exact",
+            "compile_rust_source_child_probe",
+            "--ignored",
+            "--nocapture",
+        ])
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("FALSIM_BPF_TOOLCHAIN_DIR", tc_dir)
+        .env("FALSIM_EBPF_CACHE_DIR", &cache)
+        .env("FALSIM_TEST_ELF_OUT", &elf_out);
+        if poison_lib {
+            cmd.env(lib_env_key, &poisoned_lib_dir);
+        }
+        let out = cmd.output().expect("spawn isolated compile child");
+        assert!(
+            out.status.success(),
+            "isolated offline compile ({label}) failed:\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        fs::read(&elf_out).expect("read child compiled ELF")
+    };
+
+    let elf_wrapped = run_child(&wrapped_dir, "wrapped", false);
+    let elf_direct = run_child(&direct_dir, "direct", true);
+    assert!(
+        !elf_wrapped.is_empty(),
+        "compiled BPF ELF must not be empty"
+    );
+    assert_eq!(
+        elf_wrapped, elf_direct,
+        "relocated read-only BPF toolchain must compile bit-for-bit identical ELFs across paths"
+    );
+}

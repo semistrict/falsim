@@ -55,6 +55,7 @@ jobs:
               - 'flake.nix'
               - 'flake.lock'
               - '.github/workflows/ci.yml'
+              - 'tools/build-bpf-toolchain-bundle.sh'
               - 'tools/ci/**'
             rust_examples:
               - 'examples/control-http-rust/**'
@@ -98,6 +99,7 @@ jobs:
             release_tools:
               - '.github/workflows/release.yml'
               - '.github/workflows/ci.yml'
+              - 'tools/build-bpf-toolchain-bundle.sh'
               - 'tools/publish_release.py'
               - 'tools/test_publish_release.py'
               - 'tools/set-version'
@@ -558,8 +560,12 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
 
-      - name: Install Rust BPF tools for Aya eBPF tests
-        run: bash tools/install-bpf-toolchain.sh --vendor-dir "$RUNNER_TEMP/bpf-vendor"
+      - name: Build and verify relocatable BPF toolchain bundle for Aya eBPF tests
+        run: |
+          bash tools/build-bpf-toolchain-bundle.sh \
+            --out-tar "$RUNNER_TEMP/falsim-bpf-toolchain-linux-amd64.tar.gz" \
+            --out-dir "$RUNNER_TEMP/bpf-toolchain" \
+            --verify
 
       - name: Unpack test binaries and check prerequisites
         run: |
@@ -599,7 +605,8 @@ jobs:
         run: |
           export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
           export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
-          export FALSIM_BPF_VENDOR_DIR="$RUNNER_TEMP/bpf-vendor"
+          export FALSIM_BPF_TOOLCHAIN_DIR="$RUNNER_TEMP/bpf-toolchain"
+          export FALSIM_TEST_BPF_TOOLCHAIN_TAR="$RUNNER_TEMP/falsim-bpf-toolchain-linux-amd64.tar.gz"
           .ci-bins/ebpf_aya --nocapture
 
   # Parallel multi-node cluster KVM integration suite.
@@ -1051,11 +1058,15 @@ jobs:
           go version
           mkfs.erofs --version
 
-      - name: Install Rust BPF tools for Aya eBPF tests
+      - name: Build and verify relocatable BPF toolchain bundle for Aya eBPF tests
         if: steps.kvm.outputs.available == 'true' && needs.changes.outputs.rust == 'true'
         run: |
-          bash tools/install-bpf-toolchain.sh --vendor-dir "$RUNNER_TEMP/bpf-vendor"
-          echo "FALSIM_BPF_VENDOR_DIR=$RUNNER_TEMP/bpf-vendor" >> "$GITHUB_ENV"
+          bash tools/build-bpf-toolchain-bundle.sh \
+            --out-tar "$RUNNER_TEMP/falsim-bpf-toolchain-linux-arm64.tar.gz" \
+            --out-dir "$RUNNER_TEMP/bpf-toolchain" \
+            --verify
+          echo "FALSIM_BPF_TOOLCHAIN_DIR=$RUNNER_TEMP/bpf-toolchain" >> "$GITHUB_ENV"
+          echo "FALSIM_TEST_BPF_TOOLCHAIN_TAR=$RUNNER_TEMP/falsim-bpf-toolchain-linux-arm64.tar.gz" >> "$GITHUB_ENV"
 
       - name: Build integration suites and run them when KVM is available
         env:

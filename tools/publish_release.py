@@ -54,8 +54,10 @@ NATIVE_PATH_EXACT = frozenset(
         "VERSION",
         "flake.nix",
         "flake.lock",
+        "tools/build-bpf-toolchain-bundle.sh",
         "tools/bundle-darwin-release.sh",
         "tools/darwin-launcher.sh",
+        "tools/install-bpf-toolchain.sh",
         "assets/icon.png",
         "pnpm-lock.yaml",
         "pnpm-workspace.yaml",
@@ -92,10 +94,12 @@ SNAPSHOT_ASSETS = (
     "falsim-linux-amd64",
     "vmlinux-linux-amd64",
     "initrd-linux-amd64",
+    "falsim-bpf-toolchain-linux-amd64.tar.gz",
     "falsim-aarch64-linux.tar.gz",
     "falsim-linux-arm64",
     "Image-linux-arm64",
     "initrd-linux-arm64",
+    "falsim-bpf-toolchain-linux-arm64.tar.gz",
 )
 
 RELEASE_ASSETS = (
@@ -108,9 +112,11 @@ RELEASE_ASSETS = (
     "falsim-linux-amd64",
     "vmlinux-linux-amd64",
     "initrd-linux-amd64",
+    "falsim-bpf-toolchain-linux-amd64.tar.gz",
     "falsim-linux-arm64",
     "Image-linux-arm64",
     "initrd-linux-arm64",
+    "falsim-bpf-toolchain-linux-arm64.tar.gz",
 )
 
 NPM_ARCHIVE_ASSETS = (
@@ -352,7 +358,10 @@ def render_snapshot_notes(
             "On Linux `aarch64`, download `falsim-linux-arm64`, `Image-linux-arm64`,",
             "and `initrd-linux-arm64` instead. Self-contained archives",
             "`falsim-x86_64-linux.tar.gz` and `falsim-aarch64-linux.tar.gz` also",
-            "bundle static `mkfs.erofs`, `dump.erofs`, and `tar`.",
+            "bundle static `mkfs.erofs`, `dump.erofs`, and `tar`. For offline",
+            "`EbpfSpec::RustSource` compilation without `rustup`, unpack",
+            "`falsim-bpf-toolchain-linux-amd64.tar.gz` (or `-arm64.tar.gz`) and",
+            "point `FALSIM_BPF_TOOLCHAIN_DIR` at the extracted directory.",
             "",
             f"Nix store outputs for `{short_commit}` are also pushed to `https://falsim.cachix.org`.",
             "",

@@ -1,7 +1,8 @@
 # Builds and publishes GitHub, npm and crates.io releases:
 # - On push to main: immutable Linux (x86_64, aarch64) prereleases tagged
 #   sha-<short12> with flat binaries, guest kernel/initrd, tarballs,
-#   SHA256SUMS, and manifest.json (never marked latest; skips debug and macOS).
+#   relocatable BPF toolchain tarballs, SHA256SUMS, and manifest.json
+#   (never marked latest; skips debug and macOS).
 # - On v* tags: versioned releases matching VERSION or npm/falsim/package.json
 #   (Rust crate and npm versions are decoupled). Automatically diffs HEAD
 #   against the latest published full native release: when native binaries,
@@ -198,6 +199,15 @@ jobs:
           cp -L "$smoke/share/falsim/initrd" dist/initrd-linux-amd64
           chmod 0755 dist/falsim-linux-amd64
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and verify relocatable BPF toolchain (x86_64)
+        run: |
+          set -euo pipefail
+          bash tools/build-bpf-toolchain-bundle.sh \
+            --out-tar dist/falsim-bpf-toolchain-linux-amd64.tar.gz \
+            --verify
+
       - uses: actions/upload-artifact@v4
         with:
           name: release-x86_64-linux
@@ -307,6 +317,15 @@ jobs:
           cp -L "$smoke/share/falsim/Image" dist/Image-linux-arm64
           cp -L "$smoke/share/falsim/initrd" dist/initrd-linux-arm64
           chmod 0755 dist/falsim-linux-arm64
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build and verify relocatable BPF toolchain (aarch64)
+        run: |
+          set -euo pipefail
+          bash tools/build-bpf-toolchain-bundle.sh \
+            --out-tar dist/falsim-bpf-toolchain-linux-arm64.tar.gz \
+            --verify
 
       - uses: actions/upload-artifact@v4
         with:

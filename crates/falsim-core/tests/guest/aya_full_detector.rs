@@ -63,6 +63,17 @@ mod aya_full_detector {
         if !is_tracked_proc() || !is_proc!("cladefsd") {
             return 0;
         }
+        // Observe `file!()` so any host/cache/linker path leak into the inline
+        // source filename changes the compiled BPF ELF bytes.
+        let mut h: u64 = 0xcbf29ce484222325;
+        let file_bytes = file!().as_bytes();
+        let mut i = 0usize;
+        while i < file_bytes.len() {
+            h ^= file_bytes[i] as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            i += 1;
+        }
+        probe_max(c"aya_file_macro_hash", h);
         probe(c"aya_cladefsd_sync");
         0
     }
