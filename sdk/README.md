@@ -912,8 +912,10 @@ extra guided branches. Child virtual time stays local to each copy.
 
 Virtual time starts at the request timestamp. The child must return before
 its deadline. A campaign cutoff lists the interrupted observation and
-variant in `interrupted_audits` and fails the campaign without counting a
-guest failure. Worker errors stay separate from failed observations.
+variant in `interrupted_audits` and fails the campaign. A cutoff alone
+does not count as a guest failure. Falsim keeps failures the child
+reported before the cutoff. Worker errors stay separate from failed
+observations.
 
 A callback error, failed child assertion, missing return, invalid evidence
 or child timeout fails the branch even if the parent catches the error. The
@@ -923,8 +925,17 @@ Inspect `outcomes[].lineage[0].audits` for programs, named results, errors,
 virtual elapsed nanoseconds and cluster step counts. A malformed request
 records one terminal `rejection` with its input hash. Later requests on
 that branch receive the same error without running more children.
-A returned JSON
-`null` is a valid value and is distinct from an absent result.
+A returned JSON `null` is a valid value and is distinct from an absent result.
+
+An audit can resolve a copy of a parent response arm. An arm created
+inside a child must match and be resolved before that child returns.
+Child failures include new unsuccessful exits and all observed failed
+assertions. Guest clients retain a digest when shortening long callback
+errors. Use string panic messages or return an error in Rust. Non-string
+panic payloads share one diagnostic. The TypeScript host and UI preserve
+large integer tokens in nested operations and results as `{u64: "..."}`
+or `{i64: "..."}`. The host writes the original numbers to exported JSON.
+Elapsed time for a returned value uses the requesting driver's clock.
 
 Shrinking tries whole-operation deletions from the shared history and
 each child program under one minimization budget. Execute the supplied

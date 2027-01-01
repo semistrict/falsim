@@ -311,7 +311,10 @@ pub struct BranchOutcome {
 
 impl BranchOutcome {
     /// A run Falsim failed to make, `error` saying why.
-    fn errored(lineage: Vec<LineageStep>, error: String) -> BranchOutcome {
+    fn errored(mut lineage: Vec<LineageStep>, error: String) -> BranchOutcome {
+        if let Some(root) = lineage.first_mut() {
+            root.audits.clear();
+        }
         let last = lineage.last();
         BranchOutcome {
             interventions: Vec::new(),
@@ -2378,17 +2381,43 @@ fn effective_branch_sample_ns(
 /// `http://falsim/sim/<op>` guest control calls execute identically under
 /// `falsim explore` and `falsim run`.
 struct WarmGuestControl<'a> {
-    deadline: Option<Instant>,
+    control: ControlDispatch,
     cluster: &'a mut Cluster,
     observer: &'a mut InMemoryJudgeObserver,
     node_names: &'a [String],
     node_meta: &'a [(String, NodeRole)],
 }
 
+// The dispatcher turns guest errors into HTTP responses. In a disposable
+// run, keep infrastructure failures for the worker even if the guest would
+// ignore that response. The child loop owns deadline classification.
+#[derive(Default)]
+struct ControlDispatch {
+    deadline: Option<Instant>,
+    error: std::cell::Cell<Option<anyhow::Error>>,
+}
+
+impl ControlDispatch {
+    fn engine_result<T>(&self, result: Result<T>) -> Result<T> {
+        result.map_err(|error| {
+            if self.deadline.is_none()
+                || deadline_expired(self.deadline)
+                || error.is::<falsim_vmm::cluster::FaultRejection>()
+            {
+                return error;
+            }
+            self.error.set(Some(error));
+            anyhow!("audit control failed")
+        })
+    }
+}
+
 impl WarmGuestControl<'_> {
     fn apply_fault(&mut self, kind: FaultKind) -> Result<()> {
-        self.cluster
-            .apply_fault_now_until(&kind, self.observer, self.deadline)
+        let applied =
+            self.cluster
+                .apply_fault_now_until(&kind, self.observer, self.control.deadline);
+        self.control.engine_result(applied)
     }
 
     fn resolve_node(&self, name: &str) -> Result<usize> {
@@ -2584,8 +2613,12 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
 
     fn restart(&mut self, node: &str) -> Result<u32> {
         let idx = self.resolve_node(node)?;
-        self.cluster
-            .restart_node_transactional_until(idx, self.observer, self.deadline)?;
+        let restarted = self.cluster.restart_node_transactional_until(
+            idx,
+            self.observer,
+            self.control.deadline,
+        );
+        self.control.engine_result(restarted)?;
         self.observer.clear_status(idx);
         Ok(self.cluster.node_boot_count(idx))
     }
@@ -2689,25 +2722,27 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
 
     fn status_json(&self) -> Result<serde_json::Value> {
         let roles: Vec<NodeRole> = self.node_meta.iter().map(|(_, r)| *r).collect();
-        crate::guest_control::explore_status_json(
-            self.cluster,
-            self.node_names,
-            &roles,
-            &self.observer.statuses,
-        )
+        self.control
+            .engine_result(crate::guest_control::explore_status_json(
+                self.cluster,
+                self.node_names,
+                &roles,
+                &self.observer.statuses,
+            ))
     }
 
     fn probes(&self) -> Result<BTreeMap<String, u64>> {
-        self.cluster.probes()
+        self.control.engine_result(self.cluster.probes())
     }
 
     fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
-        self.cluster.buggify_sites()
+        self.control.engine_result(self.cluster.buggify_sites())
     }
 
     fn disk_stats(&self, node: &str) -> Result<Option<falsim_vmm::disk::DiskStats>> {
         let idx = self.resolve_node(node)?;
-        self.cluster.node_disk_stats(idx)
+        self.control
+            .engine_result(self.cluster.node_disk_stats(idx))
     }
 
     fn signals_json(&self, since_seq: u64) -> serde_json::Value {
@@ -2755,7 +2790,7 @@ fn service_warm_guest_control(
             continue;
         }
         let resp = if crate::guest_control::is_audit(&sig)
-            && let Some((trial, _)) = trial.as_ref()
+            && let Some((trial, _)) = trial.as_mut()
             && !matches!(trial.plan.mode, ChoiceMode::Off)
         {
             let prefix = InMemoryJudgeObserver::for_audit(
@@ -2765,7 +2800,7 @@ fn service_warm_guest_control(
                 &observer.interventions,
                 observer.pending_guest_control.iter().skip(1).cloned(),
             );
-            observer.audits.run(
+            let response = observer.audits.run(
                 cluster,
                 audit::Parent {
                     names: node_names,
@@ -2776,7 +2811,11 @@ fn service_warm_guest_control(
                 },
                 &sig,
                 trial.plan.audits.as_deref(),
-            )?
+            )?;
+            if let Some(call) = observer.audits.calls.get(trial.observed.audits.len()) {
+                trial.observed.audits.push(call.clone());
+            }
+            response
         } else if crate::guest_control::is_alternatives(&sig)
             && let Some((trial, sampler)) = trial.as_mut()
             && !matches!(trial.plan.mode, ChoiceMode::Off)
@@ -2788,13 +2827,20 @@ fn service_warm_guest_control(
             response
         } else {
             let mut target = WarmGuestControl {
-                deadline: audit_deadline,
+                control: ControlDispatch {
+                    deadline: audit_deadline,
+                    ..Default::default()
+                },
                 cluster,
                 observer,
                 node_names,
                 node_meta,
             };
-            crate::guest_control::dispatch_guest_control_on(&mut target, &sig)
+            let response = crate::guest_control::dispatch_guest_control_on(&mut target, &sig);
+            if let Some(error) = target.control.error.take() {
+                return Err(error);
+            }
+            response
         };
         if observer.audits.interrupted.is_some() || deadline_expired(audit_deadline) {
             return Ok(true);
@@ -3389,6 +3435,8 @@ impl WarmCluster {
             self.cluster.release_checkpoint(old.checkpoint)?;
             self.parked.pop();
         }
+        // Keep just the executed prefix for a recoverable worker error.
+        observed.audits.clone_from(&observer.audits.calls);
         let mut trial = alternatives::Trial {
             bounded_by_budget,
             deadline,
@@ -4810,7 +4858,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 }
                 let res = res.map_err(|e| format!("{e:#}"));
                 let res = match res {
-                    Err(error) if searching && !warm.unfinished.menus.is_empty() => Ok(RunResult {
+                    Err(error) if searching => Ok(RunResult {
                         alternatives: std::mem::take(&mut warm.unfinished),
                         outcome: BranchOutcome::errored(Vec::new(), error),
                         coverage: RunCoverage::default(),
@@ -8784,10 +8832,7 @@ impl<'a> Search<'a> {
         if let Some(error) = outcome.error.take() {
             self.alternatives
                 .observe(wid, &job.lineage, &alternatives, None);
-            if let Some(first) = job.lineage.first_mut() {
-                first.alternatives = alternatives.choices;
-            }
-            return self.take_error(job, error);
+            return self.take_error_with_observed(job, error, alternatives);
         }
         let at_ms = self.started.elapsed().as_millis() as u64;
         let branch = self.outcomes.len();
@@ -9774,7 +9819,17 @@ impl<'a> Search<'a> {
     /// Takes in a run Falsim failed to make: reported with its lineage, it
     /// stops nothing, since the guest neither passed nor failed it.
     fn take_error(&mut self, job: Job, error: String) -> BranchOutcome {
+        self.take_error_with_observed(job, error, Default::default())
+    }
+
+    fn take_error_with_observed(
+        &mut self,
+        job: Job,
+        error: String,
+        observed: alternatives::Observed,
+    ) -> BranchOutcome {
         let mut outcome = BranchOutcome::errored(job.lineage, error);
+        alternatives::apply(&mut outcome, observed);
         outcome.at_ms = self.started.elapsed().as_millis() as u64;
         self.outcomes.push(outcome.clone());
         outcome
@@ -16226,18 +16281,54 @@ mod tests {
         assert_eq!(s.corpus.len(), 5);
     }
 
+    #[test]
+    fn audit_dispatch_keeps_engine_errors_out_of_guest_responses() {
+        let mut control = ControlDispatch::default();
+        let fail = || Err::<(), _>(anyhow!("restart template I/O failure"));
+        assert!(control.engine_result(fail()).is_err());
+        assert!(control.error.take().is_none());
+        control.deadline = Some(Instant::now() + Duration::from_secs(30));
+        let invalid = anyhow!(falsim_vmm::cluster::FaultRejection::DuringRecovery);
+        assert!(control.engine_result::<()>(Err(invalid)).is_err());
+        assert!(control.error.take().is_none());
+        let response = control.engine_result(fail()).unwrap_err();
+        assert_eq!(response.to_string(), "audit control failed");
+        assert_eq!(
+            control.error.take().unwrap().to_string(),
+            "restart template I/O failure"
+        );
+        control.deadline = Some(Instant::now());
+        assert!(control.engine_result(fail()).is_err());
+        assert!(control.error.take().is_none());
+    }
+
     /// A run Falsim failed to make is reported with its lineage and stops
     /// nothing; the guest's own failure stops the search.
     #[test]
     fn an_errored_run_is_reported_and_the_search_goes_on() {
         let cfg = config(ExploreMode::Flat);
         let mut s = Search::new(&cfg, 0, 1, 1);
-        let job = s.next_job().expect("a job");
+        let mut job = s.next_job().expect("a job");
         let lineage = job.lineage.clone();
+        let audit = audit::Audit {
+            rejection: Some("invalid audit: stale".into()),
+            node: 0,
+            observation: "prior".into(),
+            request_hash: "a".repeat(64),
+            at_ns: 50,
+            variants: Vec::new(),
+        };
+        job.lineage[0].audits.push(audit.clone());
         let out = s.take_error(job, "cluster scheduler made no progress".into());
         assert_eq!(out.lineage, lineage);
         assert!(!out.failed());
-        assert!(s.next_job().is_some());
+        let mut job = s.next_job().unwrap();
+        job.lineage[0].audits.push(audit.clone());
+        let mut observed = alternatives::Observed::default();
+        observed.audits.push(audit::Audit { at_ns: 10, ..audit });
+        let actual = s.take_error_with_observed(job, "io".into(), observed);
+        assert_eq!(actual.lineage[0].audits.len(), 1);
+        assert_eq!(actual.lineage[0].audits[0].at_ns, 10);
     }
 
     /// The search stops at its run budget and at its first failure.

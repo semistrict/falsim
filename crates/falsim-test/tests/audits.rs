@@ -49,11 +49,13 @@ fn campaign() -> Suite {
     Suite::new(spec).test_node("reader").seed(36).explore(
         Explore::new(1)
             .operations()
-            .minimize(if matches!(mode.as_str(), "defect" | "assertion") {
-                48
-            } else {
-                1
-            })
+            .minimize(
+                if matches!(mode.as_str(), "defect" | "assertion" | "panicked") {
+                    48
+                } else {
+                    1
+                },
+            )
             .check_coverage(|report| {
                 assert!(!report.probes.iter().any(|p| p.contains("audit-only")));
                 assert!(report.probes.iter().any(|p| p.contains("parent-continued")));
@@ -84,6 +86,9 @@ fn compare_cleanup() -> Result<()> {
         sdk::probe!("parent-continued");
         return Ok(());
     }
+    if mode == "combined" {
+        sim::arm_response("peer", "unmatched", json!({}))?;
+    }
     let original = model.clone();
     let live = read_live()?;
     fs::write(DEAD, b"garbage")?;
@@ -102,6 +107,9 @@ fn compare_cleanup() -> Result<()> {
         check_signals()?;
         sim::signal("child-only-signal", json!({}))?;
         sdk::probe!("audit-only");
+        // Guest validation errors can be handled by the callback.
+        let invalid = sim::call("stall-disk", json!({"node":"peer","duration_ms":1})).unwrap_err();
+        assert!(invalid.to_string().contains("virtual disk"), "{invalid:#}");
         sim::call("pause", json!({"node":"peer"}))?;
         std::thread::sleep(Duration::from_millis(100));
         assert_eq!(sim::call("status", json!({}))?["nodes"][0]["crashed"], true);
@@ -118,12 +126,21 @@ fn compare_cleanup() -> Result<()> {
                 }
                 Read => {
                     if name == "after-cleanup" {
-                        if mode == "assertion" && !collected {
-                            sdk::always!(false, "missing-fixture");
+                        if mode == "assertion" {
+                            sdk::always!(false, "sanity");
+                            if !collected {
+                                sdk::always!(false, "missing-fixture");
+                            }
+                        }
+                        if mode == "panicked" && !collected {
+                            panic!("missing fixture");
                         }
                         anyhow::ensure!(collected, "collector skipped");
                         match mode.as_str() {
-                            "error" => anyhow::bail!("reader failed"),
+                            "error" | "combined" => anyhow::bail!("reader failed"),
+                            "arm" => {
+                                sim::arm_response("peer", "unmatched", json!({}))?;
+                            }
                             "missing" => std::process::exit(0),
                             "panicked" => panic!("audit panic"),
                             "assertion" => {
@@ -217,6 +234,8 @@ fn verify_audits() -> Result<()> {
     for (case, reason) in [
         ("defect", "cleanup-preserves-live-bytes"),
         ("error", "reader failed"),
+        ("combined", "reader failed"),
+        ("arm", "never matched"),
         ("timeout", "virtual timeout"),
         ("missing", "driver stopped without returning"),
         ("panicked", "audit callback panicked"),
@@ -259,13 +278,31 @@ fn verify_audits() -> Result<()> {
             );
             continue;
         }
-        if case == "assertion" {
+        if case == "combined" {
+            assert_eq!(
+                report["failure_groups"][0]["verification"]["status"], "verified",
+                "{stderr}"
+            );
+            assert!(
+                outcome["failure_reasons"][0]
+                    .as_str()
+                    .unwrap()
+                    .contains("never matched")
+            );
+        }
+        if matches!(case, "assertion" | "panicked") {
             let failed =
                 &report["minimized_failure"]["outcome"]["lineage"][0]["audits"][0]["variants"][1];
             assert!(
                 failed["error"]
                     .as_str()
-                    .is_some_and(|e| e.contains("reader") && e.contains("child-assertion")),
+                    .is_some_and(|e| if case == "panicked" {
+                        e.contains("audit panic")
+                    } else {
+                        e.contains("reader")
+                            && e.contains("sanity")
+                            && e.contains("child-assertion")
+                    }),
                 "{failed}"
             );
             assert!(
@@ -344,6 +381,19 @@ fn verify_audits() -> Result<()> {
             let replayed: Value = serde_json::from_slice(&out.stdout)?;
             assert_eq!(replayed["reproduced"], true);
             assert!(replayed["failure_reasons"].to_string().contains(reason));
+            let forged = repro.with_file_name("forged-rejection.json");
+            let mut fake = data.clone();
+            let call = &mut fake["lineage"][0]["audits"][0];
+            call["observation"] = json!("rejected");
+            call["rejection"] = json!("invalid audit: unexpected audit");
+            call["variants"] = json!([]);
+            fake["failure_reasons"] = json!(["invalid audit: unexpected audit"]);
+            fs::write(&forged, serde_json::to_vec(&fake)?)?;
+            let rejected = replay(&forged)?;
+            assert!(!rejected.status.success());
+            assert!(
+                String::from_utf8_lossy(&rejected.stderr).contains("cannot replay a rejection")
+            );
             let altered_steps = repro.with_file_name("wrong-steps.json");
             let mut wrong = data.clone();
             let steps = &mut wrong["lineage"][0]["audits"][0]["variants"][0]["steps"];

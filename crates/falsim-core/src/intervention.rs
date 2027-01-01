@@ -204,7 +204,11 @@ impl Controller {
     }
 
     pub(crate) fn check(&self, reasons: &mut Vec<String>) {
-        for (id, gate) in self.0.iter().enumerate() {
+        self.check_since(&Self::default(), reasons);
+    }
+
+    pub(crate) fn check_since(&self, parent: &Self, reasons: &mut Vec<String>) {
+        for (id, gate) in self.0.iter().enumerate().skip(parent.0.len()) {
             let r = &gate.record;
             if r.decision.is_none() {
                 // Keep incidental request times and sequence numbers out of

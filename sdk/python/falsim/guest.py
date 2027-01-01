@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 import pickle
@@ -723,7 +724,11 @@ class GuestSimClient:
             if len(json.dumps(result).encode()) > 32_768:
                 raise ValueError("oversized audit result")
         except Exception as exc:
-            result = {"error": str(exc)[:256]}
+            message = str(exc)
+            if len(message) > 256:
+                digest = hashlib.sha256(message.encode("utf-8", errors="replace")).hexdigest()
+                message = f"{message[:180]} [sha256:{digest}]"
+            result = {"error": message}
         await self.call("audit-return", result, timeout=None)
         raise ClusterError("audit child resumed after returning")
 

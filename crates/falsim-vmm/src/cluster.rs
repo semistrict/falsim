@@ -7295,10 +7295,10 @@ impl LiveNode {
     /// Returns whether this node currently has a virtual disk attached,
     /// matching `Cluster::restore` and `on_restart` (including diskless
     /// snapshot restores under a `disk_mib` override).
-    fn has_attached_disk(&self) -> bool {
+    fn has_attached_disk(&self) -> Result<bool> {
         match &self.backend {
-            NodeBackend::Local(_) => self.disk.is_some(),
-            NodeBackend::Worker(_) => self.disk_stats().ok().flatten().is_some(),
+            NodeBackend::Local(_) => Ok(self.disk.is_some()),
+            NodeBackend::Worker(_) => Ok(self.disk_stats()?.is_some()),
         }
     }
 
@@ -7596,6 +7596,24 @@ pub struct Cluster {
     poisoned: Option<String>,
 }
 
+/// An invalid guest request can be answered without failing the worker.
+#[derive(Debug)]
+pub enum FaultRejection {
+    DuringRecovery,
+    NoDisk(String),
+}
+
+impl std::fmt::Display for FaultRejection {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::DuringRecovery => f.write_str("cannot inject faults during recovery"),
+            Self::NoDisk(name) => write!(f, "node {name} does not have a virtual disk attached"),
+        }
+    }
+}
+
+impl std::error::Error for FaultRejection {}
+
 struct ClusterFaultHooks<'a> {
     nodes: &'a mut [LiveNode],
     poisoned: &'a mut Option<String>,
@@ -7798,10 +7816,9 @@ impl FaultHooks for ClusterFaultHooks<'_> {
     }
 
     fn on_set_disk_faults(&mut self, idx: usize, faults: DiskFaultConfig) -> Result<()> {
-        let Some(node) = self.nodes.get_mut(idx) else {
-            bail!("disk fault target node index {idx} out of range");
-        };
-        node.set_disk_faults(faults)
+        // Validate before sending an RPC which only returns a string on error.
+        self.validate_disk_target(idx)?;
+        self.nodes[idx].set_disk_faults(faults)
     }
 
     fn on_set_disk_stalled(&mut self, at_ns: u64, idx: usize, stalled: bool) -> Result<()> {
@@ -7840,7 +7857,7 @@ impl FaultHooks for ClusterFaultHooks<'_> {
     fn node_has_disk(&self, idx: usize) -> bool {
         self.nodes
             .get(idx)
-            .is_some_and(|n| n.is_alive() && n.has_attached_disk())
+            .is_some_and(|n| n.is_alive() && n.has_attached_disk().unwrap_or(false))
     }
 
     fn node_is_exited(&self, idx: usize) -> bool {
@@ -7851,8 +7868,8 @@ impl FaultHooks for ClusterFaultHooks<'_> {
         let Some(node) = self.nodes.get(idx) else {
             bail!("disk fault target node index {idx} out of range");
         };
-        if !node.has_attached_disk() {
-            bail!("node {} does not have a virtual disk attached", node.cfg.name);
+        if !node.has_attached_disk()? {
+            bail!(FaultRejection::NoDisk(node.cfg.name.clone()));
         }
         Ok(())
     }
@@ -12794,7 +12811,7 @@ impl Cluster {
                     | FaultKind::SetBuggify { enabled: false } | FaultKind::SetNemesis { enabled: false }
             )
         {
-            bail!("cannot inject faults during recovery");
+            bail!(FaultRejection::DuringRecovery);
         }
         Ok(())
     }

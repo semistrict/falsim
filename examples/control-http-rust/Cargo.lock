@@ -261,6 +261,7 @@ name = "falsim-sdk"
 version = "0.11.2"
 dependencies = [
  "serde_json",
+ "sha2",
 ]
 
 [[package]]

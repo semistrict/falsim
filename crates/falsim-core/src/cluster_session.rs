@@ -4810,10 +4810,10 @@ impl ClusterSession {
             &self.recorder.signals,
             &mut failure_reasons,
         );
-        self.recorder.audits.check(&mut failure_reasons);
         if let Some(gates) = &self.recorder.interventions {
             gates.check(&mut failure_reasons);
         }
+        self.recorder.audits.check(&mut failure_reasons);
         let verdict = match verdict_override {
             Some(true) if before_checks == failure_reasons.len() => ClusterVerdict::Passed,
             Some(true) => ClusterVerdict::Failed { reasons: failure_reasons },

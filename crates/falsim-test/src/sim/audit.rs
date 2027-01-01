@@ -77,10 +77,17 @@ fn returned<T: Serialize>(result: std::thread::Result<Result<Observation<T>>>) -
             Ok(_) => "oversized audit observation".to_owned(),
             Err(e) => e.to_string(),
         },
-        Ok(Err(e)) => e.to_string(),
-        Err(_) => "audit callback panicked".to_owned(),
+        Ok(Err(e)) => format!("{e:#}"),
+        Err(payload) => {
+            let detail = payload
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic");
+            format!("audit callback panicked: {detail}")
+        }
     };
-    json!({"error":error.chars().take(256).collect::<String>()})
+    falsim_sdk::sim::audit_error(&error)
 }
 
 /// Run every program from one cluster checkpoint. Only the parent receives
@@ -145,4 +152,21 @@ pub async fn audit_async<T: Serialize + DeserializeOwned>(
     .await?
     .pop()
     .context("missing observation")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn panic_and_error_identity_include_the_tail() {
+        let long = "x".repeat(500);
+        let a = returned::<()>(Err(Box::new(format!("{long}lost value"))));
+        let b = returned::<()>(Err(Box::new(format!("{long}missing fixture"))));
+        assert_ne!(a, b);
+        assert!(a["error"].as_str().unwrap().len() <= 256);
+        let panic = returned::<()>(Err(Box::new("lost value")));
+        assert!(panic["error"].as_str().unwrap().contains("lost value"));
+        assert_ne!(panic, returned::<()>(Err(Box::new("missing fixture"))));
+    }
 }

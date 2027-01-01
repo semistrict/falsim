@@ -600,6 +600,21 @@ describe("in-guest http://falsim control-plane client", () => {
         /resumed/,
       );
       assert.deepEqual(received.at(-1), { url: "/sim/audit-return", body: observed });
+      const messages = new Set<string>();
+      for (const detail of ["lost value", "missing fixture"]) {
+        await assert.rejects(
+          () =>
+            sim.auditMap("child", programs, () => {
+              throw new Error("x".repeat(500) + detail);
+            }),
+          /resumed/,
+        );
+        const message = received.at(-1)?.body.error;
+        assert.ok(typeof message === "string" && message.length <= 256);
+        assert.match(message, /\[sha256:[0-9a-f]{64}\]$/);
+        messages.add(message);
+      }
+      assert.equal(messages.size, 2);
       await assert.rejects(
         () => sim.auditMap("live", [...programs, ...programs], () => observed),
         /incomplete/,

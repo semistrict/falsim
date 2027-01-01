@@ -6,6 +6,7 @@
  * dependencies.
  */
 
+import { createHash } from "node:crypto";
 import net from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -813,7 +814,16 @@ export class GuestSimClient {
       if (Buffer.byteLength(JSON.stringify(result)) > 8192)
         throw new GuestError("oversized audit result");
     } catch (err) {
-      result = { error: String(err).slice(0, 256) };
+      const message = String(err);
+      const chars = Array.from(message);
+      const error =
+        chars.length <= 256
+          ? message
+          : chars.slice(0, 180).join("") +
+            " [sha256:" +
+            createHash("sha256").update(message).digest("hex") +
+            "]";
+      result = { error };
     }
     await this.call("audit-return", result, { timeoutMs: null });
     throw new GuestError("audit child resumed after returning");

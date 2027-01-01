@@ -7080,6 +7080,10 @@ impl InMemoryJudgeObserver {
         pending: impl Iterator<Item = falsim_vmm::control::ControlSignal>,
     ) -> Self {
         Self {
+            audits: crate::explore::audit::Log {
+                exits: Some(Vec::new()),
+                ..Default::default()
+            },
             statuses: statuses.to_vec(),
             signals: signals.to_vec(),
             next_mark_signal_seq: Self::next_mark_seq_from(signals),
@@ -7383,6 +7387,11 @@ impl ClusterObserver for InMemoryJudgeObserver {
                 if let Some(falsim_init::Mark::Exit { status }) =
                     self.init_marks[node].mark(&event)
                 {
+                    if status != 0
+                        && let Some(exits) = &mut self.audits.exits
+                    {
+                        exits.push((node, status));
+                    }
                     self.statuses[node] = Some(status);
                 }
                 if let Some(mark) = event.sdk_mark()
@@ -11034,39 +11043,64 @@ mod keyframe_file_tests {
         assert!(summary.contains("bytes)"), "{summary}");
     }
 
+    fn judge_mark(pid: u32, payload: &str) -> Vec<u8> {
+        let mut r = Vec::new();
+        r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
+        r.extend_from_slice(&10u16.to_le_bytes());
+        r.extend_from_slice(&0u16.to_le_bytes());
+        r.extend_from_slice(&pid.to_le_bytes());
+        r.extend_from_slice(&pid.to_le_bytes());
+        r.extend_from_slice(&0u32.to_le_bytes());
+        r.extend_from_slice(payload.as_bytes());
+        falsim_trace::stamped(&r, 0)
+    }
+
+    #[test]
+    fn audit_child_records_new_exit_even_if_parent_saw_the_same_status() {
+        let status = 7 << 8;
+        let record = judge_mark(
+            falsim_init::INIT_PID,
+            &falsim_init::Mark::Exit { status }.to_string(),
+        );
+        let mut parent = InMemoryJudgeObserver::new(1);
+        parent.node_record(0, 1, &record);
+        assert_eq!(parent.statuses, [Some(status)]);
+        assert!(parent.audits.exits.is_none());
+        let mut child = InMemoryJudgeObserver::for_audit(
+            &parent.statuses,
+            &[],
+            &[0],
+            &parent.interventions,
+            std::iter::empty(),
+        );
+        assert!(child.audits.exits.as_ref().unwrap().is_empty());
+        child.clear_status(0);
+        child.node_record(0, 2, &record);
+        assert_eq!(child.statuses, parent.statuses);
+        assert_eq!(child.audits.exits.unwrap(), [(0, status)]);
+    }
+
     #[test]
     fn in_memory_judge_observer_handles_antithesis_marks_and_signals() {
-        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
-            let mut r = Vec::new();
-            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
-            r.extend_from_slice(&10u16.to_le_bytes());
-            r.extend_from_slice(&0u16.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&0u32.to_le_bytes());
-            r.extend_from_slice(payload.as_bytes());
-            falsim_trace::stamped(&r, 0)
-        };
-
         let mut obs = InMemoryJudgeObserver::new(2);
         obs.set_stop_on_signal(Some("setup_complete".into()));
         assert!(!obs.stop());
 
         // Startup catalog registration (`hit: false`) must not record a failure.
         let catalog = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"inv","message":"inv"}}"#;
-        obs.node_record(0, 1, &make_mark(42, catalog));
+        obs.node_record(0, 1, &judge_mark(42, catalog));
         assert!(obs.failed_assertions[0].is_empty());
         assert!(!obs.stop());
 
         // Antithesis setup_complete stops the warm-root observer immediately.
         let setup = r#"{"antithesis_setup":{"status":"complete","details":{"ready":true}}}"#;
-        obs.node_record(1, 2, &make_mark(43, setup));
+        obs.node_record(1, 2, &judge_mark(43, setup));
         assert!(obs.signal_matched());
         assert!(obs.stop());
 
         // Failing Antithesis assertion (`hit: true`, `condition: false`) is captured.
         let fail = r#"{"antithesis_assert":{"hit":true,"must_hit":true,"assert_type":"always","condition":false,"id":"balance conserved","message":"balance conserved","details":{"got":99}}}"#;
-        obs.node_record(0, 3, &make_mark(42, fail));
+        obs.node_record(0, 3, &judge_mark(42, fail));
         assert_eq!(obs.failed_assertions[0].len(), 1);
         assert_eq!(
             obs.failed_assertions[0][0].text,
@@ -11076,43 +11110,31 @@ mod keyframe_file_tests {
 
     #[test]
     fn in_memory_judge_observer_tracks_guidance_and_property_catalog() {
-        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
-            let mut r = Vec::new();
-            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
-            r.extend_from_slice(&10u16.to_le_bytes());
-            r.extend_from_slice(&0u16.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&0u32.to_le_bytes());
-            r.extend_from_slice(payload.as_bytes());
-            falsim_trace::stamped(&r, 0)
-        };
-
         let mut obs = InMemoryJudgeObserver::new(2);
         obs.node_slice_time(0, 100);
         // Numeric guidance (maximize: true -> push left-right upward).
         let g1 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":2.0,"right":10.0}}}"#;
-        obs.node_record(0, 1, &make_mark(10, g1));
+        obs.node_record(0, 1, &judge_mark(10, g1));
         obs.node_slice_time(0, 200);
         let g2 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":9.0,"right":10.0}}}"#;
-        obs.node_record(0, 2, &make_mark(10, g2));
+        obs.node_record(0, 2, &judge_mark(10, g2));
         obs.node_slice_time(0, 300);
         // Worse score must not overwrite best_value/at_ns, but still increments hits.
         let g3 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":true,"maximize":true,"guidance_data":{"left":1.0,"right":10.0}}}"#;
-        obs.node_record(0, 3, &make_mark(10, g3));
+        obs.node_record(0, 3, &judge_mark(10, g3));
         // Catalog (`hit: false`) guidance must be ignored.
         let g_cat = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"lag","message":"lag","hit":false,"maximize":true,"guidance_data":{"left":999.0,"right":0.0}}}"#;
-        obs.node_record(0, 4, &make_mark(10, g_cat));
+        obs.node_record(0, 4, &judge_mark(10, g_cat));
 
         // Minimize guidance (`maximize: false`, e.g., always_greater_than): smaller diff wins.
         let m1 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"headroom","message":"headroom","hit":true,"maximize":false,"guidance_data":{"left":10.0,"right":2.0}}}"#;
         let m2 = r#"{"antithesis_guidance":{"guidance_type":"numeric","id":"headroom","message":"headroom","hit":true,"maximize":false,"guidance_data":{"left":3.0,"right":2.0}}}"#;
-        obs.node_record(1, 1, &make_mark(11, m1));
-        obs.node_record(1, 2, &make_mark(11, m2));
+        obs.node_record(1, 1, &judge_mark(11, m1));
+        obs.node_record(1, 2, &judge_mark(11, m2));
 
         // Boolean guidance (`sometimes_all`, maximize: true).
         let b1 = r#"{"antithesis_guidance":{"guidance_type":"boolean","id":"all_ok","message":"all_ok","hit":true,"maximize":true,"guidance_data":{"a":true,"b":false,"c":true}}}"#;
-        obs.node_record(0, 5, &make_mark(10, b1));
+        obs.node_record(0, 5, &judge_mark(10, b1));
 
         // Property catalog + live evaluations.
         let p_cat = r#"{"antithesis_assert":{"hit":false,"must_hit":true,"assert_type":"always","condition":false,"id":"inv_a","message":"inv_a"}}"#;
@@ -11124,7 +11146,7 @@ mod keyframe_file_tests {
             .into_iter()
             .enumerate()
         {
-            obs.node_record(0, 10 + i as u64, &make_mark(10, payload));
+            obs.node_record(0, 10 + i as u64, &judge_mark(10, payload));
         }
 
         let lag = &obs.guidance[&(0, "lag".into())];

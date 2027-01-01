@@ -37,6 +37,18 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
             callback.assert_awaited_once_with("now", [3])
             call.assert_awaited_with("audit-return", value, timeout=None)
 
+            messages = set()
+            for detail in ("lost value", "missing fixture"):
+                call.side_effect = [{"index": 0, "operations": []}, {}]
+                callback.side_effect = ValueError("x" * 500 + detail)
+                with self.assertRaisesRegex(guest.ClusterError, "resumed"):
+                    await guest.sim.audit("live", callback)
+                message = call.await_args.args[1]["error"]
+                self.assertLessEqual(len(message), 256)
+                self.assertRegex(message, r"\[sha256:[0-9a-f]{64}\]$")
+                messages.add(message)
+            self.assertEqual(len(messages), 2)
+
     async def test_response_controls(self) -> None:
         fields = {"attempt": 1, "cell": "A", "committed": True}
         with mock.patch.object(guest.sim, "call", return_value={"id": 3}) as call:

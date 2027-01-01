@@ -41,6 +41,19 @@ impl Default for SimClient {
     }
 }
 
+/// Preserve failure identity when a diagnostic is too long for the guest control.
+#[doc(hidden)]
+pub fn audit_error(error: &str) -> Value {
+    use sha2::{Digest, Sha256};
+    let message = if error.chars().count() > 256 {
+        let prefix = error.chars().take(180).collect::<String>();
+        format!("{prefix} [sha256:{:x}]", Sha256::digest(error.as_bytes()))
+    } else {
+        error.to_owned()
+    };
+    json!({"error":message})
+}
+
 impl SimClient {
     /// Creates a client targeting `addr` (for example `"falsim:80"` or `"10.0.0.254:80"`).
     pub fn new(addr: impl Into<String>) -> Self {
@@ -373,7 +386,7 @@ impl SimClient {
         let body = match callback(name, ops) {
             Ok(value) if value.to_string().len() <= 8192 => value,
             Ok(_) => json!({"error":"oversized audit observation"}),
-            Err(e) => json!({"error": e.to_string().chars().take(256).collect::<String>()}),
+            Err(e) => audit_error(&e.to_string()),
         };
         self.post_json_with_timeout("/sim/audit-return", &body, None)?;
         Err(invalid("audit child resumed after returning"))
