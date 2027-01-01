@@ -41,22 +41,26 @@ cargo test --locked
 
 ## How the hooks reach the guest
 
-`#[falsim_test::ebpf]` compiles the inline `guard` module for the BPF
-target during the test build. The generated `guard()` function returns a
-program ready for `.node_ebpf("storage", guard())`. Edit the hooks and
-rerun the tests. Cargo handles the kernel build and the test executable
-contains the compiled program.
+By default, `#[falsim_test::ebpf]` validates the inline `guard` module and
+emits an `EbpfSpec::RustSource` value without invoking `rustup` or
+`bpf-linker` during test compilation (hermetic for Bazel, Nix, offline CI,
+and macOS). When the test runs, Falsim (or Hotbed L0) compiles and
+content-hash caches the module into a deterministic `CompiledEbpfObject`.
+Set `FALSIM_EBPF_COMPILE=eager` (or `#[falsim_test::ebpf(eager)]`) to compile
+during macro expansion and emit `EbpfSpec::Object` directly.
 
-Falsim records the program and stages it in the boot initramfs to attach
-the hooks before starting the worker. The worker and SDK stay on directory
-mounts. Replay uses the recorded program.
+Falsim records the compiled ELF64 object on the run manifest and stages it in
+the boot initramfs to attach the hooks before starting the worker. The worker
+and SDK stay on directory mounts. Replay reads the recorded ELF64 object and
+never invokes a compiler.
 
 ## Writing another hook
 
 Keep the annotated module self-contained. It has access to `core`,
-`aya_ebpf` and [`falsim_ebpf`](../../sdk/rust-ebpf/src/lib.rs). Use C string
-literals for probe names, assertion IDs and messages. The guest loader
-supports `fentry/`, `fexit/` and `raw_tp/` sections, global data and kernel
-function calls. Keep helpers inline. Calls to local subprograms such as
-`memset` are unsupported. The example uses `falsim_ebpf::current_comm`
-to avoid that relocation.
+`aya_ebpf` and [`falsim_ebpf`](../../crates/falsim-ebpf/src/lib.rs). Use C
+string literals for probe names, assertion IDs and messages. The guest loader
+supports `fentry/`, `fexit/` and `raw_tp/` hooks, `.maps` and `maps`
+(`#[map]`), BPF-to-BPF subprograms, `.BTF.ext` CO-RE relocations, load-time
+BTF struct field helpers (`core_read!`, `btf_offset_of!`), TGID process
+tracking (`track_procs` / `is_tracked_proc()` / `is_proc!`), formatted
+failures (`fail_fmt`, `always_fmt`), and `fexit_retval(&ctx)`.

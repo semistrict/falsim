@@ -1,0 +1,9 @@
+[package]
+name = "falsim-ebpf"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+aya-ebpf = "0.3"

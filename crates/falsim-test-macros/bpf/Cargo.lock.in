@@ -1,1 +1,1 @@
-../../../sdk/rust-ebpf/Cargo.lock
+../../falsim-core/bpf/Cargo.lock.in

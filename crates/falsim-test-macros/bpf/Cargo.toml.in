@@ -1,1 +1,1 @@
-../../../sdk/rust-ebpf/Cargo.toml
+../../falsim-core/bpf/Cargo.toml.in

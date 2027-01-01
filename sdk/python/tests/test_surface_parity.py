@@ -640,7 +640,17 @@ class SurfaceParityTests(unittest.TestCase):
                             ],
                             name="node-write",
                             track_proc="srv",
-                        )
+                        ),
+                        ebpf.ebpf_object(
+                            b"\x7fELF\x02\x01\x01\x00",
+                            name="raw-obj",
+                            track_proc="srv",
+                        ),
+                        ebpf.rust_source(
+                            "mod guard {}",
+                            name="aya-guard",
+                            track_proc="srv",
+                        ),
                     ],
                 },
                 {

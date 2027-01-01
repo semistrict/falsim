@@ -47,7 +47,7 @@ jobs:
               - 'proto/**'
               - 'sdk/c/**'
               - 'sdk/rust/**'
-              - 'sdk/rust-ebpf/**'
+              - 'crates/falsim-ebpf/**'
               - 'sdk/sh/**'
               - 'nix/kernel.nix'
               - 'nix/guest.nix'
@@ -65,7 +65,7 @@ jobs:
               - 'crates/falsim-trace/**'
               - 'crates/falsim-init/**'
               - 'sdk/rust/**'
-              - 'sdk/rust-ebpf/**'
+              - 'crates/falsim-ebpf/**'
               - 'Cargo.toml'
               - 'tools/set-version'
               - '.github/workflows/ci.yml'
@@ -178,6 +178,7 @@ jobs:
         run: |
           cargo test --locked --manifest-path examples/control-http-rust/Cargo.toml -- --list
           cargo test --locked --manifest-path examples/ebpf-direct-io-rust/Cargo.toml -- --list
+          FALSIM_EBPF_COMPILE=eager cargo test --locked --manifest-path examples/ebpf-direct-io-rust/Cargo.toml -- --list
           cargo test --locked --manifest-path examples/structured-operations-rust/Cargo.toml -- --list
 
   # Share the build steps, but keep separate job outputs so each VM job can
@@ -467,6 +468,9 @@ jobs:
       - name: Guest init clippy
         run: (cd crates/falsim-init && cargo clippy --locked --all-targets -- -D warnings)
 
+      - name: Guest init unit tests
+        run: (cd crates/falsim-init && cargo test --locked)
+
       - name: ARM64 software branch counter
         if: runner.arch == 'ARM64'
         working-directory: crates/falsim-swcount
@@ -552,6 +556,11 @@ jobs:
           name: vm-bins-core
           path: .ci-artifacts
 
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Install Rust BPF tools for Aya eBPF tests
+        run: bash tools/install-bpf-toolchain.sh --vendor-dir "$RUNNER_TEMP/bpf-vendor"
+
       - name: Unpack test binaries and check prerequisites
         run: |
           tar -xf .ci-artifacts/vm-bins-core.tar
@@ -579,6 +588,19 @@ jobs:
           export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
           export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
           .ci-bins/go_gc --nocapture
+
+      - name: Declarative eBPF tests
+        run: |
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          .ci-bins/ebpf_declarative --nocapture
+
+      - name: Aya and CO-RE eBPF tests
+        run: |
+          export FALSIM_KERNEL="$PWD/.ci-guest/kernel/vmlinux"
+          export FALSIM_INITRD="$PWD/.ci-guest/initrd/initrd"
+          export FALSIM_BPF_VENDOR_DIR="$RUNNER_TEMP/bpf-vendor"
+          .ci-bins/ebpf_aya --nocapture
 
   # Parallel multi-node cluster KVM integration suite.
   vm-tests-cluster:
@@ -1029,6 +1051,12 @@ jobs:
           go version
           mkfs.erofs --version
 
+      - name: Install Rust BPF tools for Aya eBPF tests
+        if: steps.kvm.outputs.available == 'true' && needs.changes.outputs.rust == 'true'
+        run: |
+          bash tools/install-bpf-toolchain.sh --vendor-dir "$RUNNER_TEMP/bpf-vendor"
+          echo "FALSIM_BPF_VENDOR_DIR=$RUNNER_TEMP/bpf-vendor" >> "$GITHUB_ENV"
+
       - name: Build integration suites and run them when KVM is available
         env:
           RUST_CHANGED: ${{ needs.changes.outputs.rust }}
@@ -1036,7 +1064,7 @@ jobs:
         run: |
           args=(--test explore)
           if [ "$RUST_CHANGED" = true ]; then
-            args+=(--test standalone_virtio --test coverage --test go_gc --test cluster_parallel)
+            args+=(--test standalone_virtio --test coverage --test go_gc --test ebpf_declarative --test ebpf_aya --test cluster_parallel)
           fi
           if [ "$KVM_AVAILABLE" = false ]; then
             args+=(--no-run)

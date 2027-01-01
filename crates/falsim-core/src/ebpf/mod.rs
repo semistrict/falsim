@@ -6,9 +6,25 @@
 
 pub mod codegen;
 pub mod elf;
+pub mod rust_compile;
+
+use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use falsim_trace::ebpf::{CompiledEbpfObject, EbpfProgram, EbpfSpec};
+
+const MAX_COMM_LEN: usize = 15;
+
+fn validate_track_procs(track_procs: &[String]) -> Result<()> {
+    for p in track_procs {
+        if p.is_empty() || p.len() > MAX_COMM_LEN || p.contains('\0') {
+            bail!(
+                "track_procs entry {p:?} must be 1..={MAX_COMM_LEN} bytes with no NUL characters"
+            );
+        }
+    }
+    Ok(())
+}
 
 /// Compiles a declarative [`EbpfProgram`] IR directly into deterministic Linux
 /// BPF ELF64 bytes (`.bpf.o`).
@@ -62,7 +78,11 @@ pub fn validate_raw_elf64(bytes: &[u8]) -> Result<()> {
 
 /// Compiles one [`EbpfSpec`] into a [`CompiledEbpfObject`] staged at
 /// `/falsim/ebpf/<index>.bpf.o`.
-pub fn compile_spec(spec: &EbpfSpec, index: usize) -> Result<CompiledEbpfObject> {
+pub fn compile_spec(
+    spec: &EbpfSpec,
+    index: usize,
+    cache_dir: &Path,
+) -> Result<CompiledEbpfObject> {
     let path = format!("{}/{index}.bpf.o", falsim_init::EBPF_DIR);
     match spec {
         EbpfSpec::Program(prog) => {
@@ -72,27 +92,56 @@ pub fn compile_spec(spec: &EbpfSpec, index: usize) -> Result<CompiledEbpfObject>
                 .unwrap_or_else(|| format!("ebpf-{index}"));
             let elf = compile_program(prog)
                 .with_context(|| format!("compiling declarative eBPF program {name:?}"))?;
-            Ok(CompiledEbpfObject { name, path, elf })
+            Ok(CompiledEbpfObject {
+                name,
+                path,
+                elf,
+                track_procs: Vec::new(),
+            })
         }
-        EbpfSpec::Object { name, bytes } => {
+        EbpfSpec::Object {
+            name,
+            track_procs,
+            bytes,
+        } => {
             let label = name.clone().unwrap_or_else(|| format!("ebpf-{index}"));
+            validate_track_procs(track_procs)
+                .with_context(|| format!("validating track_procs for eBPF object {label:?}"))?;
             validate_raw_elf64(bytes)
                 .with_context(|| format!("validating raw eBPF object {label:?}"))?;
             Ok(CompiledEbpfObject {
                 name: label,
                 path,
                 elf: bytes.clone(),
+                track_procs: track_procs.clone(),
+            })
+        }
+        EbpfSpec::RustSource {
+            name,
+            track_procs,
+            source,
+        } => {
+            let label = name.clone().unwrap_or_else(|| format!("ebpf-{index}"));
+            validate_track_procs(track_procs)
+                .with_context(|| format!("validating track_procs for Rust eBPF {label:?}"))?;
+            let elf = rust_compile::compile_rust_source(source, cache_dir)
+                .with_context(|| format!("compiling RustSource eBPF module {label:?}"))?;
+            Ok(CompiledEbpfObject {
+                name: label,
+                path,
+                elf,
+                track_procs: track_procs.clone(),
             })
         }
     }
 }
 
 /// Compiles a slice of [`EbpfSpec`] entries for one cluster node.
-pub fn compile_specs(specs: &[EbpfSpec]) -> Result<Vec<CompiledEbpfObject>> {
+pub fn compile_specs(specs: &[EbpfSpec], cache_dir: &Path) -> Result<Vec<CompiledEbpfObject>> {
     specs
         .iter()
         .enumerate()
-        .map(|(i, s)| compile_spec(s, i))
+        .map(|(i, s)| compile_spec(s, i, cache_dir))
         .collect()
 }
 

@@ -77,8 +77,9 @@ struct SpecOverrides {
     /// Enable BUGGIFY sites in the guest.
     #[arg(long, requires = "spec")]
     pub(crate) buggify: bool,
-    /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
-    /// every node in the cluster (repeatable).
+    /// Attach a declarative eBPF JSON spec, precompiled `.bpf.o` object, or
+    /// Aya `.rs` source file (compiled on the host) to every node in the
+    /// cluster (repeatable).
     #[arg(long = "ebpf", requires = "spec", value_name = "PATH")]
     pub(crate) ebpf: Vec<PathBuf>,
 }
@@ -301,8 +302,9 @@ pub(crate) struct ClusterExploreArgs {
     /// timestamp (repeatable).
     #[arg(long = "trigger-probe", value_name = "NAME")]
     pub(crate) trigger_probes: Vec<String>,
-    /// Attach a declarative eBPF JSON spec or precompiled `.bpf.o` object to
-    /// every node in the cluster (repeatable).
+    /// Attach a declarative eBPF JSON spec, precompiled `.bpf.o` object, or
+    /// Aya `.rs` source file (compiled on the host) to every node in the
+    /// cluster (repeatable).
     #[arg(long = "ebpf", value_name = "PATH")]
     pub(crate) ebpf: Vec<PathBuf>,
     /// Evaluate all branches instead of stopping at the first failure.
@@ -1118,10 +1120,25 @@ fn load_cli_ebpf_file(path: &std::path::Path) -> Result<falsim_trace::ebpf::Ebpf
         .and_then(|s| s.to_str())
         .map(ToString::to_string);
     if bytes.starts_with(b"\x7fELF") {
-        return Ok(falsim_trace::ebpf::EbpfSpec::Object { name, bytes });
+        return Ok(falsim_trace::ebpf::EbpfSpec::Object {
+            name,
+            track_procs: Vec::new(),
+            bytes,
+        });
     }
-    let text = String::from_utf8(bytes)
-        .with_context(|| format!("--ebpf file {} is neither ELF64 nor UTF-8 JSON", path.display()))?;
+    let text = String::from_utf8(bytes).with_context(|| {
+        format!(
+            "--ebpf file {} is neither ELF64 nor UTF-8 text",
+            path.display()
+        )
+    })?;
+    if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+        return Ok(falsim_trace::ebpf::EbpfSpec::RustSource {
+            name,
+            track_procs: Vec::new(),
+            source: text,
+        });
+    }
     if let Ok(spec) = serde_json::from_str::<falsim_trace::ebpf::EbpfSpec>(&text) {
         return Ok(spec);
     }
