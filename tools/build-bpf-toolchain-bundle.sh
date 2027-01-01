@@ -6,7 +6,8 @@
 # Host prerequisite for cold-cache compilations: a system C linker (`cc` on
 # `PATH`, such as `/usr/bin/cc` from `gcc` or `clang`) to link host build
 # scripts and proc-macros (`aya-ebpf-macros`). Warm `FALSIM_EBPF_CACHE_DIR`
-# hits and recorded replays do not invoke the compiler or `cc`.
+# hits skip Cargo builds and `cc` (while still probing the toolchain for its
+# cache fingerprint); recorded replays use the persisted ELF without either.
 #
 # Archive layout (single top-level directory `falsim-bpf-toolchain/`):
 #   falsim-bpf-toolchain/.falsim-bpf-toolchain
@@ -189,7 +190,7 @@ fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/falsim-bpf-bundle.XXXXXX")"
 OUT_DIR_TMP=""
 OUT_DIR_BACKUP=""
-OUT_DIR_WAS_EMPTY=0
+OUT_DIR_BACKUP_KIND=""
 OUT_DIR_SWAPPED=0
 COMMIT_COMPLETE=0
 OUT_TAR_TMP=""
@@ -203,14 +204,12 @@ cleanup() {
     if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && ! -e "$OUT_DIR" ]]; then
       mv "$OUT_DIR_BACKUP" "$OUT_DIR" 2>/dev/null || true
       OUT_DIR_BACKUP=""
-    elif [[ "$OUT_DIR_WAS_EMPTY" -eq 1 && ! -e "$OUT_DIR" ]]; then
-      mkdir -p "$OUT_DIR" 2>/dev/null || true
+      OUT_DIR_BACKUP_KIND=""
     fi
   elif [[ "$COMMIT_COMPLETE" -eq 0 && -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && -n "$OUT_DIR" && ! -e "$OUT_DIR" ]]; then
     mv "$OUT_DIR_BACKUP" "$OUT_DIR" 2>/dev/null || true
     OUT_DIR_BACKUP=""
-  elif [[ "$COMMIT_COMPLETE" -eq 0 && "$OUT_DIR_WAS_EMPTY" -eq 1 && -n "$OUT_DIR" && ! -e "$OUT_DIR" ]]; then
-    mkdir -p "$OUT_DIR" 2>/dev/null || true
+    OUT_DIR_BACKUP_KIND=""
   fi
   # Restore write bits on any read-only verify copy before deleting temp paths.
   chmod -R u+w "$WORK_DIR" 2>/dev/null || true
@@ -219,9 +218,13 @@ cleanup() {
     chmod -R u+w "$OUT_DIR_TMP" 2>/dev/null || true
     rm -rf "$OUT_DIR_TMP"
   fi
-  if [[ "$COMMIT_COMPLETE" -eq 1 && -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && -f "$OUT_DIR_BACKUP/$BUNDLE_MARKER" ]]; then
-    chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
-    rm -rf "$OUT_DIR_BACKUP"
+  if [[ "$COMMIT_COMPLETE" -eq 1 && -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" ]]; then
+    if [[ "$OUT_DIR_BACKUP_KIND" == "managed" && -f "$OUT_DIR_BACKUP/$BUNDLE_MARKER" ]]; then
+      chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
+      rm -rf "$OUT_DIR_BACKUP"
+    elif [[ "$OUT_DIR_BACKUP_KIND" == "empty" ]]; then
+      rmdir "$OUT_DIR_BACKUP" 2>/dev/null || true
+    fi
   fi
   if [[ -n "$OUT_TAR_TMP" && -e "$OUT_TAR_TMP" ]]; then
     rm -f "$OUT_TAR_TMP"
@@ -516,21 +519,25 @@ if [[ -n "$OUT_DIR" ]]; then
       echo "refusing to overwrite non-directory --out-dir at commit time: $OUT_DIR" >&2
       exit 1
     fi
+    OUT_DIR_BACKUP="$(mktemp -d "$(dirname "$OUT_DIR")/.falsim-bpf-old.XXXXXX")"
+    rm -rf "$OUT_DIR_BACKUP"
     if [[ -f "$OUT_DIR/$BUNDLE_MARKER" ]]; then
-      OUT_DIR_BACKUP="$(mktemp -d "$(dirname "$OUT_DIR")/.falsim-bpf-old.XXXXXX")"
-      rm -rf "$OUT_DIR_BACKUP"
+      OUT_DIR_BACKUP_KIND="managed"
       mv "$OUT_DIR" "$OUT_DIR_BACKUP"
       if [[ ! -f "$OUT_DIR_BACKUP/$BUNDLE_MARKER" ]]; then
         echo "moved-aside --out-dir lost bundle marker; aborting and restoring" >&2
         exit 1
       fi
     else
-      # Atomically require the unmarked directory to still be empty at commit time.
-      if ! rmdir "$OUT_DIR"; then
+      # Move the unmarked directory aside so rollback preserves its original
+      # inode, permissions, ownership, and ACLs, then verify it is still empty.
+      OUT_DIR_BACKUP_KIND="empty"
+      mv "$OUT_DIR" "$OUT_DIR_BACKUP"
+      backup_entries="$(ls -A "$OUT_DIR_BACKUP")"
+      if [[ -n "$backup_entries" ]]; then
         echo "refusing to overwrite populated unmanaged directory --out-dir: $OUT_DIR" >&2
         exit 1
       fi
-      OUT_DIR_WAS_EMPTY=1
     fi
   fi
   if [[ "$(mv --version 2>/dev/null || true)" == *"GNU coreutils"* ]]; then
@@ -557,10 +564,15 @@ fi
 
 COMMIT_COMPLETE=1
 
-if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" && -f "$OUT_DIR_BACKUP/$BUNDLE_MARKER" ]]; then
-  chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
-  rm -rf "$OUT_DIR_BACKUP"
+if [[ -n "$OUT_DIR_BACKUP" && -e "$OUT_DIR_BACKUP" ]]; then
+  if [[ "$OUT_DIR_BACKUP_KIND" == "managed" && -f "$OUT_DIR_BACKUP/$BUNDLE_MARKER" ]]; then
+    chmod -R u+w "$OUT_DIR_BACKUP" 2>/dev/null || true
+    rm -rf "$OUT_DIR_BACKUP"
+  elif [[ "$OUT_DIR_BACKUP_KIND" == "empty" ]]; then
+    rmdir "$OUT_DIR_BACKUP"
+  fi
   OUT_DIR_BACKUP=""
+  OUT_DIR_BACKUP_KIND=""
 fi
 
 if [[ -n "$OUT_DIR" ]]; then

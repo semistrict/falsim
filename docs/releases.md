@@ -104,8 +104,9 @@ the extracted directory (with or without `--strip-components=1`) plus a writable
 `bin/bpf-linker`, and `vendor/` automatically with no `LD_LIBRARY_PATH`,
 `RUSTUP_HOME`, or `CARGO_HOME` overrides. Cold-cache builds require a system C
 linker (`cc` on `PATH`, such as `/usr/bin/cc` from `gcc` or `clang`) to link
-host build scripts and proc-macros (`aya-ebpf-macros`); warm cache hits and
-replays require neither the toolchain nor `cc`. For a lightweight `v*` release
+host build scripts and proc-macros (`aya-ebpf-macros`); warm cache hits skip
+Cargo builds and `cc` (while still probing the toolchain for its cache
+fingerprint), and recorded replays use the persisted ELF without either. For a lightweight `v*` release
 with `reused_binaries: true`, download both the archive and `SHA256SUMS` from
 its `binary_release_tag` in `manifest.json`.
 
