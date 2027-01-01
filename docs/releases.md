@@ -71,11 +71,14 @@ in this order:
    crate version and that has guest images available (via `FALSIM_KERNEL` /
    `FALSIM_INITRD` or bundled `../share/falsim/{vmlinux|Image,initrd}`).
 3. The verified versioned cache at
-   `${FALSIM_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/falsim}/releases/v<VERSION>/`.
+   `${FALSIM_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/falsim}/releases/v<VERSION>/rust-<platform>/`
+   (separate from npm's platform subdirectories so Rust and npm installs and
+   cross-architecture CI caches coexist safely).
 4. On a cache miss: fetches `manifest.json`, `SHA256SUMS`, and the host
    platform assets from
    `${FALSIM_RELEASE_BASE_URL:-https://github.com/semistrict/falsim/releases/download}/v<VERSION>/`
-   (following `reused_binaries: true` -> `binary_release_tag` automatically),
+   (following `reused_binaries: true` -> `binary_release_tag` automatically and
+   keeping HTTPS transfers on HTTPS across redirects),
    verifies file sizes and SHA-256 digests against both `manifest.json` and
    `SHA256SUMS`, safely extracts archives on macOS `aarch64`, and promotes the
    staged directory atomically so concurrent test processes share one download.
@@ -95,7 +98,7 @@ When compiling `EbpfSpec::RustSource` (from `falsim-test` or the `falsim` CLI),
 2. Bundled `<bin>/../share/falsim/bpf-toolchain` when present.
 3. Local `rustup` with the pinned nightly, `rust-src`, and `bpf-linker`.
 4. On Linux `x86_64` and `aarch64`, the verified cache at
-   `${FALSIM_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/falsim}/bpf-toolchain/<tag>/`
+   `${FALSIM_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/falsim}/bpf-toolchain/<tag>/<arch>/`
    (using `v<VERSION>` for tagged releases and `sha-<short12>` for newer
    commit snapshots), fetching and safely extracting
    `falsim-bpf-toolchain-linux-{amd64,arm64}.tar.gz` on cache miss after
@@ -112,7 +115,8 @@ explicit `FALSIM_HOME` is configured), compiled eBPF objects default to
 a single directory (`$FALSIM_CACHE_DIR` or `~/.cache/falsim`) in CI preserves
 engine binaries, the BPF toolchain, and compiled eBPF objects together.
 
-Set `FALSIM_OFFLINE=1` to forbid all network downloads; warm caches continue to
+Set `FALSIM_OFFLINE=1` to forbid all network downloads (including in `falsim-test`,
+`falsim-core`'s Cargo invocation, and the npm launcher); warm caches continue to
 verify and run offline, while cold cache misses fail with an actionable error.
 
 ## Verification contract

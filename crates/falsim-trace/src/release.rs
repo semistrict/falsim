@@ -2,17 +2,21 @@
 //! extraction shared by `falsim-test` and `falsim-core`.
 //!
 //! Implements the release contract documented in `docs/releases.md`:
-//! - Fetches `manifest.json` (`schema_version == 1`), follows one-hop
-//!   `reused_binaries: true` -> `binary_release_tag` pointers, fetches
-//!   `SHA256SUMS`, and cross-checks digests across both manifests.
+//! - Fetches `manifest.json` (`schema_version == 1`), validates release vs
+//!   snapshot mode, follows one-hop `reused_binaries: true` ->
+//!   `binary_release_tag` pointers on stable releases, fetches `SHA256SUMS`,
+//!   and cross-checks digests across both manifests.
+//! - Keeps HTTPS release transfers on HTTPS across redirects.
 //! - Streams assets with bounded byte limits and computes SHA-256 on the fly
 //!   before extracting any archive or promoting any file.
-//! - Extracts `.tar.gz` archives safely in pure Rust, rejecting absolute paths,
-//!   `..` components, escaping symlinks or hardlinks, writes through symlinks,
-//!   special device/FIFO nodes, and oversized expansions.
-//! - Stages into a private sibling directory under a per-target lock and
-//!   commits atomically via directory rename so concurrent processes never
-//!   observe partial downloads.
+//! - Extracts `.tar.gz` archives safely in pure Rust with a bounded decoded
+//!   stream and entry budget, rejecting absolute paths, `..` components,
+//!   duplicate destinations, escaping or dangling symlinks, escaping
+//!   hardlinks, writes through symlinked directories, special device/FIFO
+//!   nodes, and group/world-writable or special mode bits.
+//! - Stages into a private (`0700`) per-platform sibling directory under a
+//!   per-target lock and commits atomically via directory rename so concurrent
+//!   processes and sibling npm/cross-arch installs never collide.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -50,7 +54,7 @@ pub const BINARY_MANIFEST_FILE: &str = "binary-manifest.json";
 /// Cached GNU `sha256sum` manifest filename.
 pub const SHA256SUMS_FILE: &str = "SHA256SUMS";
 
-/// Cached integrity record written alongside extracted release tarballs.
+/// Cached integrity inventory written alongside extracted release tarballs.
 pub const EXTRACTED_FILE: &str = "extracted.json";
 
 /// Maximum accepted size for metadata files (`manifest.json`, `SHA256SUMS`).
@@ -59,8 +63,11 @@ pub const MAX_META_BYTES: u64 = 1024 * 1024;
 /// Maximum accepted size for a single release binary or tarball asset.
 pub const MAX_ASSET_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// Maximum cumulative uncompressed bytes allowed while extracting a tarball.
+/// Maximum decoded tar stream bytes allowed while extracting a `.tar.gz` archive.
 pub const MAX_EXTRACTED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+/// Maximum number of entries allowed in a single extracted `.tar.gz` archive.
+pub const MAX_EXTRACTED_ENTRIES: usize = 100_000;
 
 const DEFAULT_RETRIES: usize = 3;
 const DEFAULT_RETRY_BACKOFF: Duration = Duration::from_millis(500);
@@ -109,6 +116,25 @@ impl HostPlatform {
                 "unsupported host platform {os}/{arch} for prebuilt Falsim releases \
                  (supported: linux/x86_64, linux/aarch64, macos/aarch64)"
             ),
+        }
+    }
+
+    /// Per-platform subdirectory name under `<cache>/releases/<tag>/`, kept
+    /// distinct from npm's `<cache>/releases/<tag>/{linux-x64,linux-arm64,darwin-arm64}`.
+    pub fn engine_cache_key(self) -> &'static str {
+        match self {
+            Self::LinuxX86_64 => "rust-linux-amd64",
+            Self::LinuxAarch64 => "rust-linux-arm64",
+            Self::DarwinAarch64 => "rust-darwin-arm64",
+        }
+    }
+
+    /// Per-platform subdirectory name under `<cache>/bpf-toolchain/<tag>/`.
+    pub fn bpf_cache_key(self) -> Option<&'static str> {
+        match self {
+            Self::LinuxX86_64 => Some("linux-amd64"),
+            Self::LinuxAarch64 => Some("linux-arm64"),
+            Self::DarwinAarch64 => None,
         }
     }
 
@@ -176,6 +202,10 @@ impl FetchConfig {
             retry_backoff: Duration::from_millis(10),
         })
     }
+
+    fn https_only(&self) -> bool {
+        self.base_url.starts_with("https://")
+    }
 }
 
 /// Parsed `manifest.json` published alongside every Falsim release or snapshot.
@@ -205,7 +235,7 @@ pub struct ManifestAsset {
     pub size: Option<u64>,
 }
 
-/// Integrity manifest stored inside an extracted tarball cache directory.
+/// Full integrity inventory stored inside an extracted tarball cache directory.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct ExtractedRecord {
     schema_version: u64,
@@ -213,13 +243,15 @@ struct ExtractedRecord {
     archive_sha256: String,
     archive_size: u64,
     root_rel: String,
-    files: BTreeMap<String, RecordedFile>,
+    entries: BTreeMap<String, RecordedEntry>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-struct RecordedFile {
-    sha256: String,
-    size: u64,
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum RecordedEntry {
+    Dir,
+    File { sha256: String, size: u64 },
+    Symlink { target: String },
 }
 
 /// Verified engine binary and matching guest kernel/initrd in the local cache.
@@ -262,7 +294,9 @@ pub fn cache_dir_from(var: impl Fn(&str) -> Option<OsString>) -> Result<PathBuf>
     } else if let Some(home) = set("HOME") {
         PathBuf::from(home).join(".cache").join("falsim")
     } else {
-        bail!("cannot determine Falsim cache directory: none of FALSIM_CACHE_DIR, XDG_CACHE_HOME, or HOME is set");
+        bail!(
+            "cannot determine Falsim cache directory: none of FALSIM_CACHE_DIR, XDG_CACHE_HOME, or HOME is set"
+        );
     };
     std::path::absolute(&raw)
         .with_context(|| format!("resolving absolute cache path {}", raw.display()))
@@ -283,12 +317,32 @@ pub fn release_base_url_from(var: impl Fn(&str) -> Option<OsString>) -> Result<S
     validate_release_base_url(&raw)
 }
 
-/// Validates that a release base URL uses `http://` or `https://` and strips trailing slashes.
+/// Validates that a release base URL is a well-formed `http://` or `https://`
+/// URL with a host, no userinfo, no query, and no fragment, stripping trailing slashes.
 pub fn validate_release_base_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim().trim_end_matches('/');
     ensure!(
-        trimmed.starts_with("https://") || trimmed.starts_with("http://"),
+        !trimmed.contains('#'),
+        "invalid {ENV_RELEASE_BASE_URL} {raw:?}: URL fragments are not allowed"
+    );
+    let uri: ureq::http::Uri = trimmed
+        .parse()
+        .with_context(|| format!("invalid {ENV_RELEASE_BASE_URL} {raw:?}"))?;
+    let scheme = uri.scheme_str().unwrap_or("");
+    ensure!(
+        matches!(scheme, "https" | "http"),
         "invalid {ENV_RELEASE_BASE_URL} {raw:?}: only http:// and https:// URLs are allowed"
+    );
+    let authority = uri
+        .authority()
+        .with_context(|| format!("invalid {ENV_RELEASE_BASE_URL} {raw:?}: missing host"))?;
+    ensure!(
+        !authority.host().is_empty() && !authority.as_str().contains('@'),
+        "invalid {ENV_RELEASE_BASE_URL} {raw:?}: invalid host authority"
+    );
+    ensure!(
+        uri.query().is_none(),
+        "invalid {ENV_RELEASE_BASE_URL} {raw:?}: query parameters are not allowed"
     );
     Ok(trimmed.to_owned())
 }
@@ -359,6 +413,14 @@ pub fn parse_and_validate_manifest(raw: &[u8], expected_tag: &str) -> Result<Rel
         "manifest.json tag mismatch: got {:?}, expected {expected_tag:?}",
         manifest.tag
     );
+    let is_snapshot = expected_tag.starts_with("sha-");
+    let expected_mode = if is_snapshot { "snapshot" } else { "release" };
+    ensure!(
+        manifest.mode.as_deref() == Some(expected_mode),
+        "manifest.json mode mismatch for {expected_tag:?}: got {:?}, expected {:?}",
+        manifest.mode,
+        expected_mode
+    );
     ensure!(
         is_lower_hex(&manifest.commit, 40),
         "manifest.json has invalid commit SHA {:?}",
@@ -392,7 +454,12 @@ pub fn parse_and_validate_manifest(raw: &[u8], expected_tag: &str) -> Result<Rel
             );
         }
     }
-    if manifest.reused_binaries {
+    if is_snapshot {
+        ensure!(
+            !manifest.reused_binaries && manifest.binary_release_tag.is_none(),
+            "snapshot manifest {expected_tag:?} must not set reused_binaries or binary_release_tag"
+        );
+    } else if manifest.reused_binaries {
         let target = manifest
             .binary_release_tag
             .as_deref()
@@ -554,7 +621,7 @@ fn hex_lower(bytes: &[u8]) -> String {
     out
 }
 
-fn build_http_agent() -> ureq::Agent {
+fn build_http_agent(https_only: bool) -> ureq::Agent {
     #[allow(
         deprecated,
         reason = "ring avoids cmake/aws-lc-sys build dependencies in downstream sandboxes"
@@ -566,6 +633,7 @@ fn build_http_agent() -> ureq::Agent {
     ureq::Agent::new_with_config(
         ureq::config::Config::builder()
             .tls_config(tls)
+            .https_only(https_only)
             .timeout_connect(Some(CONNECT_TIMEOUT))
             .timeout_recv_response(Some(RECV_RESPONSE_TIMEOUT))
             .timeout_recv_body(Some(RECV_BODY_TIMEOUT))
@@ -730,6 +798,42 @@ fn download_verified_asset(
 
 struct Retryable(anyhow::Error);
 
+/// Reader wrapper that enforces a hard ceiling on decoded stream bytes before
+/// tar header/entry parsing so metadata-heavy or sparse-padded gzip streams
+/// cannot bypass extraction budgets.
+struct BoundedReader<R> {
+    inner: R,
+    read: u64,
+    limit: u64,
+}
+
+impl<R> BoundedReader<R> {
+    fn new(inner: R, limit: u64) -> Self {
+        Self {
+            inner,
+            read: 0,
+            limit,
+        }
+    }
+}
+
+impl<R: Read> Read for BoundedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        let n = self.inner.read(buf)?;
+        self.read = self.read.saturating_add(n as u64);
+        if self.read > self.limit {
+            return Err(io::Error::other(format!(
+                "decoded archive stream exceeded limit of {} bytes",
+                self.limit
+            )));
+        }
+        Ok(n)
+    }
+}
+
 fn clean_relative_path(path: &Path) -> Result<PathBuf> {
     let raw = path.as_os_str().as_encoded_bytes();
     ensure!(
@@ -845,14 +949,19 @@ fn audit_extracted_symlinks(root_real: &Path, dir: &Path) -> Result<()> {
                 .with_context(|| format!("reading symlink {}", path.display()))?;
             let rel = path.strip_prefix(root_real).unwrap_or(&path);
             validate_relative_symlink_lexical(rel, &target)?;
-            if let Ok(resolved) = fs::canonicalize(&path) {
-                ensure!(
-                    resolved == root_real || resolved.starts_with(root_real),
-                    "symlink resolves outside archive root: {} -> {}",
+            let resolved = fs::canonicalize(&path).with_context(|| {
+                format!(
+                    "dangling or unresolvable symlink in archive: {} -> {}",
                     path.display(),
-                    resolved.display()
-                );
-            }
+                    target.display()
+                )
+            })?;
+            ensure!(
+                resolved == root_real || resolved.starts_with(root_real),
+                "symlink resolves outside archive root: {} -> {}",
+                path.display(),
+                resolved.display()
+            );
         } else if ft.is_dir() {
             audit_extracted_symlinks(root_real, &path)?;
         }
@@ -862,10 +971,25 @@ fn audit_extracted_symlinks(root_real: &Path, dir: &Path) -> Result<()> {
 
 /// Safely extracts a `.tar.gz` archive into `dest_dir`.
 ///
-/// Rejects absolute paths, `..` traversal, escaping symlinks or hardlinks,
-/// writes through symlinked directories, device/FIFO special nodes, setuid/
-/// setgid bits, and archives expanding past [`MAX_EXTRACTED_BYTES`].
+/// Rejects absolute paths, `..` traversal, duplicate file destinations,
+/// escaping or dangling symlinks, escaping hardlinks, writes through symlinked
+/// directories, device/FIFO special nodes, group/world-writable or special mode
+/// bits, and archives exceeding [`MAX_EXTRACTED_BYTES`] or [`MAX_EXTRACTED_ENTRIES`].
 pub fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<()> {
+    extract_tar_gz_safe_with_limits(
+        archive_path,
+        dest_dir,
+        MAX_EXTRACTED_BYTES,
+        MAX_EXTRACTED_ENTRIES,
+    )
+}
+
+fn extract_tar_gz_safe_with_limits(
+    archive_path: &Path,
+    dest_dir: &Path,
+    max_decoded_bytes: u64,
+    max_entries: usize,
+) -> Result<()> {
     fs::create_dir_all(dest_dir)
         .with_context(|| format!("creating extraction directory {}", dest_dir.display()))?;
     let dest_real = fs::canonicalize(dest_dir)
@@ -874,14 +998,20 @@ pub fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<()> {
     let file = File::open(archive_path)
         .with_context(|| format!("opening archive {}", archive_path.display()))?;
     let gz = GzDecoder::new(file);
-    let mut archive = tar::Archive::new(gz);
-    let mut total_bytes = 0u64;
+    let bounded = BoundedReader::new(gz, max_decoded_bytes);
+    let mut archive = tar::Archive::new(bounded);
+    let mut entry_count = 0usize;
 
     let entries = archive
         .entries()
         .with_context(|| format!("reading tar entries from {}", archive_path.display()))?;
 
     for entry in entries {
+        entry_count += 1;
+        ensure!(
+            entry_count <= max_entries,
+            "archive exceeded entry limit of {max_entries} entries"
+        );
         let mut entry =
             entry.with_context(|| format!("decoding tar entry in {}", archive_path.display()))?;
         let raw_path = entry
@@ -921,26 +1051,18 @@ pub fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<()> {
                 fs::create_dir_all(parent)
                     .with_context(|| format!("creating parent directory {}", parent.display()))?;
             }
-            if let Ok(meta) = fs::symlink_metadata(&dest) {
-                ensure!(
-                    !meta.file_type().is_symlink(),
-                    "archive file entry overwrites symlink {}",
-                    clean_rel.display()
-                );
-            }
-            let mut out = File::create(&dest)
-                .with_context(|| format!("creating extracted file {}", dest.display()))?;
-            let remaining = MAX_EXTRACTED_BYTES
-                .checked_sub(total_bytes)
-                .context("extracted archive size exceeded limit")?;
-            let mut limited = (&mut entry).take(remaining.saturating_add(1));
-            let copied = io::copy(&mut limited, &mut out)
+            let mut out = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&dest)
+                .with_context(|| {
+                    format!(
+                        "creating extracted file {} (duplicate or colliding archive entry)",
+                        clean_rel.display()
+                    )
+                })?;
+            io::copy(&mut entry, &mut out)
                 .with_context(|| format!("extracting {}", clean_rel.display()))?;
-            ensure!(
-                copied <= remaining,
-                "archive extraction exceeded limit of {MAX_EXTRACTED_BYTES} bytes"
-            );
-            total_bytes = total_bytes.saturating_add(copied);
             out.flush()
                 .with_context(|| format!("flushing {}", dest.display()))?;
             set_safe_file_mode(&dest, mode)?;
@@ -1019,9 +1141,29 @@ pub fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<()> {
 }
 
 #[cfg(unix)]
+fn create_private_stage_dir(parent: &Path, prefix: &str) -> Result<tempfile::TempDir> {
+    use std::os::unix::fs::PermissionsExt;
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir_in(parent)
+        .with_context(|| format!("creating private staging directory in {}", parent.display()))
+}
+
+#[cfg(not(unix))]
+fn create_private_stage_dir(parent: &Path, prefix: &str) -> Result<tempfile::TempDir> {
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(parent)
+        .with_context(|| format!("creating staging directory in {}", parent.display()))
+}
+
+#[cfg(unix)]
 fn set_safe_dir_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let safe = (mode & 0o777) | 0o700;
+    // Strip special bits (setuid/setgid/sticky) and group/other write bits
+    // while keeping directories owner-accessible.
+    let safe = (mode & 0o755) | 0o700;
     fs::set_permissions(path, fs::Permissions::from_mode(safe))
         .with_context(|| format!("setting directory permissions on {}", path.display()))
 }
@@ -1034,8 +1176,9 @@ fn set_safe_dir_mode(_path: &Path, _mode: u32) -> Result<()> {
 #[cfg(unix)]
 fn set_safe_file_mode(path: &Path, mode: u32) -> Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    let exec = if mode & 0o111 != 0 { 0o111 } else { 0 };
-    let safe = (mode & 0o777) | 0o600 | exec;
+    // Strip special bits and group/other write bits without broadening
+    // execute permissions across classes.
+    let safe = (mode & 0o755) | 0o600;
     fs::set_permissions(path, fs::Permissions::from_mode(safe))
         .with_context(|| format!("setting file permissions on {}", path.display()))
 }
@@ -1213,28 +1356,87 @@ fn write_manifest_files(stage_dir: &Path, fetched: &ResolvedRemoteManifests) -> 
     Ok(())
 }
 
+fn path_to_posix_key(rel: &Path) -> Result<String> {
+    let mut parts = Vec::new();
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(part) => {
+                let s = part
+                    .to_str()
+                    .with_context(|| format!("non-UTF-8 path in extracted bundle: {}", rel.display()))?;
+                parts.push(s);
+            }
+            _ => bail!("unexpected path component in extracted bundle: {}", rel.display()),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
+fn walk_extracted_entries(
+    root: &Path,
+    dir: &Path,
+    out: &mut BTreeMap<String, RecordedEntry>,
+) -> Result<()> {
+    let mut children: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("listing extracted directory {}", dir.display()))?
+        .collect::<io::Result<Vec<_>>>()?
+        .into_iter()
+        .map(|e| e.path())
+        .collect();
+    children.sort();
+
+    for path in children {
+        let rel = path.strip_prefix(root).unwrap_or(&path);
+        let key = path_to_posix_key(rel)?;
+        let meta = fs::symlink_metadata(&path)
+            .with_context(|| format!("inspecting extracted entry {}", path.display()))?;
+        let ft = meta.file_type();
+        if ft.is_symlink() {
+            let target = fs::read_link(&path)
+                .with_context(|| format!("reading symlink {}", path.display()))?;
+            let target_str = target
+                .to_str()
+                .with_context(|| format!("non-UTF-8 symlink target at {}", path.display()))?
+                .to_owned();
+            out.insert(key, RecordedEntry::Symlink { target: target_str });
+        } else if ft.is_dir() {
+            out.insert(key, RecordedEntry::Dir);
+            walk_extracted_entries(root, &path, out)?;
+        } else if ft.is_file() {
+            let (sha256, size) = sha256_and_size_file(&path)?;
+            out.insert(key, RecordedEntry::File { sha256, size });
+        } else {
+            bail!(
+                "unsupported file type in extracted bundle at {}",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn collect_extracted_entries(root: &Path) -> Result<BTreeMap<String, RecordedEntry>> {
+    let mut entries = BTreeMap::new();
+    walk_extracted_entries(root, root, &mut entries)?;
+    Ok(entries)
+}
+
 fn build_extracted_record(
     stage_dir: &Path,
     asset: &str,
     archive_sha256: &str,
     archive_size: u64,
     root_rel: &str,
-    file_rels: &[&str],
 ) -> Result<ExtractedRecord> {
     let root = stage_dir.join(root_rel);
-    let mut files = BTreeMap::new();
-    for &rel in file_rels {
-        let full = root.join(rel);
-        let (sha256, size) = sha256_and_size_file(&full)?;
-        files.insert(rel.to_owned(), RecordedFile { sha256, size });
-    }
+    let entries = collect_extracted_entries(&root)?;
     Ok(ExtractedRecord {
         schema_version: SCHEMA_VERSION,
         asset: asset.to_owned(),
         archive_sha256: archive_sha256.to_owned(),
         archive_size,
         root_rel: root_rel.to_owned(),
-        files,
+        entries,
     })
 }
 
@@ -1244,6 +1446,7 @@ fn verify_extracted_record(
     sums: &BTreeMap<String, String>,
     expected_asset: &str,
     required_files: &[&str],
+    required_dirs: &[&str],
 ) -> Result<PathBuf> {
     let record_path = dir.join(EXTRACTED_FILE);
     let raw = fs::read(&record_path)
@@ -1285,41 +1488,53 @@ fn verify_extracted_record(
         !clean_root.as_os_str().is_empty(),
         "cached extracted root_rel must not be empty"
     );
+    ensure_no_symlink_ancestors(dir, &clean_root)?;
     let root = dir.join(&clean_root);
+    let root_meta = fs::symlink_metadata(&root)
+        .with_context(|| format!("cached extracted directory missing: {}", root.display()))?;
     ensure!(
-        root.is_dir(),
-        "cached extracted directory missing: {}",
+        root_meta.is_dir() && !root_meta.file_type().is_symlink(),
+        "cached extracted root is not a real directory: {}",
         root.display()
     );
+    let root_real =
+        fs::canonicalize(&root).with_context(|| format!("canonicalizing {}", root.display()))?;
+
     for &req in required_files {
         ensure!(
-            record.files.contains_key(req),
+            matches!(record.entries.get(req), Some(RecordedEntry::File { .. })),
             "cached {} is missing required file entry {req:?}",
             record_path.display()
         );
     }
-    for (rel, expected) in &record.files {
-        let clean_file = clean_relative_path(Path::new(rel))?;
-        let full = root.join(&clean_file);
+    for &req in required_dirs {
         ensure!(
-            full.is_file(),
-            "cached extracted file missing: {}",
-            full.display()
-        );
-        let (actual_sha, actual_size) = sha256_and_size_file(&full)?;
-        ensure!(
-            actual_size == expected.size,
-            "cached file size mismatch for {}: got {actual_size}, expected {}",
-            full.display(),
-            expected.size
-        );
-        ensure!(
-            actual_sha == expected.sha256,
-            "cached file SHA-256 mismatch for {}: got {actual_sha}, expected {}",
-            full.display(),
-            expected.sha256
+            matches!(record.entries.get(req), Some(RecordedEntry::Dir)),
+            "cached {} is missing required directory entry {req:?}",
+            record_path.display()
         );
     }
+
+    let actual_entries = collect_extracted_entries(&root_real)?;
+    if actual_entries != record.entries {
+        for (path, expected) in &record.entries {
+            match actual_entries.get(path) {
+                None => bail!("cached extracted entry missing: {path}"),
+                Some(actual) if actual != expected => {
+                    bail!("cached extracted entry integrity mismatch for {path}")
+                }
+                Some(_) => {}
+            }
+        }
+        for path in actual_entries.keys() {
+            if !record.entries.contains_key(path) {
+                bail!("unexpected extra entry in cached extracted bundle: {path}");
+            }
+        }
+        bail!("cached extracted bundle inventory mismatch");
+    }
+
+    audit_extracted_symlinks(&root_real, &root_real)?;
     Ok(root)
 }
 
@@ -1427,6 +1642,7 @@ fn verify_engine_cache_dir(
             "share/falsim/Image",
             "share/falsim/initrd",
         ],
+        &[],
     )?;
     Ok(EngineRelease {
         dir: dir.to_path_buf(),
@@ -1441,7 +1657,8 @@ fn verify_engine_cache_dir(
 }
 
 /// Ensures the matching prebuilt Falsim engine binary and guest images for
-/// `v<version>` are present and SHA-256-verified in `<cache_dir>/releases/v<version>/`.
+/// `v<version>` are present and SHA-256-verified in
+/// `<cache_dir>/releases/v<version>/<platform_key>/`.
 pub fn ensure_engine_release(
     version: &str,
     platform: HostPlatform,
@@ -1449,8 +1666,9 @@ pub fn ensure_engine_release(
 ) -> Result<EngineRelease> {
     let tag = format!("v{}", version.trim());
     validate_tag(&tag)?;
-    let releases_dir = config.cache_dir.join("releases");
-    let final_dir = releases_dir.join(&tag);
+    let platform_key = platform.engine_cache_key();
+    let tag_dir = config.cache_dir.join("releases").join(&tag);
+    let final_dir = tag_dir.join(platform_key);
 
     // Lock-free fast path on warm cache hit.
     if final_dir.exists() {
@@ -1463,7 +1681,7 @@ pub fn ensure_engine_release(
         });
     }
 
-    let _lock = acquire_dir_lock(&releases_dir, &tag)?;
+    let _lock = acquire_dir_lock(&tag_dir, platform_key)?;
     if final_dir.exists() {
         return verify_engine_cache_dir(&final_dir, &tag, platform, true).with_context(|| {
             format!(
@@ -1476,7 +1694,7 @@ pub fn ensure_engine_release(
 
     if config.offline {
         bail!(
-            "Falsim release {tag} is not cached at {} and {ENV_OFFLINE} is set; \
+            "Falsim release {tag} ({platform_key}) is not cached at {} and {ENV_OFFLINE} is set; \
              set FALSIM_BIN (and FALSIM_KERNEL/FALSIM_INITRD if not bundled), \
              pre-populate {}, or unset {ENV_OFFLINE}",
             final_dir.display(),
@@ -1484,12 +1702,8 @@ pub fn ensure_engine_release(
         );
     }
 
-    let stage_dir = tempfile::Builder::new()
-        .prefix(&format!(".{tag}.staging-"))
-        .tempdir_in(&releases_dir)
-        .with_context(|| format!("creating staging directory in {}", releases_dir.display()))?;
-
-    let agent = build_http_agent();
+    let stage_dir = create_private_stage_dir(&tag_dir, &format!(".{platform_key}.staging-"))?;
+    let agent = build_http_agent(config.https_only());
 
     if let Some((bin_name, kernel_name, initrd_name)) = platform.linux_engine_assets() {
         let required = [bin_name, kernel_name, initrd_name];
@@ -1546,19 +1760,7 @@ pub fn ensure_engine_release(
             }
         }
 
-        let record = build_extracted_record(
-            stage_dir.path(),
-            DARWIN_ARCHIVE,
-            sha,
-            size,
-            &root_rel,
-            &[
-                "bin/falsim",
-                "libexec/falsim",
-                "share/falsim/Image",
-                "share/falsim/initrd",
-            ],
-        )?;
+        let record = build_extracted_record(stage_dir.path(), DARWIN_ARCHIVE, sha, size, &root_rel)?;
         fs::write(
             stage_dir.path().join(EXTRACTED_FILE),
             serde_json::to_vec_pretty(&record)?,
@@ -1587,12 +1789,8 @@ fn verify_bpf_toolchain_cache_dir(
         &sums,
         asset,
         &[BPF_BUNDLE_MARKER, "bin/cargo", "bin/rustc", "bin/bpf-linker"],
+        &["vendor"],
     )?;
-    ensure!(
-        root.join("vendor").is_dir(),
-        "cached BPF toolchain {} is missing vendor/",
-        root.display()
-    );
     Ok(BpfToolchainRelease {
         dir: dir.to_path_buf(),
         toolchain_root: root,
@@ -1607,19 +1805,20 @@ fn stage_and_promote_bpf_toolchain(
     agent: &ureq::Agent,
     parent_dir: &Path,
     tag: &str,
+    platform_key: &str,
     asset: &str,
     fetched: ResolvedRemoteManifests,
     config: &FetchConfig,
 ) -> Result<BpfToolchainRelease> {
-    let final_dir = parent_dir.join(tag);
+    let tag_dir = parent_dir.join(tag);
+    let final_dir = tag_dir.join(platform_key);
     if final_dir.exists() {
         return verify_bpf_toolchain_cache_dir(&final_dir, tag, asset, true);
     }
 
-    let stage_dir = tempfile::Builder::new()
-        .prefix(&format!(".{tag}.staging-"))
-        .tempdir_in(parent_dir)
-        .with_context(|| format!("creating staging directory in {}", parent_dir.display()))?;
+    fs::create_dir_all(&tag_dir)
+        .with_context(|| format!("creating BPF toolchain directory {}", tag_dir.display()))?;
+    let stage_dir = create_private_stage_dir(&tag_dir, &format!(".{platform_key}.staging-"))?;
 
     let effective_tag = fetched.binary_tag().to_owned();
     let (_, sha, size) = validate_required_assets_in_manifest(
@@ -1652,14 +1851,7 @@ fn stage_and_promote_bpf_toolchain(
         set_executable(&root.join(bin))?;
     }
 
-    let record = build_extracted_record(
-        stage_dir.path(),
-        asset,
-        sha,
-        size,
-        &root_rel,
-        &[BPF_BUNDLE_MARKER, "bin/cargo", "bin/rustc", "bin/bpf-linker"],
-    )?;
+    let record = build_extracted_record(stage_dir.path(), asset, sha, size, &root_rel)?;
     fs::write(
         stage_dir.path().join(EXTRACTED_FILE),
         serde_json::to_vec_pretty(&record)?,
@@ -1676,10 +1868,11 @@ fn check_cached_bpf_toolchain(
     version_tag: &str,
     commit_tag: Option<&str>,
     short_commit: Option<&str>,
+    platform_key: &str,
     asset: &str,
     allow_version_commit_mismatch: bool,
 ) -> Result<Option<BpfToolchainRelease>> {
-    let version_dir = parent_dir.join(version_tag);
+    let version_dir = parent_dir.join(version_tag).join(platform_key);
     if version_dir.exists() {
         let verified = verify_bpf_toolchain_cache_dir(&version_dir, version_tag, asset, true)
             .with_context(|| {
@@ -1695,7 +1888,7 @@ fn check_cached_bpf_toolchain(
         }
     }
     if let Some(ctag) = commit_tag {
-        let commit_dir = parent_dir.join(ctag);
+        let commit_dir = parent_dir.join(ctag).join(platform_key);
         if commit_dir.exists() {
             let verified = verify_bpf_toolchain_cache_dir(&commit_dir, ctag, asset, true)
                 .with_context(|| {
@@ -1712,22 +1905,25 @@ fn check_cached_bpf_toolchain(
 }
 
 /// Ensures the relocatable offline BPF toolchain for this Falsim build is
-/// present and SHA-256-verified under `<cache_dir>/bpf-toolchain/<tag>/`.
+/// present and SHA-256-verified under `<cache_dir>/bpf-toolchain/<tag>/<arch>/`.
 ///
 /// Checks `v<version>` first (matching tagged releases and crates.io builds),
 /// falling back to `sha-<short12>` when the build's commit is newer than
-/// `v<version>` or when `v<version>` has not been published yet.
+/// `v<version>` or when `v<version>` has not been published yet. Once a
+/// `sha-<short12>` manifest exists, missing verification metadata fails closed.
 pub fn ensure_bpf_toolchain(
     version: &str,
     short_commit: Option<&str>,
     platform: HostPlatform,
     config: &FetchConfig,
 ) -> Result<BpfToolchainRelease> {
-    let asset = platform.bpf_toolchain_asset().ok_or_else(|| {
-        anyhow!(
+    let (Some(asset), Some(platform_key)) =
+        (platform.bpf_toolchain_asset(), platform.bpf_cache_key())
+    else {
+        bail!(
             "prebuilt relocatable BPF toolchain archives are only published for Linux x86_64 and aarch64"
-        )
-    })?;
+        );
+    };
     let version_tag = format!("v{}", version.trim());
     validate_tag(&version_tag)?;
     let clean_commit = short_commit
@@ -1742,18 +1938,20 @@ pub fn ensure_bpf_toolchain(
         &version_tag,
         commit_tag.as_deref(),
         clean_commit,
+        platform_key,
         asset,
         false,
     )? {
         return Ok(hit);
     }
 
-    let _lock = acquire_dir_lock(&parent_dir, &version_tag)?;
+    let _lock = acquire_dir_lock(&parent_dir, &format!("{version_tag}-{platform_key}"))?;
     if let Some(hit) = check_cached_bpf_toolchain(
         &parent_dir,
         &version_tag,
         commit_tag.as_deref(),
         clean_commit,
+        platform_key,
         asset,
         false,
     )? {
@@ -1768,6 +1966,7 @@ pub fn ensure_bpf_toolchain(
             &version_tag,
             commit_tag.as_deref(),
             clean_commit,
+            platform_key,
             asset,
             true,
         )? {
@@ -1776,10 +1975,14 @@ pub fn ensure_bpf_toolchain(
         let target_hint = match &commit_tag {
             Some(ctag) => format!(
                 "{} or {}",
-                parent_dir.join(&version_tag).display(),
-                parent_dir.join(ctag).display()
+                parent_dir.join(&version_tag).join(platform_key).display(),
+                parent_dir.join(ctag).join(platform_key).display()
             ),
-            None => parent_dir.join(&version_tag).display().to_string(),
+            None => parent_dir
+                .join(&version_tag)
+                .join(platform_key)
+                .display()
+                .to_string(),
         };
         bail!(
             "BPF toolchain is not cached at {target_hint} and {ENV_OFFLINE} is set; \
@@ -1788,7 +1991,7 @@ pub fn ensure_bpf_toolchain(
         );
     }
 
-    let agent = build_http_agent();
+    let agent = build_http_agent(config.https_only());
     let version_url = format!("{}/{version_tag}/{MANIFEST_FILE}", config.base_url);
     match fetch_bytes_bounded(&agent, &version_url, MAX_META_BYTES, config) {
         Ok(ver_outer_raw) => {
@@ -1798,12 +2001,25 @@ pub fn ensure_bpf_toolchain(
             if !exact_commit
                 && let Some(ctag) = commit_tag.as_deref()
             {
-                match fetch_release_manifests(&agent, ctag, &[asset], config) {
-                    Ok(sha_fetched) => {
+                let sha_manifest_url = format!("{}/{ctag}/{MANIFEST_FILE}", config.base_url);
+                match fetch_bytes_bounded(&agent, &sha_manifest_url, MAX_META_BYTES, config) {
+                    Ok(sha_outer_raw) => {
+                        // Snapshot manifest exists: complete verification strictly
+                        // without falling back to an older release on missing SHA256SUMS.
+                        let sha_outer = parse_and_validate_manifest(&sha_outer_raw, ctag)?;
+                        let sha_fetched = complete_release_manifests(
+                            &agent,
+                            ctag,
+                            sha_outer_raw,
+                            sha_outer,
+                            &[asset],
+                            config,
+                        )?;
                         return stage_and_promote_bpf_toolchain(
                             &agent,
                             &parent_dir,
                             ctag,
+                            platform_key,
                             asset,
                             sha_fetched,
                             config,
@@ -1827,6 +2043,7 @@ pub fn ensure_bpf_toolchain(
                 &agent,
                 &parent_dir,
                 &version_tag,
+                platform_key,
                 asset,
                 ver_fetched,
                 config,
@@ -1839,6 +2056,7 @@ pub fn ensure_bpf_toolchain(
                     &agent,
                     &parent_dir,
                     ctag,
+                    platform_key,
                     asset,
                     sha_fetched,
                     config,
@@ -1899,7 +2117,6 @@ mod tests {
                             if reader.read_line(&mut req_line).is_err() {
                                 continue;
                             }
-                            // Drain headers.
                             loop {
                                 let mut hdr = String::new();
                                 match reader.read_line(&mut hdr) {
@@ -2008,8 +2225,11 @@ mod tests {
         gz.finish().unwrap()
     }
 
-    fn make_raw_tar_gz_with_unsafe_header(path_bytes: &[u8], entry_type: tar::EntryType, link_bytes: Option<&[u8]>) -> Vec<u8> {
-        // Construct a raw 512-byte POSIX tar header to bypass tar::Builder's client-side path checks.
+    fn make_raw_tar_gz_with_unsafe_header(
+        path_bytes: &[u8],
+        entry_type: tar::EntryType,
+        link_bytes: Option<&[u8]>,
+    ) -> Vec<u8> {
         let mut block = [0u8; 512];
         block[..path_bytes.len()].copy_from_slice(path_bytes);
         block[100..108].copy_from_slice(b"0000755\0");
@@ -2091,21 +2311,21 @@ mod tests {
                 "falsim-bpf-toolchain/bin/cargo",
                 tar::EntryType::Regular,
                 0o755,
-                b"#!/bin/sh\n",
+                b"cargo-bin",
                 None,
             ),
             (
                 "falsim-bpf-toolchain/bin/rustc",
                 tar::EntryType::Regular,
                 0o755,
-                b"#!/bin/sh\n",
+                b"rustc-bin",
                 None,
             ),
             (
                 "falsim-bpf-toolchain/bin/bpf-linker",
                 tar::EntryType::Regular,
                 0o755,
-                b"#!/bin/sh\n",
+                b"linker-bin",
                 None,
             ),
             ("falsim-bpf-toolchain/lib", tar::EntryType::Directory, 0o755, b"", None),
@@ -2124,6 +2344,13 @@ mod tests {
                 Some("libLLVM.so.20"),
             ),
             ("falsim-bpf-toolchain/vendor", tar::EntryType::Directory, 0o755, b"", None),
+            (
+                "falsim-bpf-toolchain/vendor/aya-ebpf.rs",
+                tar::EntryType::Regular,
+                0o644,
+                b"pub fn ok() {}",
+                None,
+            ),
         ])
     }
 
@@ -2135,7 +2362,7 @@ mod tests {
                 "falsim-aarch64-darwin/bin/falsim",
                 tar::EntryType::Regular,
                 0o755,
-                b"#!/bin/sh\n",
+                b"launcher",
                 None,
             ),
             ("falsim-aarch64-darwin/libexec", tar::EntryType::Directory, 0o755, b"", None),
@@ -2144,6 +2371,20 @@ mod tests {
                 tar::EntryType::Regular,
                 0o755,
                 b"mach-o-bin",
+                None,
+            ),
+            (
+                "falsim-aarch64-darwin/libexec/falsim-tools",
+                tar::EntryType::Directory,
+                0o755,
+                b"",
+                None,
+            ),
+            (
+                "falsim-aarch64-darwin/libexec/falsim-tools/mkfs.erofs",
+                tar::EntryType::Regular,
+                0o755,
+                b"mkfs-erofs",
                 None,
             ),
             ("falsim-aarch64-darwin/share/falsim", tar::EntryType::Directory, 0o755, b"", None),
@@ -2178,35 +2419,53 @@ mod tests {
                 ("falsim-linux-amd64", b"fake-falsim-bin".to_vec()),
                 ("vmlinux-linux-amd64", b"fake-vmlinux".to_vec()),
                 ("initrd-linux-amd64", b"fake-initrd".to_vec()),
+                ("falsim-linux-arm64", b"fake-arm64-bin".to_vec()),
+                ("Image-linux-arm64", b"fake-arm64-image".to_vec()),
+                ("initrd-linux-arm64", b"fake-arm64-initrd".to_vec()),
             ],
         );
         let server = MockHttpServer::start(routes);
         let tmp = tempfile::tempdir().unwrap();
+        // Pre-populate an npm sibling install under releases/v0.11.2/linux-arm64 to
+        // prove Rust's per-platform subdir does not collide with npm or other arches.
+        fs::create_dir_all(tmp.path().join("releases/v0.11.2/linux-arm64/bin")).unwrap();
+        fs::write(
+            tmp.path().join("releases/v0.11.2/linux-arm64/bin/falsim"),
+            b"npm-bin",
+        )
+        .unwrap();
+
         let cfg = FetchConfig::for_test(tmp.path().to_path_buf(), &server.base_url, false).unwrap();
 
-        let first = ensure_engine_release("0.11.2", HostPlatform::LinuxX86_64, &cfg).unwrap();
-        assert!(!first.cache_hit);
-        assert_eq!(first.tag, "v0.11.2");
-        assert_eq!(first.binary_tag, "v0.11.2");
-        assert_eq!(first.commit, COMMIT_A);
-        assert_eq!(fs::read(&first.bin).unwrap(), b"fake-falsim-bin");
-        assert_eq!(fs::read(&first.kernel).unwrap(), b"fake-vmlinux");
-        assert_eq!(fs::read(&first.initrd).unwrap(), b"fake-initrd");
-        let after_first = server.request_count();
-        assert_eq!(after_first, 5);
+        let amd64 = ensure_engine_release("0.11.2", HostPlatform::LinuxX86_64, &cfg).unwrap();
+        assert!(!amd64.cache_hit);
+        assert_eq!(amd64.tag, "v0.11.2");
+        assert_eq!(amd64.binary_tag, "v0.11.2");
+        assert_eq!(amd64.commit, COMMIT_A);
+        assert!(amd64.dir.ends_with("releases/v0.11.2/rust-linux-amd64"));
+        assert_eq!(fs::read(&amd64.bin).unwrap(), b"fake-falsim-bin");
+        assert_eq!(fs::read(&amd64.kernel).unwrap(), b"fake-vmlinux");
+        assert_eq!(fs::read(&amd64.initrd).unwrap(), b"fake-initrd");
 
-        // Warm cache hit makes zero HTTP requests, even in offline mode.
+        // Second architecture in the same cache directory succeeds independently.
+        let arm64 = ensure_engine_release("0.11.2", HostPlatform::LinuxAarch64, &cfg).unwrap();
+        assert!(!arm64.cache_hit);
+        assert!(arm64.dir.ends_with("releases/v0.11.2/rust-linux-arm64"));
+        assert_eq!(fs::read(&arm64.bin).unwrap(), b"fake-arm64-bin");
+        let after_first = server.request_count();
+
+        // Warm cache hits make zero HTTP requests, even in offline mode.
         let offline_cfg =
             FetchConfig::for_test(tmp.path().to_path_buf(), &server.base_url, true).unwrap();
         let second =
             ensure_engine_release("0.11.2", HostPlatform::LinuxX86_64, &offline_cfg).unwrap();
         assert!(second.cache_hit);
-        assert_eq!(second.bin, first.bin);
+        assert_eq!(second.bin, amd64.bin);
         assert_eq!(server.request_count(), after_first);
     }
 
     #[test]
-    fn darwin_engine_tarball_download_extract_and_warm_hit() {
+    fn darwin_engine_tarball_download_extract_full_inventory_and_warm_hit() {
         let mut routes = BTreeMap::new();
         add_full_release_routes(
             &mut routes,
@@ -2229,6 +2488,17 @@ mod tests {
         let second = ensure_engine_release("0.11.2", HostPlatform::DarwinAarch64, &cfg).unwrap();
         assert!(second.cache_hit);
         assert_eq!(server.request_count(), after_first);
+
+        // Tampering with a helper tool in libexec/falsim-tools/ must fail warm verification.
+        let helper = first
+            .bin
+            .parent()
+            .unwrap()
+            .parent()
+            .unwrap()
+            .join("libexec/falsim-tools/mkfs.erofs");
+        fs::write(&helper, b"tampered-helper").unwrap();
+        assert!(ensure_engine_release("0.11.2", HostPlatform::DarwinAarch64, &cfg).is_err());
     }
 
     #[test]
@@ -2306,7 +2576,6 @@ mod tests {
                 ("falsim-bpf-toolchain-linux-amd64.tar.gz", bpf_tar),
             ],
         );
-        // Lightweight v0.11.2 manifest pointing to v0.11.1 (matches tools/publish_release.py).
         let reused_manifest = serde_json::json!({
             "schema_version": 1,
             "mode": "release",
@@ -2359,49 +2628,98 @@ mod tests {
         .unwrap();
         assert!(tc_hit.cache_hit);
         assert_eq!(server.request_count(), after_tc);
+
+        // Tampering with a vendored source or lib file inside cached BPF toolchain fails closed.
+        fs::write(tc.toolchain_root.join("lib/libLLVM.so.20"), b"corrupt").unwrap();
+        assert!(
+            ensure_bpf_toolchain(
+                "0.11.2",
+                Some(&COMMIT_B[..12]),
+                HostPlatform::LinuxX86_64,
+                &cfg,
+            )
+            .is_err()
+        );
     }
 
     #[test]
-    fn bpf_toolchain_resolves_sha_snapshot_for_untagged_commit() {
+    fn bpf_toolchain_resolves_sha_snapshot_and_fails_closed_when_snapshot_sums_missing() {
         let mut routes = BTreeMap::new();
-        // v0.11.1 exists at COMMIT_A without a BPF toolchain; COMMIT_B is published as sha-bbbbbbbbbbbb.
         add_full_release_routes(
             &mut routes,
             "v0.11.1",
             COMMIT_A,
-            &[("falsim-linux-amd64", b"old".to_vec())],
+            &[
+                ("falsim-linux-amd64", b"old".to_vec()),
+                ("falsim-bpf-toolchain-linux-amd64.tar.gz", sample_bpf_tarball()),
+                ("falsim-bpf-toolchain-linux-arm64.tar.gz", sample_bpf_tarball()),
+            ],
         );
         let sha_tag = format!("sha-{}", &COMMIT_B[..12]);
         add_full_release_routes(
             &mut routes,
             &sha_tag,
             COMMIT_B,
-            &[("falsim-bpf-toolchain-linux-arm64.tar.gz", sample_bpf_tarball())],
+            &[
+                ("falsim-bpf-toolchain-linux-amd64.tar.gz", sample_bpf_tarball()),
+                ("falsim-bpf-toolchain-linux-arm64.tar.gz", sample_bpf_tarball()),
+            ],
         );
-        let server = MockHttpServer::start(routes);
+
+        // Case 1: Both amd64 and arm64 coexist in bpf-toolchain/sha-.../<arch>/.
+        let server = MockHttpServer::start(routes.clone());
         let tmp = tempfile::tempdir().unwrap();
         let cfg = FetchConfig::for_test(tmp.path().to_path_buf(), &server.base_url, false).unwrap();
 
-        let tc = ensure_bpf_toolchain(
+        let tc_arm64 = ensure_bpf_toolchain(
             "0.11.1",
             Some(&COMMIT_B[..12]),
             HostPlatform::LinuxAarch64,
             &cfg,
         )
         .unwrap();
-        assert_eq!(tc.tag, sha_tag);
-        assert!(!tc.cache_hit);
-        let after_first = server.request_count();
+        assert_eq!(tc_arm64.tag, sha_tag);
+        assert!(tc_arm64.dir.ends_with(format!("bpf-toolchain/{sha_tag}/linux-arm64")));
+        let tc_amd64 = ensure_bpf_toolchain(
+            "0.11.1",
+            Some(&COMMIT_B[..12]),
+            HostPlatform::LinuxX86_64,
+            &cfg,
+        )
+        .unwrap();
+        assert_eq!(tc_amd64.tag, sha_tag);
+        assert!(tc_amd64.dir.ends_with(format!("bpf-toolchain/{sha_tag}/linux-amd64")));
+        let after_both = server.request_count();
+        assert!(
+            ensure_bpf_toolchain(
+                "0.11.1",
+                Some(&COMMIT_B[..12]),
+                HostPlatform::LinuxAarch64,
+                &cfg,
+            )
+            .unwrap()
+            .cache_hit
+        );
+        assert_eq!(server.request_count(), after_both);
 
-        let tc2 = ensure_bpf_toolchain(
-            "0.11.1",
-            Some(&COMMIT_B[..12]),
-            HostPlatform::LinuxAarch64,
-            &cfg,
-        )
-        .unwrap();
-        assert!(tc2.cache_hit);
-        assert_eq!(server.request_count(), after_first);
+        // Case 2: Once sha-<12>/manifest.json returns 200, a missing SHA256SUMS
+        // (404) must fail closed rather than silently falling back to v0.11.1.
+        let mut incomplete_routes = routes;
+        incomplete_routes.remove(&format!("/{sha_tag}/{SHA256SUMS_FILE}"));
+        let server2 = MockHttpServer::start(incomplete_routes);
+        let tmp2 = tempfile::tempdir().unwrap();
+        let cfg2 =
+            FetchConfig::for_test(tmp2.path().to_path_buf(), &server2.base_url, false).unwrap();
+        assert!(
+            ensure_bpf_toolchain(
+                "0.11.1",
+                Some(&COMMIT_B[..12]),
+                HostPlatform::LinuxX86_64,
+                &cfg2,
+            )
+            .is_err()
+        );
+        assert!(!tmp2.path().join("bpf-toolchain/v0.11.1/linux-amd64").exists());
     }
 
     #[test]
@@ -2425,7 +2743,6 @@ mod tests {
 
     #[test]
     fn rejects_tampered_binary_and_tampered_tarball_and_tampered_cache() {
-        // 1. Tampered Linux binary (same size, flipped byte).
         let mut routes = BTreeMap::new();
         add_full_release_routes(
             &mut routes,
@@ -2446,9 +2763,8 @@ mod tests {
         let cfg = FetchConfig::for_test(tmp.path().to_path_buf(), &server.base_url, false).unwrap();
         let err = ensure_engine_release("0.11.2", HostPlatform::LinuxX86_64, &cfg).unwrap_err();
         assert!(format!("{err:#}").contains("SHA-256 mismatch"));
-        assert!(!tmp.path().join("releases/v0.11.2").exists());
+        assert!(!tmp.path().join("releases/v0.11.2/rust-linux-amd64").exists());
 
-        // 2. Tampered BPF tarball (must fail before extraction and leave no final cache dir).
         let mut routes2 = BTreeMap::new();
         let mut tampered_tar = sample_bpf_tarball();
         add_full_release_routes(
@@ -2473,9 +2789,8 @@ mod tests {
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("SHA-256 mismatch"));
-        assert!(!tmp.path().join("bpf-toolchain/v0.11.2").exists());
+        assert!(!tmp.path().join("bpf-toolchain/v0.11.2/linux-amd64").exists());
 
-        // 3. Tampered warm cache file fails closed.
         let mut routes3 = BTreeMap::new();
         add_full_release_routes(
             &mut routes3,
@@ -2497,8 +2812,7 @@ mod tests {
     }
 
     #[test]
-    fn rejects_manifest_vs_sha256sums_mismatch_tag_mismatch_and_unsafe_filenames() {
-        // 1. manifest.json vs SHA256SUMS mismatch.
+    fn rejects_manifest_contract_violations_sha256sums_errors_and_bad_urls() {
         let mut routes = BTreeMap::new();
         add_full_release_routes(
             &mut routes,
@@ -2523,33 +2837,75 @@ mod tests {
         let err = ensure_engine_release("0.11.2", HostPlatform::LinuxX86_64, &cfg).unwrap_err();
         assert!(format!("{err:#}").contains("checksum mismatch"));
 
-        // 2. Tag mismatch in manifest.json.
-        let bad_manifest = serde_json::json!({
+        // Tag mismatch, mode mismatch, and snapshot reused_binaries are all rejected.
+        let bad_tag = serde_json::json!({
             "schema_version": 1,
+            "mode": "release",
             "tag": "v0.11.1",
             "commit": COMMIT_A,
             "assets": {},
         });
-        let err = parse_and_validate_manifest(&serde_json::to_vec(&bad_manifest).unwrap(), "v0.11.2")
-            .unwrap_err();
-        assert!(format!("{err:#}").contains("tag mismatch"));
+        assert!(
+            parse_and_validate_manifest(&serde_json::to_vec(&bad_tag).unwrap(), "v0.11.2").is_err()
+        );
 
-        // 3. Unsafe SHA256SUMS filenames and duplicates.
+        let wrong_mode = serde_json::json!({
+            "schema_version": 1,
+            "mode": "snapshot",
+            "tag": "v0.11.2",
+            "commit": COMMIT_A,
+            "assets": {},
+        });
+        assert!(
+            parse_and_validate_manifest(&serde_json::to_vec(&wrong_mode).unwrap(), "v0.11.2")
+                .is_err()
+        );
+
+        let sha_tag = format!("sha-{}", &COMMIT_A[..12]);
+        let snapshot_reuse = serde_json::json!({
+            "schema_version": 1,
+            "mode": "snapshot",
+            "tag": sha_tag,
+            "commit": COMMIT_A,
+            "reused_binaries": true,
+            "binary_release_tag": "v0.11.1",
+            "assets": {},
+        });
+        assert!(
+            parse_and_validate_manifest(&serde_json::to_vec(&snapshot_reuse).unwrap(), &sha_tag)
+                .is_err()
+        );
+
         let hex = "a".repeat(64);
         assert!(parse_sha256sums(format!("{hex}  ../evil\n").as_bytes(), &[]).is_err());
         assert!(parse_sha256sums(format!("{hex}  sub/file\n").as_bytes(), &[]).is_err());
         assert!(parse_sha256sums(format!("{hex}  ..\n").as_bytes(), &[]).is_err());
-        assert!(
-            parse_sha256sums(format!("{hex}  a\n{hex}  a\n").as_bytes(), &["a"]).is_err()
-        );
+        assert!(parse_sha256sums(format!("{hex}  a\n{hex}  a\n").as_bytes(), &["a"]).is_err());
         assert!(parse_sha256sums(b"not-a-valid-line\n", &[]).is_err());
 
-        // 4. Non-HTTP base URL rejected.
-        assert!(validate_release_base_url("file:///etc/passwd").is_err());
+        for bad_url in [
+            "file:///etc/passwd",
+            "https://",
+            "https://user:pass@example.com/releases",
+            "https://example.com/releases?x=1",
+            "https://example.com/releases#frag",
+        ] {
+            assert!(
+                validate_release_base_url(bad_url).is_err(),
+                "expected URL validation error for {bad_url:?}"
+            );
+        }
+
+        // HTTPS-only agent refuses plain HTTP URLs (including downgrades across redirects).
+        let https_agent = build_http_agent(true);
+        let http_err = https_agent
+            .get(&format!("{}/v0.11.2/{MANIFEST_FILE}", server.base_url))
+            .call();
+        assert!(http_err.is_err(), "https_only agent must reject http:// URL");
     }
 
     #[test]
-    fn extract_tar_gz_safe_rejects_traversal_escaping_links_and_special_nodes() {
+    fn extract_tar_gz_safe_rejects_traversal_duplicates_dangling_links_limits_and_bad_modes() {
         let tmp = tempfile::tempdir().unwrap();
 
         let cases: &[(&str, Vec<u8>)] = &[
@@ -2578,12 +2934,30 @@ mod tests {
                 ),
             ),
             (
+                "dangling-symlink",
+                make_tar_gz(&[("a/link", tar::EntryType::Symlink, 0o777, b"", Some("missing"))]),
+            ),
+            (
+                "cyclic-symlink",
+                make_tar_gz(&[
+                    ("a/one", tar::EntryType::Symlink, 0o777, b"", Some("two")),
+                    ("a/two", tar::EntryType::Symlink, 0o777, b"", Some("one")),
+                ]),
+            ),
+            (
                 "escaping-hardlink",
                 make_raw_tar_gz_with_unsafe_header(
                     b"a/hard",
                     tar::EntryType::Link,
                     Some(b"../escape"),
                 ),
+            ),
+            (
+                "duplicate-file",
+                make_tar_gz(&[
+                    ("a/file.txt", tar::EntryType::Regular, 0o644, b"first", None),
+                    ("a/file.txt", tar::EntryType::Regular, 0o644, b"second", None),
+                ]),
             ),
             (
                 "fifo-node",
@@ -2607,6 +2981,73 @@ mod tests {
                 extract_tar_gz_safe(&archive, &dest).is_err(),
                 "expected safe extractor to reject case {label}"
             );
+        }
+
+        // Decoded stream byte budget rejects metadata-heavy empty-file archives too.
+        let many_empty = make_tar_gz(&[
+            ("d/1", tar::EntryType::Regular, 0o644, b"", None),
+            ("d/2", tar::EntryType::Regular, 0o644, b"", None),
+            ("d/3", tar::EntryType::Regular, 0o644, b"", None),
+        ]);
+        let empty_archive = tmp.path().join("many-empty.tar.gz");
+        fs::write(&empty_archive, &many_empty).unwrap();
+        assert!(
+            extract_tar_gz_safe_with_limits(&empty_archive, &tmp.path().join("lim-bytes"), 1024, 100)
+                .is_err()
+        );
+        assert!(
+            extract_tar_gz_safe_with_limits(
+                &empty_archive,
+                &tmp.path().join("lim-entries"),
+                1024 * 1024,
+                2
+            )
+            .is_err()
+        );
+
+        // File and directory modes strip group/other write and special bits without broadening exec.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let perm_archive = tmp.path().join("perms.tar.gz");
+            let perm_bytes = make_tar_gz(&[
+                ("dir777", tar::EntryType::Directory, 0o1777, b"", None),
+                ("dir777/world_write", tar::EntryType::Regular, 0o4777, b"a", None),
+                ("dir777/owner_exec", tar::EntryType::Regular, 0o700, b"b", None),
+                ("dir777/group_exec", tar::EntryType::Regular, 0o4750, b"c", None),
+            ]);
+            fs::write(&perm_archive, perm_bytes).unwrap();
+            let perm_dest = tmp.path().join("out-perms");
+            extract_tar_gz_safe(&perm_archive, &perm_dest).unwrap();
+
+            let dir_mode = fs::metadata(perm_dest.join("dir777"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(dir_mode, 0o755);
+            let f1_mode = fs::metadata(perm_dest.join("dir777/world_write"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(f1_mode, 0o755);
+            let f2_mode = fs::metadata(perm_dest.join("dir777/owner_exec"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(f2_mode, 0o700);
+            let f3_mode = fs::metadata(perm_dest.join("dir777/group_exec"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(f3_mode, 0o750);
+
+            let stage = create_private_stage_dir(tmp.path(), ".priv-").unwrap();
+            let stage_mode = fs::metadata(stage.path()).unwrap().permissions().mode() & 0o777;
+            assert_eq!(stage_mode, 0o700);
         }
     }
 }

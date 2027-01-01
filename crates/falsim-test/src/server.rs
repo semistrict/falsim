@@ -61,9 +61,14 @@ fn kernel_filename_for(platform: HostPlatform) -> &'static str {
     }
 }
 
-fn has_bundled_guest(bin: &Path, platform: HostPlatform, need_kernel: bool, need_initrd: bool) -> bool {
+fn find_bundled_guest(
+    bin: &Path,
+    platform: HostPlatform,
+    need_kernel: bool,
+    need_initrd: bool,
+) -> Option<(Option<PathBuf>, Option<PathBuf>)> {
     if !need_kernel && !need_initrd {
-        return true;
+        return Some((None, None));
     }
     let kernel_file = kernel_filename_for(platform);
     let mut roots = vec![bin.to_path_buf()];
@@ -81,14 +86,27 @@ fn has_bundled_guest(bin: &Path, platform: HostPlatform, need_kernel: bool, need
             bin_dir.join("share/falsim"),
             bin_dir.join("guest"),
         ] {
-            let kernel_ok = !need_kernel || cand.join(kernel_file).is_file();
-            let initrd_ok = !need_initrd || cand.join("initrd").is_file();
+            let kernel_path = cand.join(kernel_file);
+            let initrd_path = cand.join("initrd");
+            let kernel_ok = !need_kernel || kernel_path.is_file();
+            let initrd_ok = !need_initrd || initrd_path.is_file();
             if kernel_ok && initrd_ok {
-                return true;
+                return Some((
+                    need_kernel.then(|| {
+                        std::fs::canonicalize(&kernel_path)
+                            .or_else(|_| std::path::absolute(&kernel_path))
+                            .unwrap_or(kernel_path)
+                    }),
+                    need_initrd.then(|| {
+                        std::fs::canonicalize(&initrd_path)
+                            .or_else(|_| std::path::absolute(&initrd_path))
+                            .unwrap_or(initrd_path)
+                    }),
+                ));
             }
         }
     }
-    false
+    None
 }
 
 fn find_matching_path_binary(
@@ -97,15 +115,24 @@ fn find_matching_path_binary(
     platform: HostPlatform,
     has_kernel_env: bool,
     has_initrd_env: bool,
-) -> Option<PathBuf> {
+) -> Option<ServerLaunch> {
     let path_var = path_var?;
     for dir in std::env::split_paths(path_var) {
         let candidate = dir.join("falsim");
         if !is_executable_file(&candidate) {
             continue;
         }
+        // Check guest eligibility before invoking the candidate so bare shims
+        // or wrappers without bundled guest images are never executed during
+        // PATH probing.
+        let Some((kernel, initrd)) =
+            find_bundled_guest(&candidate, platform, !has_kernel_env, !has_initrd_env)
+        else {
+            continue;
+        };
         let Ok(out) = std::process::Command::new(&candidate)
             .arg("--version")
+            .env(falsim_trace::release::ENV_OFFLINE, "1")
             .stdin(Stdio::null())
             .output()
         else {
@@ -118,9 +145,12 @@ fn find_matching_path_binary(
         if parse_falsim_version_output(&stdout) != Some(expected_version) {
             continue;
         }
-        if has_bundled_guest(&candidate, platform, !has_kernel_env, !has_initrd_env) {
-            return Some(candidate);
-        }
+        let bin = std::path::absolute(&candidate).unwrap_or(candidate);
+        return Some(ServerLaunch {
+            bin,
+            kernel,
+            initrd,
+        });
     }
     None
 }
@@ -152,19 +182,14 @@ fn resolve_server_launch_with(
     let has_initrd_env = set("FALSIM_INITRD").is_some();
 
     // 2. Matching `falsim` on PATH with guest images available -> use verbatim.
-    if let Some(bin) = find_matching_path_binary(
+    if let Some(launch) = find_matching_path_binary(
         set("PATH").as_ref(),
         expected_version,
         platform,
         has_kernel_env,
         has_initrd_env,
     ) {
-        let bin = std::path::absolute(&bin).unwrap_or(bin);
-        return Ok(ServerLaunch {
-            bin,
-            kernel: None,
-            initrd: None,
-        });
+        return Ok(launch);
     }
 
     // 3 & 4. Versioned local cache or SHA-256-verified auto-fetch.
@@ -581,15 +606,19 @@ mod tests {
         assert_eq!(explicit.initrd, None);
         assert_eq!(hits.load(Ordering::Relaxed), 0);
 
-        // 2. Matching PATH binary with bundled guest never touches the network.
+        // 2. Matching PATH binary with bundled guest never touches the network,
+        //    and propagates resolved missing guest paths when partially overridden.
+        let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
         let path_root = tmp.path().join("bundled");
         std::fs::create_dir_all(path_root.join("bin")).unwrap();
         std::fs::create_dir_all(path_root.join("share/falsim")).unwrap();
         let fake_bin = path_root.join("bin/falsim");
-        std::fs::write(&fake_bin, "#!/bin/sh\necho 'falsim 0.11.2 (111122223333)'\n").unwrap();
+        std::fs::copy(fixtures.join("fake-falsim-with-commit.sh"), &fake_bin).unwrap();
         std::fs::set_permissions(&fake_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
-        std::fs::write(path_root.join("share/falsim/vmlinux"), "k").unwrap();
-        std::fs::write(path_root.join("share/falsim/initrd"), "i").unwrap();
+        let bundled_kernel = path_root.join("share/falsim/vmlinux");
+        let bundled_initrd = path_root.join("share/falsim/initrd");
+        std::fs::write(&bundled_kernel, "k").unwrap();
+        std::fs::write(&bundled_initrd, "i").unwrap();
         let path_dir = path_root.join("bin").to_string_lossy().into_owned();
         let from_path = resolve_server_launch_with(
             "0.11.2",
@@ -599,13 +628,46 @@ mod tests {
         )
         .unwrap();
         assert_eq!(from_path.bin, std::path::absolute(&fake_bin).unwrap());
+        assert_eq!(
+            from_path.kernel,
+            Some(std::fs::canonicalize(&bundled_kernel).unwrap())
+        );
+        assert_eq!(
+            from_path.initrd,
+            Some(std::fs::canonicalize(&bundled_initrd).unwrap())
+        );
+        assert_eq!(hits.load(Ordering::Relaxed), 0);
+
+        // Partial guest override on PATH candidate preserves explicit kernel and supplies bundled initrd.
+        let partial_root = tmp.path().join("partial-bundled");
+        std::fs::create_dir_all(partial_root.join("bin")).unwrap();
+        std::fs::create_dir_all(partial_root.join("share/falsim")).unwrap();
+        let partial_bin = partial_root.join("bin/falsim");
+        std::fs::copy(fixtures.join("fake-falsim-with-commit.sh"), &partial_bin).unwrap();
+        std::fs::set_permissions(&partial_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let partial_initrd = partial_root.join("share/falsim/initrd");
+        std::fs::write(&partial_initrd, "i").unwrap();
+        let partial_dir = partial_root.join("bin").to_string_lossy().into_owned();
+        let partial_launch = resolve_server_launch_with(
+            "0.11.2",
+            HostPlatform::LinuxX86_64,
+            env_map(&[("PATH", &partial_dir), ("FALSIM_KERNEL", "/override/vmlinux")]),
+            Some(make_cfg(false)),
+        )
+        .unwrap();
+        assert_eq!(partial_launch.bin, std::path::absolute(&partial_bin).unwrap());
+        assert_eq!(partial_launch.kernel, None);
+        assert_eq!(
+            partial_launch.initrd,
+            Some(std::fs::canonicalize(&partial_initrd).unwrap())
+        );
         assert_eq!(hits.load(Ordering::Relaxed), 0);
 
         // 3. Matching PATH binary WITHOUT guest images falls through to auto-fetch.
         let bare_dir = tmp.path().join("bare-bin");
         std::fs::create_dir_all(&bare_dir).unwrap();
         let bare_bin = bare_dir.join("falsim");
-        std::fs::write(&bare_bin, "#!/bin/sh\necho 'falsim 0.11.2'\n").unwrap();
+        std::fs::copy(fixtures.join("fake-falsim-plain.sh"), &bare_bin).unwrap();
         std::fs::set_permissions(&bare_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let bare_str = bare_dir.to_string_lossy().into_owned();
         // Offline first -> fails loudly without network hits.
@@ -628,14 +690,18 @@ mod tests {
             Some(make_cfg(false)),
         )
         .unwrap();
-        assert!(fetched.bin.ends_with("releases/v0.11.2/falsim-linux-amd64"));
+        assert!(
+            fetched
+                .bin
+                .ends_with("releases/v0.11.2/rust-linux-amd64/falsim-linux-amd64")
+        );
         assert_eq!(fetched.kernel, None);
         assert!(
             fetched
                 .initrd
                 .as_ref()
                 .unwrap()
-                .ends_with("releases/v0.11.2/initrd-linux-amd64")
+                .ends_with("releases/v0.11.2/rust-linux-amd64/initrd-linux-amd64")
         );
         let after_fetch = hits.load(Ordering::Relaxed);
         assert!(after_fetch > 0);

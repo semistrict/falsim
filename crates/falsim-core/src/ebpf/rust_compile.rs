@@ -19,7 +19,7 @@ use std::sync::{Mutex, OnceLock};
 
 use anyhow::{Context, Result, bail};
 use falsim_trace::release::{
-    FetchConfig, HostPlatform, ensure_bpf_toolchain, parse_short_commit,
+    FetchConfig, HostPlatform, ensure_bpf_toolchain, is_offline, parse_short_commit,
 };
 
 use super::validate_raw_elf64;
@@ -1026,6 +1026,7 @@ fn build_cargo_command(
     project_dir: &Path,
     target_dir: &Path,
     src_file: &Path,
+    offline: bool,
 ) -> Result<Command> {
     let mut cmd = match &tc.mode {
         ToolchainMode::Direct { cargo, .. } => Command::new(cargo),
@@ -1057,7 +1058,8 @@ fn build_cargo_command(
         "--target-dir",
     ])
     .arg(target_dir);
-    if tc.vendor_dir.is_some() {
+    let force_offline = tc.vendor_dir.is_some() || offline;
+    if force_offline {
         cmd.arg("--offline");
     }
 
@@ -1083,9 +1085,11 @@ fn build_cargo_command(
         fs::create_dir_all(&isolated_cargo_home)
             .with_context(|| format!("creating {}", isolated_cargo_home.display()))?;
         cmd.env("CARGO_HOME", &isolated_cargo_home);
-        cmd.env("CARGO_NET_OFFLINE", "true");
     } else if let Some(val) = env::var_os("CARGO_HOME").filter(|v| !v.is_empty()) {
         cmd.env("CARGO_HOME", val);
+    }
+    if force_offline {
+        cmd.env("CARGO_NET_OFFLINE", "true");
     }
 
     if let ToolchainMode::Direct { rustc, .. } = &tc.mode {
@@ -1206,6 +1210,7 @@ pub fn compile_rust_source(source: &str, cache_dir: &Path) -> Result<Vec<u8>> {
         &project_dir,
         &target_dir,
         &src_file,
+        is_offline(),
     )?;
 
     let output = cmd
@@ -1410,6 +1415,7 @@ mod tests {
             &work.path().join("project"),
             &poisoned_cache.join("target"),
             &poisoned_cache.join("sources/test.rs"),
+            false,
         )
         .unwrap();
 
@@ -1452,6 +1458,59 @@ mod tests {
             Some("/opt/bpf/lib"),
             "Direct mode must set library path exclusively to sysroot_lib without inheriting host entries"
         );
+
+        // Non-vendored Rustup and unmarked Direct modes must also pass --offline
+        // and CARGO_NET_OFFLINE=true whenever FALSIM_OFFLINE is enabled.
+        for mode in [
+            ToolchainMode::Rustup {
+                toolchain: DEFAULT_BPF_TOOLCHAIN.into(),
+            },
+            ToolchainMode::Direct {
+                cargo: PathBuf::from("/opt/bpf/bin/cargo"),
+                rustc: PathBuf::from("/opt/bpf/bin/rustc"),
+            },
+        ] {
+            let unvendored = ResolvedToolchain {
+                mode,
+                sysroot_lib: PathBuf::from("/opt/bpf/lib"),
+                bpf_linker: PathBuf::from("/opt/custom-linker/my-bpf-linker"),
+                vendor_dir: None,
+                target_arch: "x86_64".into(),
+                fingerprint: "fp".into(),
+            };
+            let offline_cmd = build_cargo_command(
+                &unvendored,
+                &poisoned_cache,
+                work.path(),
+                &work.path().join("project"),
+                &poisoned_cache.join("target"),
+                &poisoned_cache.join("sources/test.rs"),
+                true,
+            )
+            .unwrap();
+            let args: Vec<String> = offline_cmd
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                args.iter().any(|a| a == "--offline"),
+                "non-vendored offline mode must pass --offline: {args:?}"
+            );
+            let offline_envs: HashMap<String, String> = offline_cmd
+                .get_envs()
+                .filter_map(|(k, v)| {
+                    Some((
+                        k.to_string_lossy().into_owned(),
+                        v?.to_string_lossy().into_owned(),
+                    ))
+                })
+                .collect();
+            assert_eq!(
+                offline_envs.get("CARGO_NET_OFFLINE").map(String::as_str),
+                Some("true"),
+                "non-vendored offline mode must set CARGO_NET_OFFLINE=true"
+            );
+        }
         let _ = fs::remove_dir_all(&tmp);
     }
 

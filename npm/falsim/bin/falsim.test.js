@@ -11,7 +11,9 @@ const {
   buildRuntimeEnv,
   cacheBaseDir,
   ensureExecutablePermissions,
+  ensureReleaseInstalled,
   findExtractedRoot,
+  isOffline,
   isWorkloadFileArg,
   parseUiArgs,
   resolveReleasePaths,
@@ -174,4 +176,26 @@ test("resolveReleasePaths reuses releaseTag for cache directory and download URL
     },
   });
   assert.equal(customUrl.url, "https://mirror.example/falsim/falsim-x86_64-linux.tar.gz");
+});
+
+test("ensureReleaseInstalled honors FALSIM_OFFLINE on cache miss", async () => {
+  assert.equal(isOffline({ FALSIM_OFFLINE: "1" }), true);
+  assert.equal(isOffline({ FALSIM_OFFLINE: "true" }), true);
+  assert.equal(isOffline({ FALSIM_OFFLINE: "0" }), false);
+  assert.equal(isOffline({ FALSIM_OFFLINE: "false" }), false);
+  assert.equal(isOffline({}), false);
+
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "falsim-npm-offline-"));
+  try {
+    await assert.rejects(
+      ensureReleaseInstalled(PLATFORMS["linux-x64"], "linux-x64", {
+        pkgVersion: "0.11.2",
+        checksumMeta: { releaseTag: "v0.11.2", "falsim-x86_64-linux.tar.gz": "a".repeat(64) },
+        env: { FALSIM_CACHE_DIR: tmp, FALSIM_OFFLINE: "1" },
+      }),
+      /FALSIM_OFFLINE/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
 });
