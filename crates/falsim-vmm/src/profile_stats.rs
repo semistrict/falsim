@@ -31,7 +31,6 @@ pub struct ProfileCounters {
     pub exit_virtio_console: AtomicU64,
     pub exit_virtio_rng: AtomicU64,
     pub exit_virtio_fs: AtomicU64,
-    pub exit_virtio_vsock: AtomicU64,
     pub exit_mmio_other: AtomicU64,
     pub exit_intr: AtomicU64,
 
@@ -78,7 +77,6 @@ impl ProfileCounters {
             exit_virtio_console: AtomicU64::new(0),
             exit_virtio_rng: AtomicU64::new(0),
             exit_virtio_fs: AtomicU64::new(0),
-            exit_virtio_vsock: AtomicU64::new(0),
             exit_mmio_other: AtomicU64::new(0),
             exit_intr: AtomicU64::new(0),
             emit_by_kind: [const { AtomicU64::new(0) }; EV_KINDS],
@@ -121,7 +119,6 @@ impl ProfileCounters {
             &self.exit_virtio_console,
             &self.exit_virtio_rng,
             &self.exit_virtio_fs,
-            &self.exit_virtio_vsock,
             &self.exit_mmio_other,
             &self.exit_intr,
             &self.drain_io_calls,
@@ -170,7 +167,7 @@ impl ProfileCounters {
             }
         }
         format!(
-            "[PROFILE {label}] vcpu_run={} ({:.1}ms) exits: emit={} clock={} timer={} idle={} other_io={} vnet={} vblk={} vcon={} vrng={} vfs={} vvsock={} mmio={} intr={} | emit_kinds:[{}] | host: drain_io={}/{} ({:.1}ms) io_hdl={:.1}ms virtio={:.1}ms after_step={:.1}ms write_ev={:.1}ms sample={}({:.1}ms) finish={:.1}ms | rewind={} ({}pg: dirty={:.1}ms plan={:.1}ms save_ram={:.1}ms copy={:.1}ms apply={:.1}ms) | ckpt={} ({}pg: dirty={:.1}ms copy={:.1}ms state={:.1}ms)",
+            "[PROFILE {label}] vcpu_run={} ({:.1}ms) exits: emit={} clock={} timer={} idle={} other_io={} vnet={} vblk={} vcon={} vrng={} vfs={} mmio={} intr={} | emit_kinds:[{}] | host: drain_io={}/{} ({:.1}ms) io_hdl={:.1}ms virtio={:.1}ms after_step={:.1}ms write_ev={:.1}ms sample={}({:.1}ms) finish={:.1}ms | rewind={} ({}pg: dirty={:.1}ms plan={:.1}ms save_ram={:.1}ms copy={:.1}ms apply={:.1}ms) | ckpt={} ({}pg: dirty={:.1}ms copy={:.1}ms state={:.1}ms)",
             g(&self.vcpu_run_calls),
             ms(&self.vcpu_run_ns),
             g(&self.exit_port_emit),
@@ -183,7 +180,6 @@ impl ProfileCounters {
             g(&self.exit_virtio_console),
             g(&self.exit_virtio_rng),
             g(&self.exit_virtio_fs),
-            g(&self.exit_virtio_vsock),
             g(&self.exit_mmio_other),
             g(&self.exit_intr),
             kinds.join(" "),

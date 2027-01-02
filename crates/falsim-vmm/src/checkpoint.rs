@@ -1025,8 +1025,6 @@ impl Machine {
         }
 
         let _ = m.take_tx_frames();
-        let _ = m.take_vsock_requests();
-        let _ = m.take_vsock_closed_conns();
         m.enable_dirty_log()?;
         let template_now = m.now();
         let cp = m.checkpoint()?;

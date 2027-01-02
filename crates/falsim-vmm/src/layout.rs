@@ -52,15 +52,6 @@ pub const VIRTIO_FS_MMIO_SIZE: u64 = 4096;
 /// Legacy PIC / GSI IRQ line used by VirtIO-MMIO `virtio-fs` on x86_64.
 pub const VIRTIO_FS_IRQ: u32 = 5;
 
-/// Guest physical address of the VirtIO-MMIO `virtio-vsock` device.
-pub const VIRTIO_VSOCK_MMIO_BASE: u64 = 0xd000_1000;
-
-/// Length of the VirtIO-MMIO `virtio-vsock` register page.
-pub const VIRTIO_VSOCK_MMIO_SIZE: u64 = 4096;
-
-/// Legacy PIC / GSI IRQ line used by VirtIO-MMIO `virtio-vsock` on x86_64.
-pub const VIRTIO_VSOCK_IRQ: u32 = 6;
-
 /// Guest physical address of the VirtIO-MMIO `virtio-net` device.
 pub const VIRTIO_NET_MMIO_BASE: u64 = 0xd000_2000;
 pub const VIRTIO_NET_MMIO_SIZE: u64 = 4096;

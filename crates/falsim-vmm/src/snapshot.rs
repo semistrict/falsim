@@ -546,10 +546,6 @@ impl Machine {
             branches: self.branches(),
             virtio: crate::virtio_mmio::VirtioDevicesSnapshot {
                 fs: self.virtio_fs.as_ref().map(crate::virtio_fs::VirtioFs::snapshot).transpose()?,
-                vsock: self
-                    .virtio_vsock
-                    .as_ref()
-                    .map(crate::virtio_vsock::VirtioVsock::snapshot),
                 net: self
                     .virtio_net
                     .as_ref()
@@ -1034,19 +1030,6 @@ impl Machine {
                     !fast_virtio && vfs.irq_pending(),
                 )
                 .context("restoring virtio-fs IRQ line")?;
-        }
-        if let Some(vsock) = self.virtio_vsock.as_mut() {
-            if let Some(snap) = d.virtio.vsock.as_ref() {
-                vsock.restore(snap);
-            } else {
-                vsock.reset();
-            }
-            self.vm
-                .set_irq_line(
-                    crate::layout::VIRTIO_VSOCK_IRQ,
-                    !fast_virtio && vsock.irq_pending(),
-                )
-                .context("restoring virtio-vsock IRQ line")?;
         }
         if let Some(net) = self.virtio_net.as_mut() {
             if let Some(snap) = d.virtio.net.as_ref() {

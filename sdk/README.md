@@ -1201,7 +1201,7 @@ through the fork runner. Move `run({ sim })` test code into the VM, use a
 workload factory for CLI options, and use `afterRun(report)` for recording
 analysis. The runner rejects the old live handlers and `autoStart` so that
 test code cannot silently go missing. Use `signal` for trace annotations and
-exploration warmup. Replace explicit `vsock://` URLs with `http://falsim`.
+exploration warmup.
 
 ### Temporal properties from inside a guest
 

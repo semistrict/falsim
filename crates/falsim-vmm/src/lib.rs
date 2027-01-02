@@ -29,7 +29,6 @@ pub mod virtio_input;
 pub mod virtio_mmio;
 pub mod virtio_net;
 pub mod virtio_rng;
-pub mod virtio_vsock;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 pub mod cpu;
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -877,7 +876,7 @@ pub struct Config {
     /// a run keeps the memory map it was recorded with.
     #[serde(default)]
     pub coverage: bool,
-    /// Expose standard VirtIO-MMIO devices (`virtio-fs`, `virtio-vsock`,
+    /// Expose standard VirtIO-MMIO devices (`virtio-fs`,
     /// `virtio-net`, `virtio-gpu`, `virtio-input`) and align coverage to 2 MiB.
     /// Defaults to `false` so pre-VirtIO recordings replay with their original
     /// cmdline, FDT, memory layout, and PV device dispatch.
@@ -1314,7 +1313,6 @@ pub struct Machine {
     /// (interrupt.rs).
     pub(crate) interrupt: std::sync::Arc<interrupt::Shared>,
     pub(crate) virtio_fs: Option<virtio_fs::VirtioFs>,
-    pub(crate) virtio_vsock: Option<virtio_vsock::VirtioVsock>,
     pub(crate) virtio_net: Option<virtio_net::VirtioNet>,
     pub(crate) virtio_gpu: Option<virtio_gpu::VirtioGpu>,
     pub(crate) virtio_input_ptr: Option<virtio_input::VirtioInput>,
@@ -1722,9 +1720,6 @@ impl Machine {
             .map(|(info, _)| {
                 virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)).with_sources(config)
             });
-        let virtio_vsock = config
-            .virtio_devices
-            .then(virtio_vsock::VirtioVsock::default);
         let virtio_net = config
             .virtio_devices
             .then_some(())
@@ -1862,7 +1857,6 @@ impl Machine {
             skipped: Vec::new(),
             interrupt: interrupt::Shared::new(immediate_exit),
             virtio_fs,
-            virtio_vsock,
             virtio_net,
             virtio_gpu,
             virtio_input_ptr,
@@ -2700,18 +2694,6 @@ impl Machine {
         out
     }
 
-    pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
-        self.virtio_vsock
-            .as_mut()
-            .map_or_else(Vec::new, virtio_vsock::VirtioVsock::take_http_requests)
-    }
-
-    pub fn take_vsock_closed_conns(&mut self) -> Vec<u64> {
-        self.virtio_vsock
-            .as_mut()
-            .map_or_else(Vec::new, virtio_vsock::VirtioVsock::take_closed_conns)
-    }
-
     /// Delivers a VirtIO device interrupt: when `TRACE_FLAG_FAST_VIRTIO` is
     /// active, writes `status` into `falsim_shared.virtio_isr[slot]` and
     /// raises `PENDING_VIRTIO_FAST` (zero MMIO status/ack and zero 8259 PIC
@@ -2751,11 +2733,6 @@ impl Machine {
             && self.virtio_fs.is_some()
         {
             Some((pv::VIRTIO_SLOT_FS, (addr - VIRTIO_FS_MMIO_BASE) as u16))
-        } else if (VIRTIO_VSOCK_MMIO_BASE..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-            .contains(&addr)
-            && self.virtio_vsock.is_some()
-        {
-            Some((pv::VIRTIO_SLOT_VSOCK, (addr - VIRTIO_VSOCK_MMIO_BASE) as u16))
         } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
             .contains(&addr)
             && self.virtio_net.is_some()
@@ -2882,28 +2859,6 @@ impl Machine {
                     self.deliver_virtio_irq(pv::VIRTIO_SLOT_FS, VIRTIO_FS_IRQ, status, false, false)?;
                 } else if let Some(level) = outcome.irq_level {
                     self.deliver_virtio_irq(pv::VIRTIO_SLOT_FS, VIRTIO_FS_IRQ, 0, level, false)?;
-                }
-                Ok(None)
-            }
-            pv::VIRTIO_SLOT_VSOCK => {
-                if let Some(vsock) = self.virtio_vsock.as_mut() {
-                    let now_ns = self.dev.clock.now;
-                    let outcome = vsock.write(offset, val, now_ns, 0, &mut self.dev.ram)?;
-                    let status = if self.dev.fast_virtio {
-                        vsock.take_interrupt_status()
-                    } else {
-                        0
-                    };
-                    if self.dev.dirty_log_enabled {
-                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                    }
-                    self.deliver_virtio_irq(
-                        pv::VIRTIO_SLOT_VSOCK,
-                        VIRTIO_VSOCK_IRQ,
-                        status,
-                        outcome.irq_level,
-                        false,
-                    )?;
                 }
                 Ok(None)
             }
@@ -3132,7 +3087,6 @@ impl Machine {
         if profile_stats::enabled() {
             let c = match slot {
                 pv::VIRTIO_SLOT_FS => &profile_stats::STATS.exit_virtio_fs,
-                pv::VIRTIO_SLOT_VSOCK => &profile_stats::STATS.exit_virtio_vsock,
                 pv::VIRTIO_SLOT_NET => &profile_stats::STATS.exit_virtio_net,
                 pv::VIRTIO_SLOT_BLK | pv::VIRTIO_SLOT_ROOT_BLK => &profile_stats::STATS.exit_virtio_blk,
                 pv::VIRTIO_SLOT_CONSOLE => &profile_stats::STATS.exit_virtio_console,
@@ -3142,42 +3096,6 @@ impl Machine {
             profile_stats::add(c, 1);
         }
         self.write_virtio_slot(slot, virtio_mmio::REG_QUEUE_NOTIFY, qidx, sync, obs)
-    }
-
-    pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
-        let Some(vsock) = self.virtio_vsock.as_mut() else {
-            return Ok(());
-        };
-        let outcome = vsock.push_http_response(conn_id, resp_bytes, 0, &mut self.dev.ram)?;
-        let status = if self.dev.fast_virtio {
-            vsock.take_interrupt_status()
-        } else {
-            0
-        };
-        if self.dev.dirty_log_enabled {
-            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-        }
-        if self.dev.fast_virtio {
-            self.deliver_virtio_irq(
-                pv::VIRTIO_SLOT_VSOCK,
-                VIRTIO_VSOCK_IRQ,
-                status,
-                false,
-                outcome.woke,
-            )?;
-        } else if outcome.irq_level {
-            self.deliver_virtio_irq(
-                pv::VIRTIO_SLOT_VSOCK,
-                VIRTIO_VSOCK_IRQ,
-                0,
-                true,
-                false,
-            )?;
-        }
-        if outcome.woke {
-            self.dev.idle = false;
-        }
-        Ok(())
     }
 
     /// Enables or clears a deterministic `virtio-blk` stall (`FaultKind::StallDisk`).
@@ -3770,11 +3688,6 @@ impl Machine {
                                 .contains(&addr)
                             {
                                 &profile_stats::STATS.exit_virtio_fs
-                            } else if (VIRTIO_VSOCK_MMIO_BASE
-                                ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-                                .contains(&addr)
-                            {
-                                &profile_stats::STATS.exit_virtio_vsock
                             } else if (VIRTIO_NET_MMIO_BASE
                                 ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
                                 .contains(&addr)
@@ -3809,17 +3722,6 @@ impl Machine {
                         {
                             let offset = (addr - VIRTIO_FS_MMIO_BASE) as u16;
                             let val = vfs.read(offset, data.len());
-                            let bytes = val.to_le_bytes();
-                            let n = data.len().min(bytes.len());
-                            data[..n].copy_from_slice(&bytes[..n]);
-                            None
-                        } else if (VIRTIO_VSOCK_MMIO_BASE
-                            ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-                            .contains(&addr)
-                            && let Some(vsock) = self.virtio_vsock.as_ref()
-                        {
-                            let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
-                            let val = vsock.read(offset, data.len());
                             let bytes = val.to_le_bytes();
                             let n = data.len().min(bytes.len());
                             data[..n].copy_from_slice(&bytes[..n]);
@@ -3928,11 +3830,6 @@ impl Machine {
                                 .contains(&addr)
                             {
                                 &profile_stats::STATS.exit_virtio_fs
-                            } else if (VIRTIO_VSOCK_MMIO_BASE
-                                ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-                                .contains(&addr)
-                            {
-                                &profile_stats::STATS.exit_virtio_vsock
                             } else if (VIRTIO_NET_MMIO_BASE
                                 ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
                                 .contains(&addr)

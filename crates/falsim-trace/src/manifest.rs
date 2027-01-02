@@ -229,7 +229,7 @@ pub struct Spec {
     /// Whether the machine reserves the extras slot for `falsim shell
     /// --with`.
     pub extras: Extras,
-    /// Whether standard VirtIO-MMIO devices (`virtio-vsock`, `virtio-console`,
+    /// Whether standard VirtIO-MMIO devices (`virtio-console`,
     /// `virtio-rng`) are exposed to the guest. Left out when false so legacy
     /// manifests and run IDs stay unchanged.
     #[serde(default, skip_serializing_if = "is_false")]

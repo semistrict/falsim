@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::arm64::layout::{
     PAGE_SIZE, RAM_BASE, VIRTIO_BLK_SPI_INTID, VIRTIO_CONSOLE_SPI_INTID, VIRTIO_FS_SPI_INTID,
     VIRTIO_GPU_SPI_INTID, VIRTIO_INPUT_KBD_SPI_INTID, VIRTIO_INPUT_PTR_SPI_INTID,
-    VIRTIO_NET_SPI_INTID, VIRTIO_RNG_SPI_INTID, VIRTIO_ROOT_BLK_SPI_INTID, VIRTIO_VSOCK_SPI_INTID,
+    VIRTIO_NET_SPI_INTID, VIRTIO_RNG_SPI_INTID, VIRTIO_ROOT_BLK_SPI_INTID,
 };
 use crate::kvm_arm64::state::{is_host_timer_reg, is_id_sysreg, reg_name};
 use crate::pv::Clock;
@@ -899,10 +899,6 @@ impl Machine {
             branches: self.branches(),
             virtio: crate::virtio_mmio::VirtioDevicesSnapshot {
                 fs: self.virtio_fs.as_ref().map(crate::virtio_fs::VirtioFs::snapshot).transpose()?,
-                vsock: self
-                    .virtio_vsock
-                    .as_ref()
-                    .map(crate::virtio_vsock::VirtioVsock::snapshot),
                 net: self
                     .virtio_net
                     .as_ref()
@@ -1300,13 +1296,6 @@ impl Machine {
                 vfs.reset();
             }
         }
-        if let Some(vsock) = self.virtio_vsock.as_mut() {
-            if let Some(snap) = d.virtio.vsock.as_ref() {
-                vsock.restore(snap);
-            } else {
-                vsock.reset();
-            }
-        }
         if let Some(vnet) = self.virtio_net.as_mut() {
             if let Some(snap) = d.virtio.net.as_ref() {
                 vnet.restore(snap);
@@ -1421,15 +1410,6 @@ impl Machine {
                     VIRTIO_FS_SPI_INTID,
                     vfs.irq_pending(),
                     !restored_gic || d.virtio.fs.is_none(),
-                )?;
-            }
-            if let Some(vsock) = self.virtio_vsock.as_ref() {
-                sync_spi(
-                    &self.vm,
-                    &mut self.asserted_virtio_spis,
-                    VIRTIO_VSOCK_SPI_INTID,
-                    vsock.irq_pending(),
-                    !restored_gic || d.virtio.vsock.is_none(),
                 )?;
             }
             if let Some(vnet) = self.virtio_net.as_ref() {

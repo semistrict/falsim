@@ -78,51 +78,27 @@ impl Pages for ReadPages<'_> {
 /// format as a little-endian u32. The keyframe follows, in bincode.
 ///
 /// Format 1: pre-VirtIO keyframe bincode (head + pages).
-/// Format 2: format 1 followed by bincode-encoded [`VirtioDevicesSnapshotV1`]
-/// (6 devices: fs, vsock, net, gpu, input_ptr, input_kbd).
-/// Format 3: format 1 followed by bincode-encoded [`VirtioDevicesSnapshot`]
-/// (adds blk, console, rng).
-/// Format 4: format 1 followed by bincode-encoded [`KeyframeV4Trailer`]
-/// (adds the monitor's idle flag alongside [`VirtioDevicesSnapshot`]).
-/// Format 5: format 1 followed by bincode-encoded [`KeyframeV5Trailer`]
-/// (adds optional read-only root `virtio-blk` state).
+/// Format 6 appends monitor idle and VirtIO state. Formats 2 through 5 used a retired device layout.
 pub const KEYFRAME_MAGIC: &[u8; 8] = b"flkeyfr\0";
 pub const KEYFRAME_VERSION_V1: u32 = 1;
-pub const KEYFRAME_VERSION_V2: u32 = 2;
-pub const KEYFRAME_VERSION_V3: u32 = 3;
-pub const KEYFRAME_VERSION_V4: u32 = 4;
-pub const KEYFRAME_VERSION: u32 = 5;
+pub const KEYFRAME_VERSION: u32 = 6;
 const HEADER_LEN: usize = KEYFRAME_MAGIC.len() + 4;
 
 #[derive(serde::Serialize, serde::Deserialize)]
-struct KeyframeV4Trailer {
-    idle: bool,
-    virtio: falsim_vmm::virtio_mmio::VirtioDevicesSnapshot,
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
-struct KeyframeV5Trailer {
+struct KeyframeTrailer {
     idle: bool,
     virtio: falsim_vmm::virtio_mmio::VirtioDevicesSnapshot,
     root_blk: Option<falsim_vmm::virtio_blk::VirtioBlkSnapshot>,
 }
 
 /// A keyframe as its file holds it.
-///
-/// Keyframes without VirtIO device state or the monitor idle flag are written
-/// in format 1 so standalone recordings remain compatible with older
-/// collectors and base binaries; keyframes with only v1 VirtIO devices use
-/// format 2; keyframes carrying v2 VirtIO devices (`blk`, `console`, `rng`)
-/// without the monitor idle flag use format 3; keyframes with the monitor
-/// idle flag set use format 4; keyframes carrying read-only root `virtio-blk`
-/// state use format 5.
 pub fn encode(kf: &Keyframe) -> Result<Vec<u8>> {
     let virtio = kf.virtio_state();
     let idle = kf.monitor_idle();
     let mut bytes = KEYFRAME_MAGIC.to_vec();
-    if virtio.root_blk.is_some() {
+    if idle || !virtio.is_empty() {
         virtio.validate()?;
-        let trailer = KeyframeV5Trailer {
+        let trailer = KeyframeTrailer {
             idle,
             virtio: virtio.clone(),
             root_blk: virtio.root_blk.clone(),
@@ -130,28 +106,9 @@ pub fn encode(kf: &Keyframe) -> Result<Vec<u8>> {
         bytes.extend(KEYFRAME_VERSION.to_le_bytes());
         bytes.extend(bincode::serialize(kf)?);
         bytes.extend(bincode::serialize(&trailer)?);
-    } else if !idle && virtio.is_empty() {
+    } else {
         bytes.extend(KEYFRAME_VERSION_V1.to_le_bytes());
         bytes.extend(bincode::serialize(kf)?);
-    } else if !idle && !virtio.has_v2_devices() {
-        virtio.validate()?;
-        bytes.extend(KEYFRAME_VERSION_V2.to_le_bytes());
-        bytes.extend(bincode::serialize(kf)?);
-        bytes.extend(bincode::serialize(&virtio.to_v1())?);
-    } else if !idle {
-        virtio.validate()?;
-        bytes.extend(KEYFRAME_VERSION_V3.to_le_bytes());
-        bytes.extend(bincode::serialize(kf)?);
-        bytes.extend(bincode::serialize(virtio)?);
-    } else {
-        virtio.validate()?;
-        let trailer = KeyframeV4Trailer {
-            idle,
-            virtio: virtio.clone(),
-        };
-        bytes.extend(KEYFRAME_VERSION_V4.to_le_bytes());
-        bytes.extend(bincode::serialize(kf)?);
-        bytes.extend(bincode::serialize(&trailer)?);
     }
     Ok(bytes)
 }
@@ -167,12 +124,7 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
     }
     let version = &bytes[KEYFRAME_MAGIC.len()..HEADER_LEN];
     let version = u32::from_le_bytes(version.try_into().expect("four bytes"));
-    if version != KEYFRAME_VERSION
-        && version != KEYFRAME_VERSION_V4
-        && version != KEYFRAME_VERSION_V3
-        && version != KEYFRAME_VERSION_V2
-        && version != KEYFRAME_VERSION_V1
-    {
+    if version != KEYFRAME_VERSION && version != KEYFRAME_VERSION_V1 {
         bail!(
             "a keyframe of format {version}; this build of falsim reads format \
              {KEYFRAME_VERSION}, so record the run again with the commands `falsim show` \
@@ -198,27 +150,8 @@ pub fn decode(bytes: &[u8]) -> Result<Keyframe> {
                 );
             }
         }
-        KEYFRAME_VERSION_V2 => {
-            let v1: falsim_vmm::virtio_mmio::VirtioDevicesSnapshotV1 =
-                crate::cluster::bincode_deserialize_exact(trailing)?;
-            let virtio: falsim_vmm::virtio_mmio::VirtioDevicesSnapshot = v1.into();
-            virtio.validate()?;
-            kf.set_virtio_state(virtio);
-        }
-        KEYFRAME_VERSION_V3 => {
-            let virtio: falsim_vmm::virtio_mmio::VirtioDevicesSnapshot =
-                crate::cluster::bincode_deserialize_exact(trailing)?;
-            virtio.validate()?;
-            kf.set_virtio_state(virtio);
-        }
-        KEYFRAME_VERSION_V4 => {
-            let trailer: KeyframeV4Trailer = crate::cluster::bincode_deserialize_exact(trailing)?;
-            trailer.virtio.validate()?;
-            kf.set_monitor_idle(trailer.idle);
-            kf.set_virtio_state(trailer.virtio);
-        }
         KEYFRAME_VERSION => {
-            let mut trailer: KeyframeV5Trailer =
+            let mut trailer: KeyframeTrailer =
                 crate::cluster::bincode_deserialize_exact(trailing)?;
             trailer.virtio.root_blk = trailer.root_blk;
             trailer.virtio.validate()?;
@@ -246,9 +179,9 @@ pub fn validate_standalone_virtio(virtio_devices: bool, kf: &Keyframe) -> Result
         bail!("standalone keyframe carries unexpected non-standalone VirtIO device state");
     }
     if virtio_devices {
-        if virtio.vsock.is_none() || virtio.console.is_none() || virtio.rng.is_none() {
+        if virtio.console.is_none() || virtio.rng.is_none() {
             bail!(
-                "standalone keyframe is missing required virtio-vsock/console/rng state \
+                "standalone keyframe is missing required virtio-console/rng state \
                  for a virtio_devices run"
             );
         }
@@ -1282,90 +1215,45 @@ mod format_tests {
         );
         assert_eq!(decode(&v1_bytes).unwrap().step, 4);
 
-        // Keyframes with only v1 VirtIO state use v2.
-        let mut v2_kf = kf.clone();
-        v2_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            fs: Some(falsim_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
-            ..Default::default()
-        });
-        let v2_bytes = encode(&v2_kf).unwrap();
-        assert_eq!(&v2_bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
-        assert_eq!(
-            v2_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
-            KEYFRAME_VERSION_V2.to_le_bytes()
-        );
-        assert_eq!(decode(&v2_bytes).unwrap().step, 4);
-
-        // Keyframes with v2 VirtIO devices (`blk`/`console`/`rng`) use v3.
-        let mut v3_kf = v2_kf.clone();
-        v3_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
+        let devices = falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
             fs: Some(falsim_vmm::virtio_fs::VirtioFs::new(0x1000_0000, 4 << 20)),
             blk: Some(falsim_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot()),
             console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
             rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
             ..Default::default()
-        });
-        let v3_bytes = encode(&v3_kf).unwrap();
-        assert_eq!(&v3_bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
-        assert_eq!(
-            v3_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
-            KEYFRAME_VERSION_V3.to_le_bytes()
-        );
-        let decoded_v3 = decode(&v3_bytes).unwrap();
-        assert_eq!(decoded_v3.step, 4);
-        assert!(decoded_v3.virtio_state().has_v2_devices());
-        assert!(!decoded_v3.monitor_idle());
+        };
+        let mut with_root = devices.clone();
+        with_root.root_blk =
+            Some(falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot());
+        for (idle, virtio) in [
+            (true, Default::default()),
+            (false, devices.clone()),
+            (true, devices),
+            (true, with_root),
+        ] {
+            let mut frame = kf.clone();
+            frame.set_monitor_idle(idle);
+            frame.set_virtio_state(virtio);
+            let bytes = encode(&frame).unwrap();
+            assert_eq!(&bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
+            assert_eq!(
+                bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
+                KEYFRAME_VERSION.to_le_bytes()
+            );
+            let decoded = decode(&bytes).unwrap();
+            assert_eq!(decoded.step, 4);
+            assert_eq!(decoded.monitor_idle(), idle);
+            assert_eq!(
+                decoded.virtio_state().state_fields(),
+                frame.virtio_state().state_fields()
+            );
+            assert!(decode(&bytes[..bytes.len() - 1]).is_err());
+            let mut trailing = bytes;
+            trailing.push(0x99);
+            assert!(decode(&trailing).is_err());
+        }
 
-        // Keyframes with the monitor idle flag set use v4 (both with and without VirtIO).
-        let mut v4_kf = v3_kf.clone();
-        v4_kf.set_monitor_idle(true);
-        let bytes = encode(&v4_kf).unwrap();
-        assert_eq!(&bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
-        assert_eq!(
-            bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
-            KEYFRAME_VERSION_V4.to_le_bytes()
-        );
-        let decoded_v4 = decode(&bytes).unwrap();
-        assert_eq!(decoded_v4.step, 4);
-        assert!(decoded_v4.virtio_state().has_v2_devices());
-        assert!(decoded_v4.monitor_idle());
-
-        let mut v4_idle_only = kf.clone();
-        v4_idle_only.set_monitor_idle(true);
-        let idle_only_bytes = encode(&v4_idle_only).unwrap();
-        assert_eq!(
-            idle_only_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
-            KEYFRAME_VERSION_V4.to_le_bytes()
-        );
-        let decoded_idle_only = decode(&idle_only_bytes).unwrap();
-        assert!(decoded_idle_only.monitor_idle());
-        assert!(decoded_idle_only.virtio_state().is_empty());
-        let mut v4_trailing = idle_only_bytes.clone();
-        v4_trailing.push(0x99);
-        assert!(decode(&v4_trailing).is_err());
-        assert!(decode(&idle_only_bytes[..idle_only_bytes.len() - 1]).is_err());
-
-        // Keyframes carrying read-only root virtio-blk state use v5.
-        let mut v5_kf = v4_kf.clone();
-        let mut v5_virtio = v5_kf.virtio_state().clone();
-        v5_virtio.root_blk = Some(falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot());
-        v5_kf.set_virtio_state(v5_virtio);
-        let v5_bytes = encode(&v5_kf).unwrap();
-        assert_eq!(&v5_bytes[..KEYFRAME_MAGIC.len()], KEYFRAME_MAGIC);
-        assert_eq!(
-            v5_bytes[KEYFRAME_MAGIC.len()..HEADER_LEN],
-            KEYFRAME_VERSION.to_le_bytes()
-        );
-        let decoded_v5 = decode(&v5_bytes).unwrap();
-        assert_eq!(decoded_v5.step, 4);
-        assert!(decoded_v5.virtio_state().root_blk.is_some());
-        assert!(decoded_v5.monitor_idle());
-        let mut v5_trailing = v5_bytes.clone();
-        v5_trailing.push(0x99);
-        assert!(decode(&v5_trailing).is_err());
-        assert!(decode(&v5_bytes[..v5_bytes.len() - 1]).is_err());
-
-        let mut other = bytes.clone();
+        let mut other = v1_bytes;
         other[KEYFRAME_MAGIC.len()..HEADER_LEN]
             .copy_from_slice(&(KEYFRAME_VERSION + 1).to_le_bytes());
         let err = format!("{:#}", decode(&other).unwrap_err());
@@ -1381,7 +1269,7 @@ mod format_tests {
     }
 
     #[test]
-    fn keyframe_v1_decodes_and_v2_preserves_virtio_and_rejects_trailing_bytes() {
+    fn keyframe_v1_decodes_and_current_format_preserves_virtio_and_rejects_trailing_bytes() {
         let mut kf = Keyframe::default();
         kf.step = 9;
         kf.pages = vec![(0, [0xaa; 32]), (5, [0xbb; 32])];
@@ -1400,23 +1288,23 @@ mod format_tests {
         v1_trailing.push(0x42);
         assert!(decode(&v1_trailing).is_err());
 
-        // v2 round-trips non-empty VirtIO state and rejects truncation/trailing bytes.
-        let mut v2_kf = kf.clone();
+        // The current format preserves non-empty VirtIO state and rejects truncation/trailing bytes.
+        let mut fs_kf = kf.clone();
         let virtio = falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
             fs: Some(falsim_vmm::virtio_fs::VirtioFs::new(0x4fc0_0000, 4 << 20)),
             ..Default::default()
         };
-        v2_kf.set_virtio_state(virtio);
-        let v2_bytes = encode(&v2_kf).unwrap();
-        let decoded_v2 = decode(&v2_bytes).expect("v2 keyframe must decode");
+        fs_kf.set_virtio_state(virtio);
+        let fs_bytes = encode(&fs_kf).unwrap();
+        let decoded_fs = decode(&fs_bytes).expect("keyframe must decode");
         assert_eq!(
-            decoded_v2.virtio_state().fs.as_ref().map(|f| f.cov_addr()),
+            decoded_fs.virtio_state().fs.as_ref().map(|f| f.cov_addr()),
             Some(0x4fc0_0000)
         );
-        let mut v2_trailing = v2_bytes.clone();
-        v2_trailing.push(0x99);
-        assert!(decode(&v2_trailing).is_err());
-        assert!(decode(&v2_bytes[..v2_bytes.len() - 1]).is_err());
+        let mut fs_trailing = fs_bytes.clone();
+        fs_trailing.push(0x99);
+        assert!(decode(&fs_trailing).is_err());
+        assert!(decode(&fs_bytes[..fs_bytes.len() - 1]).is_err());
     }
 
     /// A keyframe's pages read back as bincode wrote them, from a keyframe
