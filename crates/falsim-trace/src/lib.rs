@@ -889,8 +889,7 @@ impl<R: Read> Records<R> {
         if magic != TRACE_MAGIC {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "not a trace this build of falsim reads: traces written before rewind 1.0 \
-                 name no format",
+                "not a valid falsim trace file",
             ));
         }
         let version = u32::from_le_bytes(version.try_into().expect("four bytes"));
@@ -1044,7 +1043,7 @@ mod format_tests {
         std::fs::write(&path, &bytes[TRACE_HEADER_LEN..]).unwrap();
         let err = records(&path).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
-        assert!(err.to_string().contains("before"));
+        assert!(err.to_string().contains("not a valid falsim trace file"));
 
         std::fs::write(&path, &bytes[..TRACE_HEADER_LEN - 1]).unwrap();
         assert_eq!(records(&path).unwrap(), Vec::new());

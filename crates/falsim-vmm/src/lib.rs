@@ -737,15 +737,12 @@ pub(crate) fn top_of_ram(
     top: u64,
     fb: Option<FramebufferConfig>,
     coverage: bool,
-    virtio_devices: bool,
 ) -> Result<TopOfRam> {
     let fb = fb.map(|fb| framebuffer_layout(ram_base, top, fb)).transpose()?;
     let below_fb = fb.map_or(top, |(_, off, _)| off);
     let coverage = if coverage {
-        // 2 MiB aligned when `virtio_devices` is enabled so virtio-fs DAX
-        // (`FUSE_DAX_SZ = 2 MiB`) aligns cleanly; legacy pre-VirtIO runs keep
-        // 64 KiB alignment so their memory map stays byte-for-byte identical.
-        let align = if virtio_devices { 2 << 20 } else { 64 << 10 };
+        // 2 MiB aligned so virtio-fs DAX (`FUSE_DAX_SZ = 2 MiB`) aligns cleanly.
+        let align = 2 << 20;
         let off = below_fb
             .checked_sub(coverage::REGION_SIZE)
             .map(|off| off & !(align - 1))
@@ -788,13 +785,7 @@ pub fn coverage_counter_page_range_for_config(
     let top_limit = ram_len.min(RAM_MAX);
     #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
     let top_limit = ram_len;
-    let top = top_of_ram(
-        RAM_BASE,
-        top_limit,
-        config.fb,
-        config.coverage,
-        config.virtio_devices,
-    )?;
+    let top = top_of_ram(RAM_BASE, top_limit, config.fb, config.coverage)?;
     Ok(top
         .coverage
         .and_then(|(info, _)| info.counter_page_range(RAM_BASE)))
@@ -866,47 +857,16 @@ pub struct Config {
     /// ARM64 KVM, or VMX/SVM on x86_64 KVM) so the guest can expose `/dev/kvm`.
     #[serde(default)]
     pub nested_kvm: bool,
-    /// The physical address bits a fixed x86 CPU model shows a `nested_kvm`
-    /// guest: [`X86_NESTED_PHYS_BITS`] in a new run. `None` in one recorded
-    /// when it showed them as few as any other guest.
-    #[serde(default)]
-    pub x86_nested_phys_bits: Option<u8>,
     /// Reserve the coverage region (`/dev/falsim-cov`, see [`coverage`]) at
-    /// the top of RAM. Left out of a config made before it existed, so such
-    /// a run keeps the memory map it was recorded with.
+    /// the top of RAM.
     #[serde(default)]
     pub coverage: bool,
-    /// Expose standard VirtIO-MMIO devices (`virtio-fs`,
-    /// `virtio-net`, `virtio-gpu`, `virtio-input`) and align coverage to 2 MiB.
-    /// Defaults to `false` so pre-VirtIO recordings replay with their original
-    /// cmdline, FDT, memory layout, and PV device dispatch.
-    #[serde(default)]
-    pub virtio_devices: bool,
-    /// Expose v2 VirtIO-MMIO devices (`virtio-blk`, `virtio-console`,
-    /// `virtio-rng`) alongside `virtio_devices`. Defaults to `false` so
-    /// pre-v2 VirtIO recordings replay with their original device topology.
-    #[serde(default)]
-    pub virtio_devices_v2: bool,
-    /// Negotiate cluster exits-clock fast-path hints (`clock_stride` and
-    /// buffered `FALSIM_IO_SWITCH`) with capable guests during `PORT_SETUP`.
-    /// Defaults to `false` so legacy recordings preserve their exact shared
-    /// page layout and exit sequence on replay.
-    #[serde(default)]
-    pub fast_cluster_exits: bool,
-    /// Advertise VirtIO fast-path offloads and ring features (`EVENT_IDX`,
-    /// `INDIRECT_DESC`, `CSUM`/`GUEST_CSUM`, `HOST_TSO4`/`GUEST_TSO4`,
-    /// `MRG_RXBUF`) on `virtio-net` and `virtio-blk`. Defaults to `false` so
-    /// legacy recordings replay with their original feature negotiation.
-    #[serde(default)]
-    pub virtio_fast_path: bool,
     /// Reuse a per-node post-boot pre-mount snapshot on `FaultKind::Restart`
-    /// instead of cold-booting Linux from entry point 0. Defaults to `false`
-    /// so legacy recordings replay with their original cold-boot restarts.
+    /// instead of cold-booting Linux from entry point 0.
     #[serde(default)]
     pub fast_restart: bool,
     /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
-    /// in parts per million (`0..=1_000_000`; `0` disables all perturbation
-    /// and preserves exact legacy shared-page bytes).
+    /// in parts per million (`0..=1_000_000`; `0` disables all perturbation).
     #[serde(default)]
     pub sched_fuzz_ppm: u32,
     /// Optional explicit initial 64-bit PRNG seed for pre-`PORT_SETUP`
@@ -935,7 +895,7 @@ impl Config {
     fn nested(&self) -> cpu::Nested {
         if self.nested_kvm {
             cpu::Nested::Yes {
-                phys_bits: self.x86_nested_phys_bits,
+                phys_bits: (self.cpu != CpuModel::Host).then_some(X86_NESTED_PHYS_BITS),
             }
         } else {
             cpu::Nested::No
@@ -1206,16 +1166,9 @@ pub(crate) struct Devices {
     /// `SHARED_BLK_ENABLED` advertisement during `PORT_SETUP`.
     pub virtio_blk_enabled: bool,
     /// True when this VM runs under [`ClockSource::Exits`]; paired with
-    /// `cluster_mode` and `fast_cluster_exits` during `PORT_SETUP` to negotiate
-    /// deterministic clock striding and buffered switch records in `falsim_shared`.
+    /// `cluster_mode` during `PORT_SETUP` to negotiate deterministic clock
+    /// striding and buffered switch records in `falsim_shared`.
     pub clock_is_exits: bool,
-    /// True when this recording/config opts into negotiated cluster exit
-    /// fast-path hints (`clock_stride`, buffered `FALSIM_IO_SWITCH`,
-    /// shared-page timer arming, and buffered trace events).
-    pub fast_cluster_exits: bool,
-    /// True when this recording/config opts into VirtIO fast paths
-    /// (`TRACE_FLAG_FAST_VIRTIO` PIO notify + shared-page VirtIO ISR).
-    pub virtio_fast_path: bool,
     /// True when ARM64 deferred IRQ polling (`TRACE_FLAG_DEFERRED_IRQ`) was
     /// negotiated with the guest during `PORT_SETUP` (or restored from a
     /// keyframe). When true, the monitor defers asserting IRQ lines while
@@ -1546,13 +1499,8 @@ impl Machine {
             (ram.len() as u64).min(RAM_MAX),
             config.fb,
             config.coverage,
-            config.virtio_devices,
         )?;
-        let dax_cov = if config.virtio_devices {
-            top.coverage.map(|(info, _)| info)
-        } else {
-            None
-        };
+        let dax_cov = top.coverage.map(|(info, _)| info);
         let static_cov_counters = if dax_cov.is_none() {
             top.coverage.and_then(|(info, _)| info.counter_gpa_range())
         } else {
@@ -1713,26 +1661,20 @@ impl Machine {
             .then(|| shadow::ShadowPages::new(&vm, &cpuid))
             .transpose()?;
         let immediate_exit = std::ptr::addr_of_mut!(vcpu.get_kvm_run().immediate_exit);
-        let virtio_fs = config
-            .virtio_devices
-            .then_some(())
-            .and(top.coverage)
-            .map(|(info, _)| {
-                virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)).with_sources(config)
-            });
-        let virtio_net = config
-            .virtio_devices
-            .then_some(())
-            .and(config.net)
-            .map(|n| virtio_net::VirtioNet::with_fast_path(n.mac, config.virtio_fast_path));
-        let virtio_gpu = config
-            .virtio_devices
-            .then_some(())
-            .and(top.fb)
+        let virtio_fs = top.coverage.map(|(info, _)| {
+            virtio_fs::VirtioFs::new(info.addr, u64::from(info.size)).with_sources(config)
+        });
+        let virtio_net = config.net.map(|n| virtio_net::VirtioNet::new(n.mac));
+        let virtio_gpu = top
+            .fb
             .map(|(info, _, _)| virtio_gpu::VirtioGpu::new(info.width, info.height));
-        let virtio_input_ptr = (config.virtio_devices && config.fb.is_some())
+        let virtio_input_ptr = config
+            .fb
+            .is_some()
             .then(|| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Pointer));
-        let virtio_input_kbd = (config.virtio_devices && config.fb.is_some())
+        let virtio_input_kbd = config
+            .fb
+            .is_some()
             .then(|| virtio_input::VirtioInput::new(virtio_input::VirtioInputKind::Keyboard));
         let disk = disk::VirtualDisk::from_config(
             config.disk_mib,
@@ -1741,32 +1683,25 @@ impl Machine {
             config.disk_dir.as_deref(),
         )?
         .map(|d| std::sync::Arc::new(std::sync::Mutex::new(d)));
-        let virtio_v2 = config.virtio_devices && config.virtio_devices_v2;
         let has_disk_slot = disk.is_some() || config.disk_attached;
-        let virtio_blk = if virtio_v2 && has_disk_slot {
+        let virtio_blk = if has_disk_slot {
             let cap = disk
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()))
                 .unwrap_or(0);
-            Some(virtio_blk::VirtioBlk::with_fast_path(
-                cap,
-                config.virtio_fast_path,
-            ))
+            Some(virtio_blk::VirtioBlk::new(cap))
         } else {
             None
         };
         let (root_blk_backing, virtio_root_blk) = if let Some(ref root_path) = config.root_blk {
-            if !virtio_v2 {
-                bail!("read-only block root requires VirtIO v2 devices");
-            }
             let backing = ro_block::open_read_only_block(root_path)?;
-            let blk = virtio_blk::VirtioBlk::new_read_only(backing.len(), config.virtio_fast_path);
+            let blk = virtio_blk::VirtioBlk::new_read_only(backing.len());
             (Some(backing), Some(blk))
         } else {
             (None, None)
         };
-        let virtio_console = virtio_v2.then(virtio_console::VirtioConsole::new);
-        let virtio_rng = virtio_v2.then(|| virtio_rng::VirtioRng::new(config.seed));
+        let virtio_console = Some(virtio_console::VirtioConsole::new());
+        let virtio_rng = Some(virtio_rng::VirtioRng::new(config.seed));
         let virtio_blk_enabled = virtio_blk.is_some();
 
         Ok(Machine {
@@ -1808,8 +1743,6 @@ impl Machine {
                 keyframe_dirty_pages: checkpoint::PageBitmap::default(),
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == ClockSource::Exits,
-                fast_cluster_exits: config.fast_cluster_exits,
-                virtio_fast_path: config.virtio_fast_path,
                 deferred_irq: false,
                 fast_virtio: false,
                 shared_timer: false,
@@ -1931,8 +1864,6 @@ impl Machine {
             net: config.net.is_some(),
             disk: config.disk_mib.is_some() || config.disk_image.is_some() || config.disk_attached,
             root_blk: config.root_blk.is_some(),
-            virtio_devices: config.virtio_devices,
-            virtio_devices_v2: config.virtio_devices_v2,
         }
     }
 
@@ -4805,7 +4736,7 @@ impl Devices {
                 let guest_caps = self.guest_trace_flags(shared)?;
                 let mut active_flags = 0u32;
                 let mut clock_stride = 0u32;
-                if self.fast_cluster_exits && self.cluster_mode && self.clock_is_exits {
+                if self.cluster_mode && self.clock_is_exits && self.net_config.is_some() {
                     if guest_caps & pv::TRACE_CAP_BUFFER_SWITCH != 0 {
                         clock_stride = pv::CLUSTER_EXITS_CLOCK_STRIDE;
                         active_flags |= pv::TRACE_FLAG_BUFFER_SWITCH;
@@ -4817,7 +4748,7 @@ impl Devices {
                         active_flags |= pv::TRACE_FLAG_BUFFER_EVENTS;
                     }
                 }
-                if self.virtio_fast_path && (guest_caps & pv::TRACE_CAP_FAST_VIRTIO != 0) {
+                if guest_caps & pv::TRACE_CAP_FAST_VIRTIO != 0 {
                     active_flags |= pv::TRACE_FLAG_FAST_VIRTIO;
                 }
                 #[cfg(target_arch = "aarch64")]
@@ -5515,8 +5446,6 @@ mod tests {
             keyframe_dirty_pages: checkpoint::PageBitmap::default(),
             virtio_blk_enabled: false,
             clock_is_exits: false,
-            fast_cluster_exits: false,
-            virtio_fast_path: false,
             deferred_irq: false,
             fast_virtio: false,
             shared_timer: false,
@@ -5890,14 +5819,8 @@ mod tests {
     #[test]
     fn the_coverage_region_goes_below_the_framebuffer() {
         let base = 0x4000_0000;
-        let with_fb = top_of_ram(
-            base,
-            256 << 20,
-            Some(FramebufferConfig::default()),
-            true,
-            true,
-        )
-        .unwrap();
+        let with_fb = top_of_ram(base, 256 << 20, Some(FramebufferConfig::default()), true)
+            .unwrap();
         let fb_off = (256 - 4) << 20;
         assert_eq!(with_fb.fb.map(|(_, off, _)| off), Some(fb_off));
         let cov_off = fb_off - coverage::REGION_SIZE;
@@ -5913,23 +5836,17 @@ mod tests {
         );
         assert_eq!(with_fb.usable_end, cov_off);
 
-        // With a 64 KiB-aligned (non-2 MiB-aligned) top of RAM, legacy
-        // (`virtio_devices: false`) keeps 64 KiB alignment while VirtIO
-        // aligns down to 2 MiB for DAX.
+        // With a 64 KiB-aligned (non-2 MiB-aligned) top of RAM, coverage aligns down to 2 MiB for DAX.
         let unaligned_top = (256 << 20) - (64 << 10);
-        let legacy = top_of_ram(base, unaligned_top, None, true, false).unwrap();
-        let virtio = top_of_ram(base, unaligned_top, None, true, true).unwrap();
-        let legacy_off = legacy.coverage.unwrap().1;
+        let virtio = top_of_ram(base, unaligned_top, None, true).unwrap();
         let virtio_off = virtio.coverage.unwrap().1;
-        assert_eq!(legacy_off % (64 << 10), 0);
-        assert_ne!(legacy_off % (2 << 20), 0);
         assert_eq!(virtio_off % (2 << 20), 0);
 
-        let alone = top_of_ram(base, 256 << 20, None, true, true).unwrap();
+        let alone = top_of_ram(base, 256 << 20, None, true).unwrap();
         assert_eq!(alone.usable_end, (256 << 20) - coverage::REGION_SIZE);
         assert_eq!(alone.fb, None);
 
-        let neither = top_of_ram(base, 256 << 20, None, false, false).unwrap();
+        let neither = top_of_ram(base, 256 << 20, None, false).unwrap();
         assert_eq!(neither.usable_end, 256 << 20);
         assert_eq!(neither.coverage, None);
     }
@@ -6037,12 +5954,10 @@ mod tests {
             | pv::TRACE_CAP_SHARED_TIMER
             | pv::TRACE_CAP_BUFFER_EVENTS;
 
-        // 1. Legacy guest (caps == 0): none negotiated even on fast exits cluster.
+        // 1. Guest with caps == 0: none negotiated.
         let mut legacy = devices(1000);
         legacy.cluster_mode = true;
         legacy.clock_is_exits = true;
-        legacy.fast_cluster_exits = true;
-        legacy.virtio_fast_path = true;
         legacy
             .ram_write(RAM_BASE + pv::SHARED_INTERFACE, &pv::INTERFACE_VERSION.to_le_bytes())
             .unwrap();
@@ -6055,8 +5970,6 @@ mod tests {
         let mut branches = devices(1000);
         branches.cluster_mode = true;
         branches.clock_is_exits = false;
-        branches.fast_cluster_exits = true;
-        branches.virtio_fast_path = true;
         branches
             .ram_write(RAM_BASE + pv::SHARED_INTERFACE, &pv::INTERFACE_VERSION.to_le_bytes())
             .unwrap();
@@ -6074,8 +5987,9 @@ mod tests {
         dev.dirty_log_enabled = true;
         dev.cluster_mode = true;
         dev.clock_is_exits = true;
-        dev.fast_cluster_exits = true;
-        dev.virtio_fast_path = true;
+        dev.net_config = Some(NetDeviceConfig {
+            mac: [0x02, 0, 0, 0, 0, 1],
+        });
         dev.ram_write(RAM_BASE + pv::SHARED_INTERFACE, &pv::INTERFACE_VERSION.to_le_bytes())
             .unwrap();
         dev.ram_write(RAM_BASE + pv::SHARED_TRACE_FLAGS, &all_caps.to_le_bytes())
@@ -6481,12 +6395,7 @@ mod machine_tests {
             disk_attached: false,
             sources: None,
             nested_kvm: false,
-            x86_nested_phys_bits: None,
             coverage: false,
-            virtio_devices: false,
-            virtio_devices_v2: false,
-            fast_cluster_exits: false,
-            virtio_fast_path: false,
             fast_restart: false,
             sched_fuzz_ppm: 0,
             sched_fuzz_seed: None,
@@ -6587,7 +6496,6 @@ mod machine_tests {
         };
         let mut cfg = config(cpu::default_model(&kvm).unwrap());
         cfg.coverage = true;
-        cfg.virtio_devices = true;
         let mut m = Machine::create(&cfg, DirtyLog::Off).expect("create DirtyLog::Off machine");
 
         // Simulate boot writing page 4 and marking boot_written.

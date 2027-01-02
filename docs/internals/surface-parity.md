@@ -82,11 +82,11 @@ orchestration, slice boundaries, validation and restore phases in common
 code. Only hardware-specific mechanics belong in platform-specific code.
 An internal engine fix needs no new public API.
 
-Preserve legacy recording IDs and replay behavior. Share the versioned
-decoder and validator for each persisted format between restore and
-`falsim gc`. Reject malformed artifacts consistently. For determinism fixes,
-test the original failure and related cases across affected platforms with
-repeated runs and `replay(machine="every")`.
+Storage and snapshot formats are unstable and can change in incompatible
+ways between versions. Share the single decoder and validator for each
+persisted format between restore and `falsim gc`. Reject malformed artifacts
+consistently. For determinism fixes, test the original failure and related
+cases across affected platforms with repeated runs and `replay(machine="every")`.
 
 ## Changing the cluster proto
 

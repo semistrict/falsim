@@ -789,8 +789,6 @@ pub struct VirtioDevicesSnapshot {
     pub blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
     pub console: Option<crate::virtio_console::VirtioConsoleSnapshot>,
     pub rng: Option<crate::virtio_rng::VirtioRngSnapshot>,
-    /// The keyframe trailer stores the read-only root disk separately.
-    #[serde(skip)]
     pub root_blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
 }
 
@@ -841,17 +839,16 @@ impl VirtioDevicesSnapshot {
     }
 
     /// Validates that negotiated `virtio-net` and `virtio-blk` feature bits
-    /// agree with the manifest's `virtio_fast_path` policy (shared across
-    /// restore paths and `falsim gc`).
-    pub fn validate_features(&self, fast_path: bool) -> Result<()> {
+    /// are valid (shared across restore paths and `falsim gc`).
+    pub fn validate_features(&self) -> Result<()> {
         if let Some(net) = self.net.as_ref() {
-            net.validate_features(fast_path)?;
+            net.validate_features()?;
         }
         if let Some(blk) = self.blk.as_ref() {
-            blk.validate_features(fast_path)?;
+            blk.validate_features()?;
         }
         if let Some(root_blk) = self.root_blk.as_ref() {
-            root_blk.validate_features_for(fast_path, true)?;
+            root_blk.validate_features_for(true)?;
         }
         Ok(())
     }

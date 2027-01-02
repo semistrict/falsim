@@ -75,8 +75,8 @@ mod schema {
             image_hash -> Text,
             runtime_json -> Text,
             last_access -> BigInt,
-            lower_layers -> Nullable<Text>,
-            stack_hash -> Nullable<Text>,
+            lower_layers -> Text,
+            stack_hash -> Text,
         }
     }
     diesel::table! {
@@ -133,25 +133,37 @@ pub(super) fn begin(home: &Home) -> Result<File> {
     lock.lock_shared()?;
     let mut db = falsim_store::connect_sqlite(&db_path(home), "rwc")?;
     db.immediate_transaction::<_, anyhow::Error, _>(|db| {
-        db.run_pending_migrations(MIGRATIONS)
-            .map_err(|e| anyhow!("migrating OCI catalog: {e}"))?;
-        verify_schema(db, false)
+        #[derive(diesel::QueryableByName)]
+        struct TableCount {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            cnt: i64,
+        }
+        let existing = diesel::sql_query(
+            "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table'",
+        )
+        .get_result::<TableCount>(db)
+        .map_err(|e| anyhow!("inspecting OCI catalog schema: {e}"))?
+        .cnt;
+        if existing == 0 {
+            db.run_pending_migrations(MIGRATIONS)
+                .map_err(|e| anyhow!("migrating OCI catalog: {e}"))?;
+        }
+        verify_schema(db)
     })?;
     Ok(lock)
 }
 
-fn verify_schema(db: &mut SqliteConnection, gc: bool) -> Result<()> {
+fn verify_schema(db: &mut SqliteConnection) -> Result<()> {
     let versions = db
         .applied_migrations()
         .map_err(|e| anyhow!("reading OCI schema: {e}"))?;
     let expected = MigrationSource::<Sqlite>::migrations(&MIGRATIONS)
         .map_err(|e| anyhow!("reading embedded OCI migrations: {e}"))?;
     ensure!(
-        (gc && versions.len() == 1 && versions[0].to_string() == "0001")
-            || versions.len() == expected.len()
-                && expected
-                    .iter()
-                    .all(|m| versions.contains(&m.name().version())),
+        versions.len() == expected.len()
+            && expected
+                .iter()
+                .all(|m| versions.contains(&m.name().version())),
         "unrecognized OCI catalog migrations"
     );
     Ok(())
@@ -217,24 +229,13 @@ pub(super) fn lookup(home: &Home, arch: &str, digest: &str) -> Result<Option<Res
             f::manifest_digest,
             f::stack_hash,
         ))
-        .first::<(
-            String,
-            String,
-            String,
-            Option<String>,
-            String,
-            Option<String>,
-        )>(&mut db)
+        .first::<(String, String, String, String, String, String)>(&mut db)
         .optional()?;
     let Some((erofs, image_hash, runtime, lower, manifest, checksum)) = row else {
         return Ok(None);
     };
-    let Some(lower) = lower else {
-        ensure!(checksum.is_none(), "missing cached OCI stack");
-        return upgrade(home, &mut db, arch, digest, &manifest);
-    };
     ensure!(
-        checksum == Some(stack_hash(&manifest, &erofs, &image_hash, &lower)),
+        checksum == stack_hash(&manifest, &erofs, &image_hash, &lower),
         "cached OCI stack failed integrity check"
     );
     let Some(path) = verified_path(home, &erofs, &image_hash)? else {
@@ -275,63 +276,6 @@ pub(super) fn lookup(home: &Home, arch: &str, digest: &str) -> Result<Option<Res
         digest: digest.to_owned(),
         config,
     }))
-}
-
-// Reuse the original blobs even offline. If GC evicted a registry layer,
-// normal resolution can fetch it again. Legacy recordings still name the
-// old filesystem directly and never consult this catalog.
-fn upgrade(
-    home: &Home,
-    db: &mut SqliteConnection,
-    arch: &str,
-    digest: &str,
-    manifest_digest: &str,
-) -> Result<Option<ResolvedOciImage>> {
-    let manifest = manifests::table
-        .find(manifest_digest)
-        .select(manifests::body)
-        .first::<Vec<u8>>(db)?;
-    super::verify_sha256(&manifest, manifest_digest)?;
-    let parsed: super::OciManifest = serde_json::from_slice(&manifest)?;
-    super::layers::check_count(parsed.layers.len())?;
-    let config = configs::table
-        .find(&parsed.config.digest)
-        .select(configs::body)
-        .first::<Vec<u8>>(db)?;
-    super::verify_sha256(&config, &parsed.config.digest)?;
-    parsed.config.check_size(config.len() as u64)?;
-    let mut layers = Vec::new();
-    for desc in parsed.layers {
-        if !blob_path(home, &desc.digest)?.try_exists()? {
-            return Ok(None);
-        }
-        layers.push(Blob::layer(home, &desc, || -> Result<File> {
-            bail!("missing cached OCI layer {}", desc.digest)
-        })?);
-    }
-    // Legacy Docker archives have a synthetic manifest. Reconstruct the
-    // same verified diff IDs and cache keys as a fresh Docker import.
-    let diff_ids = if docker_manifest(&config, &layers)? == manifest {
-        let config: super::OciRawImageConfigFile = serde_json::from_slice(&config)?;
-        config.rootfs.map(|r| r.diff_ids)
-    } else {
-        None
-    };
-    let stage = super::TempStageDir::new(&home.disks().join("oci-staging"), "pull")?;
-    super::layers::materialize(
-        home,
-        Source {
-            arch,
-            digest,
-            manifest: &manifest,
-            config: &config,
-            layers,
-            origin: Origin::Upgrade,
-        },
-        diff_ids.as_deref(),
-        &stage.path,
-    )
-    .map(Some)
 }
 
 fn verified_path(home: &Home, digest: &str, hash: &str) -> Result<Option<PathBuf>> {
@@ -604,7 +548,6 @@ pub(super) fn docker_manifest(config: &[u8], layers: &[Blob]) -> Result<Vec<u8>>
 pub(super) enum Origin<'a> {
     Registry(&'a str),
     Local,
-    Upgrade,
 }
 
 pub(super) struct Source<'a> {
@@ -667,9 +610,7 @@ impl Source<'_> {
                 .on_conflict_do_nothing()
                 .execute(db)?;
             for (index, layer) in self.layers.iter().enumerate() {
-                if !matches!(self.origin, Origin::Upgrade) {
-                    layer.register(db, at, matches!(self.origin, Origin::Registry(_)))?;
-                }
+                layer.register(db, at, matches!(self.origin, Origin::Registry(_)))?;
                 diesel::insert_into(layers::table)
                     .values((
                         layers::manifest_digest.eq(&manifest_digest),
@@ -760,7 +701,7 @@ pub(crate) fn evict(home: &Home, act: Act) -> Result<Vec<Image>> {
     }
     let mut db =
         falsim_store::connect_sqlite(&db_path(home), if act == Act::Remove { "rw" } else { "ro" })?;
-    verify_schema(&mut db, true)?;
+    verify_schema(&mut db)?;
     let at = now()?;
     let mut images = Vec::new();
     let mut expired = Vec::new();

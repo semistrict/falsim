@@ -827,7 +827,6 @@ fn selftest_spec(guest: &Guest) -> Spec {
         clock: falsim_vmm::ClockSource::Exits,
         preemption: falsim_vmm::Preemption::AtExits,
         extras: falsim_vmm::Extras::Absent,
-        virtio_devices: false,
         cmdline: BASE_CMDLINE.to_string(),
         job: Job {
             program: None,

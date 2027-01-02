@@ -127,17 +127,13 @@ pub(crate) struct DeviceState {
     pub(crate) epoch: u64,
     pub(crate) step: u64,
     pub(crate) branches: u64,
-    /// Out-of-band VirtIO-MMIO device state, skipped from the v1 bincode body
-    /// so historical keyframes remain byte-for-byte decodable.
-    #[serde(skip)]
+    /// VirtIO-MMIO device state.
     pub(crate) virtio: crate::virtio_mmio::VirtioDevicesSnapshot,
-    /// Out-of-band x86_64 nested KVM state (unused on ARM64 KVM; kept for
-    /// cross-platform envelope codec parity).
-    #[serde(skip)]
+    /// x86_64 nested KVM state (unused on ARM64 KVM; kept for cross-platform
+    /// keyframe parity).
     pub(crate) nested_state: Option<Vec<u8>>,
     /// Whether the guest's last exit said nothing is runnable with no timer
-    /// armed. Stored out-of-band in format 4+ keyframes.
-    #[serde(skip)]
+    /// armed.
     pub(crate) idle: bool,
 }
 
@@ -1057,9 +1053,7 @@ impl Machine {
             bail!("cannot restore x86 nested KVM state onto an ARM64 KVM machine");
         }
         devices.virtio.validate()?;
-        devices
-            .virtio
-            .validate_features(self.config.virtio_fast_path)?;
+        devices.virtio.validate_features()?;
         if devices
             .virtio
             .fs
@@ -1332,10 +1326,9 @@ impl Machine {
                 bail!("cannot restore virtio-blk snapshot onto a diskless VM");
             }
             let blk = self.virtio_blk.get_or_insert_with(|| {
-                crate::virtio_blk::VirtioBlk::with_fast_path(
+                crate::virtio_blk::VirtioBlk::new(
                     snap.capacity_sectors
                         .saturating_mul(crate::disk::SECTOR_SIZE as u64),
-                    self.config.virtio_fast_path,
                 )
             });
             blk.restore(snap);

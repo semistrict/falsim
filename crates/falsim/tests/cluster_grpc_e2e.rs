@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 fn minimal_cluster_manifest(cluster_id: &str, name: &str, created: u64, verdict: Value) -> Value {
     json!({
-        "version": 1,
+        "version": 2,
         "id": cluster_id,
         "name": name,
         "created": created,
@@ -70,11 +70,7 @@ fn minimal_cluster_manifest(cluster_id: &str, name: &str, created: u64, verdict:
             "disk_image_hash": null,
             "disk_mount": null,
             "nested_kvm": false,
-            "x86_nested_kvm": false,
             "coverage": false,
-            "virtio_devices": false,
-            "virtio_devices_v2": false,
-            "fast_cluster_exits": false,
             "spec": {
                 "kernel": "/dev/null",
                 "initrd": "/dev/null",

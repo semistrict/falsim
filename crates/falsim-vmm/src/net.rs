@@ -327,14 +327,6 @@ pub const DEFAULT_NEMESIS_MAX_DISK_ERROR_NS: u64 = 500_000_000;
 /// and `disk_error_io_ppm == 0` (500,000 ppm = 50%).
 pub const DEFAULT_NEMESIS_DISK_ERROR_IO_PPM: u32 = 500_000;
 
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
 /// Schedule-seed-driven nemesis configuration for `falsim check`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NemesisConfig {
@@ -351,7 +343,7 @@ pub struct NemesisConfig {
     /// Probability (ppm) on a tick to permanently replace an eligible node
     /// (kills if running, wipes persistent disk, increments incarnation, and
     /// boots a fresh replacement).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub replace_prob_ppm: u32,
     /// Maximum number of simultaneously crashed nodes.
     pub max_crashed: usize,
@@ -367,43 +359,43 @@ pub struct NemesisConfig {
     pub pause_prob_ppm: u32,
     /// Probability (ppm) on a tick (when no partition is active) to inject a
     /// one-way asymmetric or bridge partition across eligible nodes.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub asymmetric_partition_prob_ppm: u32,
     /// Probability (ppm) on a tick to inject a forward clock jump on an
     /// eligible live node (`FaultKind::StepClock`).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub clock_step_prob_ppm: u32,
     /// Upper bound in nanoseconds for nemesis clock steps (`0` uses
     /// [`DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS`]).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_clock_step_ns: u64,
     /// Probability (ppm) on a tick to change an eligible live node's clock
     /// drift (`FaultKind::SetClockDrift`).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub clock_drift_prob_ppm: u32,
     /// Upper bound in ppm for nemesis clock drift magnitude (`0` uses
     /// [`DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM`]).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub max_clock_drift_ppm: u32,
     /// Probability (ppm) on a tick to stall an eligible live node's virtual
     /// disk (`FaultKind::StallDisk`).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_stall_prob_ppm: u32,
     /// Upper bound in nanoseconds for nemesis disk stalls (`0` uses
     /// [`DEFAULT_NEMESIS_MAX_DISK_STALL_NS`]).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_disk_stall_ns: u64,
     /// Probability (ppm) on a tick to inject a bounded transient disk error
     /// burst (`FaultKind::SetDiskError`) on an eligible live node.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_error_prob_ppm: u32,
     /// Upper bound in nanoseconds for nemesis transient disk error bursts
     /// (`0` uses [`DEFAULT_NEMESIS_MAX_DISK_ERROR_NS`]).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_disk_error_ns: u64,
     /// Transient `io_error_ppm` intensity injected during a nemesis disk error
     /// burst (`0` uses [`DEFAULT_NEMESIS_DISK_ERROR_IO_PPM`]).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_error_io_ppm: u32,
 }
 
@@ -450,19 +442,15 @@ pub struct NetSwitchConfig {
     pub buggify_enabled: bool,
     /// Host-controlled deterministic `libvoidstar.so` edge-pause probability
     /// in parts per million (`0..=1_000_000`, `0` disables).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub edge_pause_ppm: u32,
     /// When `true`, `libvoidstar.so` uses adaptive rare-edge decay
     /// (`HDR_EDGE_PAUSE_MODE = 1`) instead of uniform edge pausing.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub edge_pause_adaptive: bool,
     /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
     /// in parts per million (`0..=1_000_000`, `0` disables).
-    #[serde(
-        default,
-        skip_serializing_if = "is_zero_u32",
-        deserialize_with = "deserialize_sched_fuzz_ppm"
-    )]
+    #[serde(default, deserialize_with = "deserialize_sched_fuzz_ppm")]
     pub sched_fuzz_ppm: u32,
 }
 
@@ -740,15 +728,9 @@ pub struct NetSwitchState {
     pub control_tx_seq: u64,
     #[serde(default)]
     pub control: crate::control::ControlPlaneState,
-    /// Active `FaultKind::StallDisk` deadlines (`node -> until_ns`). Skipped
-    /// from the v3..v14 bincode body and carried in the v15
-    /// `ClusterDiskFaultExtension` trailer so legacy keyframes remain
-    /// byte-for-byte decodable.
-    #[serde(skip)]
+    /// Active `FaultKind::StallDisk` deadlines (`node -> until_ns`).
     pub stalled_disks: BTreeMap<usize, u64>,
     /// Active `FaultKind::SetDiskError` windows (`node -> (io_error_ppm, until_ns)`).
-    /// Skipped from the v3..v14 bincode body and carried in the v15 trailer.
-    #[serde(skip)]
     pub disk_errors: BTreeMap<usize, (u32, u64)>,
 }
 
@@ -1125,7 +1107,6 @@ impl NetSwitch {
             config.control_ip,
             config.control_nodes.clone(),
             config.buggify_enabled,
-            config.seed,
         );
         control.recovery_at_ns = config.recovery_at_ns;
         NetSwitch {
@@ -1216,7 +1197,6 @@ impl NetSwitch {
         let mut control = crate::control::ControlPlane::restore(
             config.control_ip,
             config.control_nodes.clone(),
-            config.seed,
             state.control,
         );
         control.recovery_at_ns = config.recovery_at_ns;
@@ -1302,7 +1282,7 @@ impl NetSwitch {
             self.config.jitter_ns = j;
         }
         self.config.buggify_enabled = buggify_enabled;
-        self.control.reseed_buggify(seed, buggify_enabled);
+        self.control.set_buggify(buggify_enabled);
         self.config.nemesis = nemesis;
         if let Some(nem) = &self.config.nemesis {
             self.nemesis_enabled = true;
@@ -1653,23 +1633,6 @@ impl NetSwitch {
             seed: self.config.seed,
             ..crate::coverage::BuggifyConfig::default()
         }
-    }
-
-    /// BUGGIFY site states drawn through the legacy HTTP `/buggify/<name>`
-    /// coordinator endpoint.
-    pub fn legacy_buggify_sites(&self) -> &BTreeMap<String, bool> {
-        self.control.legacy_buggify_sites()
-    }
-
-    /// Probe counts recorded through the legacy HTTP `/probe/<name>`
-    /// coordinator endpoint.
-    pub fn legacy_probes(&self) -> &BTreeMap<String, u64> {
-        self.control.legacy_probes()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn control_mut(&mut self) -> &mut crate::control::ControlPlane {
-        &mut self.control
     }
 
     fn clog_until(&self, src: usize, dst: usize) -> u64 {

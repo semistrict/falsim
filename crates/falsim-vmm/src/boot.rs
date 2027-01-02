@@ -125,12 +125,6 @@ pub struct BootSpec<'a> {
     pub disk: bool,
     /// Whether the read-only root `virtio-blk` device is attached.
     pub root_blk: bool,
-    /// Whether standard VirtIO-MMIO devices are enabled (`noapic`, `virtio_mmio`
-    /// cmdline entries, 2 MiB coverage alignment). False preserves legacy replay.
-    pub virtio_devices: bool,
-    /// Whether v2 VirtIO-MMIO devices (`virtio-blk`, `virtio-console`,
-    /// `virtio-rng`) are exposed alongside `virtio_devices`.
-    pub virtio_devices_v2: bool,
 }
 
 /// A loadable segment of the kernel's ELF: `filesz` bytes of the file at
@@ -271,7 +265,6 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
         (ram.len() as u64).min(RAM_MAX),
         spec.fb,
         spec.coverage,
-        spec.virtio_devices,
     )?;
     let low_usable = top.usable_end;
     if let Some((_, off)) = top.coverage {
@@ -304,7 +297,7 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
         [_, (_, 0)] => spec.cmdline.to_owned(),
         _ => format!("{NO_BOUNCE_BUFFER} {}", spec.cmdline),
     };
-    if spec.virtio_devices {
+    {
         let mut virtio_devs = vec![String::from("noapic")];
         if spec.coverage {
             virtio_devs.push(format!(
@@ -332,28 +325,26 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
                 VIRTIO_INPUT_KBD_MMIO_BASE, VIRTIO_INPUT_KBD_IRQ
             ));
         }
-        if spec.virtio_devices_v2 {
-            if spec.disk {
-                virtio_devs.push(format!(
-                    "virtio_mmio.device=4K@{:#x}:{}",
-                    VIRTIO_BLK_MMIO_BASE, VIRTIO_BLK_IRQ
-                ));
-            }
-            if spec.root_blk {
-                virtio_devs.push(format!(
-                    "virtio_mmio.device=4K@{:#x}:{}",
-                    VIRTIO_ROOT_BLK_MMIO_BASE, VIRTIO_ROOT_BLK_IRQ
-                ));
-            }
+        if spec.disk {
             virtio_devs.push(format!(
                 "virtio_mmio.device=4K@{:#x}:{}",
-                VIRTIO_CONSOLE_MMIO_BASE, VIRTIO_CONSOLE_IRQ
-            ));
-            virtio_devs.push(format!(
-                "virtio_mmio.device=4K@{:#x}:{}",
-                VIRTIO_RNG_MMIO_BASE, VIRTIO_RNG_IRQ
+                VIRTIO_BLK_MMIO_BASE, VIRTIO_BLK_IRQ
             ));
         }
+        if spec.root_blk {
+            virtio_devs.push(format!(
+                "virtio_mmio.device=4K@{:#x}:{}",
+                VIRTIO_ROOT_BLK_MMIO_BASE, VIRTIO_ROOT_BLK_IRQ
+            ));
+        }
+        virtio_devs.push(format!(
+            "virtio_mmio.device=4K@{:#x}:{}",
+            VIRTIO_CONSOLE_MMIO_BASE, VIRTIO_CONSOLE_IRQ
+        ));
+        virtio_devs.push(format!(
+            "virtio_mmio.device=4K@{:#x}:{}",
+            VIRTIO_RNG_MMIO_BASE, VIRTIO_RNG_IRQ
+        ));
         cmdline = format!("{} {cmdline}", virtio_devs.join(" "));
     }
     if cmdline.len() >= CMDLINE_MAX {
@@ -525,8 +516,6 @@ mod tests {
             net: false,
             disk: false,
             root_blk: false,
-            virtio_devices: false,
-            virtio_devices_v2: false,
         }
     }
 
@@ -688,27 +677,21 @@ mod tests {
     fn high_ram_boots_without_a_bounce_buffer() {
         let kernel = kernel();
 
-        // Legacy profile (`virtio_devices: false`): exact historical cmdline.
         let mut high = Mapping::anonymous(ram_span(5 << 30) as usize).unwrap();
-        load(&mut high, &spec(&kernel, &[])).unwrap();
-        assert_eq!(cmdline_of(&high), "swiotlb=noforce console=ttyS0");
+        let vspec = spec(&kernel, &[]);
+        load(&mut high, &vspec).unwrap();
+        let high_cmdline = cmdline_of(&high);
+        assert!(high_cmdline.starts_with("noapic "), "{high_cmdline}");
+        assert!(
+            high_cmdline.ends_with("swiotlb=noforce console=ttyS0"),
+            "{high_cmdline}"
+        );
 
         let mut low = Mapping::anonymous(RAM).unwrap();
-        load(&mut low, &spec(&kernel, &[])).unwrap();
-        assert_eq!(cmdline_of(&low), "console=ttyS0");
-
-        // VirtIO profile (`virtio_devices: true`): no extra devices requested.
-        let mut vspec = spec(&kernel, &[]);
-        vspec.virtio_devices = true;
-        load(&mut high, &vspec).unwrap();
-        assert_eq!(
-            cmdline_of(&high),
-            "noapic swiotlb=noforce console=ttyS0"
-        );
         load(&mut low, &vspec).unwrap();
-        assert_eq!(
-            cmdline_of(&low),
-            "noapic console=ttyS0"
-        );
+        let low_cmdline = cmdline_of(&low);
+        assert!(low_cmdline.starts_with("noapic "), "{low_cmdline}");
+        assert!(!low_cmdline.contains("swiotlb=noforce"), "{low_cmdline}");
+        assert!(low_cmdline.ends_with(" console=ttyS0"), "{low_cmdline}");
     }
 }

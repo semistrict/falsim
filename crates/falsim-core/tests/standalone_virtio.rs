@@ -94,7 +94,6 @@ fn standalone_spec(guest: &Guest, cpu: CpuModel, seed: u64) -> Spec {
         clock: ClockSource::Exits,
         preemption: Preemption::AtExits,
         extras: Extras::Absent,
-        virtio_devices: true,
         cmdline: BASE_CMDLINE.to_string(),
         job: Job {
             sources: None,
@@ -188,7 +187,6 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
             },
         )
         .expect("execute standalone virtio run");
-        assert!(run.manifest.spec.virtio_devices);
         let cluster = falsim_core::cluster::ClusterRun::find(&tmp.home, run.manifest.id.as_str())
             .expect("command has a cluster recording");
         assert_eq!(cluster.manifest.nodes.len(), 1);
