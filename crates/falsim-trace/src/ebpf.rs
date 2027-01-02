@@ -45,6 +45,18 @@ pub enum EbpfSpec {
     },
 }
 
+impl EbpfSpec {
+    /// Builds a declarative eBPF program attaching a userspace entry `uprobe`
+    /// to each symbol in `symbols` inside `path`. Each probe defaults its
+    /// name to the full trapped symbol name.
+    pub fn uprobes(
+        path: impl Into<String>,
+        symbols: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        Self::Program(EbpfProgram::uprobes(path, symbols))
+    }
+}
+
 /// Declarative eBPF tracing & invariant detector program IR.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbpfProgram {
@@ -60,7 +72,28 @@ pub struct EbpfProgram {
     pub hooks: Vec<EbpfHook>,
 }
 
-/// One kernel attach point and its declarative handler body.
+impl EbpfProgram {
+    /// Builds a program attaching a userspace entry `uprobe` to each symbol in
+    /// `symbols` inside `path`, defaulting each probe name to the full trapped
+    /// symbol name.
+    pub fn uprobes(
+        path: impl Into<String>,
+        symbols: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        let path = path.into();
+        let hooks = symbols
+            .into_iter()
+            .map(|sym| EbpfHook::uprobe(path.clone(), sym))
+            .collect();
+        Self {
+            name: None,
+            track_procs: Vec::new(),
+            hooks,
+        }
+    }
+}
+
+/// One kernel or userspace attach point and its declarative handler body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbpfHook {
     pub attach: EbpfAttach,
@@ -68,11 +101,43 @@ pub struct EbpfHook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<EbpfCond>,
     /// Statements executed when `filter` is absent or evaluates to true.
+    /// When empty, defaults to recording a named probe whose name is the
+    /// attached function or tracepoint name (`attach.default_probe_name()`).
     #[serde(default)]
     pub ops: Vec<EbpfStmt>,
 }
 
-/// Kernel hook attachment target.
+impl EbpfHook {
+    /// Creates a userspace entry `uprobe` hook that records a probe named after
+    /// the trapped `symbol`.
+    pub fn uprobe(path: impl Into<String>, symbol: impl Into<String>) -> Self {
+        let symbol = symbol.into();
+        Self {
+            attach: EbpfAttach::Uprobe {
+                path: path.into(),
+                symbol: symbol.clone(),
+            },
+            filter: None,
+            ops: vec![EbpfStmt::Probe { name: symbol }],
+        }
+    }
+
+    /// Creates a userspace return `uretprobe` hook that records a probe named
+    /// after the trapped `symbol`.
+    pub fn uretprobe(path: impl Into<String>, symbol: impl Into<String>) -> Self {
+        let symbol = symbol.into();
+        Self {
+            attach: EbpfAttach::Uretprobe {
+                path: path.into(),
+                symbol: symbol.clone(),
+            },
+            filter: None,
+            ops: vec![EbpfStmt::Probe { name: symbol }],
+        }
+    }
+}
+
+/// Kernel or userspace hook attachment target.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EbpfAttach {
@@ -82,6 +147,26 @@ pub enum EbpfAttach {
     Fexit { func: String },
     /// Raw kernel tracepoint (`raw_tp/<name>`).
     RawTp { name: String },
+    /// Userspace function entry probe (`uprobe/<path>:<symbol>`).
+    /// `symbol` may be an ELF `.symtab`/`.dynsym` symbol name, a Go
+    /// `.gopclntab` function name, or a `0x`-prefixed file offset.
+    Uprobe { path: String, symbol: String },
+    /// Userspace function return probe (`uretprobe/<path>:<symbol>`).
+    /// Avoid on Go binaries where goroutine stack growth conflicts with
+    /// return trampolines; use [`EbpfAttach::Uprobe`] instead.
+    Uretprobe { path: String, symbol: String },
+}
+
+impl EbpfAttach {
+    /// Returns the default probe name for this attach point: the full trapped
+    /// function, symbol, or tracepoint name.
+    pub fn default_probe_name(&self) -> &str {
+        match self {
+            Self::Fentry { func } | Self::Fexit { func } => func,
+            Self::RawTp { name } => name,
+            Self::Uprobe { symbol, .. } | Self::Uretprobe { symbol, .. } => symbol,
+        }
+    }
 }
 
 /// Arithmetic or bitwise binary operator over 64-bit values.
@@ -170,8 +255,12 @@ fn default_delta_one() -> i64 {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EbpfStmt {
-    /// Record a named probe hit (`bpf_falsim_probe`).
-    Probe { name: String },
+    /// Record a named probe hit (`bpf_falsim_probe`). When `name` is empty or
+    /// omitted, defaults to the hook's attached function/symbol name.
+    Probe {
+        #[serde(default)]
+        name: String,
+    },
     /// Record a continuous maximum value (`bpf_falsim_probe_max`).
     ProbeMax { name: String, value: EbpfExpr },
     /// Set semantic state slot `0..32` (`bpf_falsim_state_set`).

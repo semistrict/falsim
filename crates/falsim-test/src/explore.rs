@@ -47,6 +47,10 @@ pub struct Coverage {
     #[serde(default)]
     pub probes: Vec<String>,
     #[serde(default)]
+    pub probe_orders: usize,
+    #[serde(default)]
+    pub order_forks: usize,
+    #[serde(default)]
     pub buggify_sites: usize,
     pub total_branches: usize,
     pub passed: usize,

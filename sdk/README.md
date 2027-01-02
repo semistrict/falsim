@@ -99,8 +99,10 @@ Include [`c/falsim-bpf.h`](c/falsim-bpf.h) in your `.bpf.c` program to declare
 the `__ksym` kfuncs:
 
 - `bpf_falsim_probe(name)` / `bpf_falsim_probe_buf(buf, len)`: record a named
-  probe hit in `/dev/falsim-cov` with zero VM exits, feeding directly into
-  guided exploration and `trigger_probes`. Names longer than
+  probe hit in `/dev/falsim-cov` with zero VM exits on ordinary runs, feeding
+  directly into guided exploration, `trigger_probes`, and automatic
+  probe-ordering exploration (taking a synchronous `falsim_yield()` when
+  `SetProbePoints` arms that probe hash). Names longer than
   `FALSIM_BPF_NAME_MAX` (256 bytes) return `-ENAMETOOLONG` rather than
   truncating.
 - `bpf_falsim_probe_max(name, val)` / `bpf_falsim_probe_max_buf(buf, len, val)`:
@@ -126,8 +128,13 @@ Rust, and `libvoidstar` userspace SDKs.
 
 For most workloads, you do not need C eBPF source, `clang`, `libbpf`, or a
 guest loader: declare hooks directly with the typed `falsim/ebpf` DSL
-(`defineEbpf`, `fentry`, `fexit`, `rawTp`, `counter`, `eq`, `gt`, `and`) on
-`defineWorkload`, `Cluster`, `ClusterSpecFile`, or Compose `x-falsim.ebpf`.
+(`defineEbpf`, `fentry`, `fexit`, `rawTp`, `uprobe`, `uretprobe`, `uprobes`,
+`counter`, `eq`, `gt`, `and`) on `defineWorkload`, `Cluster`,
+`ClusterSpecFile`, or Compose `x-falsim.ebpf`.
+Userspace `uprobe` hooks attach to unmodified binaries in the guest rootfs by
+resolving `.symtab`/`.dynsym`, Go `.gopclntab` (for stripped Go binaries), or
+explicit `0x` file offsets inside `falsim-init`, and default their probe name to
+the full trapped function name when `ops` or `probe()` omits a name.
 Falsim compiles the probes in pure Rust on the host and attaches them inside
 `falsim-init` before the guest process starts, so every exploration snapshot
 rewind restores the active JIT-compiled trampolines with zero reload cost and

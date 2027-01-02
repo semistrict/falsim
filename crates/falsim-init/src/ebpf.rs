@@ -32,6 +32,8 @@
 
 use std::ffi::CString;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
 
 use falsim_init::JobEbpf;
 
@@ -44,14 +46,22 @@ const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ET_REL: u16 = 1;
+const ET_EXEC: u16 = 2;
+const ET_DYN: u16 = 3;
 const EM_BPF: u16 = 247;
+const PT_LOAD: u32 = 1;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
+const SHT_DYNSYM: u32 = 11;
 const SHF_EXECINSTR: u64 = 0x4;
+const STT_NOTYPE: u8 = 0;
 const STT_FUNC: u8 = 2;
 const STT_SECTION: u8 = 3;
+
+const GO_PCLN_MAGIC_118: u32 = 0xffff_fff0;
+const GO_PCLN_MAGIC_120: u32 = 0xffff_fff1;
 
 // BPF relocation types.
 const R_BPF_64_64: u32 = 1;
@@ -118,10 +128,18 @@ const BPF_MAP_TYPE_LRU_HASH: u32 = 9;
 const BPF_ANY: u64 = 0;
 const BPF_F_RDONLY_PROG: u32 = 1 << 7;
 
+const BPF_PROG_TYPE_KPROBE: u32 = 2;
 const BPF_PROG_TYPE_RAW_TRACEPOINT: u32 = 17;
 const BPF_PROG_TYPE_TRACING: u32 = 26;
 const BPF_TRACE_FENTRY: u32 = 24;
 const BPF_TRACE_FEXIT: u32 = 25;
+
+// Linux perf_event uprobe PMU ioctl and open constants.
+const PERF_EVENT_IOC_ENABLE: libc::c_long = 0x2400;
+const PERF_EVENT_IOC_SET_BPF: libc::c_long = 0x4004_2408;
+const PERF_FLAG_FD_CLOEXEC: libc::c_ulong = 0x8;
+const UPROBE_PMU_TYPE_PATH: &str = "/sys/bus/event_source/devices/uprobe/type";
+const UPROBE_PMU_RETPROBE_FMT_PATH: &str = "/sys/bus/event_source/devices/uprobe/format/retprobe";
 
 // BTF constants (`include/uapi/linux/btf.h`).
 const BTF_MAGIC: u16 = 0xeb9f;
@@ -198,7 +216,7 @@ impl Drop for EbpfAttachments {
 
 /// Loads and attaches all configured node eBPF objects before spawning the job.
 /// Returns immediately with zero syscalls when `objects` is empty.
-pub(crate) fn load_and_attach(objects: &[JobEbpf]) -> Result<EbpfAttachments> {
+pub(crate) fn load_and_attach(objects: &[JobEbpf], root: &str) -> Result<EbpfAttachments> {
     if objects.is_empty() {
         return Ok(EbpfAttachments::empty());
     }
@@ -222,6 +240,7 @@ pub(crate) fn load_and_attach(objects: &[JobEbpf]) -> Result<EbpfAttachments> {
             &obj.track_procs,
             &elf,
             &btf,
+            root,
             &mut guards,
             &mut attached_count,
             &mut skipped_hooks,
@@ -268,11 +287,22 @@ struct MapDef {
     map_flags: u32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum AttachKind<'a> {
     Fentry(&'a str),
     Fexit(&'a str),
     RawTp(&'a str),
+    Uprobe { path: &'a str, target: &'a str },
+    Uretprobe { path: &'a str, target: &'a str },
+}
+
+fn parse_uprobe_spec(rest: &str) -> Option<(&str, &str)> {
+    let (path, target) = rest.split_once(':')?;
+    if path.starts_with('/') && path.len() >= 2 && !target.is_empty() {
+        Some((path, target))
+    } else {
+        None
+    }
 }
 
 fn parse_section_attach(sec_name: &str) -> Option<AttachKind<'_>> {
@@ -292,6 +322,16 @@ fn parse_section_attach(sec_name: &str) -> Option<AttachKind<'_>> {
         && !tp.is_empty()
     {
         return Some(AttachKind::RawTp(tp));
+    }
+    if let Some(rest) = sec_name.strip_prefix("uprobe/")
+        && let Some((path, target)) = parse_uprobe_spec(rest)
+    {
+        return Some(AttachKind::Uprobe { path, target });
+    }
+    if let Some(rest) = sec_name.strip_prefix("uretprobe/")
+        && let Some((path, target)) = parse_uprobe_spec(rest)
+    {
+        return Some(AttachKind::Uretprobe { path, target });
     }
     None
 }
@@ -432,11 +472,16 @@ fn validate_relocation_bounds(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "loader threads parsed object, BTF, job root, and attachment accumulators"
+)]
 fn load_object(
     label: &str,
     configured_track_procs: &[String],
     elf: &[u8],
     btf: &Btf<'_>,
+    root: &str,
     guards: &mut EbpfAttachments,
     attached_count: &mut usize,
     skipped_hooks: &mut Vec<String>,
@@ -598,6 +643,7 @@ fn load_object(
             ));
         }
 
+        let mut uprobe_target: Option<(PathBuf, u64, bool)> = None;
         let (prog_type, expected_attach_type, attach_btf_id, fexit_func_info) = match attach {
             AttachKind::Fentry(func) => match btf.find_func(func) {
                 Some(info) => (BPF_PROG_TYPE_TRACING, BPF_TRACE_FENTRY, info.btf_id, None),
@@ -619,6 +665,18 @@ fn load_object(
                 }
             },
             AttachKind::RawTp(_) => (BPF_PROG_TYPE_RAW_TRACEPOINT, 0, 0, None),
+            AttachKind::Uprobe { path, target } | AttachKind::Uretprobe { path, target } => {
+                let is_retprobe = matches!(attach, AttachKind::Uretprobe { .. });
+                let resolved_path = resolve_path_in_root(root, path);
+                let Some(offset) = resolve_uprobe_file_offset(&resolved_path, target)
+                    .map_err(|e| format!("ebpf object {label:?}: resolving {sec_name:?}: {e}"))?
+                else {
+                    skipped_hooks.push(sec_name.to_string());
+                    continue;
+                };
+                uprobe_target = Some((resolved_path, offset, is_retprobe));
+                (BPF_PROG_TYPE_KPROBE, 0, 0, None)
+            }
         };
 
         let insns = relocate_program(
@@ -648,6 +706,12 @@ fn load_object(
         let attach_res = match attach {
             AttachKind::Fentry(_) | AttachKind::Fexit(_) => attach_tracing_prog(prog_fd),
             AttachKind::RawTp(tp) => attach_raw_tp_prog(prog_fd, tp),
+            AttachKind::Uprobe { .. } | AttachKind::Uretprobe { .. } => {
+                let (resolved_path, offset, is_retprobe) = uprobe_target.ok_or_else(|| {
+                    format!("ebpf object {label:?}: missing uprobe target for {sec_name:?}")
+                })?;
+                attach_uprobe_prog(prog_fd, &resolved_path, offset, is_retprobe)
+            }
         };
         match attach_res {
             Ok(link_fd) => {
@@ -2898,6 +2962,374 @@ fn attach_raw_tp_prog(
 }
 
 // ---------------------------------------------------------------------------
+// Userspace uprobe/uretprobe symbol resolution and perf_event PMU attachment.
+// ---------------------------------------------------------------------------
+
+fn resolve_path_in_root(root: &str, binary_path: &str) -> PathBuf {
+    let mut current = if root == "/" {
+        PathBuf::from(binary_path)
+    } else {
+        Path::new(root).join(binary_path.trim_start_matches('/'))
+    };
+    // Follow up to 8 absolute symlinks inside the chroot root so targets like
+    // `/usr/bin/foo -> /opt/bin/foo` resolve inside `root` rather than `/`.
+    for _ in 0..8 {
+        let Ok(target) = fs::read_link(&current) else {
+            break;
+        };
+        if target.is_absolute() {
+            current = if root == "/" {
+                target
+            } else {
+                Path::new(root).join(target.to_string_lossy().trim_start_matches('/'))
+            };
+        } else if let Some(parent) = current.parent() {
+            current = parent.join(target);
+        } else {
+            break;
+        }
+    }
+    current
+}
+
+fn read_uprobe_pmu_type() -> std::result::Result<u32, AttachError> {
+    let raw = fs::read_to_string(UPROBE_PMU_TYPE_PATH).map_err(|e| {
+        AttachError::Fatal(format!(
+            "reading {UPROBE_PMU_TYPE_PATH} failed (needs CONFIG_UPROBE_EVENTS): {e}"
+        ))
+    })?;
+    raw.trim()
+        .parse::<u32>()
+        .map_err(|e| AttachError::Fatal(format!("parsing {UPROBE_PMU_TYPE_PATH} ({raw:?}): {e}")))
+}
+
+fn read_uprobe_retprobe_bit() -> std::result::Result<u32, AttachError> {
+    let raw = fs::read_to_string(UPROBE_PMU_RETPROBE_FMT_PATH).map_err(|e| {
+        AttachError::Fatal(format!("reading {UPROBE_PMU_RETPROBE_FMT_PATH}: {e}"))
+    })?;
+    let bit_str = raw
+        .trim()
+        .strip_prefix("config:")
+        .ok_or_else(|| AttachError::Fatal(format!("unexpected retprobe format {raw:?}")))?;
+    let bit = bit_str
+        .parse::<u32>()
+        .map_err(|e| AttachError::Fatal(format!("parsing retprobe bit {bit_str:?}: {e}")))?;
+    if bit >= 64 {
+        return Err(AttachError::Fatal(format!(
+            "retprobe bit {bit} out of range"
+        )));
+    }
+    Ok(bit)
+}
+
+fn attach_uprobe_prog(
+    prog_fd: libc::c_int,
+    binary_path: &Path,
+    file_offset: u64,
+    is_retprobe: bool,
+) -> std::result::Result<libc::c_int, AttachError> {
+    let pmu_type = read_uprobe_pmu_type()?;
+    let config = if is_retprobe {
+        1u64 << read_uprobe_retprobe_bit()?
+    } else {
+        0u64
+    };
+    let path_str = binary_path
+        .to_str()
+        .ok_or_else(|| AttachError::Fatal(format!("non-UTF8 uprobe path {binary_path:?}")))?;
+    let c_path = CString::new(path_str)
+        .map_err(|_| AttachError::Fatal(format!("uprobe path {path_str:?} contains NUL")))?;
+
+    #[repr(C, align(8))]
+    struct PerfEventAttrBuf([u8; 136]);
+
+    let mut attr = PerfEventAttrBuf([0u8; 136]);
+    let attr_size = attr.0.len() as u32;
+    attr.0[0..4].copy_from_slice(&pmu_type.to_le_bytes());
+    attr.0[4..8].copy_from_slice(&attr_size.to_le_bytes());
+    attr.0[8..16].copy_from_slice(&config.to_le_bytes());
+    attr.0[56..64].copy_from_slice(&(c_path.as_ptr() as usize as u64).to_le_bytes());
+    attr.0[64..72].copy_from_slice(&file_offset.to_le_bytes());
+
+    // Falsim guests are uniprocessor (`cpu = 0`, `pid = -1` attaches system-wide).
+    // SAFETY: `attr` matches Linux's `struct perf_event_attr` layout and `c_path`
+    // stays alive through the syscall.
+    let perf_fd = unsafe {
+        libc::syscall(
+            libc::SYS_perf_event_open,
+            attr.0.as_ptr(),
+            -1 as libc::c_int,
+            0 as libc::c_int,
+            -1 as libc::c_int,
+            PERF_FLAG_FD_CLOEXEC,
+        )
+    };
+    if perf_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return Err(if err.raw_os_error() == Some(libc::ENOENT) {
+            AttachError::NotFound
+        } else {
+            AttachError::Fatal(format!(
+                "perf_event_open(uprobe {path_str}+{file_offset:#x}): {err}"
+            ))
+        });
+    }
+    let perf_fd = perf_fd as libc::c_int;
+
+    // SAFETY: `perf_fd` is an open perf event FD and `prog_fd` is passed by value
+    // as expected by `PERF_EVENT_IOC_SET_BPF`.
+    let set_rc = unsafe {
+        libc::syscall(
+            libc::SYS_ioctl,
+            perf_fd,
+            PERF_EVENT_IOC_SET_BPF,
+            prog_fd as libc::c_ulong,
+        )
+    };
+    if set_rc < 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `perf_fd` is an owned open FD.
+        unsafe { libc::close(perf_fd) };
+        return Err(AttachError::Fatal(format!(
+            "PERF_EVENT_IOC_SET_BPF({path_str}+{file_offset:#x}): {err}"
+        )));
+    }
+
+    // SAFETY: `perf_fd` is an open perf event FD with attached BPF program.
+    let en_rc = unsafe {
+        libc::syscall(
+            libc::SYS_ioctl,
+            perf_fd,
+            PERF_EVENT_IOC_ENABLE,
+            0 as libc::c_ulong,
+        )
+    };
+    if en_rc < 0 {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: `perf_fd` is an owned open FD.
+        unsafe { libc::close(perf_fd) };
+        return Err(AttachError::Fatal(format!(
+            "PERF_EVENT_IOC_ENABLE({path_str}+{file_offset:#x}): {err}"
+        )));
+    }
+
+    Ok(perf_fd)
+}
+
+fn read_file_range(file: &mut fs::File, offset: u64, len: usize) -> Result<Vec<u8>> {
+    let mut buf = vec![0u8; len];
+    file.seek(SeekFrom::Start(offset))
+        .map_err(|e| format!("seek to {offset:#x}: {e}"))?;
+    file.read_exact(&mut buf)
+        .map_err(|e| format!("read {len} bytes at {offset:#x}: {e}"))?;
+    Ok(buf)
+}
+
+fn resolve_uprobe_file_offset(binary_path: &Path, target: &str) -> Result<Option<u64>> {
+    if let Some(hex) = target
+        .strip_prefix("0x")
+        .or_else(|| target.strip_prefix("0X"))
+    {
+        if !binary_path.exists() {
+            return Ok(None);
+        }
+        let off = u64::from_str_radix(hex, 16)
+            .map_err(|e| format!("invalid hex uprobe offset {target:?}: {e}"))?;
+        return Ok(Some(off));
+    }
+
+    let mut file = match fs::File::open(binary_path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("opening {binary_path:?}: {e}")),
+    };
+    let file_len = file
+        .metadata()
+        .map_err(|e| format!("stat {binary_path:?}: {e}"))?
+        .len();
+    if file_len < 64 {
+        return Err(format!("binary {binary_path:?} too small for ELF64 header"));
+    }
+
+    let ehdr = read_file_range(&mut file, 0, 64)?;
+    if ehdr[0..4] != ELF_MAGIC || ehdr[4] != ELFCLASS64 || ehdr[5] != ELFDATA2LSB {
+        return Err(format!("{binary_path:?} is not a 64-bit little-endian ELF"));
+    }
+    let e_type = read_u16(&ehdr, 16);
+    if e_type != ET_EXEC && e_type != ET_DYN {
+        return Err(format!(
+            "{binary_path:?} has unsupported ELF type {e_type} (expected ET_EXEC or ET_DYN)"
+        ));
+    }
+    let e_phoff = read_u64(&ehdr, 32);
+    let e_shoff = read_u64(&ehdr, 40);
+    let e_phentsize = read_u16(&ehdr, 54) as usize;
+    let e_phnum = read_u16(&ehdr, 56) as usize;
+    let e_shentsize = read_u16(&ehdr, 58) as usize;
+    let e_shnum = read_u16(&ehdr, 60) as usize;
+    let e_shstrndx = read_u16(&ehdr, 62) as usize;
+
+    if e_phentsize < 56 || e_phnum == 0 {
+        return Err(format!("{binary_path:?} has no ELF64 program headers"));
+    }
+    let ph_bytes = read_file_range(&mut file, e_phoff, e_phentsize * e_phnum)?;
+    let mut pt_loads: Vec<(u64, u64, u64)> = Vec::new();
+    for i in 0..e_phnum {
+        let base = i * e_phentsize;
+        if read_u32(&ph_bytes, base) == PT_LOAD {
+            let p_offset = read_u64(&ph_bytes, base + 8);
+            let p_vaddr = read_u64(&ph_bytes, base + 16);
+            let p_filesz = read_u64(&ph_bytes, base + 32);
+            pt_loads.push((p_vaddr, p_offset, p_filesz));
+        }
+    }
+
+    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 || e_shstrndx >= e_shnum {
+        return Ok(None);
+    }
+    let sh_bytes = read_file_range(&mut file, e_shoff, e_shentsize * e_shnum)?;
+    let mut shdrs: Vec<(u32, u32, u64, u64, u64, u32, u64)> = Vec::with_capacity(e_shnum);
+    for i in 0..e_shnum {
+        let base = i * e_shentsize;
+        shdrs.push((
+            read_u32(&sh_bytes, base),      // sh_name
+            read_u32(&sh_bytes, base + 4),  // sh_type
+            read_u64(&sh_bytes, base + 16), // sh_addr
+            read_u64(&sh_bytes, base + 24), // sh_offset
+            read_u64(&sh_bytes, base + 32), // sh_size
+            read_u32(&sh_bytes, base + 40), // sh_link
+            read_u64(&sh_bytes, base + 56), // sh_entsize
+        ));
+    }
+
+    let (_, _, _, shstr_off, shstr_size, _, _) = shdrs[e_shstrndx];
+    let shstrtab = read_file_range(&mut file, shstr_off, shstr_size as usize)?;
+
+    // 1. Try ELF `.symtab` and `.dynsym`.
+    for &(_, sh_type, _, sh_offset, sh_size, sh_link, sh_entsize) in &shdrs {
+        if (sh_type != SHT_SYMTAB && sh_type != SHT_DYNSYM) || sh_size == 0 {
+            continue;
+        }
+        let entsize = if sh_entsize == 0 { 24 } else { sh_entsize as usize };
+        if entsize < 24 || (sh_link as usize) >= shdrs.len() {
+            continue;
+        }
+        let (_, _, _, str_off, str_size, _, _) = shdrs[sh_link as usize];
+        let sym_bytes = read_file_range(&mut file, sh_offset, sh_size as usize)?;
+        let str_bytes = read_file_range(&mut file, str_off, str_size as usize)?;
+        if let Some(vaddr) = find_elf_symbol_vaddr(&sym_bytes, entsize, &str_bytes, target) {
+            return Ok(vaddr_to_file_offset(&pt_loads, vaddr));
+        }
+    }
+
+    // 2. Fall back to Go `.gopclntab` (for stripped Go binaries such as etcd).
+    let mut text_vaddr = 0u64;
+    let mut gopclntab_range: Option<(u64, u64)> = None;
+    for &(sh_name, _, sh_addr, sh_offset, sh_size, _, _) in &shdrs {
+        let name = cstr_at(&shstrtab, sh_name as usize);
+        if name == ".text" {
+            text_vaddr = sh_addr;
+        } else if name == ".gopclntab" && sh_size >= 72 {
+            gopclntab_range = Some((sh_offset, sh_size));
+        }
+    }
+    if let Some((pc_off, pc_size)) = gopclntab_range {
+        let pc_bytes = read_file_range(&mut file, pc_off, pc_size as usize)?;
+        if let Some(vaddr) = find_gopclntab_symbol_vaddr(&pc_bytes, text_vaddr, target) {
+            return Ok(vaddr_to_file_offset(&pt_loads, vaddr));
+        }
+    }
+
+    Ok(None)
+}
+
+fn vaddr_to_file_offset(pt_loads: &[(u64, u64, u64)], vaddr: u64) -> Option<u64> {
+    for &(p_vaddr, p_offset, p_filesz) in pt_loads {
+        if vaddr >= p_vaddr && vaddr - p_vaddr < p_filesz {
+            return Some(p_offset + (vaddr - p_vaddr));
+        }
+    }
+    None
+}
+
+fn find_elf_symbol_vaddr(
+    sym_bytes: &[u8],
+    entsize: usize,
+    str_bytes: &[u8],
+    target: &str,
+) -> Option<u64> {
+    let mut fallback: Option<u64> = None;
+    let mut off = 0usize;
+    while off + 24 <= sym_bytes.len() {
+        let st_name = read_u32(sym_bytes, off) as usize;
+        let st_info = sym_bytes[off + 4];
+        let st_shndx = read_u16(sym_bytes, off + 6);
+        let st_value = read_u64(sym_bytes, off + 8);
+        let sym_type = st_info & 0x0f;
+        if st_shndx != 0 && st_value != 0 && cstr_at(str_bytes, st_name) == target {
+            if sym_type == STT_FUNC {
+                return Some(st_value);
+            }
+            if sym_type == STT_NOTYPE && fallback.is_none() {
+                fallback = Some(st_value);
+            }
+        }
+        off += entsize;
+    }
+    fallback
+}
+
+fn find_gopclntab_symbol_vaddr(pc: &[u8], text_vaddr: u64, target: &str) -> Option<u64> {
+    if pc.len() < 72 {
+        return None;
+    }
+    let magic = read_u32(pc, 0);
+    let ptr_size = pc[7];
+    if (magic != GO_PCLN_MAGIC_118 && magic != GO_PCLN_MAGIC_120) || ptr_size != 8 {
+        return None;
+    }
+    let nfunc = read_u64(pc, 8) as usize;
+    let hdr_text_start = read_u64(pc, 24);
+    let funcname_off = read_u64(pc, 32) as usize;
+    let pcln_off = read_u64(pc, 64) as usize;
+    let base_text_start = if hdr_text_start != 0 {
+        hdr_text_start
+    } else {
+        text_vaddr
+    };
+    if base_text_start == 0 || funcname_off >= pc.len() || pcln_off >= pc.len() {
+        return None;
+    }
+    let ftab_bytes = nfunc.checked_mul(8)?;
+    if pcln_off.checked_add(ftab_bytes)? > pc.len() {
+        return None;
+    }
+    for i in 0..nfunc {
+        let idx = pcln_off + i * 8;
+        let entry_off = read_u32(pc, idx) as u64;
+        let func_off = read_u32(pc, idx + 4) as usize;
+        let name_field_off = pcln_off.checked_add(func_off)?.checked_add(4)?;
+        if name_field_off + 4 > pc.len() {
+            continue;
+        }
+        let name_off = i32::from_le_bytes([
+            pc[name_field_off],
+            pc[name_field_off + 1],
+            pc[name_field_off + 2],
+            pc[name_field_off + 3],
+        ]);
+        if name_off < 0 {
+            continue;
+        }
+        let str_pos = funcname_off.checked_add(name_off as usize)?;
+        if str_pos < pc.len() && cstr_at(pc, str_pos) == target {
+            return base_text_start.checked_add(entry_off);
+        }
+    }
+    None
+}
+
+// ---------------------------------------------------------------------------
 // Minimal ELF64 parser (zero external dependencies).
 // ---------------------------------------------------------------------------
 
@@ -4865,5 +5297,116 @@ mod tests {
         assert_eq!(fork.last().expect("non-empty").code, BPF_JMP | BPF_EXIT);
         let exit = build_exit_tracker_insns(7, 1280, 1400, 16);
         assert_eq!(exit.last().expect("non-empty").code, BPF_JMP | BPF_EXIT);
+    }
+
+    #[test]
+    fn parse_uprobe_section_names_and_resolve_gopclntab() {
+        assert_eq!(
+            parse_section_attach("uprobe//usr/local/bin/etcd:go.etcd.io/etcd/server/v3/wal.(*WAL).Save"),
+            Some(AttachKind::Uprobe {
+                path: "/usr/local/bin/etcd",
+                target: "go.etcd.io/etcd/server/v3/wal.(*WAL).Save",
+            })
+        );
+        assert_eq!(
+            parse_section_attach("uretprobe//bin/app:foo::bar"),
+            Some(AttachKind::Uretprobe {
+                path: "/bin/app",
+                target: "foo::bar",
+            })
+        );
+        assert_eq!(parse_section_attach("uprobe/relative:sym"), None);
+        assert_eq!(parse_section_attach("uprobe//bin/app:"), None);
+
+        // Synthetic Go 1.20+ `.gopclntab` with one function.
+        let func_name = b"go.etcd.io/etcd/server/v3/wal.(*WAL).Save\0";
+        let funcname_off = 72u64;
+        let pcln_off = (72 + func_name.len() + 7) & !7;
+        let mut pc = vec![0u8; pcln_off + 16 + 8];
+        pc[0..4].copy_from_slice(&GO_PCLN_MAGIC_120.to_le_bytes());
+        pc[7] = 8; // ptr_size
+        pc[8..16].copy_from_slice(&1u64.to_le_bytes()); // nfunc
+        pc[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // textStart
+        pc[32..40].copy_from_slice(&funcname_off.to_le_bytes());
+        pc[64..72].copy_from_slice(&(pcln_off as u64).to_le_bytes());
+        pc[72..72 + func_name.len()].copy_from_slice(func_name);
+        // ftab[0]: entryOff = 0x1200, funcOff = 16
+        pc[pcln_off..pcln_off + 4].copy_from_slice(&0x1200u32.to_le_bytes());
+        pc[pcln_off + 4..pcln_off + 8].copy_from_slice(&16u32.to_le_bytes());
+        // _func at pcln_off + 16: entryOff=0x1200, nameOff=0
+        pc[pcln_off + 16..pcln_off + 20].copy_from_slice(&0x1200u32.to_le_bytes());
+        pc[pcln_off + 20..pcln_off + 24].copy_from_slice(&0i32.to_le_bytes());
+
+        let vaddr = find_gopclntab_symbol_vaddr(
+            &pc,
+            0x401000,
+            "go.etcd.io/etcd/server/v3/wal.(*WAL).Save",
+        );
+        assert_eq!(vaddr, Some(0x402200));
+        assert_eq!(
+            vaddr_to_file_offset(&[(0x401000, 0x1000, 0x20000)], 0x402200),
+            Some(0x2200)
+        );
+
+        // PIE Go binaries set hdr.text_start = 0 and fall back to .text sh_addr.
+        let mut pie_pc = pc.clone();
+        pie_pc[24..32].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            find_gopclntab_symbol_vaddr(
+                &pie_pc,
+                0x2000,
+                "go.etcd.io/etcd/server/v3/wal.(*WAL).Save",
+            ),
+            Some(0x3200)
+        );
+
+        // Malformed .gopclntab (bad magic, truncated, overflowing nfunc) fails closed to None.
+        let mut bad_magic = pc.clone();
+        bad_magic[0..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
+        assert_eq!(
+            find_gopclntab_symbol_vaddr(&bad_magic, 0x401000, "x"),
+            None
+        );
+        assert_eq!(find_gopclntab_symbol_vaddr(&pc[..16], 0x401000, "x"), None);
+        let mut huge_nfunc = pc.clone();
+        huge_nfunc[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
+        assert_eq!(
+            find_gopclntab_symbol_vaddr(&huge_nfunc, 0x401000, "x"),
+            None
+        );
+
+        // ELF .symtab symbol resolution prefers STT_FUNC and ignores undefined symbols.
+        let mut strtab = Vec::new();
+        strtab.push(0);
+        let fn_name_off = strtab.len() as u32;
+        strtab.extend_from_slice(b"uprobe_stage_one\0");
+        let mut symtab = vec![0u8; 48];
+        // Entry 1: defined STT_FUNC at vaddr 0x401234.
+        symtab[24..28].copy_from_slice(&fn_name_off.to_le_bytes());
+        symtab[28] = (1 << 4) | STT_FUNC;
+        symtab[30..32].copy_from_slice(&1u16.to_le_bytes());
+        symtab[32..40].copy_from_slice(&0x401234u64.to_le_bytes());
+        assert_eq!(
+            find_elf_symbol_vaddr(&symtab, 24, &strtab, "uprobe_stage_one"),
+            Some(0x401234)
+        );
+        assert_eq!(
+            find_elf_symbol_vaddr(&symtab, 24, &strtab, "missing_symbol"),
+            None
+        );
+
+        // Missing binary returns Ok(None) (graceful hook skip); truncated non-ELF fails closed.
+        assert_eq!(
+            resolve_uprobe_file_offset(Path::new("/nonexistent/falsim/uprobe/bin"), "fn")
+                .expect("missing binary should skip"),
+            None
+        );
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-uprobe-bad-elf-{}.bin",
+            std::process::id()
+        ));
+        fs::write(&tmp, b"short").expect("write short file");
+        assert!(resolve_uprobe_file_offset(&tmp, "fn").is_err());
+        let _ = fs::remove_file(&tmp);
     }
 }

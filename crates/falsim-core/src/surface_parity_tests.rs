@@ -128,15 +128,18 @@ fn full_cluster_spec() -> ClusterSpecFile {
         ebpf: vec![EbpfSpec::Program(EbpfProgram {
             name: Some("cluster-prog".to_string()),
             track_procs: Vec::new(),
-            hooks: vec![EbpfHook {
-                attach: EbpfAttach::Fentry {
-                    func: "ksys_sync".to_string(),
+            hooks: vec![
+                EbpfHook {
+                    attach: EbpfAttach::Fentry {
+                        func: "ksys_sync".to_string(),
+                    },
+                    filter: None,
+                    ops: vec![EbpfStmt::Probe {
+                        name: "ebpf_cluster_sync".to_string(),
+                    }],
                 },
-                filter: None,
-                ops: vec![EbpfStmt::Probe {
-                    name: "ebpf_cluster_sync".to_string(),
-                }],
-            }],
+                EbpfHook::uprobe("/usr/local/bin/app", "app.Handle"),
+            ],
         })],
         nodes: vec![
             NodeSpecFile {
@@ -378,6 +381,10 @@ x-falsim:
           ops:
             - kind: probe
               name: ebpf_compose_sync
+        - attach:
+            kind: uprobe
+            path: /usr/local/bin/app
+            symbol: app.Handle
 services:
   n1:
     command: ["/bin/app", "--serve"]

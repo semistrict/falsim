@@ -27,6 +27,9 @@ import {
   retval,
   stateClear,
   stateSet,
+  uprobe,
+  uprobes,
+  uretprobe,
   when,
 } from "../dist/ebpf.js";
 import { Cluster, defineNode, defineWorkload, normalizeEbpfSpecs } from "../dist/index.js";
@@ -279,5 +282,59 @@ describe("Drizzle-style eBPF DSL & defineWorkload integration", () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }
+  });
+
+  test("uprobe, uretprobe, and uprobes default probe names to trapped symbol names", () => {
+    const walSave = "go.etcd.io/etcd/server/v3/wal.(*WAL).Save";
+    const applyFn = "go.etcd.io/etcd/server/v3/etcdserver.(*EtcdServer).applyEntryNormal";
+
+    const bare = uprobe("/usr/local/bin/etcd", walSave);
+    assert.deepEqual(normalizeEbpfSpecs(bare), [
+      {
+        kind: "program",
+        hooks: [
+          {
+            attach: { kind: "uprobe", path: "/usr/local/bin/etcd", symbol: walSave },
+            ops: [{ kind: "probe", name: walSave }],
+          },
+        ],
+      },
+    ]);
+
+    const filtered = uprobe("/usr/local/bin/etcd", applyFn).where(eq(proc, "etcd")).do(probe());
+    assert.deepEqual(filtered, {
+      attach: { kind: "uprobe", path: "/usr/local/bin/etcd", symbol: applyFn },
+      filter: { kind: "proc_eq", name: "etcd" },
+      ops: [{ kind: "probe", name: applyFn }],
+    });
+
+    const retHook = uretprobe("/bin/app", "handle_req");
+    assert.deepEqual(normalizeEbpfSpecs(retHook), [
+      {
+        kind: "program",
+        hooks: [
+          {
+            attach: { kind: "uretprobe", path: "/bin/app", symbol: "handle_req" },
+            ops: [{ kind: "probe", name: "handle_req" }],
+          },
+        ],
+      },
+    ]);
+
+    const prog = uprobes("/usr/local/bin/etcd", [walSave, applyFn], { name: "etcd-uprobes" });
+    assert.deepEqual(prog, {
+      kind: "program",
+      name: "etcd-uprobes",
+      hooks: [
+        {
+          attach: { kind: "uprobe", path: "/usr/local/bin/etcd", symbol: walSave },
+          ops: [{ kind: "probe", name: walSave }],
+        },
+        {
+          attach: { kind: "uprobe", path: "/usr/local/bin/etcd", symbol: applyFn },
+          ops: [{ kind: "probe", name: applyFn }],
+        },
+      ],
+    });
   });
 });

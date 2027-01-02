@@ -158,11 +158,33 @@ pub fn compile_program(program: &EbpfProgram) -> Result<CompiledObject> {
 
     for hook in &program.hooks {
         let is_fexit = matches!(hook.attach, EbpfAttach::Fexit { .. });
+        let allow_ctx_args = !matches!(
+            hook.attach,
+            EbpfAttach::Uprobe { .. } | EbpfAttach::Uretprobe { .. }
+        );
         validate_attach(&hook.attach)?;
+        let default_probe = hook.attach.default_probe_name();
         if let Some(cond) = &hook.filter {
-            validate_cond(cond, is_fexit, &mut tracked_set, &mut counter_set)?;
+            validate_cond(
+                cond,
+                is_fexit,
+                allow_ctx_args,
+                &mut tracked_set,
+                &mut counter_set,
+            )?;
         }
-        validate_stmts(&hook.ops, is_fexit, &mut tracked_set, &mut counter_set)?;
+        if hook.ops.is_empty() {
+            validate_probe_name(default_probe)?;
+        } else {
+            validate_stmts(
+                &hook.ops,
+                default_probe,
+                is_fexit,
+                allow_ctx_args,
+                &mut tracked_set,
+                &mut counter_set,
+            )?;
+        }
     }
 
     let mut layout = Layout::default();
@@ -210,16 +232,40 @@ fn validate_comm_name(name: &str, ctx: &str) -> Result<()> {
 }
 
 fn validate_attach(attach: &EbpfAttach) -> Result<()> {
-    let (kind, target) = match attach {
-        EbpfAttach::Fentry { func } => ("fentry", func.as_str()),
-        EbpfAttach::Fexit { func } => ("fexit", func.as_str()),
-        EbpfAttach::RawTp { name } => ("raw_tp", name.as_str()),
-    };
+    match attach {
+        EbpfAttach::Fentry { func } => validate_kernel_target("fentry", func),
+        EbpfAttach::Fexit { func } => validate_kernel_target("fexit", func),
+        EbpfAttach::RawTp { name } => validate_kernel_target("raw_tp", name),
+        EbpfAttach::Uprobe { path, symbol } => validate_uprobe_target("uprobe", path, symbol),
+        EbpfAttach::Uretprobe { path, symbol } => {
+            validate_uprobe_target("uretprobe", path, symbol)
+        }
+    }
+}
+
+fn validate_kernel_target(kind: &str, target: &str) -> Result<()> {
     if target.is_empty()
         || target.contains('\0')
         || target.bytes().any(|b| b.is_ascii_whitespace() || b == b'/')
     {
         bail!("invalid {kind} attach target {target:?}");
+    }
+    Ok(())
+}
+
+fn validate_uprobe_target(kind: &str, path: &str, symbol: &str) -> Result<()> {
+    if !path.starts_with('/')
+        || path.len() < 2
+        || path.contains('\0')
+        || path.bytes().any(|b| b.is_ascii_whitespace() || b == b':')
+    {
+        bail!("invalid {kind} binary path {path:?} (must be an absolute path without ':')");
+    }
+    if symbol.is_empty()
+        || symbol.contains('\0')
+        || symbol.bytes().any(|b| b.is_ascii_whitespace())
+    {
+        bail!("invalid {kind} symbol {symbol:?}");
     }
     Ok(())
 }
@@ -234,6 +280,7 @@ fn validate_counter_name(name: &str) -> Result<()> {
 fn validate_expr(
     expr: &EbpfExpr,
     is_fexit: bool,
+    allow_ctx_args: bool,
     depth: usize,
     counters: &mut BTreeSet<String>,
 ) -> Result<()> {
@@ -249,6 +296,9 @@ fn validate_expr(
             Ok(())
         }
         EbpfExpr::Arg { index } => {
+            if !allow_ctx_args {
+                bail!("arg({index}) is not supported on uprobe/uretprobe hooks");
+            }
             if *index > MAX_ARG_INDEX {
                 bail!("arg({index}) out of range (supported: 0..={MAX_ARG_INDEX})");
             }
@@ -260,8 +310,8 @@ fn validate_expr(
             Ok(())
         }
         EbpfExpr::Bin { lhs, rhs, .. } => {
-            validate_expr(lhs, is_fexit, depth + 1, counters)?;
-            validate_expr(rhs, is_fexit, depth + 1, counters)
+            validate_expr(lhs, is_fexit, allow_ctx_args, depth + 1, counters)?;
+            validate_expr(rhs, is_fexit, allow_ctx_args, depth + 1, counters)
         }
     }
 }
@@ -269,6 +319,7 @@ fn validate_expr(
 fn validate_cond(
     cond: &EbpfCond,
     is_fexit: bool,
+    allow_ctx_args: bool,
     tracked: &mut BTreeSet<String>,
     counters: &mut BTreeSet<String>,
 ) -> Result<()> {
@@ -283,37 +334,42 @@ fn validate_cond(
             validate_comm_name(name, "comm filter")
         }
         EbpfCond::Cmp { lhs, rhs, .. } => {
-            validate_expr(lhs, is_fexit, 0, counters)?;
-            validate_expr(rhs, is_fexit, 0, counters)
+            validate_expr(lhs, is_fexit, allow_ctx_args, 0, counters)?;
+            validate_expr(rhs, is_fexit, allow_ctx_args, 0, counters)
         }
         EbpfCond::And { conds } | EbpfCond::Or { conds } => {
             for c in conds {
-                validate_cond(c, is_fexit, tracked, counters)?;
+                validate_cond(c, is_fexit, allow_ctx_args, tracked, counters)?;
             }
             Ok(())
         }
-        EbpfCond::Not { cond } => validate_cond(cond, is_fexit, tracked, counters),
+        EbpfCond::Not { cond } => validate_cond(cond, is_fexit, allow_ctx_args, tracked, counters),
     }
 }
 
 fn validate_stmts(
     stmts: &[EbpfStmt],
+    default_probe: &str,
     is_fexit: bool,
+    allow_ctx_args: bool,
     tracked: &mut BTreeSet<String>,
     counters: &mut BTreeSet<String>,
 ) -> Result<()> {
     for stmt in stmts {
         match stmt {
-            EbpfStmt::Probe { name } => validate_probe_name(name)?,
+            EbpfStmt::Probe { name } => {
+                let effective = if name.is_empty() { default_probe } else { name };
+                validate_probe_name(effective)?;
+            }
             EbpfStmt::ProbeMax { name, value } => {
                 validate_probe_name(name)?;
-                validate_expr(value, is_fexit, 0, counters)?;
+                validate_expr(value, is_fexit, allow_ctx_args, 0, counters)?;
             }
             EbpfStmt::StateSet { slot, value } => {
                 if *slot >= MAX_STATE_SLOTS {
                     bail!("state_set slot {slot} out of range (must be 0..{MAX_STATE_SLOTS})");
                 }
-                validate_expr(value, is_fexit, 0, counters)?;
+                validate_expr(value, is_fexit, allow_ctx_args, 0, counters)?;
             }
             EbpfStmt::StateClear { slot } => {
                 if *slot >= MAX_STATE_SLOTS {
@@ -336,7 +392,7 @@ fn validate_stmts(
                     }
                     validate_snprintf_format(msg, args.len())?;
                     for arg in args {
-                        validate_expr(arg, is_fexit, 0, counters)?;
+                        validate_expr(arg, is_fexit, allow_ctx_args, 0, counters)?;
                     }
                 }
             }
@@ -350,16 +406,30 @@ fn validate_stmts(
             EbpfStmt::Set { counter, value } => {
                 validate_counter_name(counter)?;
                 counters.insert(counter.clone());
-                validate_expr(value, is_fexit, 0, counters)?;
+                validate_expr(value, is_fexit, allow_ctx_args, 0, counters)?;
             }
             EbpfStmt::When {
                 cond,
                 then_ops,
                 else_ops,
             } => {
-                validate_cond(cond, is_fexit, tracked, counters)?;
-                validate_stmts(then_ops, is_fexit, tracked, counters)?;
-                validate_stmts(else_ops, is_fexit, tracked, counters)?;
+                validate_cond(cond, is_fexit, allow_ctx_args, tracked, counters)?;
+                validate_stmts(
+                    then_ops,
+                    default_probe,
+                    is_fexit,
+                    allow_ctx_args,
+                    tracked,
+                    counters,
+                )?;
+                validate_stmts(
+                    else_ops,
+                    default_probe,
+                    is_fexit,
+                    allow_ctx_args,
+                    tracked,
+                    counters,
+                )?;
             }
         }
     }
@@ -742,6 +812,8 @@ fn emit_hook(hook: &EbpfHook, index: usize, layout: &mut Layout) -> Result<Compi
         EbpfAttach::Fentry { func } => format!("fentry/{func}"),
         EbpfAttach::Fexit { func } => format!("fexit/{func}"),
         EbpfAttach::RawTp { name } => format!("raw_tp/{name}"),
+        EbpfAttach::Uprobe { path, symbol } => format!("uprobe/{path}:{symbol}"),
+        EbpfAttach::Uretprobe { path, symbol } => format!("uretprobe/{path}:{symbol}"),
     };
     let func_name = format!("falsim_hook_{index}");
 
@@ -760,7 +832,14 @@ fn emit_hook(hook: &EbpfHook, index: usize, layout: &mut Layout) -> Result<Compi
         emit_jump_if_false(&mut a, filter, exit_lbl, layout);
     }
 
-    emit_stmts(&mut a, &hook.ops, exit_lbl, layout);
+    let default_probe = hook.attach.default_probe_name();
+    if hook.ops.is_empty() {
+        let off = layout.intern_str(default_probe);
+        a.load_rodata_ptr(1, off);
+        a.call_kfunc("bpf_falsim_probe");
+    } else {
+        emit_stmts(&mut a, &hook.ops, default_probe, exit_lbl, layout);
+    }
 
     a.bind(exit_lbl);
     a.mov64_imm(0, 0);
@@ -958,11 +1037,18 @@ fn emit_jump_if_true(a: &mut Asm, cond: &EbpfCond, on_true: Label, layout: &Layo
     }
 }
 
-fn emit_stmts(a: &mut Asm, stmts: &[EbpfStmt], exit_lbl: Label, layout: &mut Layout) {
+fn emit_stmts(
+    a: &mut Asm,
+    stmts: &[EbpfStmt],
+    default_probe: &str,
+    exit_lbl: Label,
+    layout: &mut Layout,
+) {
     for stmt in stmts {
         match stmt {
             EbpfStmt::Probe { name } => {
-                let off = layout.intern_str(name);
+                let effective = if name.is_empty() { default_probe } else { name };
+                let off = layout.intern_str(effective);
                 a.load_rodata_ptr(1, off);
                 a.call_kfunc("bpf_falsim_probe");
             }
@@ -1049,16 +1135,16 @@ fn emit_stmts(a: &mut Asm, stmts: &[EbpfStmt], exit_lbl: Label, layout: &mut Lay
                 if else_ops.is_empty() {
                     let after = a.new_label();
                     emit_jump_if_false(a, cond, after, layout);
-                    emit_stmts(a, then_ops, exit_lbl, layout);
+                    emit_stmts(a, then_ops, default_probe, exit_lbl, layout);
                     a.bind(after);
                 } else {
                     let else_lbl = a.new_label();
                     let after = a.new_label();
                     emit_jump_if_false(a, cond, else_lbl, layout);
-                    emit_stmts(a, then_ops, exit_lbl, layout);
+                    emit_stmts(a, then_ops, default_probe, exit_lbl, layout);
                     a.jmp(after);
                     a.bind(else_lbl);
-                    emit_stmts(a, else_ops, exit_lbl, layout);
+                    emit_stmts(a, else_ops, default_probe, exit_lbl, layout);
                     a.bind(after);
                 }
             }

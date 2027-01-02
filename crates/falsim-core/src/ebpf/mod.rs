@@ -363,4 +363,99 @@ mod tests {
         fake[18..20].copy_from_slice(&62u16.to_le_bytes());
         assert!(validate_raw_elf64(&fake).is_err());
     }
+
+    #[test]
+    fn uprobes_default_probe_names_and_reject_invalid_targets() {
+        let wal_save = "go.etcd.io/etcd/server/v3/wal.(*WAL).Save";
+        let prog = EbpfProgram::uprobes("/usr/local/bin/etcd", [wal_save]);
+        let elf_from_helper = compile_program(&prog).expect("compile uprobes helper");
+
+        // Omitting `ops` or leaving `Probe.name` empty compiles identically.
+        let prog_empty_ops = EbpfProgram {
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Uprobe {
+                    path: "/usr/local/bin/etcd".into(),
+                    symbol: wal_save.into(),
+                },
+                filter: None,
+                ops: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let elf_empty_ops = compile_program(&prog_empty_ops).expect("compile empty ops uprobe");
+        assert_eq!(elf_from_helper, elf_empty_ops);
+
+        let prog_empty_probe_name = EbpfProgram {
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Uprobe {
+                    path: "/usr/local/bin/etcd".into(),
+                    symbol: wal_save.into(),
+                },
+                filter: None,
+                ops: vec![EbpfStmt::Probe {
+                    name: String::new(),
+                }],
+            }],
+            ..Default::default()
+        };
+        let elf_empty_probe_name =
+            compile_program(&prog_empty_probe_name).expect("compile empty probe name uprobe");
+        assert_eq!(elf_from_helper, elf_empty_probe_name);
+
+        let section = format!("uprobe//usr/local/bin/etcd:{wal_save}");
+        assert!(
+            elf_from_helper
+                .windows(section.len())
+                .any(|w| w == section.as_bytes()),
+            "expected ELF to contain uprobe section {section:?}"
+        );
+        assert!(
+            elf_from_helper
+                .windows(wal_save.len())
+                .any(|w| w == wal_save.as_bytes()),
+            "expected ELF .rodata to contain default probe name {wal_save:?}"
+        );
+
+        // Reject relative paths, colon-containing paths, empty symbols, and ctx args.
+        for bad_attach in [
+            EbpfAttach::Uprobe {
+                path: "relative/bin".into(),
+                symbol: "fn_a".into(),
+            },
+            EbpfAttach::Uprobe {
+                path: "/bad:path".into(),
+                symbol: "fn_a".into(),
+            },
+            EbpfAttach::Uprobe {
+                path: "/bin/app".into(),
+                symbol: String::new(),
+            },
+        ] {
+            let bad = EbpfProgram {
+                hooks: vec![EbpfHook {
+                    attach: bad_attach,
+                    filter: None,
+                    ops: Vec::new(),
+                }],
+                ..Default::default()
+            };
+            assert!(compile_program(&bad).is_err());
+        }
+
+        let bad_arg = EbpfProgram {
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Uprobe {
+                    path: "/bin/app".into(),
+                    symbol: "fn_a".into(),
+                },
+                filter: None,
+                ops: vec![EbpfStmt::ProbeMax {
+                    name: "m".into(),
+                    value: EbpfExpr::Arg { index: 0 },
+                }],
+            }],
+            ..Default::default()
+        };
+        assert!(compile_program(&bad_arg).is_err());
+    }
 }
