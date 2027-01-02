@@ -785,196 +785,13 @@ struct SessionCheckpoint {
     branch: SessionBranchState,
 }
 
-#[cfg(test)]
-pub(crate) const SAVED_SNAP_MAGIC: &[u8; 8] = b"flcsnap\0";
-#[cfg(test)]
-const SAVED_SNAP_VERSION_V3: u32 = 3;
-#[cfg(test)]
-pub(crate) const SAVED_SNAP_VERSION_V4: u32 = 4;
-#[cfg(test)]
-const SAVED_SNAP_VERSION_V7: u32 = 7;
-#[cfg(test)]
-const SAVED_SNAP_VERSION_V8: u32 = 8;
-/// 3: pre-CoW-disk snapshot bincode. 4: CoW-disk snapshot bincode, before
-/// coverage. 7: CoW-disk snapshot bincode followed by each keyframe's nodes'
-/// coverage carried from earlier boots in the v3 coverage layout. 8: v7
-/// followed by per-keyframe optional JSON-encoded `NetSwitchConfig` so active
-/// branch network settings survive snapshot export/reopen. Version 18 includes
-/// device and session state. Versions 9 through 17 used a retired device layout.
-#[allow(
-    dead_code,
-    reason = "legacy saved snapshot version tracked by tools/format-freeze.py"
-)]
-const SAVED_SNAP_VERSION: u32 = 18;
-
-/// Guest reports and parked fork requests stored alongside [`SavedClusterSnapshot`].
-#[cfg(test)]
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-struct SavedSessionControlExtension {
-    guest_reports_json: String,
-    pending_guest_fork: Vec<ControlSignal>,
-}
-
-/// Legacy bincode saved cluster snapshot representation (retained for unit
-/// format tests; live cluster snapshots use SQLite + sibling `.chunks/`).
-#[cfg(test)]
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
-pub(crate) struct SavedClusterSnapshot {
-    /// JSON-encoded `ClusterManifest` (`ClusterManifest` contains `serde_json::Value`,
-    /// which requires a self-describing format rather than bincode).
-    pub(crate) manifest_json: String,
-    pub(crate) keyframes: Vec<ClusterKeyframe>,
-    pub(crate) node_encoders: Vec<NodeEncoders>,
-    pub(crate) node_kf_parents: Vec<Option<u64>>,
-    pub(crate) node_kf_boots: Vec<u32>,
-    pub(crate) next_kf_ns: u64,
-    /// JSON-encoded `Vec<ScheduledFault>` (`FaultKind` uses tagged serde).
-    pub(crate) recorded_faults_json: String,
-    pub(crate) node_records: Vec<Vec<(u64, Vec<u8>)>>,
-    /// JSON-encoded `Vec<NetEvent>` (`NetEvent` uses tagged serde).
-    pub(crate) net_events_json: String,
-    pub(crate) statuses: Vec<Option<i32>>,
-    pub(crate) buffers: Vec<NodeBuffers>,
-    pub(crate) signals: Vec<ControlSignal>,
-    pub(crate) consumed_signals: BTreeSet<u64>,
-    pub(crate) cluster_ns: u64,
-    pub(crate) cluster_step: u64,
-    #[serde(skip)]
-    pub(crate) guest_reports_json: Option<String>,
-    #[serde(skip)]
-    pub(crate) pending_guest_fork: Vec<ControlSignal>,
-}
-
-#[cfg(test)]
-fn encode_saved_snapshot(snap: &SavedClusterSnapshot) -> Result<Vec<u8>> {
-    let inc_exts: Vec<_> = snap
-        .keyframes
-        .iter()
-        .map(crate::cluster::extract_incarnation_ext)
-        .collect();
-    encode_snapshot_with_incarnations(snap, &inc_exts)
-}
-
-#[cfg(test)]
-fn encode_snapshot_with_incarnations(
-    snap: &SavedClusterSnapshot,
-    inc_exts: &[crate::cluster::ClusterIncarnationExtension],
-) -> Result<Vec<u8>> {
-    let mut out = SAVED_SNAP_MAGIC.to_vec();
-    out.extend_from_slice(&SAVED_SNAP_VERSION.to_le_bytes());
-    out.extend_from_slice(&bincode::serialize(snap)?);
-    let carries: Vec<_> = snap
-        .keyframes
-        .iter()
-        .map(crate::cluster::keyframe_carries)
-        .collect();
-    out.extend_from_slice(&bincode::serialize(&carries)?);
-    let switch_configs_json: Vec<Option<String>> = snap
-        .keyframes
-        .iter()
-        .map(|kf| {
-            kf.switch_config
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()
-        })
-        .collect::<std::result::Result<_, _>>()?;
-    out.extend_from_slice(&bincode::serialize(&switch_configs_json)?);
-    let virtio_exts: Vec<_> = snap
-        .keyframes
-        .iter()
-        .map(crate::cluster::extract_virtio_ext)
-        .collect();
-    out.extend_from_slice(&bincode::serialize(&virtio_exts)?);
-    let branch_exts: Vec<_> = snap
-        .keyframes
-        .iter()
-        .map(crate::cluster::extract_branch_ext)
-        .collect::<Result<_>>()?;
-    out.extend_from_slice(&bincode::serialize(&branch_exts)?);
-    let nested_exts: Vec<_> = snap
-        .keyframes
-        .iter()
-        .map(crate::cluster::extract_nested_state_ext)
-        .collect();
-    out.extend_from_slice(&bincode::serialize(&nested_exts)?);
-    let root_blk_exts: Vec<_> = snap
-        .keyframes
-        .iter()
-        .map(crate::cluster::extract_root_blk_ext)
-        .collect();
-    out.extend_from_slice(&bincode::serialize(&root_blk_exts)?);
-    out.extend_from_slice(&bincode::serialize(inc_exts)?);
-    let disk_fault_exts: Vec<_> = snap
-        .keyframes
-        .iter()
-        .map(crate::cluster::extract_disk_fault_ext)
-        .collect();
-    out.extend_from_slice(&bincode::serialize(&disk_fault_exts)?);
-    let control_ext = SavedSessionControlExtension {
-        guest_reports_json: snap
-            .guest_reports_json
-            .clone()
-            .unwrap_or_else(|| "[]".into()),
-        pending_guest_fork: snap.pending_guest_fork.clone(),
-    };
-    out.extend_from_slice(&bincode::serialize(&control_ext)?);
-    Ok(out)
-}
-
-#[cfg(test)]
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
-struct LegacySavedClusterSnapshotV3 {
-    manifest_json: String,
-    keyframes: Vec<crate::cluster::LegacyClusterKeyframeV3>,
-    node_encoders: Vec<NodeEncoders>,
-    node_kf_parents: Vec<Option<u64>>,
-    node_kf_boots: Vec<u32>,
-    next_kf_ns: u64,
-    recorded_faults_json: String,
-    node_records: Vec<Vec<(u64, Vec<u8>)>>,
-    net_events_json: String,
-    statuses: Vec<Option<i32>>,
-    buffers: Vec<NodeBuffers>,
-    signals: Vec<ControlSignal>,
-    consumed_signals: BTreeSet<u64>,
-    #[allow(dead_code, reason = "wire field in legacy v3 bincode layout")]
-    cluster_ns: u64,
-    #[allow(dead_code, reason = "wire field in legacy v3 bincode layout")]
-    cluster_step: u64,
-}
-
-enum DecodedSavedKeyframes {
-    Current(Vec<ClusterKeyframe>),
-    #[cfg(test)]
-    LegacyV3(Vec<crate::cluster::LegacyClusterKeyframeV3>),
-}
-
-impl DecodedSavedKeyframes {
-    fn current_slice(&self) -> &[ClusterKeyframe] {
-        match self {
-            Self::Current(kfs) => kfs,
-            #[cfg(test)]
-            Self::LegacyV3(_) => unreachable!("sqlite snapshots only store current keyframes"),
-        }
-    }
-
-    fn into_current(self) -> Vec<ClusterKeyframe> {
-        match self {
-            Self::Current(kfs) => kfs,
-            #[cfg(test)]
-            Self::LegacyV3(_) => unreachable!("sqlite snapshots only store current keyframes"),
-        }
-    }
-}
-
 /// Single authoritative parsed-and-validated saved cluster snapshot shared by
 /// [`ClusterSession::start_from_snapshot`] and
-/// [`decode_saved_snapshot_live_assets`] (`falsim gc`) (#1356, #1357).
+/// [`decode_saved_snapshot_file_live_assets`] (`falsim gc`) (#1356, #1357).
 struct ValidatedSavedSnapshot {
     manifest: falsim_trace::cluster::ClusterManifest,
     manifest_images: Vec<PathBuf>,
-    keyframes: DecodedSavedKeyframes,
+    keyframes: Vec<ClusterKeyframe>,
     node_encoders: Vec<NodeEncoders>,
     node_kf_parents: Vec<Option<u64>>,
     node_kf_boots: Vec<u32>,
@@ -992,8 +809,7 @@ struct ValidatedSavedSnapshot {
     guest_ltl: crate::guest_ltl::GuestLtlTracker,
 }
 
-/// Ready-to-restore saved snapshot with any legacy v3 inline disk blocks
-/// already migrated into the content-addressed page store.
+/// Ready-to-restore saved snapshot.
 #[derive(Clone)]
 pub(crate) struct DecodedSavedSnapshot {
     images: std::sync::Arc<falsim_vmm::memory::ForkImages>,
@@ -1028,7 +844,7 @@ fn check_node_vec_len(field: &str, actual: usize, expected: usize) -> Result<()>
 
 struct RawSavedSnapshot {
     manifest_json: String,
-    keyframes: DecodedSavedKeyframes,
+    keyframes: Vec<ClusterKeyframe>,
     node_encoders: Vec<NodeEncoders>,
     node_kf_parents: Vec<Option<u64>>,
     node_kf_boots: Vec<u32>,
@@ -1064,39 +880,19 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
         .context("decoding network events from saved snapshot")?;
 
     let node_count = manifest.nodes.len();
-    match &raw.keyframes {
-        DecodedSavedKeyframes::Current(kfs) => {
-            if kfs.is_empty() {
-                bail!("saved cluster snapshot contains no keyframes");
-            }
-            for (idx, kf) in kfs.iter().enumerate() {
-                if kf.nodes.len() != node_count {
-                    bail!(
-                        "saved cluster snapshot keyframe {idx} has {} nodes, manifest has {node_count}",
-                        kf.nodes.len()
-                    );
-                }
-                crate::cluster::validate_keyframe(kf)?;
-            }
-            crate::cluster::validate_cluster_keyframe_ram(kfs, &manifest)?;
-        }
-        #[cfg(test)]
-        DecodedSavedKeyframes::LegacyV3(kfs) => {
-            if kfs.is_empty() {
-                bail!("saved cluster snapshot contains no keyframes");
-            }
-            for (idx, kf) in kfs.iter().enumerate() {
-                if kf.nodes.len() != node_count {
-                    bail!(
-                        "saved cluster snapshot keyframe {idx} has {} nodes, manifest has {node_count}",
-                        kf.nodes.len()
-                    );
-                }
-                crate::cluster::validate_v3_keyframe(kf)?;
-            }
-            crate::cluster::validate_v3_cluster_keyframe_ram(kfs, &manifest)?;
-        }
+    if raw.keyframes.is_empty() {
+        bail!("saved cluster snapshot contains no keyframes");
     }
+    for (idx, kf) in raw.keyframes.iter().enumerate() {
+        if kf.nodes.len() != node_count {
+            bail!(
+                "saved cluster snapshot keyframe {idx} has {} nodes, manifest has {node_count}",
+                kf.nodes.len()
+            );
+        }
+        crate::cluster::validate_keyframe(kf)?;
+    }
+    crate::cluster::validate_cluster_keyframe_ram(&raw.keyframes, &manifest)?;
 
     check_node_vec_len("node_encoders", raw.node_encoders.len(), node_count)?;
     check_node_vec_len("node_kf_parents", raw.node_kf_parents.len(), node_count)?;
@@ -1151,331 +947,6 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
     })
 }
 
-/// Legacy bincode saved snapshot decoder (kept for unit format tests).
-#[cfg(test)]
-fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnapshot> {
-    let hdr = SAVED_SNAP_MAGIC.len() + 4;
-    if bytes.len() < hdr || &bytes[..SAVED_SNAP_MAGIC.len()] != SAVED_SNAP_MAGIC {
-        bail!("not a valid falsim cluster snapshot file");
-    }
-    let version = u32::from_le_bytes(
-        bytes[SAVED_SNAP_MAGIC.len()..hdr]
-            .try_into()
-            .expect("four bytes"),
-    );
-    let raw = match version {
-        SAVED_SNAP_VERSION => {
-            let mut rest = &bytes[hdr..];
-            let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Vec<Option<Box<falsim_vmm::coverage::Coverage>>>> =
-                bincode::deserialize_from(&mut rest)?;
-            let switch_configs_json: Vec<Option<String>> = bincode::deserialize_from(&mut rest)?;
-            let virtio_exts: Vec<crate::cluster::ClusterVirtioExtension> =
-                bincode::deserialize_from(&mut rest)?;
-            let branch_exts: Vec<crate::cluster::ClusterBranchExtension> =
-                bincode::deserialize_from(&mut rest)?;
-            let nested_exts: Vec<crate::cluster::ClusterNestedStateExtension> =
-                bincode::deserialize_from(&mut rest)?;
-            let root_blk_exts: Vec<crate::cluster::ClusterRootBlkExtension> =
-                bincode::deserialize_from(&mut rest)?;
-            let inc_exts: Vec<crate::cluster::ClusterIncarnationExtension> =
-                bincode::deserialize_from(&mut rest)?;
-            let disk_fault_exts: Vec<crate::cluster::ClusterDiskFaultExtension> =
-                bincode::deserialize_from(&mut rest)?;
-            let control_ext: SavedSessionControlExtension =
-                crate::cluster::bincode_deserialize_exact(rest)?;
-            if carries.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries coverage for {} keyframes, has {}",
-                    carries.len(),
-                    snap.keyframes.len()
-                );
-            }
-            if switch_configs_json.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries switch_config for {} keyframes, has {}",
-                    switch_configs_json.len(),
-                    snap.keyframes.len()
-                );
-            }
-            if virtio_exts.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries VirtIO extensions for {} keyframes, has {}",
-                    virtio_exts.len(),
-                    snap.keyframes.len()
-                );
-            }
-            if branch_exts.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries branch extensions for {} keyframes, has {}",
-                    branch_exts.len(),
-                    snap.keyframes.len()
-                );
-            }
-            if nested_exts.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries nested-state extensions for {} keyframes, has {}",
-                    nested_exts.len(),
-                    snap.keyframes.len()
-                );
-            }
-            if root_blk_exts.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries root-blk extensions for {} keyframes, has {}",
-                    root_blk_exts.len(),
-                    snap.keyframes.len()
-                );
-            }
-            if inc_exts.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries incarnation extensions for {} keyframes, has {}",
-                    inc_exts.len(),
-                    snap.keyframes.len()
-                );
-            }
-            if disk_fault_exts.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries disk-fault extensions for {} keyframes, has {}",
-                    disk_fault_exts.len(),
-                    snap.keyframes.len()
-                );
-            }
-            for (idx, ((((kf, c), sc_json), vext), bext)) in snap
-                .keyframes
-                .iter_mut()
-                .zip(carries)
-                .zip(switch_configs_json)
-                .zip(virtio_exts)
-                .zip(branch_exts)
-                .enumerate()
-            {
-                crate::cluster::restore_carries(kf, c)?;
-                kf.switch_config = sc_json
-                    .map(|json| {
-                        serde_json::from_str(&json)
-                            .context("decoding switch_config from saved cluster snapshot")
-                    })
-                    .transpose()?;
-                crate::cluster::restore_virtio_ext(kf, vext)?;
-                crate::cluster::restore_branch_ext(kf, bext)?;
-                crate::cluster::restore_nested_state_ext(kf, nested_exts[idx].clone())?;
-                crate::cluster::restore_root_blk_ext(kf, root_blk_exts[idx].clone())?;
-                crate::cluster::restore_incarnation_ext(kf, inc_exts[idx].clone())?;
-                crate::cluster::restore_disk_fault_ext(kf, disk_fault_exts[idx].clone())?;
-            }
-            RawSavedSnapshot {
-                manifest_json: snap.manifest_json,
-                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
-                node_encoders: snap.node_encoders,
-                node_kf_parents: snap.node_kf_parents,
-                node_kf_boots: snap.node_kf_boots,
-                next_kf_ns: snap.next_kf_ns,
-                recorded_faults_json: snap.recorded_faults_json,
-                node_records: snap.node_records,
-                net_events_json: snap.net_events_json,
-                statuses: snap.statuses,
-                buffers: snap.buffers,
-                signals: snap.signals,
-                consumed_signals: snap.consumed_signals,
-                guest_reports_json: Some(control_ext.guest_reports_json),
-                pending_guest_fork: control_ext.pending_guest_fork,
-                guest_feed: SavedGuestFeed::default(),
-            }
-        }
-        SAVED_SNAP_VERSION_V8 => {
-            let mut rest = &bytes[hdr..];
-            let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
-            let legacy_carries: Vec<Vec<Option<Box<falsim_vmm::coverage::LegacyCoverageV11>>>> =
-                bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Vec<Option<Box<falsim_vmm::coverage::Coverage>>>> = legacy_carries
-                .into_iter()
-                .map(crate::cluster::convert_legacy_carries)
-                .collect();
-            let switch_configs_json: Vec<Option<String>> =
-                crate::cluster::bincode_deserialize_exact(rest)?;
-            if carries.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries coverage for {} keyframes, has {}",
-                    carries.len(),
-                    snap.keyframes.len()
-                );
-            }
-            if switch_configs_json.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries switch_config for {} keyframes, has {}",
-                    switch_configs_json.len(),
-                    snap.keyframes.len()
-                );
-            }
-            for ((kf, c), sc_json) in snap
-                .keyframes
-                .iter_mut()
-                .zip(carries)
-                .zip(switch_configs_json)
-            {
-                crate::cluster::restore_carries(kf, c)?;
-                kf.switch_config = sc_json
-                    .map(|json| {
-                        serde_json::from_str(&json)
-                            .context("decoding switch_config from saved cluster snapshot")
-                    })
-                    .transpose()?;
-            }
-            RawSavedSnapshot {
-                manifest_json: snap.manifest_json,
-                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
-                node_encoders: snap.node_encoders,
-                node_kf_parents: snap.node_kf_parents,
-                node_kf_boots: snap.node_kf_boots,
-                next_kf_ns: snap.next_kf_ns,
-                recorded_faults_json: snap.recorded_faults_json,
-                node_records: snap.node_records,
-                net_events_json: snap.net_events_json,
-                statuses: snap.statuses,
-                buffers: snap.buffers,
-                signals: snap.signals,
-                consumed_signals: snap.consumed_signals,
-                guest_reports_json: None,
-                pending_guest_fork: Vec::new(),
-                guest_feed: SavedGuestFeed::default(),
-            }
-        }
-        SAVED_SNAP_VERSION_V7 => {
-            let mut rest = &bytes[hdr..];
-            let mut snap: SavedClusterSnapshot = bincode::deserialize_from(&mut rest)?;
-            let legacy_carries: Vec<Vec<Option<Box<falsim_vmm::coverage::LegacyCoverageV11>>>> =
-                crate::cluster::bincode_deserialize_exact(rest)?;
-            let carries: Vec<Vec<Option<Box<falsim_vmm::coverage::Coverage>>>> = legacy_carries
-                .into_iter()
-                .map(crate::cluster::convert_legacy_carries)
-                .collect();
-            if carries.len() != snap.keyframes.len() {
-                bail!(
-                    "cluster snapshot carries coverage for {} keyframes, has {}",
-                    carries.len(),
-                    snap.keyframes.len()
-                );
-            }
-            for (kf, c) in snap.keyframes.iter_mut().zip(carries) {
-                crate::cluster::restore_carries(kf, c)?;
-            }
-            RawSavedSnapshot {
-                manifest_json: snap.manifest_json,
-                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
-                node_encoders: snap.node_encoders,
-                node_kf_parents: snap.node_kf_parents,
-                node_kf_boots: snap.node_kf_boots,
-                next_kf_ns: snap.next_kf_ns,
-                recorded_faults_json: snap.recorded_faults_json,
-                node_records: snap.node_records,
-                net_events_json: snap.net_events_json,
-                statuses: snap.statuses,
-                buffers: snap.buffers,
-                signals: snap.signals,
-                consumed_signals: snap.consumed_signals,
-                guest_reports_json: None,
-                pending_guest_fork: Vec::new(),
-                guest_feed: SavedGuestFeed::default(),
-            }
-        }
-        SAVED_SNAP_VERSION_V4 => {
-            let snap: SavedClusterSnapshot =
-                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
-            RawSavedSnapshot {
-                manifest_json: snap.manifest_json,
-                keyframes: DecodedSavedKeyframes::Current(snap.keyframes),
-                node_encoders: snap.node_encoders,
-                node_kf_parents: snap.node_kf_parents,
-                node_kf_boots: snap.node_kf_boots,
-                next_kf_ns: snap.next_kf_ns,
-                recorded_faults_json: snap.recorded_faults_json,
-                node_records: snap.node_records,
-                net_events_json: snap.net_events_json,
-                statuses: snap.statuses,
-                buffers: snap.buffers,
-                signals: snap.signals,
-                consumed_signals: snap.consumed_signals,
-                guest_reports_json: None,
-                pending_guest_fork: Vec::new(),
-                guest_feed: SavedGuestFeed::default(),
-            }
-        }
-        SAVED_SNAP_VERSION_V3 => {
-            let legacy: LegacySavedClusterSnapshotV3 =
-                crate::cluster::bincode_deserialize_exact(&bytes[hdr..])?;
-            RawSavedSnapshot {
-                manifest_json: legacy.manifest_json,
-                keyframes: DecodedSavedKeyframes::LegacyV3(legacy.keyframes),
-                node_encoders: legacy.node_encoders,
-                node_kf_parents: legacy.node_kf_parents,
-                node_kf_boots: legacy.node_kf_boots,
-                next_kf_ns: legacy.next_kf_ns,
-                recorded_faults_json: legacy.recorded_faults_json,
-                node_records: legacy.node_records,
-                net_events_json: legacy.net_events_json,
-                statuses: legacy.statuses,
-                buffers: legacy.buffers,
-                signals: legacy.signals,
-                consumed_signals: legacy.consumed_signals,
-                guest_reports_json: None,
-                pending_guest_fork: Vec::new(),
-                guest_feed: SavedGuestFeed::default(),
-            }
-        }
-        v if v > SAVED_SNAP_VERSION => {
-            return Err(crate::cluster::NewerFormatVersionError {
-                kind: "cluster snapshot",
-                found: v,
-                max_supported: SAVED_SNAP_VERSION,
-            }
-            .into());
-        }
-        _ => {
-            bail!("unsupported cluster snapshot version {version} (expected {SAVED_SNAP_VERSION})")
-        }
-    };
-    validate_saved_snapshot_fields(raw)
-}
-
-#[cfg(test)]
-fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSavedSnapshot> {
-    let validated = parse_and_validate_saved_snapshot(bytes)?;
-    let mut keyframes = match validated.keyframes {
-        DecodedSavedKeyframes::Current(kfs) => kfs,
-        DecodedSavedKeyframes::LegacyV3(legacy) => {
-            let mut kfs = Vec::with_capacity(legacy.len());
-            for lckf in legacy {
-                kfs.push(crate::cluster::convert_v3_keyframe(lckf, Some(store))?);
-            }
-            kfs
-        }
-    };
-    for ckf in &mut keyframes {
-        crate::cluster::hydrate_node_monitor_idle(ckf);
-    }
-    Ok(DecodedSavedSnapshot {
-        images: Default::default(),
-        fingerprint: None,
-        manifest: validated.manifest,
-        keyframes,
-        node_encoders: validated.node_encoders,
-        node_kf_parents: validated.node_kf_parents,
-        node_kf_boots: validated.node_kf_boots,
-        next_kf_ns: validated.next_kf_ns,
-        recorded_faults: validated.recorded_faults,
-        node_records: validated.node_records,
-        net_events: validated.net_events,
-        statuses: validated.statuses,
-        buffers: validated.buffers,
-        signals: validated.signals,
-        consumed_signals: validated.consumed_signals,
-        guest_reports: validated.guest_reports,
-        pending_guest_fork: validated.pending_guest_fork,
-        sim_events: validated.sim_events,
-        guest_ltl: validated.guest_ltl,
-    })
-}
-
 /// Session-level state stored in the `snapshots` table (`kind = 'saved_snapshot'`)
 /// of an exported cluster snapshot or shared fork-tree SQLite database.
 ///
@@ -1485,7 +956,6 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSaved
 /// `chunks/` store.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedSessionState {
-    #[serde(default)]
     manifest_json: Option<String>,
     node_encoders: Vec<NodeEncoders>,
     node_kf_parents: Vec<Option<u64>>,
@@ -1498,6 +968,8 @@ struct SavedSessionState {
     consumed_signals: BTreeSet<u64>,
     guest_reports_json: String,
     pending_guest_fork: Vec<ControlSignal>,
+    sim_events_json: String,
+    guest_ltl_json: String,
 }
 
 /// Event feed and guest monitor registrations, so a restored guest keeps its
@@ -1508,39 +980,17 @@ struct SavedGuestFeed {
     guest_ltl: crate::guest_ltl::GuestLtlTracker,
 }
 
-/// Leading byte of a session state that carries a [`SavedGuestFeed`]. Older
-/// payloads start with the `manifest_json` option tag, which is 0 or 1, and
-/// older readers reject this byte as an invalid tag.
-const SESSION_STATE_WITH_FEED: u8 = 2;
-
-fn encode_session_state(
-    state: &SavedSessionState,
-    sim_events: &crate::guest_ltl::SimEventLog,
-    guest_ltl: &crate::guest_ltl::GuestLtlTracker,
-) -> Result<Vec<u8>> {
-    let mut out = vec![SESSION_STATE_WITH_FEED];
-    bincode::serialize_into(&mut out, state)?;
-    bincode::serialize_into(
-        &mut out,
-        &(
-            serde_json::to_string(sim_events)?,
-            serde_json::to_string(guest_ltl)?,
-        ),
-    )?;
-    Ok(out)
+fn encode_session_state(state: &SavedSessionState) -> Result<Vec<u8>> {
+    Ok(bincode::serialize(state)?)
 }
 
 fn decode_session_state(payload: &[u8]) -> Result<(SavedSessionState, SavedGuestFeed)> {
-    let Some((&SESSION_STATE_WITH_FEED, mut rest)) = payload.split_first() else {
-        let state = crate::cluster::bincode_deserialize_exact(payload)?;
-        return Ok((state, SavedGuestFeed::default()));
-    };
-    let state: SavedSessionState = bincode::deserialize_from(&mut rest)?;
-    let (sim_events, guest_ltl): (String, String) =
-        crate::cluster::bincode_deserialize_exact(rest)?;
+    let state: SavedSessionState = crate::cluster::bincode_deserialize_exact(payload)?;
     let feed = SavedGuestFeed {
-        sim_events: serde_json::from_str(&sim_events).context("decoding saved event feed")?,
-        guest_ltl: serde_json::from_str(&guest_ltl).context("decoding saved guest monitors")?,
+        sim_events: serde_json::from_str(&state.sim_events_json)
+            .context("decoding saved event feed")?,
+        guest_ltl: serde_json::from_str(&state.guest_ltl_json)
+            .context("decoding saved guest monitors")?,
     };
     Ok((state, feed))
 }
@@ -1615,7 +1065,7 @@ fn parse_and_validate_saved_snapshot_sqlite(
 
     let raw = RawSavedSnapshot {
         manifest_json,
-        keyframes: DecodedSavedKeyframes::Current(keyframes),
+        keyframes,
         node_encoders: state.node_encoders,
         node_kf_parents: state.node_kf_parents,
         node_kf_boots: state.node_kf_boots,
@@ -1632,16 +1082,11 @@ fn parse_and_validate_saved_snapshot_sqlite(
         guest_feed,
     };
     let validated = validate_saved_snapshot_fields(raw)?;
-    crate::cluster::visit_sources(
-        path,
-        &validated.manifest,
-        validated.keyframes.current_slice(),
-        None,
-    )?;
+    crate::cluster::visit_sources(path, &validated.manifest, &validated.keyframes, None)?;
 
     let mut page_hashes = Vec::new();
     let mut images = validated.manifest_images.clone();
-    for ckf in validated.keyframes.current_slice() {
+    for ckf in &validated.keyframes {
         crate::cluster::collect_keyframe_live_assets(ckf, &mut page_hashes, &mut images)?;
     }
     if verify_chunks {
@@ -1763,7 +1208,7 @@ pub(crate) fn read_tree_snapshot(
     }
     let raw = RawSavedSnapshot {
         manifest_json,
-        keyframes: DecodedSavedKeyframes::Current(keyframes),
+        keyframes,
         node_encoders: state.node_encoders,
         node_kf_parents: state.node_kf_parents,
         node_kf_boots: state.node_kf_boots,
@@ -1780,13 +1225,9 @@ pub(crate) fn read_tree_snapshot(
         guest_feed,
     };
     let validated = validate_saved_snapshot_fields(raw).context(payload)?;
-    crate::cluster::check_source_roots(
-        db.path(),
-        &validated.manifest,
-        validated.keyframes.current_slice(),
-    )
-    .context(payload)?;
-    let mut keyframes = validated.keyframes.into_current();
+    crate::cluster::check_source_roots(db.path(), &validated.manifest, &validated.keyframes)
+        .context(payload)?;
+    let mut keyframes = validated.keyframes;
     for ckf in &mut keyframes {
         crate::cluster::hydrate_node_monitor_idle(ckf);
     }
@@ -1817,7 +1258,7 @@ fn decode_saved_snapshot_sqlite(path: &Path) -> Result<(DecodedSavedSnapshot, Op
     // Hot restore path skips the redundant per-hash pre-scan because
     // `Cluster::restore` loads every required page and fails closed if missing.
     let (validated, page_hashes, _images) = parse_and_validate_saved_snapshot_sqlite(path, false)?;
-    let mut keyframes = validated.keyframes.into_current();
+    let mut keyframes = validated.keyframes;
     for ckf in &mut keyframes {
         crate::cluster::hydrate_node_monitor_idle(ckf);
     }
@@ -1876,32 +1317,6 @@ pub(crate) fn decode_saved_snapshot_file_live_assets(
 ) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
     let (_validated, _page_hashes, images) = parse_and_validate_saved_snapshot_sqlite(path, true)?;
     Ok((Vec::new(), images))
-}
-
-/// Extracts all live store page hashes (guest RAM + disk blocks) and referenced
-/// image paths (`spec.image` + `disk_image` + `disk.base_image`) from a legacy
-/// bincode cluster snapshot buffer (kept for format tests).
-#[cfg(test)]
-pub(crate) fn decode_saved_snapshot_live_assets(
-    bytes: &[u8],
-) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
-    let validated = parse_and_validate_saved_snapshot(bytes)?;
-    let mut hashes = Vec::new();
-    let mut images = validated.manifest_images;
-    match &validated.keyframes {
-        DecodedSavedKeyframes::Current(kfs) => {
-            for ckf in kfs {
-                crate::cluster::collect_keyframe_live_assets(ckf, &mut hashes, &mut images)?;
-            }
-        }
-        #[cfg(test)]
-        DecodedSavedKeyframes::LegacyV3(kfs) => {
-            for ckf in kfs {
-                crate::cluster::collect_v3_keyframe_live_assets(ckf, &mut hashes);
-            }
-        }
-    }
-    Ok((hashes, images))
 }
 
 /// Per-node live snapshot returned by `status` / `advance`.
@@ -2262,57 +1677,6 @@ impl ClusterSession {
         Ok(())
     }
 
-    /// Recovers `disk_mounted` for every legacy v3..v14 keyframe in `keyframes`
-    /// (`!kf.has_disk_fault_ext`) from PID 1 `Mark::DiskMounted` / `Mark::Start`
-    /// records within each boot (`step_base..=step_base + kf.step`). This ensures
-    /// both live disks restored by `Cluster::restore` and any re-encoded v15
-    /// keyframes/recordings preserve exact mount provenance matching replay from
-    /// boot (#8340).
-    fn recover_legacy_disk_mounted(
-        keyframes: &mut [ClusterKeyframe],
-        node_records: &[Vec<(u64, Vec<u8>)>],
-    ) {
-        for kf in keyframes {
-            if kf.has_disk_fault_ext {
-                continue;
-            }
-            for (idx, node) in kf.nodes.iter_mut().enumerate() {
-                let Some(disk) = node.disk.as_mut() else {
-                    continue;
-                };
-                let Some(node_kf) = node.keyframe.as_ref() else {
-                    disk.disk_mounted = false;
-                    continue;
-                };
-                let Some(recs) = node_records.get(idx) else {
-                    continue;
-                };
-                let boot_start = node.step_base;
-                let boot_end = boot_start.saturating_add(node_kf.step);
-                let mounted = recs.iter().any(|(step, raw)| {
-                    if *step < boot_start || *step > boot_end {
-                        return false;
-                    }
-                    let Ok(ev) = Event::decode(*step, raw) else {
-                        return false;
-                    };
-                    if ev.pid != 1 {
-                        return false;
-                    }
-                    let EventKind::Mark { text } = &ev.kind else {
-                        return false;
-                    };
-                    matches!(
-                        text.as_str(),
-                        "falsim-disk-mounted" | "falsim-start" | "falsum-start"
-                    )
-                });
-                disk.disk_mounted = mounted;
-            }
-            kf.has_disk_fault_ext = true;
-        }
-    }
-
     /// Starts a new independent interactive cluster session directly from a
     /// saved SQLite snapshot produced by [`ClusterSession::save_snapshot`].
     ///
@@ -2325,8 +1689,7 @@ impl ClusterSession {
         keyframes_mode: Keyframes,
         echo: bool,
     ) -> Result<ClusterSession> {
-        let (mut saved, ancestor_store) = decode_saved_snapshot_sqlite(path)?;
-        Self::recover_legacy_disk_mounted(&mut saved.keyframes, &saved.node_records);
+        let (saved, ancestor_store) = decode_saved_snapshot_sqlite(path)?;
         let mut manifest = saved.manifest;
         let recorded_faults = saved.recorded_faults;
         let net_events = saved.net_events;
@@ -2460,8 +1823,7 @@ impl ClusterSession {
         echo: bool,
     ) -> Result<ClusterSession> {
         let lease = entry_lease(&home, &tree_dir)?;
-        let mut saved = decoded.clone();
-        Self::recover_legacy_disk_mounted(&mut saved.keyframes, &saved.node_records);
+        let saved = decoded.clone();
         let mut manifest = saved.manifest;
         let recorded_faults = saved.recorded_faults;
         let net_events = saved.net_events;
@@ -4368,8 +3730,10 @@ impl ClusterSession {
             consumed_signals: b.consumed_signals.clone(),
             guest_reports_json: serde_json::to_string(&b.guest_reports)?,
             pending_guest_fork: b.pending_guest_fork.iter().cloned().collect(),
+            sim_events_json: serde_json::to_string(&b.sim_events)?,
+            guest_ltl_json: serde_json::to_string(&b.guest_ltl)?,
         };
-        let state_bytes = encode_session_state(&state, &b.sim_events, &b.guest_ltl)?;
+        let state_bytes = encode_session_state(&state)?;
 
         {
             let mut db = SessionDb::create(&staged_db, "snapshot")?;
@@ -4528,8 +3892,10 @@ impl ClusterSession {
             consumed_signals: branch.consumed_signals.clone(),
             guest_reports_json: serde_json::to_string(&branch.guest_reports)?,
             pending_guest_fork: branch.pending_guest_fork.iter().cloned().collect(),
+            sim_events_json: serde_json::to_string(&branch.sim_events)?,
+            guest_ltl_json: serde_json::to_string(&branch.guest_ltl)?,
         };
-        let state_bytes = encode_session_state(&state, &branch.sim_events, &branch.guest_ltl)?;
+        let state_bytes = encode_session_state(&state)?;
 
         let encoded = branch
             .keyframes
@@ -5549,8 +4915,12 @@ pub(crate) fn test_encode_saved_session_state(node_count: usize, faults_json: &s
         consumed_signals: BTreeSet::new(),
         guest_reports_json: "[]".into(),
         pending_guest_fork: Vec::new(),
+        sim_events_json: serde_json::to_string(&crate::guest_ltl::SimEventLog::default())
+            .expect("serialize default SimEventLog"),
+        guest_ltl_json: serde_json::to_string(&crate::guest_ltl::GuestLtlTracker::default())
+            .expect("serialize default GuestLtlTracker"),
     };
-    bincode::serialize(&state).expect("serialize test SavedSessionState")
+    encode_session_state(&state).expect("serialize test SavedSessionState")
 }
 
 #[cfg(test)]
@@ -5586,13 +4956,7 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
             disk_image_hash: None,
             disk_mount: None,
             nested_kvm: false,
-            x86_nested_kvm: false,
-            x86_nested_phys_bits: None,
             coverage: true,
-            virtio_devices: true,
-            virtio_devices_v2: true,
-            fast_cluster_exits: false,
-            virtio_fast_path: false,
             fast_restart: false,
             root_blk: false,
             spec: Spec {
@@ -5617,7 +4981,6 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
                 clock: ClockSource::default(),
                 preemption: Preemption::default(),
                 extras: Extras::default(),
-                virtio_devices: false,
                 cmdline: "console=ttyS0".to_string(),
                 job: Job {
                     program: None,
@@ -5679,10 +5042,6 @@ pub(crate) fn test_cluster_manifest(node_names: &[&str]) -> falsim_trace::cluste
 #[cfg(test)]
 mod saved_snapshot_tests {
     use super::*;
-    use crate::cluster::{
-        LegacyClusterKeyframeV3, LegacyClusterNodeKeyframeV3, LegacyDiskSnapshotV3,
-        LegacyDiskStatsV3,
-    };
     use falsim_vmm::cluster::ClusterNodeKeyframe;
     use falsim_vmm::coverage::Coverage;
     use falsim_vmm::net::{NetSwitch, NetSwitchConfig};
@@ -5709,12 +5068,8 @@ mod saved_snapshot_tests {
         }
     }
 
-    fn sample_snapshot(nodes: Vec<ClusterNodeKeyframe>) -> SavedClusterSnapshot {
-        let n = nodes.len();
-        let node_names: Vec<String> = (0..n).map(|i| format!("n{i}")).collect();
-        let node_refs: Vec<&str> = node_names.iter().map(String::as_str).collect();
-        let manifest = test_cluster_manifest(&node_refs);
-        let kf = ClusterKeyframe {
+    fn sample_cluster_keyframe(nodes: Vec<ClusterNodeKeyframe>) -> ClusterKeyframe {
+        ClusterKeyframe {
             cluster_step: 1,
             cluster_ns: 10,
             parent: None,
@@ -5724,714 +5079,7 @@ mod saved_snapshot_tests {
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: true,
-        };
-        SavedClusterSnapshot {
-            manifest_json: serde_json::to_string(&manifest).expect("manifest json"),
-            keyframes: vec![kf],
-            node_encoders: vec![None; n],
-            node_kf_parents: vec![None; n],
-            node_kf_boots: vec![1; n],
-            next_kf_ns: 0,
-            recorded_faults_json: "[]".into(),
-            node_records: vec![Vec::new(); n],
-            net_events_json: "[]".into(),
-            statuses: vec![None; n],
-            buffers: vec![NodeBuffers::default(); n],
-            signals: Vec::new(),
-            consumed_signals: BTreeSet::new(),
-            cluster_ns: 10,
-            cluster_step: 1,
-            guest_reports_json: None,
-            pending_guest_fork: Vec::new(),
         }
-    }
-
-    fn encode_v3_saved_snapshot(snap: &LegacySavedClusterSnapshotV3) -> Vec<u8> {
-        let mut out = SAVED_SNAP_MAGIC.to_vec();
-        out.extend_from_slice(&SAVED_SNAP_VERSION_V3.to_le_bytes());
-        out.extend_from_slice(&bincode::serialize(snap).expect("serialize v3 snap"));
-        out
-    }
-
-    fn sample_v3_snapshot(disk: LegacyDiskSnapshotV3) -> LegacySavedClusterSnapshotV3 {
-        let manifest = test_cluster_manifest(&["n0"]);
-        let kf = LegacyClusterKeyframeV3 {
-            cluster_step: 1,
-            cluster_ns: 10,
-            parent: None,
-            switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
-            nodes: vec![LegacyClusterNodeKeyframeV3 {
-                keyframe: None,
-                idle: false,
-                net_rx_pending: false,
-                cluster_ns: 10,
-                boot_cluster_ns: 0,
-                local_base_ns: 0,
-                boot_count: 1,
-                step_base: 0,
-                exited: false,
-                paused: false,
-                clock_drift_ppm: None,
-                reset_switches_next: false,
-                reset_io_next: false,
-                disk: Some(disk),
-                pending_rx: Vec::new(),
-            }],
-        };
-        LegacySavedClusterSnapshotV3 {
-            manifest_json: serde_json::to_string(&manifest).expect("manifest json"),
-            keyframes: vec![kf],
-            node_encoders: vec![None],
-            node_kf_parents: vec![None],
-            node_kf_boots: vec![1],
-            next_kf_ns: 0,
-            recorded_faults_json: "[]".into(),
-            node_records: vec![Vec::new()],
-            net_events_json: "[]".into(),
-            statuses: vec![None],
-            buffers: vec![NodeBuffers::default()],
-            signals: Vec::new(),
-            consumed_signals: BTreeSet::new(),
-            cluster_ns: 10,
-            cluster_step: 1,
-        }
-    }
-
-    fn assert_both_reject(bytes: &[u8], store: &mut Store, label: &str) {
-        assert!(
-            decode_saved_snapshot(bytes, store).is_err(),
-            "restore must reject {label}"
-        );
-        assert!(
-            decode_saved_snapshot_live_assets(bytes).is_err(),
-            "gc must reject {label}"
-        );
-    }
-
-    #[test]
-    fn saved_snapshot_restore_and_gc_share_validation_and_fail_closed() {
-        let tmp = std::env::temp_dir().join(format!(
-            "falsim-snap-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&tmp).unwrap();
-        let mut store = Store::open(&tmp.join("pages")).unwrap();
-
-        let mut carry = Coverage::default();
-        carry.edges.insert(0x42, vec![1, 2]);
-        carry.syscalls.arch = falsim_vmm::coverage::SYSCALL_ARCH_X86_64;
-        carry
-            .syscalls
-            .entries
-            .insert(falsim_vmm::coverage::SyscallEntry {
-                nr: 257,
-                outcome: 0,
-                kind: falsim_vmm::coverage::SC_KIND_BASE,
-                val: 0,
-            });
-        let snap = sample_snapshot(vec![
-            sample_node_kf(Some(Box::new(carry.clone()))),
-            sample_node_kf(None),
-        ]);
-
-        // Check syscall coverage after a restore and a GC scan.
-        let good = encode_saved_snapshot(&snap).expect("encode v12");
-        let decoded = decode_saved_snapshot(&good, &mut store).expect("decode v12");
-        assert_eq!(
-            decoded.keyframes[0].nodes[0].coverage_carry.as_deref(),
-            Some(&carry)
-        );
-        assert_eq!(decoded.manifest.nodes.len(), 2);
-        decode_saved_snapshot_live_assets(&good).expect("gc accepts v12");
-
-        // Valid v4 (pre-coverage) decodes in both restore and GC.
-        let mut v4 = SAVED_SNAP_MAGIC.to_vec();
-        v4.extend_from_slice(&SAVED_SNAP_VERSION_V4.to_le_bytes());
-        v4.extend_from_slice(&bincode::serialize(&snap).expect("serialize v4"));
-        let decoded_v4 = decode_saved_snapshot(&v4, &mut store).expect("decode v4");
-        assert_eq!(decoded_v4.keyframes[0].nodes[0].coverage_carry, None);
-        decode_saved_snapshot_live_assets(&v4).expect("gc accepts v4");
-
-        // Valid v8 (pre-VirtIO extension) decodes in both restore and GC.
-        let mut legacy_manifest = test_cluster_manifest(&["n0", "n1"]);
-        for n in &mut legacy_manifest.nodes {
-            n.virtio_devices_v2 = false;
-        }
-        let mut legacy_snap = snap.clone();
-        legacy_snap.manifest_json =
-            serde_json::to_string(&legacy_manifest).expect("legacy manifest");
-        let mut v8 = SAVED_SNAP_MAGIC.to_vec();
-        v8.extend_from_slice(&SAVED_SNAP_VERSION_V8.to_le_bytes());
-        v8.extend_from_slice(&bincode::serialize(&legacy_snap).expect("serialize v8"));
-        let v8_carries: Vec<Vec<Option<Box<falsim_vmm::coverage::LegacyCoverageV11>>>> =
-            vec![vec![
-                Some(Box::new(falsim_vmm::coverage::LegacyCoverageV11 {
-                    edges: [(0x99, vec![3, 4])].into_iter().collect(),
-                    ..Default::default()
-                })),
-                None,
-            ]];
-        let v8_sc: Vec<Option<String>> = vec![None];
-        v8.extend_from_slice(&bincode::serialize(&v8_carries).expect("carries"));
-        v8.extend_from_slice(&bincode::serialize(&v8_sc).expect("sc"));
-        let decoded_v8 = decode_saved_snapshot(&v8, &mut store).expect("decode v8");
-        assert_eq!(decoded_v8.keyframes.len(), 1);
-        decode_saved_snapshot_live_assets(&v8).expect("gc accepts v8");
-
-        for version in 9u32..SAVED_SNAP_VERSION {
-            let mut old = good.clone();
-            old[SAVED_SNAP_MAGIC.len()..SAVED_SNAP_MAGIC.len() + 4]
-                .copy_from_slice(&version.to_le_bytes());
-            assert_both_reject(&old, &mut store, "retired device layout");
-        }
-
-        // Corrupt v10 VirtIO extension (cursor mismatch on virtio-rng) fails both restore and GC.
-        let mut bad_rng_snap = falsim_vmm::virtio_rng::VirtioRng::new([3u8; 32]).snapshot();
-        bad_rng_snap.queues[0].next_used = 1;
-        let mut corrupt_v10_kf = falsim_vmm::snapshot::Keyframe::default();
-        corrupt_v10_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
-            rng: Some(bad_rng_snap),
-            ..Default::default()
-        });
-        let mut corrupt_v10_snap = snap.clone();
-        corrupt_v10_snap.keyframes[0].nodes[0].keyframe = Some(corrupt_v10_kf);
-        let corrupt_v10_bytes =
-            encode_saved_snapshot(&corrupt_v10_snap).expect("encode corrupt v10");
-        assert_both_reject(
-            &corrupt_v10_bytes,
-            &mut store,
-            "v10 corrupt virtio-rng cursor mismatch",
-        );
-
-        // Manifest vs VirtIO topology mismatch: live v2 node missing console/rng fails both.
-        let mut missing_v2_snap = snap.clone();
-        missing_v2_snap.keyframes[0].nodes[0].keyframe =
-            Some(falsim_vmm::snapshot::Keyframe::default());
-        let missing_v2_bytes =
-            encode_saved_snapshot(&missing_v2_snap).expect("encode missing v2 devices");
-        assert_both_reject(
-            &missing_v2_bytes,
-            &mut store,
-            "v10 live v2 node missing console/rng",
-        );
-
-        // Manifest vs VirtIO topology mismatch: non-v2 node carrying v2 devices fails both.
-        let mut unexpected_v2_kf = falsim_vmm::snapshot::Keyframe::default();
-        unexpected_v2_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
-            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([5u8; 32]).snapshot()),
-            ..Default::default()
-        });
-        let mut unexpected_v2_snap = legacy_snap.clone();
-        unexpected_v2_snap.keyframes[0].nodes[0].keyframe = Some(unexpected_v2_kf);
-        let unexpected_v2_bytes =
-            encode_saved_snapshot(&unexpected_v2_snap).expect("encode unexpected v2 devices");
-        assert_both_reject(
-            &unexpected_v2_bytes,
-            &mut store,
-            "v10 non-v2 manifest carrying v2 devices",
-        );
-
-        // Unshipped v5 and v6 fail closed in both restore and GC.
-        for bad_ver in [5u32, 6u32] {
-            let mut raw = SAVED_SNAP_MAGIC.to_vec();
-            raw.extend_from_slice(&bad_ver.to_le_bytes());
-            raw.extend_from_slice(&bincode::serialize(&snap).expect("serialize"));
-            let carries: Vec<Vec<Option<Box<Coverage>>>> = vec![vec![None, None]];
-            raw.extend_from_slice(&bincode::serialize(&carries).expect("carries"));
-            assert_both_reject(&raw, &mut store, &format!("unshipped v{bad_ver}"));
-        }
-
-        // Inner per-keyframe node-count mismatch (2 nodes, 0 carries for kf 0)
-        // must be rejected identically by BOTH restore AND GC (#1288).
-        let mut inner_mismatch = SAVED_SNAP_MAGIC.to_vec();
-        inner_mismatch.extend_from_slice(&SAVED_SNAP_VERSION.to_le_bytes());
-        inner_mismatch.extend_from_slice(&bincode::serialize(&snap).expect("serialize"));
-        let bad_carries: Vec<Vec<Option<Box<Coverage>>>> = vec![Vec::new()];
-        inner_mismatch.extend_from_slice(&bincode::serialize(&bad_carries).expect("carries"));
-        assert_both_reject(&inner_mismatch, &mut store, "inner carries mismatch");
-
-        // Trailing garbage and truncation fail closed in both.
-        let mut trailing = good.clone();
-        trailing.push(0x99);
-        assert_both_reject(&trailing, &mut store, "trailing garbage");
-
-        let truncated = &good[..good.len() - 1];
-        assert_both_reject(truncated, &mut store, "truncated snapshot");
-
-        // Valid v13 with nested_state round-trips when manifest enables x86_nested_kvm,
-        // and fails closed in both restore and GC on mismatch, missing state, or invalid payloads.
-        let mut svm_blob = vec![0u8; falsim_vmm::X86_NESTED_STATE_HDR_LEN];
-        let svm_len = svm_blob.len() as u32;
-        svm_blob[2..4].copy_from_slice(&1u16.to_le_bytes());
-        svm_blob[4..8].copy_from_slice(&svm_len.to_le_bytes());
-        let mut nested_snap = snap.clone();
-        let mut nested_manifest = test_cluster_manifest(&["n0", "n1"]);
-        nested_manifest.nodes[0].nested_kvm = true;
-        nested_manifest.nodes[0].x86_nested_kvm = true;
-        nested_snap.manifest_json =
-            serde_json::to_string(&nested_manifest).expect("nested manifest");
-        let mut nested_vkf = falsim_vmm::snapshot::Keyframe::default();
-        nested_vkf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
-            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
-            ..Default::default()
-        });
-        nested_vkf.set_nested_state(Some(svm_blob.clone()));
-        nested_snap.keyframes[0].nodes[0].keyframe = Some(nested_vkf.clone());
-        let nested_bytes = encode_saved_snapshot(&nested_snap).expect("encode nested v12");
-        let decoded_nested = decode_saved_snapshot(&nested_bytes, &mut store).expect("decode v12");
-        assert_eq!(
-            decoded_nested.keyframes[0].nodes[0]
-                .keyframe
-                .as_ref()
-                .unwrap()
-                .nested_state(),
-            Some(svm_blob.as_slice())
-        );
-        decode_saved_snapshot_live_assets(&nested_bytes).expect("gc accepts nested v12");
-
-        // Missing nested_state when manifest enables x86_nested_kvm fails both restore and GC.
-        let mut missing_ns_snap = nested_snap.clone();
-        let mut missing_vkf = nested_vkf.clone();
-        missing_vkf.set_nested_state(None);
-        missing_ns_snap.keyframes[0].nodes[0].keyframe = Some(missing_vkf);
-        assert_both_reject(
-            &encode_saved_snapshot(&missing_ns_snap).expect("encode missing nested"),
-            &mut store,
-            "v12 missing nested_state when manifest enables x86_nested_kvm",
-        );
-
-        // Same nested_state blob against a legacy manifest (nested_kvm=true, x86_nested_kvm=false)
-        // or non-nested manifest fails both restore and GC.
-        nested_manifest.nodes[0].x86_nested_kvm = false;
-        nested_snap.manifest_json =
-            serde_json::to_string(&nested_manifest).expect("legacy nested manifest");
-        assert_both_reject(
-            &encode_saved_snapshot(&nested_snap).expect("encode legacy bad nested"),
-            &mut store,
-            "v12 nested_state when manifest has x86_nested_kvm=false",
-        );
-        nested_manifest.nodes[0].nested_kvm = false;
-        nested_snap.manifest_json =
-            serde_json::to_string(&nested_manifest).expect("non-nested manifest");
-        assert_both_reject(
-            &encode_saved_snapshot(&nested_snap).expect("encode bad nested"),
-            &mut store,
-            "v14 nested_state when manifest disables nested_kvm",
-        );
-
-        // Valid v14 with root_blk round-trips when manifest enables root_blk,
-        // and fails closed in both restore and GC when manifest/keyframe disagree.
-        let mut ro_snap = snap.clone();
-        let mut ro_manifest = test_cluster_manifest(&["n0", "n1"]);
-        ro_manifest.nodes[0].root_blk = true;
-        ro_manifest.nodes[0].spec.job.root_blk = true;
-        ro_manifest.nodes[0].spec.image = Some(PathBuf::from("/tmp/v14-ro-root.erofs"));
-        ro_manifest.nodes[0].spec.image_hash = Some("0".repeat(64));
-        ro_snap.manifest_json = serde_json::to_string(&ro_manifest).expect("ro manifest");
-        let mut ro_vkf = falsim_vmm::snapshot::Keyframe::default();
-        ro_vkf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
-            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
-            root_blk: Some(
-                falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot(),
-            ),
-            ..Default::default()
-        });
-        ro_snap.keyframes[0].nodes[0].keyframe = Some(ro_vkf.clone());
-        let ro_bytes = encode_saved_snapshot(&ro_snap).expect("encode v14 root_blk");
-        let decoded_ro = decode_saved_snapshot(&ro_bytes, &mut store).expect("decode v14 root_blk");
-        assert!(
-            decoded_ro.keyframes[0].nodes[0]
-                .keyframe
-                .as_ref()
-                .unwrap()
-                .virtio_state()
-                .root_blk
-                .is_some()
-        );
-        decode_saved_snapshot_live_assets(&ro_bytes).expect("gc accepts valid v14 root_blk");
-
-        // Manifest says root_blk=false while keyframe carries root_blk -> both reject.
-        ro_manifest.nodes[0].root_blk = false;
-        ro_manifest.nodes[0].spec.job.root_blk = false;
-        ro_snap.manifest_json = serde_json::to_string(&ro_manifest).expect("ro mismatch manifest");
-        assert_both_reject(
-            &encode_saved_snapshot(&ro_snap).expect("encode root_blk mismatch"),
-            &mut store,
-            "v14 root_blk state when manifest disables root_blk",
-        );
-
-        // Corrupt 1st byte of recorded_faults_json (preserving byte length)
-        // must be rejected by BOTH restore AND GC (#1357).
-        let mut bad_faults = snap.clone();
-        bad_faults.recorded_faults_json = "{]".into();
-        let raw = encode_saved_snapshot(&bad_faults).expect("encode bad faults");
-        assert_both_reject(&raw, &mut store, "corrupt recorded_faults_json");
-
-        // Corrupt net_events_json (same length) fails both (#1357).
-        let mut bad_net = snap.clone();
-        bad_net.net_events_json = "{]".into();
-        let raw = encode_saved_snapshot(&bad_net).expect("encode bad net");
-        assert_both_reject(&raw, &mut store, "corrupt net_events_json");
-
-        // Corrupt manifest_json (syntax, wrong version, bad stop_when, bad role,
-        // bad network_json, half disk_image pair) fails both (#1357).
-        let mut bad_manifest_syntax = snap.clone();
-        bad_manifest_syntax.manifest_json = "{not-json".into();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_manifest_syntax).expect("encode"),
-            &mut store,
-            "corrupt manifest_json syntax",
-        );
-
-        let mut bad_ver_manifest = test_cluster_manifest(&["n0", "n1"]);
-        bad_ver_manifest.version = 99;
-        let mut bad_manifest_ver = snap.clone();
-        bad_manifest_ver.manifest_json = serde_json::to_string(&bad_ver_manifest).unwrap();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_manifest_ver).expect("encode"),
-            &mut store,
-            "wrong manifest version",
-        );
-
-        let mut bad_stop_manifest = test_cluster_manifest(&["n0", "n1"]);
-        bad_stop_manifest.stop_when = "all_exit".into();
-        let mut bad_stop = snap.clone();
-        bad_stop.manifest_json = serde_json::to_string(&bad_stop_manifest).unwrap();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_stop).expect("encode"),
-            &mut store,
-            "invalid manifest stop_when",
-        );
-
-        let mut bad_role_manifest = test_cluster_manifest(&["n0", "n1"]);
-        bad_role_manifest.nodes[0].role = "bogus".into();
-        let mut bad_role = snap.clone();
-        bad_role.manifest_json = serde_json::to_string(&bad_role_manifest).unwrap();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_role).expect("encode"),
-            &mut store,
-            "invalid manifest node role",
-        );
-
-        let mut bad_net_cfg_manifest = test_cluster_manifest(&["n0", "n1"]);
-        bad_net_cfg_manifest.network_json = serde_json::json!("not-an-object");
-        let mut bad_net_cfg = snap.clone();
-        bad_net_cfg.manifest_json = serde_json::to_string(&bad_net_cfg_manifest).unwrap();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_net_cfg).expect("encode"),
-            &mut store,
-            "invalid manifest network_json",
-        );
-
-        let mut half_disk_manifest = test_cluster_manifest(&["n0", "n1"]);
-        half_disk_manifest.nodes[0].disk_image = Some(PathBuf::from("/tmp/base.img"));
-        half_disk_manifest.nodes[0].disk_image_hash = None;
-        let mut half_disk = snap.clone();
-        half_disk.manifest_json = serde_json::to_string(&half_disk_manifest).unwrap();
-        assert_both_reject(
-            &encode_saved_snapshot(&half_disk).expect("encode"),
-            &mut store,
-            "manifest disk_image without disk_image_hash",
-        );
-
-        // Empty keyframes fails both (#1357).
-        let mut empty_kfs = snap.clone();
-        empty_kfs.keyframes.clear();
-        assert_both_reject(
-            &encode_saved_snapshot(&empty_kfs).expect("encode"),
-            &mut store,
-            "empty keyframes",
-        );
-
-        // Keyframe node count != manifest node count fails both (#1357).
-        let mut kf_node_mismatch = snap.clone();
-        kf_node_mismatch.keyframes[0].nodes.pop();
-        assert_both_reject(
-            &encode_saved_snapshot(&kf_node_mismatch).expect("encode"),
-            &mut store,
-            "keyframe node count mismatch",
-        );
-
-        // Second keyframe mismatching manifest node count also fails both.
-        let mut second_kf_mismatch = snap.clone();
-        let mut extra_kf = snap.keyframes[0].clone();
-        extra_kf.nodes.pop();
-        second_kf_mismatch.keyframes.push(extra_kf);
-        assert_both_reject(
-            &encode_saved_snapshot(&second_kf_mismatch).expect("encode"),
-            &mut store,
-            "second keyframe node count mismatch",
-        );
-
-        // Mismatched per-node metadata vector lengths fail both (#1357).
-        let mut bad_encoders = snap.clone();
-        bad_encoders.node_encoders.pop();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_encoders).expect("encode"),
-            &mut store,
-            "node_encoders length mismatch",
-        );
-
-        let mut bad_parents = snap.clone();
-        bad_parents.node_kf_parents.pop();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_parents).expect("encode"),
-            &mut store,
-            "node_kf_parents length mismatch",
-        );
-
-        let mut bad_boots = snap.clone();
-        bad_boots.node_kf_boots.pop();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_boots).expect("encode"),
-            &mut store,
-            "node_kf_boots length mismatch",
-        );
-
-        let mut bad_records = snap.clone();
-        bad_records.node_records.pop();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_records).expect("encode"),
-            &mut store,
-            "node_records length mismatch",
-        );
-
-        let mut bad_statuses = snap.clone();
-        bad_statuses.statuses.pop();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_statuses).expect("encode"),
-            &mut store,
-            "statuses length mismatch",
-        );
-
-        let mut bad_buffers = snap.clone();
-        bad_buffers.buffers.pop();
-        assert_both_reject(
-            &encode_saved_snapshot(&bad_buffers).expect("encode"),
-            &mut store,
-            "buffers length mismatch",
-        );
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    /// Legacy v3 saved snapshots must validate inline disk blocks and sectors
-    /// identically across restore and `falsim gc` (#1356).
-    #[test]
-    fn saved_snapshot_v3_disk_validation_matches_between_restore_and_gc() {
-        let tmp = std::env::temp_dir().join(format!(
-            "falsim-snap-v3-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&tmp).unwrap();
-        let mut store = Store::open(&tmp.join("pages")).unwrap();
-
-        let cap = (2 * falsim_vmm::disk::BLOCK_SIZE) as u64; // 2 blocks = 16 sectors
-        let base_disk = LegacyDiskSnapshotV3 {
-            capacity_bytes: cap,
-            committed: vec![(0, vec![0x33u8; falsim_vmm::disk::BLOCK_SIZE])],
-            dirty: vec![(2, vec![0x44u8; falsim_vmm::disk::SECTOR_SIZE])],
-            stats: LegacyDiskStatsV3 {
-                capacity_bytes: cap,
-                ..LegacyDiskStatsV3::default()
-            },
-            faults: DiskFaultConfig::default(),
-            rng_state: 0,
-        };
-
-        // Valid v3 snapshot succeeds in both restore and GC.
-        let good_v3 = encode_v3_saved_snapshot(&sample_v3_snapshot(base_disk.clone()));
-        assert!(decode_saved_snapshot(&good_v3, &mut store).is_ok());
-        assert!(decode_saved_snapshot_live_assets(&good_v3).is_ok());
-
-        // Invalid committed block length.
-        let mut bad = base_disk.clone();
-        bad.committed = vec![(0, vec![0u8; falsim_vmm::disk::BLOCK_SIZE - 1])];
-        assert_both_reject(
-            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
-            &mut store,
-            "v3 invalid committed block length",
-        );
-
-        // Out-of-bounds committed block index.
-        let mut bad = base_disk.clone();
-        bad.committed = vec![(2, vec![0u8; falsim_vmm::disk::BLOCK_SIZE])];
-        assert_both_reject(
-            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
-            &mut store,
-            "v3 committed block index >= cap_blocks",
-        );
-
-        // Duplicate committed block index.
-        let mut bad = base_disk.clone();
-        bad.committed = vec![
-            (0, vec![0u8; falsim_vmm::disk::BLOCK_SIZE]),
-            (0, vec![0u8; falsim_vmm::disk::BLOCK_SIZE]),
-        ];
-        assert_both_reject(
-            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
-            &mut store,
-            "v3 duplicate committed block",
-        );
-
-        // Invalid dirty sector length.
-        let mut bad = base_disk.clone();
-        bad.dirty = vec![(0, vec![0u8; falsim_vmm::disk::SECTOR_SIZE + 1])];
-        assert_both_reject(
-            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
-            &mut store,
-            "v3 invalid dirty sector length",
-        );
-
-        // Out-of-bounds dirty sector index.
-        let mut bad = base_disk.clone();
-        bad.dirty = vec![(16, vec![0u8; falsim_vmm::disk::SECTOR_SIZE])];
-        assert_both_reject(
-            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
-            &mut store,
-            "v3 dirty sector index >= cap_sectors",
-        );
-
-        // Duplicate dirty sector index (#1423).
-        let mut bad = base_disk.clone();
-        bad.dirty = vec![
-            (2, vec![0x44u8; falsim_vmm::disk::SECTOR_SIZE]),
-            (2, vec![0x55u8; falsim_vmm::disk::SECTOR_SIZE]),
-        ];
-        assert_both_reject(
-            &encode_v3_saved_snapshot(&sample_v3_snapshot(bad)),
-            &mut store,
-            "v3 duplicate dirty sector index",
-        );
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    /// Finding #1422: saved snapshots (v8 and legacy v3) with out-of-bounds
-    /// guest RAM page indices or delta-only per-boot RAM chains must be
-    /// rejected identically by restore and `falsim gc`.
-    #[test]
-    fn saved_snapshot_ram_chain_validation_matches_between_restore_and_gc() {
-        let tmp = std::env::temp_dir().join(format!("falsim-snap-ram-val-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let mut store = Store::open(&tmp.join("store")).expect("open store");
-
-        // Manifest nodes have 64 MiB RAM.
-        let ram_pages = falsim_vmm::ram_pages_for_mem_bytes(64 << 20).expect("64 MiB ram pages");
-        let non_zero_hash = [0xabu8; 32];
-
-        let make_node =
-            |kf: Option<falsim_vmm::snapshot::Keyframe>, boot_count: u32| ClusterNodeKeyframe {
-                keyframe: kf,
-                idle: false,
-                net_rx_pending: false,
-                cluster_ns: 10,
-                boot_cluster_ns: 0,
-                local_base_ns: 0,
-                boot_count,
-                incarnation: 0,
-                step_base: 0,
-                exited: false,
-                paused: false,
-                clock_drift_ppm: None,
-                reset_switches_next: false,
-                reset_io_next: false,
-                disk: None,
-                pending_rx: Vec::new(),
-                coverage_carry: None,
-            };
-
-        // Valid full keyframe with page index `ram_pages - 1` succeeds in both.
-        let mut good_kf = falsim_vmm::snapshot::Keyframe::default();
-        good_kf.parent = None;
-        good_kf.pages = vec![((ram_pages - 1) as u32, non_zero_hash)];
-        good_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
-            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([2u8; 32]).snapshot()),
-            ..Default::default()
-        });
-        let good_snap = sample_snapshot(vec![make_node(Some(good_kf.clone()), 1)]);
-        let good_bytes = encode_saved_snapshot(&good_snap).expect("encode valid");
-        assert!(decode_saved_snapshot(&good_bytes, &mut store).is_ok());
-        assert!(decode_saved_snapshot_live_assets(&good_bytes).is_ok());
-
-        // Out-of-bounds page index (`ram_pages`) fails both restore and GC.
-        let mut oob_kf = falsim_vmm::snapshot::Keyframe::default();
-        oob_kf.parent = None;
-        oob_kf.pages = vec![(ram_pages as u32, non_zero_hash)];
-        let oob_snap = sample_snapshot(vec![make_node(Some(oob_kf.clone()), 1)]);
-        assert_both_reject(
-            &encode_saved_snapshot(&oob_snap).expect("encode oob"),
-            &mut store,
-            "v8 live node page index >= ram_pages",
-        );
-
-        // Delta-only live node chain (`parent: Some(...)`) fails both restore and GC.
-        let mut delta_kf = falsim_vmm::snapshot::Keyframe::default();
-        delta_kf.parent = Some(5);
-        delta_kf.pages = vec![(0, non_zero_hash)];
-        let delta_snap = sample_snapshot(vec![make_node(Some(delta_kf.clone()), 1)]);
-        assert_both_reject(
-            &encode_saved_snapshot(&delta_snap).expect("encode delta-only"),
-            &mut store,
-            "v8 delta-only node RAM chain",
-        );
-
-        // Multi-boot snapshot whose boot 2 starts with a delta also fails both.
-        let mut reboot_delta_snap = good_snap.clone();
-        let mut second_ckf = good_snap.keyframes[0].clone();
-        second_ckf.cluster_step = 20;
-        second_ckf.nodes[0] = make_node(Some(delta_kf.clone()), 2);
-        reboot_delta_snap.keyframes.push(second_ckf);
-        assert_both_reject(
-            &encode_saved_snapshot(&reboot_delta_snap).expect("encode boot-2 delta"),
-            &mut store,
-            "v8 boot-2 delta without full keyframe",
-        );
-
-        // Same RAM invariants enforced identically on legacy v3 saved snapshots.
-        let cap = (2 * falsim_vmm::disk::BLOCK_SIZE) as u64;
-        let base_disk = LegacyDiskSnapshotV3 {
-            capacity_bytes: cap,
-            committed: Vec::new(),
-            dirty: Vec::new(),
-            stats: LegacyDiskStatsV3 {
-                capacity_bytes: cap,
-                ..LegacyDiskStatsV3::default()
-            },
-            faults: DiskFaultConfig::default(),
-            rng_state: 0,
-        };
-        let mut v3_oob = sample_v3_snapshot(base_disk.clone());
-        v3_oob.keyframes[0].nodes[0].keyframe = Some(oob_kf);
-        assert_both_reject(
-            &encode_v3_saved_snapshot(&v3_oob),
-            &mut store,
-            "v3 live node page index >= ram_pages",
-        );
-
-        let mut v3_delta = sample_v3_snapshot(base_disk);
-        v3_delta.keyframes[0].nodes[0].keyframe = Some(delta_kf);
-        assert_both_reject(
-            &encode_v3_saved_snapshot(&v3_delta),
-            &mut store,
-            "v3 delta-only node RAM chain",
-        );
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     /// Finding #1427: `SessionBranchState` preserves exact per-branch trace
@@ -6450,7 +5098,6 @@ mod saved_snapshot_tests {
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: true,
         };
         let make_state =
             |rec: &SessionRecorder, kfs: &[ClusterKeyframe], step: u64| SessionBranchState {
@@ -6554,133 +5201,6 @@ mod saved_snapshot_tests {
         assert_eq!(kfs[1].cluster_step, 20);
     }
 
-    /// Finding #1421: v8 `rwcsnap` preserves per-keyframe `switch_config`
-    /// (including nemesis, seed, jitter, and tagged-serde faults) and fails
-    /// closed on invalid `switch_config` in both restore and GC.
-    #[test]
-    fn saved_snapshot_roundtrips_and_validates_switch_config() {
-        let tmp =
-            std::env::temp_dir().join(format!("falsim-snap-switch-cfg-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let mut store = Store::open(&tmp.join("store")).expect("open store");
-
-        let mut snap = sample_snapshot(vec![ClusterNodeKeyframe {
-            keyframe: None,
-            idle: false,
-            net_rx_pending: false,
-            cluster_ns: 10,
-            boot_cluster_ns: 0,
-            local_base_ns: 0,
-            boot_count: 1,
-            incarnation: 0,
-            step_base: 0,
-            exited: false,
-            paused: false,
-            clock_drift_ppm: None,
-            reset_switches_next: false,
-            reset_io_next: false,
-            disk: None,
-            pending_rx: Vec::new(),
-            coverage_carry: None,
-        }]);
-        let switch_cfg = NetSwitchConfig {
-            node_count: 1,
-            latency_ns: 1_500_000,
-            jitter_ns: 300_000,
-            seed: 0x1234_5678,
-            fault_window: 0..10_000_000,
-            faults: vec![ScheduledFault {
-                at_ns: 2_000_000,
-                at_step: None,
-                kind: FaultKind::SetBuggify { enabled: true },
-            }],
-            nemesis: Some(falsim_vmm::net::NemesisConfig {
-                tick_ns: 5_000_000,
-                partition_prob_ppm: 50_000,
-                heal_prob_ppm: 100_000,
-                crash_prob_ppm: 25_000,
-                restart_prob_ppm: 250_000,
-                max_crashed: 1,
-                eligible_nodes: vec![0],
-                ..falsim_vmm::net::NemesisConfig::default()
-            }),
-            buggify_enabled: true,
-            ..NetSwitchConfig::default()
-        };
-        snap.keyframes[0].switch_config = Some(switch_cfg.clone());
-
-        let bytes = encode_saved_snapshot(&snap).expect("encode v8 snapshot");
-        let decoded = decode_saved_snapshot(&bytes, &mut store).expect("decode v8 snapshot");
-        assert_eq!(
-            decoded.keyframes[0].switch_config.as_ref(),
-            Some(&switch_cfg)
-        );
-        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v8 snapshot");
-
-        // Mismatched node_count in switch_config must be rejected by both restore and GC.
-        let mut bad = snap.clone();
-        bad.keyframes[0].switch_config.as_mut().unwrap().node_count = 4;
-        let bad_bytes = encode_saved_snapshot(&bad).expect("encode bad v8 snapshot");
-        assert!(decode_saved_snapshot(&bad_bytes, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(&bad_bytes).is_err());
-
-        // Snapshots preserve node incarnations. Both restore and GC validate the counts.
-        let mut incarnation_snap = snap;
-        incarnation_snap.keyframes[0].nodes[0].boot_count = 5;
-        incarnation_snap.keyframes[0].nodes[0].incarnation = 4;
-        incarnation_snap.keyframes[0]
-            .switch
-            .control
-            .set_node_incarnation(0, 4);
-        let incarnation_bytes = encode_saved_snapshot(&incarnation_snap).expect("encode snapshot");
-        let incarnation_dec =
-            decode_saved_snapshot(&incarnation_bytes, &mut store).expect("decode snapshot");
-        assert_eq!(incarnation_dec.keyframes[0].nodes[0].incarnation, 4);
-        assert_eq!(
-            incarnation_dec.keyframes[0]
-                .switch
-                .control
-                .node_incarnations()
-                .get(&0),
-            Some(&4)
-        );
-        decode_saved_snapshot_live_assets(&incarnation_bytes).expect("gc accepts valid snapshot");
-
-        // Impossible incarnation >= boot_count (including boot_count == 0) fails both restore and GC (#8302, #8331).
-        for (bad_boot, bad_inc) in [(0u32, 0u32), (0, 1), (1, 1), (1, u32::MAX)] {
-            let mut bad_inc_snap = incarnation_snap.clone();
-            bad_inc_snap.keyframes[0].nodes[0].boot_count = bad_boot;
-            bad_inc_snap.keyframes[0].nodes[0].incarnation = bad_inc;
-            let bad_inc_bytes = encode_saved_snapshot(&bad_inc_snap).expect("encode bad inc snap");
-            assert!(
-                decode_saved_snapshot(&bad_inc_bytes, &mut store).is_err(),
-                "saved snapshot restore must reject (boot_count={bad_boot}, incarnation={bad_inc})"
-            );
-            assert!(
-                decode_saved_snapshot_live_assets(&bad_inc_bytes).is_err(),
-                "saved snapshot gc must reject (boot_count={bad_boot}, incarnation={bad_inc})"
-            );
-        }
-
-        // Both restore and GC reject truncation, trailing garbage and incorrect counts.
-        let trunc = &incarnation_bytes[..incarnation_bytes.len() - 1];
-        assert!(decode_saved_snapshot(trunc, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(trunc).is_err());
-
-        let mut trail = incarnation_bytes.clone();
-        trail.push(0x99);
-        assert!(decode_saved_snapshot(&trail, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(&trail).is_err());
-
-        let bad_inc_exts = [crate::cluster::ClusterIncarnationExtension {
-            node_incarnations: vec![1, 2],
-        }];
-        let mismatch = encode_snapshot_with_incarnations(&incarnation_snap, &bad_inc_exts).unwrap();
-        assert_both_reject(&mismatch, &mut store, "wrong incarnation count");
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
     #[test]
     fn startup_binds_the_session_switch_and_complete_frame_chain() -> Result<()> {
         let tmp = std::env::temp_dir().join(format!("falsim-cut-state-{}", std::process::id()));
@@ -6690,9 +5210,7 @@ mod saved_snapshot_tests {
         let mut db = SessionDb::create(&cluster_db_path(dir), "fork_tree")?;
         db.write_cluster_manifest(&test_cluster_manifest(&["n0"]))?;
         let state = test_encode_saved_session_state(1, "[]");
-        let mut frame = sample_snapshot(vec![sample_node_kf(None)])
-            .keyframes
-            .remove(0);
+        let mut frame = sample_cluster_keyframe(vec![sample_node_kf(None)]);
         let first = (10, 1, encode_keyframe(&frame)?);
         frame.cluster_ns = 20;
         frame.cluster_step = 2;
@@ -6775,8 +5293,7 @@ mod saved_snapshot_tests {
         let mut db = SessionDb::create(&path, "fork_tree").unwrap();
         db.write_cluster_manifest(&test_cluster_manifest(&["n0"]))
             .unwrap();
-        let snapshot = sample_snapshot(vec![sample_node_kf(None)]);
-        let keyframe = encode_keyframe(&snapshot.keyframes[0]).unwrap();
+        let keyframe = encode_keyframe(&sample_cluster_keyframe(vec![sample_node_kf(None)])).unwrap();
         let state = test_encode_saved_session_state(1, "[]");
         let save = |db: &mut SessionDb, payload: &[u8], fork_request: Option<&str>| {
             db.snapshot_transaction(|writer| {
@@ -6900,71 +5417,6 @@ mod saved_snapshot_tests {
         assert!(try_lock_cluster_exclusive(&home, name).unwrap().is_some());
         fs::remove_dir_all(tmp).unwrap();
     }
-
-    #[test]
-    fn saved_snapshot_v11_roundtrips_branch_state_and_matches_gc_rejection() {
-        let mut snap = sample_snapshot(vec![sample_node_kf(None)]);
-        let sched = falsim_trace::schedule::Schedule {
-            seed: 55,
-            window: 7..u64::MAX,
-            ..Default::default()
-        };
-        snap.keyframes[0].node_schedules = vec![sched.clone()];
-        snap.keyframes[0].node_base_seeds = vec![0xcafe_babe];
-        snap.keyframes[0].dynamic_faults = vec![(900_000, FaultKind::Heal)];
-        let recorded = vec![ScheduledFault {
-            at_ns: 250_000,
-            at_step: Some(4),
-            kind: FaultKind::ApplyBranch {
-                branch: Box::new(BranchConfig {
-                    seed: 12,
-                    schedule: 3,
-                    ..Default::default()
-                }),
-            },
-        }];
-        snap.recorded_faults_json =
-            serde_json::to_string(&recorded).expect("encode recorded_faults");
-
-        let bytes = encode_saved_snapshot(&snap).expect("encode v11 snapshot");
-        let parsed = parse_and_validate_saved_snapshot(&bytes).expect("decode v11 snapshot");
-        let DecodedSavedKeyframes::Current(kfs) = parsed.keyframes else {
-            panic!("expected current keyframes");
-        };
-        assert_eq!(kfs[0].node_schedules, vec![sched]);
-        assert_eq!(kfs[0].node_base_seeds, vec![0xcafe_babe]);
-        assert_eq!(kfs[0].dynamic_faults, vec![(900_000, FaultKind::Heal)]);
-        assert_eq!(parsed.recorded_faults, recorded);
-        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v11 snapshot");
-
-        // Nested ApplyBranch in recorded_faults_json is rejected by both restore and GC.
-        let mut nested_snap = snap.clone();
-        nested_snap.recorded_faults_json = serde_json::to_string(&vec![ScheduledFault {
-            at_ns: 100,
-            at_step: Some(1),
-            kind: FaultKind::ApplyBranch {
-                branch: Box::new(BranchConfig {
-                    faults: vec![FaultKind::ApplyBranch {
-                        branch: Box::new(BranchConfig::default()),
-                    }],
-                    ..Default::default()
-                }),
-            },
-        }])
-        .expect("encode nested");
-        let nested_bytes = encode_saved_snapshot(&nested_snap).expect("encode nested snap");
-        assert!(parse_and_validate_saved_snapshot(&nested_bytes).is_err());
-        assert!(decode_saved_snapshot_live_assets(&nested_bytes).is_err());
-
-        // Truncation and trailing garbage rejected identically by restore and GC.
-        let mut trailing = bytes.clone();
-        trailing.push(0xff);
-        assert!(parse_and_validate_saved_snapshot(&trailing).is_err());
-        assert!(decode_saved_snapshot_live_assets(&trailing).is_err());
-        assert!(parse_and_validate_saved_snapshot(&bytes[..bytes.len() - 1]).is_err());
-        assert!(decode_saved_snapshot_live_assets(&bytes[..bytes.len() - 1]).is_err());
-    }
-
     #[test]
     fn exploration_warmup_matches_antithesis_mark_signals() {
         let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
@@ -7009,214 +5461,6 @@ mod saved_snapshot_tests {
         assert!(!matched.barrier);
         assert!(matched.seq >= MARK_SIGNAL_SEQ_BASE);
     }
-
-    #[test]
-    fn saved_snapshot_v15_disk_fault_trailer_roundtrip_and_gc_reject_contradictions() {
-        let tmp = std::env::temp_dir().join(format!("falsim-snap-v15-disk-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let mut store = Store::open(&tmp.join("store")).expect("open store");
-
-        let mut node_kf = falsim_vmm::snapshot::Keyframe::default();
-        let mut blk = falsim_vmm::virtio_blk::VirtioBlk::new(1024 * 1024).snapshot();
-        blk.stalled = true;
-        node_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
-            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([2u8; 32]).snapshot()),
-            blk: Some(blk),
-            ..Default::default()
-        });
-        let node = ClusterNodeKeyframe {
-            keyframe: Some(node_kf),
-            idle: false,
-            net_rx_pending: false,
-            cluster_ns: 10,
-            boot_cluster_ns: 0,
-            local_base_ns: 0,
-            boot_count: 1,
-            incarnation: 0,
-            step_base: 0,
-            exited: false,
-            paused: false,
-            clock_drift_ppm: None,
-            reset_switches_next: false,
-            reset_io_next: false,
-            disk: Some(falsim_vmm::disk::DiskSnapshot {
-                capacity_bytes: (2 * falsim_vmm::disk::BLOCK_SIZE) as u64,
-                committed_hashes: Vec::new(),
-                dirty_hashes: Vec::new(),
-                base_image: None,
-                base_image_hash: None,
-                stats: falsim_vmm::disk::DiskStats::default(),
-                faults: DiskFaultConfig {
-                    io_error_ppm: 100_000,
-                    arm_after_mount: true,
-                    fail_writes_only: true,
-                    ..DiskFaultConfig::default()
-                },
-                rng_state: 3,
-                disk_mounted: true,
-                transient_io_error_ppm: Some(400_000),
-            }),
-            pending_rx: Vec::new(),
-            coverage_carry: None,
-        };
-        let mut snap = sample_snapshot(vec![node]);
-        snap.keyframes[0].switch.stalled_disks.insert(0, 90_000_000);
-        snap.keyframes[0]
-            .switch
-            .disk_errors
-            .insert(0, (400_000, 120_000_000));
-
-        // Consistent v15 saved snapshot succeeds in both restore and GC.
-        let bytes = encode_saved_snapshot(&snap).expect("encode valid v15 snapshot");
-        let decoded = decode_saved_snapshot(&bytes, &mut store).expect("decode valid v15");
-        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v15");
-        let d = decoded.keyframes[0].nodes[0].disk.as_ref().unwrap();
-        assert!(d.faults.arm_after_mount);
-        assert!(d.faults.fail_writes_only);
-        assert!(d.disk_mounted);
-        assert_eq!(d.transient_io_error_ppm, Some(400_000));
-        assert!(
-            decoded.keyframes[0].nodes[0]
-                .keyframe
-                .as_ref()
-                .unwrap()
-                .virtio_state()
-                .blk
-                .as_ref()
-                .unwrap()
-                .stalled
-        );
-
-        // Contradictory switch/disk states must be rejected identically by restore and GC (#8313).
-        let mut orphan_stall = snap.clone();
-        orphan_stall.keyframes[0].switch.stalled_disks.clear();
-        assert_both_reject(
-            &encode_saved_snapshot(&orphan_stall).expect("encode orphan stall"),
-            &mut store,
-            "v15 saved snapshot blk_stalled without switch stalled_disks",
-        );
-
-        let mut mismatched_err = snap.clone();
-        mismatched_err.keyframes[0]
-            .switch
-            .disk_errors
-            .insert(0, (250_000, 120_000_000));
-        assert_both_reject(
-            &encode_saved_snapshot(&mismatched_err).expect("encode mismatched error rate"),
-            &mut store,
-            "v15 saved snapshot mismatched switch vs disk transient_io_error_ppm",
-        );
-
-        let mut trailing = bytes.clone();
-        trailing.push(0xAA);
-        assert_both_reject(&trailing, &mut store, "v15 saved snapshot trailing byte");
-
-        // #8340: Recovering legacy v3..v14 mount provenance from PID 1 Start/DiskMounted
-        // marks restores disk_mounted=true post-Start and false pre-Start/post-crash.
-        let make_mark = |pid: u32, payload: &str| -> Vec<u8> {
-            let mut r = Vec::new();
-            r.extend_from_slice(&((20 + payload.len()) as u32).to_le_bytes());
-            r.extend_from_slice(&10u16.to_le_bytes());
-            r.extend_from_slice(&0u16.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&pid.to_le_bytes());
-            r.extend_from_slice(&0u32.to_le_bytes());
-            r.extend_from_slice(payload.as_bytes());
-            falsim_trace::stamped(&r, 0)
-        };
-        let mut legacy_pre = snap.keyframes[0].clone();
-        legacy_pre.has_disk_fault_ext = false;
-        legacy_pre.nodes[0].step_base = 0;
-        legacy_pre.nodes[0].keyframe.as_mut().unwrap().step = 50;
-        legacy_pre.nodes[0].disk.as_mut().unwrap().disk_mounted = false;
-
-        let mut legacy_post = legacy_pre.clone();
-        legacy_post.nodes[0].keyframe.as_mut().unwrap().step = 200;
-
-        let mut legacy_boot2_pre = legacy_pre.clone();
-        legacy_boot2_pre.nodes[0].step_base = 301;
-        legacy_boot2_pre.nodes[0].keyframe.as_mut().unwrap().step = 40;
-
-        let mut legacy_kfs = vec![legacy_pre, legacy_post, legacy_boot2_pre];
-        let recs = vec![vec![(120u64, make_mark(1, "falsim-start"))]];
-        ClusterSession::recover_legacy_disk_mounted(&mut legacy_kfs, &recs);
-        assert!(!legacy_kfs[0].nodes[0].disk.as_ref().unwrap().disk_mounted);
-        assert!(legacy_kfs[1].nodes[0].disk.as_ref().unwrap().disk_mounted);
-        assert!(!legacy_kfs[2].nodes[0].disk.as_ref().unwrap().disk_mounted);
-        assert!(legacy_kfs.iter().all(|k| k.has_disk_fault_ext));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
-    #[test]
-    fn saved_snapshot_v17_preserves_guest_reports_and_pending_forks_and_gc_rejects_corrupt() {
-        let tmp = std::env::temp_dir().join(format!("falsim-snap-v17-ctrl-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&tmp);
-        let mut store = Store::open(&tmp.join("store")).expect("open store");
-
-        let mut node_kf = falsim_vmm::snapshot::Keyframe::default();
-        node_kf.set_virtio_state(falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
-            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([5u8; 32]).snapshot()),
-            ..Default::default()
-        });
-        let node = ClusterNodeKeyframe {
-            keyframe: Some(node_kf),
-            idle: false,
-            net_rx_pending: false,
-            cluster_ns: 10,
-            boot_cluster_ns: 0,
-            local_base_ns: 0,
-            boot_count: 1,
-            incarnation: 0,
-            step_base: 0,
-            exited: false,
-            paused: false,
-            clock_drift_ppm: None,
-            reset_switches_next: false,
-            reset_io_next: false,
-            disk: None,
-            pending_rx: Vec::new(),
-            coverage_carry: None,
-        };
-        let mut snap = sample_snapshot(vec![node]);
-        snap.guest_reports_json = Some(r#"[{"step":"setup","ok":true}]"#.into());
-        snap.pending_guest_fork = vec![ControlSignal {
-            seq: 7,
-            ns: 10,
-            node: 0,
-            name: "__falsim_fork:1".into(),
-            payload: r#"{"branches":["a","b"]}"#.into(),
-            barrier: true,
-            conn_id: Some(11),
-        }];
-
-        let bytes = encode_saved_snapshot(&snap).expect("encode valid v17 snapshot");
-        let decoded = decode_saved_snapshot(&bytes, &mut store).expect("decode valid v17");
-        decode_saved_snapshot_live_assets(&bytes).expect("gc accepts valid v17");
-        assert_eq!(decoded.guest_reports.len(), 1);
-        assert_eq!(decoded.guest_reports[0]["step"], "setup");
-        assert_eq!(decoded.pending_guest_fork.len(), 1);
-        assert_eq!(decoded.pending_guest_fork[0].name, "__falsim_fork:1");
-
-        // Corrupt guest_reports_json fails both restore and GC identically.
-        let mut bad_json = snap.clone();
-        bad_json.guest_reports_json = Some("{not-json".into());
-        let bad_json_bytes = encode_saved_snapshot(&bad_json).expect("encode bad json");
-        assert!(decode_saved_snapshot(&bad_json_bytes, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(&bad_json_bytes).is_err());
-
-        // Out-of-range pending_guest_fork node index fails both restore and GC identically.
-        let mut bad_node = snap;
-        bad_node.pending_guest_fork[0].node = 99;
-        let bad_node_bytes = encode_saved_snapshot(&bad_node).expect("encode bad node");
-        assert!(decode_saved_snapshot(&bad_node_bytes, &mut store).is_err());
-        assert!(decode_saved_snapshot_live_assets(&bad_node_bytes).is_err());
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
-
     #[test]
     fn compact_cluster_keyframe_folds_deltas_zeroes_and_reboots() {
         let h1 = [1u8; 32];
@@ -7281,7 +5525,6 @@ mod saved_snapshot_tests {
                 node_schedules: Vec::new(),
                 node_base_seeds: Vec::new(),
                 dynamic_faults: Vec::new(),
-                has_disk_fault_ext: true,
             }
         };
 
@@ -7372,8 +5615,8 @@ mod saved_snapshot_tests {
 
     #[test]
     fn saved_session_state_keeps_the_guest_feed_and_rejects_damage() {
-        let legacy = test_encode_saved_session_state(1, "[]");
-        let (state, feed) = decode_session_state(&legacy).expect("legacy state");
+        let (mut state, feed) =
+            decode_session_state(&test_encode_saved_session_state(1, "[]")).expect("default state");
         assert_eq!(feed.sim_events.latest_seq(), 0);
 
         let mut sim_events = crate::guest_ltl::SimEventLog::default();
@@ -7395,7 +5638,9 @@ mod saved_snapshot_tests {
             .handle_action(0, 2, &sim_events, &register)
             .unwrap();
 
-        let bytes = encode_session_state(&state, &sim_events, &guest_ltl).unwrap();
+        state.sim_events_json = serde_json::to_string(&sim_events).unwrap();
+        state.guest_ltl_json = serde_json::to_string(&guest_ltl).unwrap();
+        let bytes = encode_session_state(&state).unwrap();
         let (_, mut feed) = decode_session_state(&bytes).expect("state with feed");
         assert_eq!(feed.sim_events.latest_seq(), 3);
         assert_eq!(feed.sim_events.next_wake_ns(), Some(500));
@@ -7404,10 +5649,6 @@ mod saved_snapshot_tests {
             .finalize(900, false, false, &feed.sim_events, &["n0".into()]);
         assert_eq!(results[0].id, "driver_liveness");
 
-        // A build without the feed refuses it instead of dropping it.
-        assert!(
-            crate::cluster::bincode_deserialize_exact::<SavedSessionState>(&bytes).is_err()
-        );
         for len in 0..bytes.len() {
             assert!(decode_session_state(&bytes[..len]).is_err(), "cut at {len}");
         }
@@ -7423,8 +5664,7 @@ mod saved_snapshot_tests {
         let path = cluster_db_path(dir);
         let mut db = SessionDb::create(&path, "fork_tree")?;
         db.write_cluster_manifest(&test_cluster_manifest(&["n0"]))?;
-        let snapshot = sample_snapshot(vec![sample_node_kf(None)]);
-        let keyframe = encode_keyframe(&snapshot.keyframes[0])?;
+        let keyframe = encode_keyframe(&sample_cluster_keyframe(vec![sample_node_kf(None)]))?;
         let (state, _) = decode_session_state(&test_encode_saved_session_state(1, "[]"))?;
         let save = |db: &mut SessionDb, node: usize| {
             let mut guest_ltl = crate::guest_ltl::GuestLtlTracker::default();
@@ -7436,7 +5676,23 @@ mod saved_snapshot_tests {
                 .unwrap();
             sim_events.note_clock(1);
             sim_events.push_observation(1, "n0".into(), None, "k".into(), 1.into());
-            let payload = encode_session_state(&state, &sim_events, &guest_ltl)?;
+            let next_state = SavedSessionState {
+                manifest_json: state.manifest_json.clone(),
+                node_encoders: state.node_encoders.clone(),
+                node_kf_parents: state.node_kf_parents.clone(),
+                node_kf_boots: state.node_kf_boots.clone(),
+                next_kf_ns: state.next_kf_ns,
+                recorded_faults_json: state.recorded_faults_json.clone(),
+                statuses: state.statuses.clone(),
+                buffers: state.buffers.clone(),
+                signals: state.signals.clone(),
+                consumed_signals: state.consumed_signals.clone(),
+                guest_reports_json: state.guest_reports_json.clone(),
+                pending_guest_fork: state.pending_guest_fork.clone(),
+                sim_events_json: serde_json::to_string(&sim_events)?,
+                guest_ltl_json: serde_json::to_string(&guest_ltl)?,
+            };
+            let payload = encode_session_state(&next_state)?;
             db.snapshot_transaction(|writer| {
                 writer.write_fork_snapshot(
                     ForkSnapshot {
@@ -7472,15 +5728,18 @@ mod saved_snapshot_tests {
     }
 
     #[test]
-    fn saved_snapshot_accepts_v17_with_or_without_feed_and_rejects_retired_v16() -> Result<()> {
+    fn saved_snapshot_accepts_current_version_and_rejects_older() -> Result<()> {
         let tmp = tempfile::tempdir()?;
-        let snapshot = sample_snapshot(vec![sample_node_kf(None)]);
-        let v17_kf = encode_keyframe(&snapshot.keyframes[0])?;
-        assert_eq!(u32::from_le_bytes(v17_kf[8..12].try_into().unwrap()), 17);
-        let mut retired_v16_kf = v17_kf.clone();
-        retired_v16_kf[8..12].copy_from_slice(&16u32.to_le_bytes());
-        let legacy_state = test_encode_saved_session_state(1, "[]");
-        let (state, _) = decode_session_state(&legacy_state)?;
+        let current_kf = encode_keyframe(&sample_cluster_keyframe(vec![sample_node_kf(None)]))?;
+        let current_version = crate::cluster::CKF_VERSION;
+        assert_eq!(
+            u32::from_le_bytes(current_kf[8..12].try_into().unwrap()),
+            current_version
+        );
+        let older_version = current_version - 1;
+        let mut older_kf = current_kf.clone();
+        older_kf[8..12].copy_from_slice(&older_version.to_le_bytes());
+        let (mut state, _) = decode_session_state(&test_encode_saved_session_state(1, "[]"))?;
         let mut sim_events = crate::guest_ltl::SimEventLog::default();
         sim_events.note_clock(1);
         sim_events.push_observation(1, "n0".into(), None, "k".into(), 1.into());
@@ -7493,7 +5752,9 @@ mod saved_snapshot_tests {
                 &serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] }),
             )
             .unwrap();
-        let feed_state = encode_session_state(&state, &sim_events, &guest_ltl)?;
+        state.sim_events_json = serde_json::to_string(&sim_events)?;
+        state.guest_ltl_json = serde_json::to_string(&guest_ltl)?;
+        let feed_state = encode_session_state(&state)?;
 
         let write_exported =
             |name: &str, session_payload: &[u8], kf_bytes: &[u8]| -> Result<PathBuf> {
@@ -7524,47 +5785,28 @@ mod saved_snapshot_tests {
                 Ok(snap_path)
             };
 
-        // Both v17 with guest feed (merged #102+#109) and v17 without feed
-        // (#109-only) restore cleanly and pass GC inspection.
-        let with_feed = write_exported("v17-with-feed.db", &feed_state, &v17_kf)?;
+        let with_feed = write_exported("current.db", &feed_state, &current_kf)?;
         let (validated, _, _) = parse_and_validate_saved_snapshot_sqlite(&with_feed, false)?;
         assert_eq!(validated.sim_events.latest_seq(), 1);
         decode_saved_snapshot_file_live_assets(&with_feed)?;
 
-        let without_feed = write_exported("v17-without-feed.db", &legacy_state, &v17_kf)?;
-        let (validated_legacy, _, _) =
-            parse_and_validate_saved_snapshot_sqlite(&without_feed, false)?;
-        assert_eq!(validated_legacy.sim_events.latest_seq(), 0);
-        decode_saved_snapshot_file_live_assets(&without_feed)?;
-
-        // Pre-#109 retired keyframe layout (v16) must be refused by both
-        // restore and GC, whether or not the session state carries the #102
-        // guest-feed prefix byte.
-        for (name, payload) in [
-            ("v16-without-feed.db", legacy_state.as_slice()),
-            ("v16-with-feed.db", feed_state.as_slice()),
-        ] {
-            let retired = write_exported(name, payload, &retired_v16_kf)?;
-            let restore_err = format!(
-                "{:#}",
-                parse_and_validate_saved_snapshot_sqlite(&retired, false)
-                    .err()
-                    .expect("retired v16 snapshot must fail restore")
-            );
-            assert!(
-                restore_err.contains("cluster keyframe version 16 is not supported (expected 17)"),
-                "{name}: {restore_err}"
-            );
-            let gc_err = format!(
-                "{:#}",
-                decode_saved_snapshot_file_live_assets(&retired)
-                    .expect_err("retired v16 snapshot must fail GC")
-            );
-            assert!(
-                gc_err.contains("cluster keyframe version 16 is not supported (expected 17)"),
-                "{name}: {gc_err}"
-            );
-        }
+        let older = write_exported("older.db", &feed_state, &older_kf)?;
+        let expected_err = format!(
+            "cluster keyframe version {older_version} is not supported (expected {current_version})"
+        );
+        let restore_err = format!(
+            "{:#}",
+            parse_and_validate_saved_snapshot_sqlite(&older, false)
+                .err()
+                .expect("older snapshot must fail restore")
+        );
+        assert!(restore_err.contains(&expected_err), "{restore_err}");
+        let gc_err = format!(
+            "{:#}",
+            decode_saved_snapshot_file_live_assets(&older)
+                .expect_err("older snapshot must fail GC")
+        );
+        assert!(gc_err.contains(&expected_err), "{gc_err}");
 
         Ok(())
     }
@@ -7682,7 +5924,6 @@ mod saved_snapshot_tests {
             clock: ClockSource::Exits,
             preemption: Preemption::default(),
             extras: Extras::default(),
-            virtio_devices: false,
             cmdline: String::new(),
             job: falsim_init::Job {
                 program: None,
@@ -7747,13 +5988,7 @@ mod saved_snapshot_tests {
                 disk_image_hash: None,
                 disk_mount: None,
                 nested_kvm: false,
-                x86_nested_kvm: false,
-                x86_nested_phys_bits: None,
                 coverage: false,
-                virtio_devices: false,
-                virtio_devices_v2: false,
-                fast_cluster_exits: false,
-                virtio_fast_path: false,
                 fast_restart: false,
                 root_blk: false,
                 spec: dummy_spec,

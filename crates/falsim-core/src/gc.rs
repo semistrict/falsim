@@ -533,8 +533,8 @@ fn scan_standalone_run_dir(
                         path.display()
                     )
                 })?;
-                if let Some(spec) = uses.as_ref() {
-                    crate::keyframes::validate_standalone_virtio(spec.virtio_devices, &kf)
+                if uses.is_some() {
+                    crate::keyframes::validate_standalone_virtio(&kf)
                         .with_context(|| {
                             format!(
                                 "validating standalone keyframe {} against manifest (repair or remove corrupt keyframe before running gc)",
@@ -598,8 +598,6 @@ struct UsesSpec {
     image: Option<PathBuf>,
     #[serde(default)]
     layers: Vec<UsesLayer>,
-    #[serde(default)]
-    virtio_devices: bool,
 }
 
 #[derive(Deserialize)]
@@ -817,9 +815,7 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
                         found.push(Leftover { path, bytes });
                     }
                 } else if ft.is_file() {
-                    let orphaned_lock = if name == ".publish.lock" {
-                        true
-                    } else if let Some(id) = name.strip_suffix(".lock") {
+                    let orphaned_lock = if let Some(id) = name.strip_suffix(".lock") {
                         !id.is_empty() && !id.starts_with('.') && !home.clusters().join(id).exists()
                     } else {
                         false
@@ -840,39 +836,6 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
                 format!(
                     "reading cluster staging directory {}",
                     cluster_staging.display()
-                )
-            });
-        }
-    }
-
-    // Legacy cluster staging directories (`<home>/tmp/clusters-staging/<id>.<pid>.<seq>`)
-    // left by earlier builds before staging moved under `clusters/.staging`.
-    let legacy_cluster_staging = home.root().join("tmp").join("clusters-staging");
-    match fs::read_dir(&legacy_cluster_staging) {
-        Ok(entries) => {
-            for entry in entries {
-                let entry = entry?;
-                let path = entry.path();
-                if !entry.file_type()?.is_dir() {
-                    continue;
-                }
-                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                    continue;
-                };
-                if let Some(pid) = parse_cluster_stage_pid(name)
-                    && !alive(pid)
-                {
-                    let bytes = crate::home::bytes_under(&path);
-                    found.push(Leftover { path, bytes });
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(e).with_context(|| {
-                format!(
-                    "reading legacy cluster staging directory {}",
-                    legacy_cluster_staging.display()
                 )
             });
         }
@@ -1080,6 +1043,15 @@ mod tests {
         path.to_path_buf()
     }
 
+    /// Default standalone VirtIO device state for test keyframes.
+    fn standalone_virtio() -> falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
+        falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
+            console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
+            rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([9u8; 32]).snapshot()),
+            ..Default::default()
+        }
+    }
+
     /// A run directory whose manifest names `image`, with a keyframe at
     /// each step of `keyframes` naming its pages.
     fn run(home: &Home, id: &str, image: Option<&Path>, keyframes: &[(u64, &[Hash])]) -> PathBuf {
@@ -1091,6 +1063,7 @@ mod tests {
             let mut kf = Keyframe::default();
             kf.step = *step;
             kf.pages = pages.iter().zip(0..).map(|(h, i)| (i, *h)).collect();
+            kf.set_virtio_state(standalone_virtio());
             crate::keyframes::save(&dir, &kf).unwrap();
         }
         dir
@@ -1259,6 +1232,7 @@ mod tests {
         looked.step = 1500;
         looked.parent = Some(1024);
         looked.pages = vec![(0, hashes[3])];
+        looked.set_virtio_state(standalone_virtio());
         crate::keyframes::keep(&fork, &looked).unwrap();
 
         let planned = settled(&home, Act::DryRun);
@@ -1298,13 +1272,17 @@ mod tests {
         });
         let good_bytes = crate::keyframes::encode(&kf2).unwrap();
 
-        // 1. Standalone 1-byte flip inside the VirtIO trailer (no trailing byte)
-        //    corrupts next_used != next_avail and must fail closed in both decode and GC.
+        // 1. Standalone 1-byte flip inside the serialized keyframe head (no
+        //    trailing byte) corrupts `devices.idle` / `devices.virtio` and must
+        //    fail closed in both decode and GC.
         let mut flipped = good_bytes.clone();
-        *flipped.last_mut().unwrap() ^= 0xff;
+        // `pages` is the final field (8-byte len + 1 * (4 + 32) = 44 bytes);
+        // the byte right before it is `devices.idle` (bool).
+        let idx = flipped.len() - (8 + 4 + 32) - 1;
+        flipped[idx] ^= 0xff;
         assert!(
             crate::keyframes::decode(&flipped).is_err(),
-            "1-byte VirtIO trailer corruption must fail decode"
+            "1-byte keyframe corruption must fail decode"
         );
         let kf_path = r.join(crate::keyframes::DIR).join("0000000000000512.kf");
         fs::write(&kf_path, &flipped).unwrap();
@@ -1355,47 +1333,36 @@ mod tests {
             ..Default::default()
         };
 
-        // 1. virtio_devices=true run with valid standalone keyframe passes both validator and GC.
+        // 1. Standalone run with valid standalone keyframe passes both validator and GC.
         fs::write(
             dir.join(crate::run::MANIFEST),
-            serde_json::json!({ "id": "r", "spec": { "image": null, "virtio_devices": true } })
-                .to_string(),
+            serde_json::json!({ "id": "r", "spec": { "image": null } }).to_string(),
         )
         .unwrap();
         let mut good_kf = Keyframe::default();
         good_kf.step = 256;
         good_kf.pages = vec![(0, hashes[0])];
         good_kf.set_virtio_state(standalone_v3.clone());
-        assert!(crate::keyframes::validate_standalone_virtio(true, &good_kf).is_ok());
+        assert!(crate::keyframes::validate_standalone_virtio(&good_kf).is_ok());
         crate::keyframes::save(&dir, &good_kf).unwrap();
         let planned = settled(&home, Act::DryRun);
         assert_eq!(planned.pages.pages, 1);
 
-        // 2. virtio_devices=true run with missing VirtIO (v1) keyframe fails both validator and GC.
+        // 2. Standalone run with missing VirtIO keyframe fails both validator and GC.
         let mut missing_kf = Keyframe::default();
         missing_kf.step = 256;
         missing_kf.pages = vec![(0, hashes[0])];
-        assert!(crate::keyframes::validate_standalone_virtio(true, &missing_kf).is_err());
+        assert!(crate::keyframes::validate_standalone_virtio(&missing_kf).is_err());
         crate::keyframes::save(&dir, &missing_kf).unwrap();
         assert!(collect(&home, Act::DryRun).is_err());
 
-        // 3. virtio_devices=true run with unexpected blk device fails both validator and GC.
+        // 3. Standalone run with unexpected blk device fails both validator and GC.
         let mut extra_blk = good_kf.clone();
         let mut bad_virtio = standalone_v3.clone();
         bad_virtio.blk = Some(falsim_vmm::virtio_blk::VirtioBlk::new(16 << 20).snapshot());
         extra_blk.set_virtio_state(bad_virtio);
-        assert!(crate::keyframes::validate_standalone_virtio(true, &extra_blk).is_err());
+        assert!(crate::keyframes::validate_standalone_virtio(&extra_blk).is_err());
         crate::keyframes::save(&dir, &extra_blk).unwrap();
-        assert!(collect(&home, Act::DryRun).is_err());
-
-        // 4. Legacy virtio_devices=false run with a VirtIO keyframe fails both validator and GC.
-        fs::write(
-            dir.join(crate::run::MANIFEST),
-            serde_json::json!({ "id": "r", "spec": { "image": null } }).to_string(),
-        )
-        .unwrap();
-        assert!(crate::keyframes::validate_standalone_virtio(false, &good_kf).is_err());
-        crate::keyframes::save(&dir, &good_kf).unwrap();
         assert!(collect(&home, Act::DryRun).is_err());
 
         fs::remove_dir_all(home.root()).unwrap();
@@ -1603,7 +1570,6 @@ mod tests {
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: true,
         };
         let encoded_cluster_ckf = crate::cluster::encode_keyframe(&cluster_ckf).unwrap();
         let write_cluster_db = |kf_payload: &[u8]| {
@@ -1683,7 +1649,6 @@ mod tests {
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: true,
         };
         let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
         let write_exported_snap = |manifest: &falsim_trace::cluster::ClusterManifest,
@@ -1925,7 +1890,6 @@ mod tests {
                 node_schedules: Vec::new(),
                 node_base_seeds: Vec::new(),
                 dynamic_faults: Vec::new(),
-                has_disk_fault_ext: true,
             };
             let encoded = crate::cluster::encode_keyframe(&ckf).unwrap();
             let mut db = SessionDb::create(&cluster_db_path(&cdir), "cluster").unwrap();
@@ -2052,7 +2016,7 @@ mod tests {
     }
 
     #[test]
-    fn gc_reclaims_cluster_staging_dirs_orphaned_locks_and_legacy_staging() {
+    fn gc_reclaims_cluster_staging_dirs_and_orphaned_locks() {
         use crate::session_db::{SessionDb, cluster_db_path};
 
         let h = home("gc-cluster-staging");
@@ -2076,10 +2040,6 @@ mod tests {
         let orphan_lock = staging.join("bbbb000000000002.lock");
         fs::write(&orphan_lock, b"").unwrap();
 
-        // Retired global lock -> must be reclaimed.
-        let retired_lock = staging.join(".publish.lock");
-        fs::write(&retired_lock, b"").unwrap();
-
         // Dead-PID staging dir -> must be reclaimed.
         let dead_stage = staging.join(format!("cccc000000000003.{NO_PROCESS}.0"));
         fs::create_dir_all(&dead_stage).unwrap();
@@ -2090,35 +2050,19 @@ mod tests {
         fs::create_dir_all(&live_stage).unwrap();
         fs::write(live_stage.join("active.bin"), vec![0x22; 256]).unwrap();
 
-        // Legacy tmp/clusters-staging dir from dead PID -> must be reclaimed,
-        // while non-matching directory names stay untouched.
-        let legacy_root = h.root().join("tmp").join("clusters-staging");
-        let legacy_dead = legacy_root.join(format!("eeee000000000005.{NO_PROCESS}.1"));
-        let legacy_other = legacy_root.join("user-notes");
-        fs::create_dir_all(&legacy_dead).unwrap();
-        fs::create_dir_all(&legacy_other).unwrap();
-        fs::write(legacy_dead.join("old.bin"), vec![0x33; 1024]).unwrap();
-        fs::write(legacy_other.join("keep.txt"), b"keep").unwrap();
-
         let planned = collect(&h, Act::DryRun).unwrap();
         let paths: HashSet<PathBuf> = planned.leftovers.iter().map(|l| l.path.clone()).collect();
         assert!(paths.contains(&orphan_lock));
-        assert!(paths.contains(&retired_lock));
         assert!(paths.contains(&dead_stage));
-        assert!(paths.contains(&legacy_dead));
         assert!(!paths.contains(&alive_lock));
         assert!(!paths.contains(&live_stage));
-        assert!(!paths.contains(&legacy_other));
 
         let removed = collect(&h, Act::Remove).unwrap();
-        assert!(removed.leftover_bytes() >= 1536);
+        assert!(removed.leftover_bytes() >= 512);
         assert!(!orphan_lock.exists());
-        assert!(!retired_lock.exists());
         assert!(!dead_stage.exists());
-        assert!(!legacy_dead.exists());
         assert!(alive_lock.exists());
         assert!(live_stage.exists());
-        assert!(legacy_other.exists());
 
         let _ = fs::remove_dir_all(h.root());
     }

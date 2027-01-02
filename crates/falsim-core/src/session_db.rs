@@ -306,8 +306,7 @@ fn verify_applied_migrations(conn: &mut SqliteConnection, path: &Path) -> Result
             path.display()
         );
     }
-    // Read-only recordings made before source mounts have no source objects.
-    if applied != known && !(applied.len() == 4 && known.starts_with(&applied)) {
+    if applied != known {
         bail!(
             "incomplete or unsupported SQLite migrations in {}",
             path.display()

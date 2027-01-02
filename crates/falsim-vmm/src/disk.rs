@@ -60,7 +60,7 @@ static NEXT_DISK_OWNER_ID: AtomicU64 = AtomicU64::new(1);
 ///
 /// All fields default to `0`, preserving zero-latency, all-or-nothing volatile
 /// write-cache power-loss semantics when unconfigured.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskFaultConfig {
     /// Deterministic PRNG seed for disk latency jitter, I/O errors, partial
     /// flushes, and torn writes.
@@ -107,88 +107,6 @@ pub struct DiskFaultConfig {
     /// failing storage.
     #[serde(default)]
     pub fail_writes_only: bool,
-}
-
-impl Serialize for DiskFaultConfig {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error> {
-        use serde::ser::SerializeStruct;
-        let human = serializer.is_human_readable();
-        let mut len = 8usize;
-        if !human || self.arm_after_mount {
-            len += 1;
-        }
-        if !human || self.fail_writes_only {
-            len += 1;
-        }
-        let mut st = serializer.serialize_struct("DiskFaultConfig", len)?;
-        st.serialize_field("seed", &self.seed)?;
-        st.serialize_field("read_latency_us", &self.read_latency_us)?;
-        st.serialize_field("write_latency_us", &self.write_latency_us)?;
-        st.serialize_field("flush_latency_us", &self.flush_latency_us)?;
-        st.serialize_field("jitter_us", &self.jitter_us)?;
-        st.serialize_field("partial_flush_on_crash_ppm", &self.partial_flush_on_crash_ppm)?;
-        st.serialize_field("torn_write_on_crash_ppm", &self.torn_write_on_crash_ppm)?;
-        st.serialize_field("io_error_ppm", &self.io_error_ppm)?;
-        if !human || self.arm_after_mount {
-            st.serialize_field("arm_after_mount", &self.arm_after_mount)?;
-        }
-        if !human || self.fail_writes_only {
-            st.serialize_field("fail_writes_only", &self.fail_writes_only)?;
-        }
-        st.end()
-    }
-}
-
-/// Serde adapter preserving the frozen 8-field v3..v14 positional `bincode`
-/// layout of [`DiskFaultConfig`] inside persisted [`DiskSnapshot`]s and
-/// legacy v3 keyframes while new boolean fields ride in the v15 extension
-/// trailer.
-pub mod disk_fault_v14 {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    use super::DiskFaultConfig;
-
-    #[derive(Serialize, Deserialize)]
-    struct WireV14 {
-        seed: u64,
-        read_latency_us: u64,
-        write_latency_us: u64,
-        flush_latency_us: u64,
-        jitter_us: u64,
-        partial_flush_on_crash_ppm: u32,
-        torn_write_on_crash_ppm: u32,
-        io_error_ppm: u32,
-    }
-
-    pub fn serialize<S: Serializer>(v: &DiskFaultConfig, s: S) -> Result<S::Ok, S::Error> {
-        WireV14 {
-            seed: v.seed,
-            read_latency_us: v.read_latency_us,
-            write_latency_us: v.write_latency_us,
-            flush_latency_us: v.flush_latency_us,
-            jitter_us: v.jitter_us,
-            partial_flush_on_crash_ppm: v.partial_flush_on_crash_ppm,
-            torn_write_on_crash_ppm: v.torn_write_on_crash_ppm,
-            io_error_ppm: v.io_error_ppm,
-        }
-        .serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<DiskFaultConfig, D::Error> {
-        let w = WireV14::deserialize(d)?;
-        Ok(DiskFaultConfig {
-            seed: w.seed,
-            read_latency_us: w.read_latency_us,
-            write_latency_us: w.write_latency_us,
-            flush_latency_us: w.flush_latency_us,
-            jitter_us: w.jitter_us,
-            partial_flush_on_crash_ppm: w.partial_flush_on_crash_ppm,
-            torn_write_on_crash_ppm: w.torn_write_on_crash_ppm,
-            io_error_ppm: w.io_error_ppm,
-            arm_after_mount: false,
-            fail_writes_only: false,
-        })
-    }
 }
 
 impl DiskFaultConfig {
@@ -294,20 +212,12 @@ pub struct DiskSnapshot {
     /// 512-byte offsets (`ZERO_PAGE` when `sector_mask == 0xFF` and all zero).
     pub dirty_hashes: Vec<(u64, u8, [u8; 32])>,
     pub stats: DiskStats,
-    #[serde(default, with = "disk_fault_v14")]
     pub faults: DiskFaultConfig,
-    #[serde(default)]
     pub rng_state: u64,
     /// Whether `falsim-init` has already mounted this disk in the current boot.
-    /// Skipped from the v4..v14 bincode body and carried in the v15
-    /// `ClusterDiskFaultExtension` trailer so legacy snapshots remain
-    /// byte-for-byte decodable.
-    #[serde(skip)]
     pub disk_mounted: bool,
     /// Active transient `io_error_ppm` override installed by
-    /// `FaultKind::SetDiskError`, skipped from the v4..v14 bincode body and
-    /// carried in the v15 trailer.
-    #[serde(skip)]
+    /// `FaultKind::SetDiskError`.
     pub transient_io_error_ppm: Option<u32>,
 }
 
@@ -5635,27 +5545,6 @@ mod tests {
         disk.restore_from_pages(&snap, &store).unwrap();
         assert!(disk.is_mounted());
         assert_eq!(disk.transient_io_error_ppm(), Some(500_000));
-
-        // Legacy v14 bincode serialization adapter encodes exact 8-field layout.
-        #[derive(serde::Serialize, serde::Deserialize)]
-        struct V14Wrap {
-            #[serde(with = "disk_fault_v14")]
-            f: DiskFaultConfig,
-        }
-        let encoded = bincode::serialize(&V14Wrap {
-            f: DiskFaultConfig {
-                io_error_ppm: 123,
-                arm_after_mount: true,
-                fail_writes_only: true,
-                ..DiskFaultConfig::default()
-            },
-        })
-        .unwrap();
-        assert_eq!(encoded.len(), 5 * 8 + 3 * 4);
-        let decoded: V14Wrap = bincode::deserialize(&encoded).unwrap();
-        assert_eq!(decoded.f.io_error_ppm, 123);
-        assert!(!decoded.f.arm_after_mount);
-        assert!(!decoded.f.fail_writes_only);
 
         let _ = fs::remove_dir_all(&dir);
     }

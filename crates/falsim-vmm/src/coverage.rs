@@ -905,30 +905,6 @@ impl SyscallCoverage {
     }
 }
 
-/// Pre-syscall-coverage positional bincode layout of [`Coverage`] used to
-/// decode legacy v7..v11 keyframe and cluster-snapshot crash carries.
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LegacyCoverageV11 {
-    pub edges: BTreeMap<u64, Vec<u8>>,
-    pub sites: BTreeMap<u64, Site>,
-    pub stats: RegionStats,
-    pub buggify: BuggifyConfig,
-    pub events: Vec<Event>,
-}
-
-impl From<LegacyCoverageV11> for Coverage {
-    fn from(old: LegacyCoverageV11) -> Self {
-        Self {
-            edges: old.edges,
-            sites: old.sites,
-            stats: old.stats,
-            buggify: old.buggify,
-            events: old.events,
-            syscalls: SyscallCoverage::default(),
-        }
-    }
-}
-
 /// One node's coverage as of a moment: the modules' edge counters, the
 /// sites, the guest kernel syscall table, and the stats, read from its region
 /// (and from the regions of the node's earlier boots, which a crash would

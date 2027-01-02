@@ -118,22 +118,19 @@ fn store_input(dir: &Path, staged: &Path) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn import_store(home: &Home, id: &str, entry: Option<String>) -> Result<String> {
-    if let Some(name) = &entry
-        && (matches!(name.as_str(), "" | "." | ".." | ".staging")
-            || !name
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+fn import_store(home: &Home, id: &str, entry: String) -> Result<String> {
+    if matches!(entry.as_str(), "" | "." | ".." | ".staging")
+        || !entry
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
     {
         bail!("invalid recording store name");
     }
-    // A previous import may predate entry metadata. Keep that copy addressable
-    // even when a newer archive also supplies the original store name.
     let mut copies = ClusterRun::list(home)?
         .into_iter()
         .filter(|run| run.manifest.id.as_str() == id);
     let Some(existing) = copies.next() else {
-        return Ok(entry.unwrap_or_else(|| format!("import-{id}")));
+        return Ok(entry);
     };
     if copies.next().is_some() {
         bail!("recording {id} already exists in multiple stores");
@@ -154,7 +151,7 @@ pub(super) fn place(
 ) -> Result<Run> {
     #[derive(serde::Deserialize)]
     struct Location {
-        entry_store: Option<String>,
+        entry_store: String,
     }
     let header = fs::read(staging.join(HEADER))?;
     let mut manifest = parse_cluster_manifest(&header)?;

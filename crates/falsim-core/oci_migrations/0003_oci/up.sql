@@ -40,7 +40,16 @@ CREATE TABLE filesystems (
     image_hash TEXT NOT NULL,
     runtime_json TEXT NOT NULL,
     last_access INTEGER NOT NULL,
+    lower_layers TEXT NOT NULL,
+    stack_hash TEXT NOT NULL,
     PRIMARY KEY (arch, source_digest)
+) WITHOUT ROWID;
+
+CREATE TABLE erofs_parts (
+    part_key TEXT PRIMARY KEY NOT NULL,
+    erofs_digest TEXT NOT NULL REFERENCES blobs(digest),
+    image_hash TEXT NOT NULL,
+    summary BLOB NOT NULL
 ) WITHOUT ROWID;
 
 CREATE TABLE registry_refs (

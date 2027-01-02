@@ -39,12 +39,6 @@ pub struct BootSpec<'a> {
     pub disk: bool,
     /// Whether the read-only root `virtio-blk` device is attached.
     pub root_blk: bool,
-    /// Whether standard VirtIO-MMIO devices are enabled (2 MiB coverage alignment,
-    /// VirtIO FDT nodes, omitting `simple-framebuffer` in favor of `virtio-gpu`).
-    pub virtio_devices: bool,
-    /// Whether v2 VirtIO-MMIO devices (`virtio-blk`, `virtio-console`,
-    /// `virtio-rng`) are exposed alongside `virtio_devices`.
-    pub virtio_devices_v2: bool,
     /// Optional GICv3 region layout `(dist_base, dist_size, redist_base, redist_size)`
     /// for nested virtualization (EL2 + GICv3) or VirtIO SPI delivery.
     pub gic: Option<(u64, u64, u64, u64)>,
@@ -109,7 +103,7 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
     let ram_len = ram.len() as u64;
     // The top of RAM: the framebuffer, if the machine has a display, and
     // the coverage region below it, both left out of the `/memory` node.
-    let top = crate::top_of_ram(RAM_BASE, ram_len, spec.fb, spec.coverage, spec.virtio_devices)?;
+    let top = crate::top_of_ram(RAM_BASE, ram_len, spec.fb, spec.coverage)?;
     let usable_ram_len = top.usable_end;
     let framebuffer = top
         .fb
@@ -155,16 +149,13 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         framebuffer,
         gic: spec.gic,
         arch_timer: spec.nested_kvm,
-        virtio_fs: spec.virtio_devices && spec.coverage && spec.gic.is_some(),
-        virtio_net: spec.virtio_devices && spec.net,
-        virtio_fb: spec.virtio_devices && spec.fb.is_some(),
-        virtio_blk: spec.virtio_devices && spec.virtio_devices_v2 && spec.disk && spec.gic.is_some(),
-        virtio_root_blk: spec.virtio_devices
-            && spec.virtio_devices_v2
-            && spec.root_blk
-            && spec.gic.is_some(),
-        virtio_console: spec.virtio_devices && spec.virtio_devices_v2 && spec.gic.is_some(),
-        virtio_rng: spec.virtio_devices && spec.virtio_devices_v2 && spec.gic.is_some(),
+        virtio_fs: spec.coverage && spec.gic.is_some(),
+        virtio_net: spec.net,
+        virtio_fb: spec.fb.is_some(),
+        virtio_blk: spec.disk && spec.gic.is_some(),
+        virtio_root_blk: spec.root_blk && spec.gic.is_some(),
+        virtio_console: spec.gic.is_some(),
+        virtio_rng: spec.gic.is_some(),
     });
 
     // Place the DTB directly below the initrd, aligned to FDT_ALIGN.

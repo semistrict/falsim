@@ -42,29 +42,15 @@ pub fn executing(dir: &Path) -> bool {
     file.try_lock_shared().is_err()
 }
 
-/// The version of the manifest format. Every manifest before rewind 1.0
-/// said 1, whatever its fields, so 1.0's was 2; 3 adds a fork's reseeds,
-/// 4 a schedule's longest stall, 5 the run's verdict, 6 names every
-/// field of the spec and its job, the store layers, the longest stall,
-/// the job's sandbox and its boot program, also where they hold nothing,
-/// and 7 adds a command over store paths to what a run's source can be.
-pub const MANIFEST_VERSION: u32 = 7;
-
-/// The oldest format this build reads. Format 7 only adds a source to
-/// format 6, so every manifest of format 6 reads as one of format 7.
-pub const OLDEST_MANIFEST_VERSION: u32 = 6;
-
-/// The version every manifest before rewind 1.0 named.
-const BEFORE_1_0: u32 = 1;
+/// Current version of the manifest format. Storage formats are unstable and
+/// only exact-version manifests are accepted.
+pub const MANIFEST_VERSION: u32 = 8;
 
 /// Why a manifest does not read.
 #[derive(Debug, thiserror::Error)]
 pub enum ManifestError {
-    #[error("a manifest from before rewind 1.0, which this build does not read")]
-    BeforeFormats,
     #[error(
-        "a manifest of format {0}; this build of falsim reads formats \
-         {OLDEST_MANIFEST_VERSION} to {MANIFEST_VERSION}"
+        "a manifest of format {0}; this build of falsim reads format {MANIFEST_VERSION}"
     )]
     Version(u32),
     #[error("{0}")]
@@ -72,19 +58,17 @@ pub enum ManifestError {
 }
 
 impl Manifest {
-    /// The manifest in `bytes`, read only when it names a version of the
-    /// format this build reads.
+    /// The manifest in `bytes`, read only when it matches [`MANIFEST_VERSION`].
     pub fn parse(bytes: &[u8]) -> Result<Manifest, ManifestError> {
         #[derive(Deserialize)]
         struct Version {
             version: u32,
         }
         let Version { version } = serde_json::from_slice(bytes)?;
-        match version {
-            OLDEST_MANIFEST_VERSION..=MANIFEST_VERSION => Ok(serde_json::from_slice(bytes)?),
-            BEFORE_1_0 => Err(ManifestError::BeforeFormats),
-            other => Err(ManifestError::Version(other)),
+        if version != MANIFEST_VERSION {
+            return Err(ManifestError::Version(version));
         }
+        Ok(serde_json::from_slice(bytes)?)
     }
 }
 
@@ -229,22 +213,12 @@ pub struct Spec {
     /// Whether the machine reserves the extras slot for `falsim shell
     /// --with`.
     pub extras: Extras,
-    /// Whether standard VirtIO-MMIO devices (`virtio-console`,
-    /// `virtio-rng`) are exposed to the guest. Left out when false so legacy
-    /// manifests and run IDs stay unchanged.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub virtio_devices: bool,
     pub cmdline: String,
     pub job: Job,
     /// Deterministic compiled eBPF ELF64 objects staged into the initramfs
-    /// alongside `/falsum/job.json`. Omitted when empty so legacy specs and
-    /// run IDs stay byte-for-byte identical.
+    /// alongside `/falsum/job.json`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ebpf_objects: Vec<CompiledEbpfObject>,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
 }
 
 /// One schedule seed over the steps `from..until`, and the longest stall
@@ -481,23 +455,17 @@ mod version_tests {
             "{err}"
         );
 
-        let before = br#"{"version": 1, "id": "0123456789abcdef", "spec": {}}"#;
-        let err = Manifest::parse(before).unwrap_err();
-        assert!(err.to_string().contains("before rewind 1.0"), "{err}");
-
-        for read in OLDEST_MANIFEST_VERSION..=MANIFEST_VERSION {
-            let read = format!(r#"{{"version": {read}}}"#);
-            let err = Manifest::parse(read.as_bytes()).unwrap_err();
-            assert!(matches!(err, ManifestError::Json(_)), "{err}");
-        }
-
-        // The format before the oldest is refused by its version alone.
-        let before = format!(r#"{{"version": {}}}"#, OLDEST_MANIFEST_VERSION - 1);
-        let err = Manifest::parse(before.as_bytes()).unwrap_err();
+        let older = format!(r#"{{"version": {}}}"#, MANIFEST_VERSION - 1);
+        let err = Manifest::parse(older.as_bytes()).unwrap_err();
         assert!(
-            matches!(err, ManifestError::Version(v) if v == OLDEST_MANIFEST_VERSION - 1),
+            matches!(err, ManifestError::Version(v) if v == MANIFEST_VERSION - 1),
             "{err}"
         );
+
+        let current = format!(r#"{{"version": {MANIFEST_VERSION}}}"#);
+        let err = Manifest::parse(current.as_bytes()).unwrap_err();
+        assert!(matches!(err, ManifestError::Json(_)), "{err}");
+
         let err = Manifest::parse(b"not json").unwrap_err();
         assert!(matches!(err, ManifestError::Json(_)), "{err}");
     }

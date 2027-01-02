@@ -122,9 +122,7 @@ pub(crate) fn spec_id(
     inputs.kernel = PathBuf::from(content(&spec.kernel));
     inputs.initrd = PathBuf::from(content(&spec.initrd));
     let mut bytes = serde_json::to_vec(&inputs).expect("a spec always serializes");
-    if spec.virtio_devices {
-        bytes.extend_from_slice(VIRTIO_LAYOUT_ID);
-    }
+    bytes.extend_from_slice(VIRTIO_LAYOUT_ID);
     let hash = blake3::hash(&bytes).to_hex();
     RunId::of_hash(&hash).expect("a BLAKE3 hash in hex is longer than a run id")
 }
@@ -232,12 +230,7 @@ impl SpecExt for Spec {
             disk_attached: false,
             sources: None,
             nested_kvm: false,
-            x86_nested_phys_bits: None,
             coverage: false,
-            virtio_devices: self.virtio_devices,
-            virtio_devices_v2: self.virtio_devices,
-            fast_cluster_exits: false,
-            virtio_fast_path: false,
             fast_restart: false,
             sched_fuzz_ppm: 0,
             sched_fuzz_seed: None,
@@ -1252,7 +1245,7 @@ impl Run {
         let chain = layers.chain_loaded(step, loaded)?;
         if self.cluster_node.is_none() {
             for kf in &chain {
-                crate::keyframes::validate_standalone_virtio(self.manifest.spec.virtio_devices, kf)?;
+                crate::keyframes::validate_standalone_virtio(kf)?;
             }
         }
         machine.restore_in_place(&chain, &crate::keyframes::ReadPages(store), self.records()?)
@@ -1321,10 +1314,7 @@ impl Run {
                 let store = Store::open(&home.store())?;
                 let chain = keyframes.chain(kf)?;
                 for kf in &chain {
-                    crate::keyframes::validate_standalone_virtio(
-                        self.manifest.spec.virtio_devices,
-                        kf,
-                    )?;
+                    crate::keyframes::validate_standalone_virtio(kf)?;
                 }
                 let machine = Machine::restore(
                     &config,
@@ -2739,7 +2729,6 @@ pub(crate) mod tests {
             clock: falsim_vmm::ClockSource::Exits,
             preemption: Preemption::AtExits,
             extras: falsim_vmm::Extras::Reserved,
-            virtio_devices: false,
             cmdline: BASE_CMDLINE.into(),
             job: Job {
                 argv: vec!["true".into()],
@@ -2931,26 +2920,6 @@ pub(crate) mod tests {
         // from falsum.cpus= on its command line, after the spec's own.
         let spec = Spec { cores: 4, ..spec() };
         assert_eq!(spec.boot_cmdline(), format!("{BASE_CMDLINE} falsum.cpus=4"));
-    }
-
-    #[test]
-    fn virtio_devices_spec_preserves_legacy_json_and_distinguishes_runs() {
-        let legacy = spec();
-        let legacy_json = serde_json::to_string(&legacy).unwrap();
-        assert!(
-            !legacy_json.contains("virtio_devices"),
-            "legacy spec must omit virtio_devices: {legacy_json}"
-        );
-
-        let virtio = Spec {
-            virtio_devices: true,
-            ..spec()
-        };
-        let virtio_json = serde_json::to_string(&virtio).unwrap();
-        assert!(virtio_json.contains(r#""virtio_devices":true"#));
-        assert_ne!(legacy.id(), virtio.id());
-        assert_eq!(legacy.same_through(&virtio), None);
-        assert!(virtio.fork(100, 3).virtio_devices);
     }
 
     #[test]

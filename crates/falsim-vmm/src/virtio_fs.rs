@@ -116,54 +116,11 @@ pub struct MmioWriteOutcome {
     pub dirty_pages: Vec<usize>,
 }
 
-// The first word of a legacy snapshot is the DAX base address. An impossible
-// address prefixes the extended header only when source mounts are present.
-#[derive(Debug, Clone)]
-struct FsHeader {
-    addr: u64,
-    root: Option<falsim_store::Hash>,
-}
-
-impl Serialize for FsHeader {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self.root {
-            Some(hash) => (u64::MAX, self.addr, hash).serialize(serializer),
-            None => self.addr.serialize(serializer),
-        }
-    }
-}
-
-impl<'de> Deserialize<'de> for FsHeader {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct HeaderVisitor;
-        impl<'de> serde::de::Visitor<'de> for HeaderVisitor {
-            type Value = FsHeader;
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a VirtioFS snapshot header")
-            }
-            fn visit_seq<A: serde::de::SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> Result<Self::Value, A::Error> {
-                let missing = || serde::de::Error::custom("truncated VirtioFS snapshot");
-                let addr = seq.next_element()?.ok_or_else(missing)?;
-                if addr != u64::MAX {
-                    return Ok(FsHeader { addr, root: None });
-                }
-                Ok(FsHeader {
-                    addr: seq.next_element()?.ok_or_else(missing)?,
-                    root: Some(seq.next_element()?.ok_or_else(missing)?),
-                })
-            }
-        }
-        deserializer.deserialize_tuple(3, HeaderVisitor)
-    }
-}
-
 /// VirtIO-MMIO v2 `virtio-fs` device exposing `/cov` via DAX.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct VirtioFs {
-    header: FsHeader,
+    cov_addr: u64,
+    source_root: Option<falsim_store::Hash>,
     // Stamped before every cluster slice, including the first after restore.
     #[serde(skip)]
     pub(crate) slice_ns: u64,
@@ -200,10 +157,8 @@ impl VirtioFs {
     /// `[cov_addr, cov_addr + cov_size)`.
     pub fn new(cov_addr: u64, cov_size: u64) -> Self {
         Self {
-            header: FsHeader {
-                addr: cov_addr,
-                root: None,
-            },
+            cov_addr,
+            source_root: None,
             sources: None,
             slice_ns: 0,
             cov_size,
@@ -223,7 +178,7 @@ impl VirtioFs {
     }
 
     pub(crate) fn with_sources(mut self, config: &crate::Config) -> Self {
-        self.header.root = config.sources.as_ref().map(|s| s.root);
+        self.source_root = config.sources.as_ref().map(|s| s.root);
         self.sources = config.sources.clone().map(std::sync::Arc::new);
         self
     }
@@ -231,7 +186,7 @@ impl VirtioFs {
     // A snapshot must never point into a device's private write buffer.
     pub(crate) fn snapshot(&self) -> Result<Self> {
         if let Some(fs) = &self.sources {
-            fs.flush(self.header.root.as_ref().context("missing VirtioFS root")?)?;
+            fs.flush(self.source_root.as_ref().context("missing VirtioFS root")?)?;
         }
         let mut saved = self.clone();
         saved.sources = None;
@@ -239,7 +194,7 @@ impl VirtioFs {
     }
 
     pub fn source_root(&self) -> Option<falsim_store::Hash> {
-        self.header.root
+        self.source_root
     }
 
     pub(crate) fn restore_from(&mut self, saved: &Self) {
@@ -267,7 +222,7 @@ impl VirtioFs {
 
     /// Returns the guest physical base address of the DAX coverage window.
     pub fn cov_addr(&self) -> u64 {
-        self.header.addr
+        self.cov_addr
     }
 
     /// Returns the byte length of the DAX coverage window.
@@ -287,12 +242,12 @@ impl VirtioFs {
             bail!("invalid virtio-fs alignment {min_align}");
         }
         if self.cov_size == 0 {
-            if self.header.addr != 0 || !self.dax_mappings.is_empty() {
+            if self.cov_addr != 0 || !self.dax_mappings.is_empty() {
                 bail!("virtio-fs has non-empty cov_addr/dax_mappings with zero cov_size");
             }
             return Ok(());
         }
-        if self.header.addr.checked_add(self.cov_size).is_none() {
+        if self.cov_addr.checked_add(self.cov_size).is_none() {
             bail!("virtio-fs coverage region overflows u64");
         }
         if !self.cov_size.is_multiple_of(min_align) {
@@ -318,10 +273,10 @@ impl VirtioFs {
         expected_size: u64,
         min_align: u64,
     ) -> Result<()> {
-        if self.header.addr != expected_addr || self.cov_size != expected_size {
+        if self.cov_addr != expected_addr || self.cov_size != expected_size {
             bail!(
                 "virtio-fs coverage region mismatch: snapshot has {:#x}+{:#x}, live VM has {:#x}+{:#x}",
-                self.header.addr,
+                self.cov_addr,
                 self.cov_size,
                 expected_addr,
                 expected_size
@@ -341,17 +296,17 @@ impl VirtioFs {
     /// canonical backing GPA in guest RAM. Addresses outside active
     /// non-identity remaps return unchanged.
     pub fn translate_dax_ipa(&self, ipa: u64) -> u64 {
-        let Some(cov_end) = self.header.addr.checked_add(self.cov_size) else {
+        let Some(cov_end) = self.cov_addr.checked_add(self.cov_size) else {
             return ipa;
         };
-        if ipa < self.header.addr || ipa >= cov_end {
+        if ipa < self.cov_addr || ipa >= cov_end {
             return ipa;
         }
-        let moff = ipa - self.header.addr;
+        let moff = ipa - self.cov_addr;
         if let Some((&start, mapping)) = self.dax_mappings.range(..=moff).next_back()
             && moff < start + mapping.len
         {
-            return self.header.addr + mapping.foffset + (moff - start);
+            return self.cov_addr + mapping.foffset + (moff - start);
         }
         ipa
     }
@@ -421,14 +376,14 @@ impl VirtioFs {
             }
             REG_SHM_BASE_LOW => {
                 if self.shm_sel == SHM_ID_CACHE {
-                    self.header.addr as u32
+                    self.cov_addr as u32
                 } else {
                     u32::MAX
                 }
             }
             REG_SHM_BASE_HIGH => {
                 if self.shm_sel == SHM_ID_CACHE {
-                    (self.header.addr >> 32) as u32
+                    (self.cov_addr >> 32) as u32
                 } else {
                     u32::MAX
                 }
@@ -608,7 +563,7 @@ impl VirtioFs {
             let chain = walk_chain(&self.queues[qidx], QUEUE_NUM_MAX, head, ram_base, ram)?;
             let req_bytes = read_chain_readable(&chain, MAX_FUSE_REQ_BYTES, ram_base, ram)?;
 
-            let response = match (&self.sources, &mut self.header.root) {
+            let response = match (&self.sources, &mut self.source_root) {
                 (Some(fs), Some(root)) => fs.request_at(root, &req_bytes, access.now, self.slice_ns)?,
                 (None, None) => None,
                 _ => bail!("VirtioFS source tree is detached"),
@@ -1048,25 +1003,22 @@ mod tests {
     const COV_SIZE: u64 = 4 << 20;
 
     #[test]
-    fn source_snapshot_extends_legacy_header_without_recording_host_paths() {
+    fn source_snapshot_roundtrips_without_recording_host_paths() {
         let mut device = VirtioFs::new(COV_ADDR, COV_SIZE);
-        let legacy = bincode::serialize(&device).unwrap();
-        assert_eq!(&legacy[..8], &COV_ADDR.to_le_bytes());
-        assert_eq!(&legacy[8..16], &COV_SIZE.to_le_bytes());
-        let restored: VirtioFs = bincode::deserialize(&legacy).unwrap();
-        assert_eq!(bincode::serialize(&restored).unwrap(), legacy);
         let root = [73; 32];
-        device.header.root = Some(root);
+        device.source_root = Some(root);
         device.sources = Some(std::sync::Arc::new(crate::source_fs::SourceConfig::recorded(
-            "/private/recording/falsim.sqlite".into(), root,
+            "/private/recording/falsim.sqlite".into(),
+            root,
         )));
         let saved = bincode::serialize(&device).unwrap();
-        assert_eq!(saved.len(), legacy.len() + 40);
-        assert_eq!(&saved[48..], &legacy[8..]);
         let restored: VirtioFs = bincode::deserialize(&saved).unwrap();
+        assert_eq!(restored.cov_addr(), COV_ADDR);
+        assert_eq!(restored.cov_size(), COV_SIZE);
         assert_eq!(restored.source_root(), Some(root));
         assert!(restored.sources.is_none());
-        for end in 0..48 {
+        assert_eq!(bincode::serialize(&restored).unwrap(), saved);
+        for end in 0..40 {
             assert!(bincode::deserialize::<VirtioFs>(&saved[..end]).is_err());
         }
     }

@@ -740,15 +740,9 @@ pub struct NetSwitchState {
     pub control_tx_seq: u64,
     #[serde(default)]
     pub control: crate::control::ControlPlaneState,
-    /// Active `FaultKind::StallDisk` deadlines (`node -> until_ns`). Skipped
-    /// from the v3..v14 bincode body and carried in the v15
-    /// `ClusterDiskFaultExtension` trailer so legacy keyframes remain
-    /// byte-for-byte decodable.
-    #[serde(skip)]
+    /// Active `FaultKind::StallDisk` deadlines (`node -> until_ns`).
     pub stalled_disks: BTreeMap<usize, u64>,
     /// Active `FaultKind::SetDiskError` windows (`node -> (io_error_ppm, until_ns)`).
-    /// Skipped from the v3..v14 bincode body and carried in the v15 trailer.
-    #[serde(skip)]
     pub disk_errors: BTreeMap<usize, (u32, u64)>,
 }
 
@@ -1125,7 +1119,6 @@ impl NetSwitch {
             config.control_ip,
             config.control_nodes.clone(),
             config.buggify_enabled,
-            config.seed,
         );
         control.recovery_at_ns = config.recovery_at_ns;
         NetSwitch {
@@ -1216,7 +1209,6 @@ impl NetSwitch {
         let mut control = crate::control::ControlPlane::restore(
             config.control_ip,
             config.control_nodes.clone(),
-            config.seed,
             state.control,
         );
         control.recovery_at_ns = config.recovery_at_ns;
@@ -1302,7 +1294,7 @@ impl NetSwitch {
             self.config.jitter_ns = j;
         }
         self.config.buggify_enabled = buggify_enabled;
-        self.control.reseed_buggify(seed, buggify_enabled);
+        self.control.set_buggify(buggify_enabled);
         self.config.nemesis = nemesis;
         if let Some(nem) = &self.config.nemesis {
             self.nemesis_enabled = true;
@@ -1653,23 +1645,6 @@ impl NetSwitch {
             seed: self.config.seed,
             ..crate::coverage::BuggifyConfig::default()
         }
-    }
-
-    /// BUGGIFY site states drawn through the legacy HTTP `/buggify/<name>`
-    /// coordinator endpoint.
-    pub fn legacy_buggify_sites(&self) -> &BTreeMap<String, bool> {
-        self.control.legacy_buggify_sites()
-    }
-
-    /// Probe counts recorded through the legacy HTTP `/probe/<name>`
-    /// coordinator endpoint.
-    pub fn legacy_probes(&self) -> &BTreeMap<String, u64> {
-        self.control.legacy_probes()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn control_mut(&mut self) -> &mut crate::control::ControlPlane {
-        &mut self.control
     }
 
     fn clog_until(&self, src: usize, dst: usize) -> u64 {

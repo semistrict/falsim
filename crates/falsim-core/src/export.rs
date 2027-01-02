@@ -511,8 +511,8 @@ mod tests {
     }
 
     #[test]
-    fn legacy_imports_keep_one_copy_and_invalid_store_names_never_publish() {
-        let (from, to) = (home("legacy-from"), home("legacy-to"));
+    fn invalid_and_missing_store_names_never_publish() {
+        let (from, to) = (home("invalid-from"), home("invalid-to"));
         let run = replayable_run(&from, "example");
         let file = from.root().join("example.fls");
         export(&from, &run, Contents::View, &file).unwrap();
@@ -538,16 +538,8 @@ mod tests {
         }
         assert!(crate::cluster::ClusterRun::list(&to).unwrap().is_empty());
         header.as_object_mut().unwrap().remove("entry_store");
-        let old = bytes(&header);
-        assert_eq!(import_bytes(&from, &old).unwrap().dir, run.dir);
-        let first = import_from(&to, &old[..], "first.fls").unwrap();
-        let second = import_from(&to, &old[..], "renamed.fls").unwrap();
-        assert_eq!(first.dir, second.dir);
-        assert_eq!(import(&to, &file).unwrap().dir, first.dir);
-        assert_eq!(
-            crate::cluster::ClusterRun::find(&to, ID).unwrap().dir,
-            first.dir
-        );
+        assert!(import_bytes(&to, &bytes(&header)).is_err());
+        assert!(crate::cluster::ClusterRun::list(&to).unwrap().is_empty());
         fs::remove_dir_all(from.root()).unwrap();
         fs::remove_dir_all(to.root()).unwrap();
     }

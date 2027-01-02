@@ -37,21 +37,24 @@ const VIRTIO_BLK_F_RO: u32 = 1 << 5;
 const VIRTIO_BLK_F_BLK_SIZE: u32 = 1 << 6;
 const VIRTIO_BLK_F_FLUSH: u32 = 1 << 9;
 
-const OFFERED_FEATURES_LOW: u32 =
-    VIRTIO_BLK_F_SIZE_MAX | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_BLK_SIZE | VIRTIO_BLK_F_FLUSH;
-const OFFERED_FAST_FEATURES_LOW: u32 =
-    OFFERED_FEATURES_LOW | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX;
-const OFFERED_RO_FEATURES_LOW: u32 =
-    VIRTIO_BLK_F_SIZE_MAX | VIRTIO_BLK_F_SEG_MAX | VIRTIO_BLK_F_RO | VIRTIO_BLK_F_BLK_SIZE;
-const OFFERED_RO_FAST_FEATURES_LOW: u32 =
-    OFFERED_RO_FEATURES_LOW | VIRTIO_RING_F_INDIRECT_DESC | VIRTIO_RING_F_EVENT_IDX;
+const OFFERED_FEATURES_LOW: u32 = VIRTIO_BLK_F_SIZE_MAX
+    | VIRTIO_BLK_F_SEG_MAX
+    | VIRTIO_BLK_F_BLK_SIZE
+    | VIRTIO_BLK_F_FLUSH
+    | VIRTIO_RING_F_INDIRECT_DESC
+    | VIRTIO_RING_F_EVENT_IDX;
+const OFFERED_RO_FEATURES_LOW: u32 = VIRTIO_BLK_F_SIZE_MAX
+    | VIRTIO_BLK_F_SEG_MAX
+    | VIRTIO_BLK_F_RO
+    | VIRTIO_BLK_F_BLK_SIZE
+    | VIRTIO_RING_F_INDIRECT_DESC
+    | VIRTIO_RING_F_EVENT_IDX;
 
-fn offered_features_for_mode(fast_path: bool, read_only: bool) -> u64 {
-    let low = match (fast_path, read_only) {
-        (false, false) => OFFERED_FEATURES_LOW,
-        (true, false) => OFFERED_FAST_FEATURES_LOW,
-        (false, true) => OFFERED_RO_FEATURES_LOW,
-        (true, true) => OFFERED_RO_FAST_FEATURES_LOW,
+fn offered_features_for_mode(read_only: bool) -> u64 {
+    let low = if read_only {
+        OFFERED_RO_FEATURES_LOW
+    } else {
+        OFFERED_FEATURES_LOW
     };
     VIRTIO_F_VERSION_1 | u64::from(low)
 }
@@ -117,10 +120,6 @@ pub struct VirtioBlkSnapshot {
     pub interrupt_status: u32,
     pub queues: Vec<VringState>,
     /// Whether `FaultKind::StallDisk` is holding completions on this device.
-    /// Skipped from the v10..v14 bincode body and carried in the v15
-    /// `ClusterDiskFaultExtension` trailer so historical snapshots stay
-    /// byte-for-byte decodable.
-    #[serde(skip)]
     pub stalled: bool,
 }
 
@@ -143,25 +142,24 @@ impl VirtioBlkSnapshot {
         Ok(())
     }
 
-    /// Validates that accepted `driver_features` are permitted under
-    /// `fast_path` (shared across restore and `falsim gc`). Snapshots taken
-    /// before `STATUS_FEATURES_OK` is set are allowed to carry in-progress
-    /// feature writes.
-    pub fn validate_features(&self, fast_path: bool) -> Result<()> {
-        self.validate_features_for(fast_path, false)
+    /// Validates that accepted `driver_features` are valid (shared across
+    /// restore and `falsim gc`). Snapshots taken before `STATUS_FEATURES_OK`
+    /// is set are allowed to carry in-progress feature writes.
+    pub fn validate_features(&self) -> Result<()> {
+        self.validate_features_for(false)
     }
 
     /// Validates accepted `driver_features` for either a writable or read-only
     /// `virtio-blk` device.
-    pub fn validate_features_for(&self, fast_path: bool, read_only: bool) -> Result<()> {
+    pub fn validate_features_for(&self, read_only: bool) -> Result<()> {
         if (self.status & STATUS_FEATURES_OK) != 0 {
-            let offered = offered_features_for_mode(fast_path, read_only);
+            let offered = offered_features_for_mode(read_only);
             if (self.driver_features & VIRTIO_F_VERSION_1) == 0
                 || (self.driver_features & !offered) != 0
             {
                 bail!(
                     "virtio-blk snapshot has invalid accepted driver_features {:#x} \
-                     for fast_path={fast_path} read_only={read_only} (offered {offered:#x})",
+                     for read_only={read_only} (offered {offered:#x})",
                     self.driver_features
                 );
             }
@@ -174,7 +172,6 @@ impl VirtioBlkSnapshot {
 #[derive(Clone, Debug)]
 pub struct VirtioBlk {
     capacity_sectors: u64,
-    fast_path: bool,
     read_only: bool,
     status: u32,
     device_features_sel: u32,
@@ -190,13 +187,8 @@ pub struct VirtioBlk {
 
 impl VirtioBlk {
     pub fn new(capacity_bytes: u64) -> Self {
-        Self::with_fast_path(capacity_bytes, false)
-    }
-
-    pub fn with_fast_path(capacity_bytes: u64, fast_path: bool) -> Self {
         Self {
             capacity_sectors: capacity_bytes / SECTOR_SIZE as u64,
-            fast_path,
             read_only: false,
             status: 0,
             device_features_sel: 0,
@@ -211,10 +203,9 @@ impl VirtioBlk {
 
     /// Constructs a read-only `virtio-blk` device (`VIRTIO_BLK_F_RO`, serial
     /// `"falsim-root"`) used for block-backed or `nbd+unix://` root filesystems.
-    pub fn new_read_only(capacity_bytes: u64, fast_path: bool) -> Self {
+    pub fn new_read_only(capacity_bytes: u64) -> Self {
         Self {
             capacity_sectors: capacity_bytes / SECTOR_SIZE as u64,
-            fast_path,
             read_only: true,
             status: 0,
             device_features_sel: 0,
@@ -228,11 +219,11 @@ impl VirtioBlk {
     }
 
     fn offered_features_low(&self) -> u32 {
-        offered_features_for_mode(self.fast_path, self.read_only) as u32
+        offered_features_for_mode(self.read_only) as u32
     }
 
     fn offered_features(&self) -> u64 {
-        offered_features_for_mode(self.fast_path, self.read_only)
+        offered_features_for_mode(self.read_only)
     }
 
     fn accepted_features(&self) -> u64 {
@@ -1587,13 +1578,8 @@ mod tests {
     fn event_idx_and_indirect_desc_suppress_irqs_and_roundtrip_snapshot() {
         let disk = make_disk(1024 * 1024);
 
-        // Legacy VirtioBlk (fast_path = false) does not offer EVENT_IDX or INDIRECT_DESC.
-        let legacy = VirtioBlk::new(1024 * 1024);
-        let legacy_feats = legacy.read_mmio(REG_DEVICE_FEATURES, 4) as u32;
-        assert_eq!(legacy_feats & (VIRTIO_RING_F_EVENT_IDX | VIRTIO_RING_F_INDIRECT_DESC), 0);
-
-        // Fast-path VirtioBlk advertises and negotiates EVENT_IDX + INDIRECT_DESC.
-        let mut blk = VirtioBlk::with_fast_path(1024 * 1024, true);
+        // VirtioBlk advertises and negotiates EVENT_IDX + INDIRECT_DESC.
+        let mut blk = VirtioBlk::new(1024 * 1024);
         let mut ram = Mapping::anonymous(128 * 1024).unwrap();
         let fast_feats = blk.read_mmio(REG_DEVICE_FEATURES, 4) as u32;
         assert_ne!(fast_feats & VIRTIO_RING_F_EVENT_IDX, 0);
@@ -1679,7 +1665,7 @@ mod tests {
         // Snapshot and restore mid-stream, then submit request 1 (used_idx 1 -> 2 crosses used_event=1).
         let snap = blk.snapshot();
         snap.validate().unwrap();
-        let mut blk2 = VirtioBlk::with_fast_path(1024 * 1024, true);
+        let mut blk2 = VirtioBlk::new(1024 * 1024);
         blk2.restore(&snap);
 
         hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
@@ -1714,37 +1700,39 @@ mod tests {
         ]);
         assert_eq!(avail_ev2, 2);
 
-        // Snapshot feature validation rejects fast-path bits on a legacy manifest.
+        // Snapshot feature validation accepts offered features and rejects unoffered bits.
         let snap2 = blk2.snapshot();
-        snap2.validate_features(true).unwrap();
-        assert!(snap2.validate_features(false).is_err());
+        snap2.validate_features().unwrap();
+        let mut bad_snap = snap2.clone();
+        bad_snap.driver_features |= 1 << 31;
+        assert!(bad_snap.validate_features().is_err());
 
         // Rejected feature negotiation must not activate EVENT_IDX or INDIRECT_DESC.
-        let mut legacy_blk = VirtioBlk::new(1024 * 1024);
-        legacy_blk
+        let mut bad_blk = VirtioBlk::new(1024 * 1024);
+        bad_blk
             .write_mmio(REG_DRIVER_FEATURES_SEL, 0, None, 0, &mut ram)
             .unwrap();
-        legacy_blk
+        bad_blk
             .write_mmio(
                 REG_DRIVER_FEATURES,
-                OFFERED_FAST_FEATURES_LOW,
+                OFFERED_FEATURES_LOW | (1 << 31),
                 None,
                 0,
                 &mut ram,
             )
             .unwrap();
-        legacy_blk
+        bad_blk
             .write_mmio(REG_DRIVER_FEATURES_SEL, 1, None, 0, &mut ram)
             .unwrap();
-        legacy_blk
+        bad_blk
             .write_mmio(REG_DRIVER_FEATURES, VIRTIO_F_VERSION_1_HIGH, None, 0, &mut ram)
             .unwrap();
-        legacy_blk
+        bad_blk
             .write_mmio(REG_STATUS, STATUS_FEATURES_OK, None, 0, &mut ram)
             .unwrap();
-        assert_eq!(legacy_blk.read_mmio(REG_STATUS, 4) as u32 & STATUS_FEATURES_OK, 0);
-        assert!(!legacy_blk.event_idx_enabled());
-        assert!(!legacy_blk.indirect_desc_enabled());
+        assert_eq!(bad_blk.read_mmio(REG_STATUS, 4) as u32 & STATUS_FEATURES_OK, 0);
+        assert!(!bad_blk.event_idx_enabled());
+        assert!(!bad_blk.indirect_desc_enabled());
     }
 
     #[test]
@@ -1764,13 +1752,13 @@ mod tests {
         };
         let disk = Arc::new(Mutex::new(VirtualDisk::open(opts).unwrap()));
 
-        let mut blk = VirtioBlk::with_fast_path(64 * 1024, true);
+        let mut blk = VirtioBlk::new(64 * 1024);
         let mut ram = Mapping::anonymous(128 * 1024).unwrap();
         blk.write_mmio(REG_DRIVER_FEATURES_SEL, 0, None, 0, &mut ram)
             .unwrap();
         blk.write_mmio(
             REG_DRIVER_FEATURES,
-            OFFERED_FAST_FEATURES_LOW,
+            OFFERED_FEATURES_LOW,
             None,
             0,
             &mut ram,
@@ -1851,11 +1839,11 @@ mod tests {
 
     #[test]
     fn notify_queue_sync_suppresses_vring_irq_while_completing_used_ring() {
-        let mut blk = VirtioBlk::with_fast_path(64 * 1024, true);
+        let mut blk = VirtioBlk::new(64 * 1024);
         let mut ram = Mapping::anonymous(128 * 1024).unwrap();
         blk.write_mmio(REG_DRIVER_FEATURES_SEL, 0, None, 0, &mut ram)
             .unwrap();
-        blk.write_mmio(REG_DRIVER_FEATURES, OFFERED_FAST_FEATURES_LOW, None, 0, &mut ram)
+        blk.write_mmio(REG_DRIVER_FEATURES, OFFERED_FEATURES_LOW, None, 0, &mut ram)
             .unwrap();
         blk.write_mmio(REG_DRIVER_FEATURES_SEL, 1, None, 0, &mut ram)
             .unwrap();
@@ -1930,7 +1918,7 @@ mod tests {
         img[1024..1028].copy_from_slice(&0xE0F5_E1E2u32.to_le_bytes());
         let ro = MemRo(img);
 
-        let mut blk = VirtioBlk::new_read_only(64 * 1024, false);
+        let mut blk = VirtioBlk::new_read_only(64 * 1024);
         assert!(blk.read_only);
         assert_eq!(blk.offered_features_low() & VIRTIO_BLK_F_RO, VIRTIO_BLK_F_RO);
         assert_eq!(blk.offered_features_low() & VIRTIO_BLK_F_FLUSH, 0);
@@ -2018,8 +2006,8 @@ mod tests {
 
         // 4. Snapshot validates for read-only and rejects as writable (and vice versa).
         let snap = blk.snapshot();
-        assert!(snap.validate_features_for(false, true).is_ok());
-        assert!(snap.validate_features_for(false, false).is_err());
+        assert!(snap.validate_features_for(true).is_ok());
+        assert!(snap.validate_features_for(false).is_err());
     }
 
     #[test]

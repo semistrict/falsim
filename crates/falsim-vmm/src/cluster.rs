@@ -305,16 +305,10 @@ pub struct ClusterNodeKeyframe {
     pub disk: Option<crate::disk::DiskSnapshot>,
     pub pending_rx: Vec<InFlightFrame>,
     /// Coverage of the node's earlier boots, which a crash wiped from its
-    /// region; see [`Cluster::coverage`]. Not in the keyframe's bincode,
-    /// which keeps the layout keyframes had before coverage regions: the
-    /// `.ckf` file carries it after the keyframe (`falsim-core`'s
-    /// `encode_keyframe`).
-    #[serde(skip)]
+    /// region; see [`Cluster::coverage`].
     pub coverage_carry: Option<Box<Coverage>>,
     /// Permanent node replacement incarnation counter (`0` until replaced via
-    /// `FaultKind::ReplaceNode`). Persisted out-of-band in `.ckf` / `rwcsnap`
-    /// v15 (`ClusterIncarnationExtension`) to keep v3..v14 bincode untouched.
-    #[serde(skip)]
+    /// `FaultKind::ReplaceNode`).
     pub incarnation: u32,
 }
 
@@ -329,30 +323,20 @@ pub struct ClusterKeyframe {
     pub nodes: Vec<ClusterNodeKeyframe>,
     /// Effective virtual switch configuration at the time this keyframe was
     /// captured (including active branch seed, jitter, fault window, nemesis,
-    /// and BUGGIFY settings). Omitted from the v4 bincode body and carried as
-    /// JSON in v8 `.ckf` / `rwcsnap` files because [`NetSwitchConfig`] holds
-    /// tagged-serde faults and legacy v3/v4/v7 files omit it.
+    /// and BUGGIFY settings). Serialized alongside the bincode body as JSON
+    /// because [`NetSwitchConfig`] holds tagged-serde faults.
     #[serde(skip)]
     pub switch_config: Option<NetSwitchConfig>,
-    /// Per-node active [`falsim_trace::schedule::Schedule`] at keyframe time
-    /// (persisted out-of-band in `.ckf` / `rwcsnap` v11 so `branch_in_place`
-    /// schedules survive keyframe/snapshot restore). Empty on legacy v3..v10.
-    #[serde(skip)]
+    /// Per-node active [`falsim_trace::schedule::Schedule`] at keyframe time.
     pub node_schedules: Vec<falsim_trace::schedule::Schedule>,
     /// Per-node effective `base_seed` at keyframe time (used for deterministic
-    /// reboot seeds after `branch_in_place`). Empty on legacy v3..v10.
-    #[serde(skip)]
+    /// reboot seeds after `branch_in_place`).
     pub node_base_seeds: Vec<u64>,
     /// Pending delayed dynamic faults scheduled by `branch_in_place` at
-    /// keyframe time (persisted out-of-band as JSON in v11). Empty on legacy v3..v10.
+    /// keyframe time (serialized alongside the bincode body as JSON because
+    /// [`FaultKind`] uses tagged serde).
     #[serde(skip)]
     pub dynamic_faults: Vec<(u64, FaultKind)>,
-    /// True when this keyframe was captured by or decoded from v15+ (carrying
-    /// `ClusterDiskFaultExtension`); false on legacy v3..v14 keyframes so
-    /// replay comparison ignores v15-only `disk_mounted` state that legacy
-    /// recordings never persisted.
-    #[serde(skip)]
-    pub has_disk_fault_ext: bool,
 }
 
 /// In-memory trace encoders for one cluster node (`None` when crashed).
@@ -11736,7 +11720,6 @@ impl Cluster {
                 .collect(),
             node_base_seeds: self.nodes.iter().map(|n| n.cfg.base_seed).collect(),
             dynamic_faults: self.switch.dynamic_faults().to_vec(),
-            has_disk_fault_ext: true,
         })
     }
 
@@ -11910,7 +11893,7 @@ impl Cluster {
     }
 
     /// The BUGGIFY sites the nodes drew, by name, with whether each is
-    /// active (on any node), including sites drawn via legacy HTTP `/buggify/`.
+    /// active (on any node).
     pub fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
         let mut sites = BTreeMap::new();
         for cov in self.coverage()?.into_iter().flatten() {
@@ -11918,24 +11901,16 @@ impl Cluster {
                 *sites.entry(name).or_insert(false) |= active;
             }
         }
-        for (name, &active) in self.switch.legacy_buggify_sites() {
-            *sites.entry(name.clone()).or_insert(false) |= active;
-        }
         Ok(sites)
     }
 
     /// The probes the nodes hit, by name, with their hits summed over the
-    /// nodes, including probes reported via legacy HTTP `/probe/`.
+    /// nodes.
     pub fn probes(&self) -> Result<BTreeMap<String, u64>> {
         let mut probes = BTreeMap::new();
         for cov in self.coverage()?.into_iter().flatten() {
             for (name, hits) in cov.probes() {
                 *probes.entry(name).or_insert(0) += hits;
-            }
-        }
-        for (name, &hits) in self.switch.legacy_probes() {
-            if hits > 0 {
-                *probes.entry(name.clone()).or_insert(0) += hits;
             }
         }
         Ok(probes)
@@ -14680,12 +14655,7 @@ mod tests {
                 disk_attached: false,
                 sources: None,
                 nested_kvm: false,
-                x86_nested_phys_bits: None,
                 coverage: true,
-                virtio_devices: true,
-                virtio_devices_v2: true,
-                fast_cluster_exits: false,
-                virtio_fast_path: false,
                 fast_restart: false,
                 sched_fuzz_ppm: 0,
                 sched_fuzz_seed: None,
@@ -14715,7 +14685,7 @@ mod tests {
         let mut machine = Machine::create(&cfg, DirtyLog::Off)?;
 
         let ctrl_ip = [10, 0, 0, 254];
-        let mut cp = ControlPlane::new(Some(ctrl_ip), vec![], false, 7);
+        let mut cp = ControlPlane::new(Some(ctrl_ip), vec![], false);
         let pending = http_roundtrip(
             &mut cp,
             ctrl_ip,
@@ -14730,6 +14700,7 @@ mod tests {
         // Prepare the RX ring with descriptor zero writable but still unpublished.
         let net = machine.virtio_net.as_mut().expect("node has virtio-net");
         let mut state = net.snapshot();
+        state.status = crate::virtio_mmio::STATUS_DRIVER_OK;
         let rx = &mut state.queues[0];
         *rx = VringState {
             num: 8,
@@ -15077,38 +15048,11 @@ mod tests {
         );
     }
 
-    /// Finding #1360: legacy HTTP `/probe/<name>` and `/buggify/<name>` calls
-    /// handled by `ControlPlane` must appear in `Cluster::probes()` and
-    /// `Cluster::buggify_sites()`, merged with region coverage. Also verifies
-    /// `Cluster::live_coverage()` excludes carried coverage from dead boots
-    /// (#1359).
+    /// Carried coverage from dead boots appears in `probes()` and
+    /// `buggify_sites()`, while `live_coverage()` excludes carried coverage.
     #[test]
-    fn legacy_http_probes_and_buggify_appear_in_cluster_queries() {
-        let ctrl_ip = [10, 0, 0, 254];
-        let guest_ip = [10, 0, 0, 1];
-        let guest_mac = crate::net::mac_for_node(0);
+    fn carried_coverage_appears_in_cluster_queries_but_not_live_coverage() {
         let mut cluster = dummy_local_cluster(None);
-        let net_cfg = NetSwitchConfig {
-            node_count: 1,
-            latency_ns: 1_000_000,
-            jitter_ns: 0,
-            seed: 12345,
-            control_ip: Some(ctrl_ip),
-            control_nodes: vec![crate::control::ControlNodeMeta {
-                name: "n0".into(),
-                ip: "10.0.0.1".into(),
-                zone: None,
-                rack: None,
-                dc: None,
-            }],
-            buggify_enabled: true,
-            ..NetSwitchConfig::default()
-        };
-        cluster.switch = NetSwitch::new(net_cfg);
-
-        // Also seed carried coverage on node 0 (dead boot) to confirm
-        // `probes()` / `buggify_sites()` merge region + legacy while
-        // `live_coverage()` returns None for a node with no live VM.
         let mut carry = Coverage::default();
         let h_foo = crate::coverage::name_hash(b"foo");
         carry.sites.insert(
@@ -15136,48 +15080,10 @@ mod tests {
         );
         cluster.nodes[0].coverage_carry = Some(Box::new(carry));
 
-        let resp_probe = crate::control::tests::http_roundtrip(
-            cluster.switch.control_mut(),
-            ctrl_ip,
-            guest_mac,
-            guest_ip,
-            42000,
-            10_000,
-            b"POST /probe/foo HTTP/1.1\r\nHost: falsim\r\nContent-Length: 0\r\n\r\n",
-        );
-        assert!(resp_probe.contains(r#""count":1"#), "{resp_probe}");
-
-        let resp_probe_only_http = crate::control::tests::http_roundtrip(
-            cluster.switch.control_mut(),
-            ctrl_ip,
-            guest_mac,
-            guest_ip,
-            42001,
-            20_000,
-            b"GET /probe/http-only HTTP/1.1\r\nHost: falsim\r\n\r\n",
-        );
-        assert!(
-            resp_probe_only_http.contains(r#""count":1"#),
-            "{resp_probe_only_http}"
-        );
-
-        let resp_buggify = crate::control::tests::http_roundtrip(
-            cluster.switch.control_mut(),
-            ctrl_ip,
-            guest_mac,
-            guest_ip,
-            42002,
-            30_000,
-            b"GET /buggify/bar?p=1.0 HTTP/1.1\r\nHost: falsim\r\n\r\n",
-        );
-        let bar_activated = resp_buggify.contains(r#""activated":true"#);
-
         let probes = cluster.probes().expect("probes");
-        assert_eq!(probes.get("foo"), Some(&3));
-        assert_eq!(probes.get("http-only"), Some(&1));
+        assert_eq!(probes.get("foo"), Some(&2));
 
         let buggify = cluster.buggify_sites().expect("buggify_sites");
-        assert_eq!(buggify.get("bar"), Some(&bar_activated));
         assert_eq!(buggify.get("dead-boot-site"), Some(&true));
 
         let live = cluster.live_coverage().expect("live_coverage");
@@ -16572,8 +16478,6 @@ mod tests {
         cfg0.config.cpu = crate::cpu::default_model(&kvm).expect("default cpu model");
         cfg0.config.mem_bytes = 64 << 20;
         cfg0.config.coverage = false;
-        cfg0.config.virtio_devices = false;
-        cfg0.config.virtio_devices_v2 = false;
         let m0 = Machine::create(&cfg0.config, DirtyLog::On).expect("create real Machine");
         let meta0 = NodeMeta::from_machine(&m0);
 
@@ -16927,7 +16831,6 @@ mod tests {
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: false,
         };
         let pages = MemPages::default();
         let err = cluster
@@ -17026,7 +16929,6 @@ mod tests {
                 node_schedules: Vec::new(),
                 node_base_seeds: Vec::new(),
                 dynamic_faults: Vec::new(),
-                has_disk_fault_ext: false,
             }
         };
 
