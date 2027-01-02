@@ -3,9 +3,9 @@
 //! `signal`, `meta`) over plain `std::net::TcpStream` with typed `serde_json`
 //! payloads and raw-byte `cat`.
 
-use std::io::{self, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,7 @@ pub struct SimClient {
     addr: String,
     host_header: String,
     timeout: Option<Duration>,
+    pool: Arc<Mutex<Vec<(u32, BufReader<TcpStream>)>>>,
 }
 
 impl Default for SimClient {
@@ -68,6 +69,7 @@ impl SimClient {
             addr,
             host_header,
             timeout: Some(DEFAULT_TIMEOUT),
+            pool: Arc::new(Mutex::new(Vec::new())),
         }
     }
 
@@ -97,7 +99,7 @@ impl SimClient {
         timeout: Option<Duration>,
     ) -> io::Result<HttpResponse> {
         let mut head = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n",
+            "{method} {path} HTTP/1.1\r\nHost: {}\r\nConnection: keep-alive\r\n",
             self.host_header
         );
         if !body.is_empty() {
@@ -118,36 +120,52 @@ impl SimClient {
             ));
         }
         let deadline = timeout.map(|d| Instant::now() + d);
-        let mut stream = if let Some(dl) = deadline {
-            let addrs = resolve_addrs_with_deadline(&self.addr, dl, method, path)?;
-            let mut last_err = None;
-            let mut connected = None;
-            for sock_addr in addrs {
-                let rem = dl.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        format!("{method} {path} timed out before connecting"),
-                    ));
+        let pid = std::process::id();
+        let pooled = self.pool.lock().ok().and_then(|mut g| {
+            while let Some((owner_pid, reader)) = g.pop() {
+                if owner_pid == pid {
+                    return Some(reader);
                 }
-                match TcpStream::connect_timeout(&sock_addr, rem) {
-                    Ok(s) => {
-                        connected = Some(s);
-                        break;
+            }
+            None
+        });
+        let mut reader = match pooled {
+            Some(r) => r,
+            None => {
+                let stream = if let Some(dl) = deadline {
+                    let addrs = resolve_addrs_with_deadline(&self.addr, dl, method, path)?;
+                    let mut last_err = None;
+                    let mut connected = None;
+                    for sock_addr in addrs {
+                        let rem = dl.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                format!("{method} {path} timed out before connecting"),
+                            ));
+                        }
+                        match TcpStream::connect_timeout(&sock_addr, rem) {
+                            Ok(s) => {
+                                connected = Some(s);
+                                break;
+                            }
+                            Err(e) => last_err = Some(e),
+                        }
                     }
-                    Err(e) => last_err = Some(e),
-                }
+                    match connected {
+                        Some(s) => s,
+                        None => {
+                            return Err(last_err.unwrap_or_else(|| {
+                                io::Error::new(io::ErrorKind::TimedOut, "connect failed")
+                            }));
+                        }
+                    }
+                } else {
+                    TcpStream::connect(&self.addr)?
+                };
+                let _ = stream.set_nodelay(true);
+                BufReader::with_capacity(8192, stream)
             }
-            match connected {
-                Some(s) => s,
-                None => {
-                    return Err(last_err.unwrap_or_else(|| {
-                        io::Error::new(io::ErrorKind::TimedOut, "connect failed")
-                    }));
-                }
-            }
-        } else {
-            TcpStream::connect(&self.addr)?
         };
         let mut req_buf = Vec::with_capacity(total_req_len);
         req_buf.extend_from_slice(head.as_bytes());
@@ -162,8 +180,8 @@ impl SimClient {
                         format!("{method} {path} exceeded overall timeout while writing request"),
                     ));
                 }
-                stream.set_write_timeout(Some(rem))?;
-                match stream.write(&req_buf[written..]) {
+                reader.get_mut().set_write_timeout(Some(rem))?;
+                match reader.get_mut().write(&req_buf[written..]) {
                     Ok(0) => {
                         return Err(io::Error::new(
                             io::ErrorKind::WriteZero,
@@ -176,15 +194,15 @@ impl SimClient {
                 }
             }
         } else {
-            stream.set_write_timeout(None)?;
-            stream.write_all(&req_buf)?;
+            reader.get_mut().set_write_timeout(None)?;
+            reader.get_mut().write_all(&req_buf)?;
         }
-        stream.flush()?;
+        reader.get_mut().flush()?;
 
-        let mut raw = Vec::new();
-        if let Some(dl) = deadline {
-            let mut buf = [0u8; 8192];
-            loop {
+        // Read headers incrementally so keep-alive responses return without waiting for EOF.
+        let mut head_bytes = Vec::with_capacity(256);
+        loop {
+            if let Some(dl) = deadline {
                 let rem = dl.saturating_duration_since(Instant::now());
                 if rem.is_zero() {
                     return Err(io::Error::new(
@@ -192,23 +210,24 @@ impl SimClient {
                         format!("{method} {path} exceeded overall timeout"),
                     ));
                 }
-                stream.set_read_timeout(Some(rem))?;
-                match stream.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => raw.extend_from_slice(&buf[..n]),
-                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => return Err(e),
-                }
+                reader.get_mut().set_read_timeout(Some(rem))?;
+            } else {
+                reader.get_mut().set_read_timeout(None)?;
             }
-        } else {
-            stream.set_read_timeout(None)?;
-            stream.read_to_end(&mut raw)?;
+            match reader.read_until(b'\n', &mut head_bytes) {
+                Ok(0) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "malformed HTTP response",
+                    ));
+                }
+                Ok(_) if head_bytes.ends_with(b"\r\n\r\n") => break,
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
         }
-        let sep = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP response"))?;
-        let head_str = String::from_utf8_lossy(&raw[..sep]);
+        let head_str = String::from_utf8_lossy(&head_bytes[..head_bytes.len() - 4]);
         let mut lines = head_str.lines();
         let status_line = lines.next().unwrap_or("");
         let status = status_line
@@ -223,6 +242,7 @@ impl SimClient {
             })?;
         let mut content_length: Option<usize> = None;
         let mut transfer_encoding: Option<String> = None;
+        let mut server_keep_alive = false;
         for line in lines {
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
@@ -237,32 +257,66 @@ impl SimClient {
                     content_length = Some(parsed);
                 } else if key == "transfer-encoding" {
                     transfer_encoding = Some(val.to_ascii_lowercase());
+                } else if key == "connection" {
+                    server_keep_alive = val
+                        .split(',')
+                        .any(|t| t.trim().eq_ignore_ascii_case("keep-alive"));
                 }
             }
         }
-        let raw_body = &raw[sep + 4..];
-        let body = if let Some(te) = transfer_encoding {
+        let (body, reusable) = if let Some(te) = transfer_encoding {
             if te != "chunked" {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     format!("unsupported Transfer-Encoding: {te:?}"),
                 ));
             }
-            decode_chunked(raw_body)?
+            let mut raw = Vec::new();
+            read_to_end_with_deadline(&mut reader, deadline, method, path, &mut raw)?;
+            (decode_chunked(&raw)?, false)
         } else if let Some(expected) = content_length {
-            if raw_body.len() != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    format!(
-                        "incomplete HTTP response body: expected {expected} bytes, got {}",
-                        raw_body.len()
-                    ),
-                ));
+            let mut out = vec![0u8; expected];
+            let mut got = 0usize;
+            while got < expected {
+                if let Some(dl) = deadline {
+                    let rem = dl.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            format!("{method} {path} exceeded overall timeout"),
+                        ));
+                    }
+                    reader.get_mut().set_read_timeout(Some(rem))?;
+                } else {
+                    reader.get_mut().set_read_timeout(None)?;
+                }
+                match reader.read(&mut out[got..]) {
+                    Ok(0) => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            format!(
+                                "incomplete HTTP response body: expected {expected} bytes, got {got}"
+                            ),
+                        ));
+                    }
+                    Ok(n) => got += n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                }
             }
-            raw_body.to_vec()
+            (out, server_keep_alive)
         } else {
-            raw_body.to_vec()
+            let mut raw = Vec::new();
+            read_to_end_with_deadline(&mut reader, deadline, method, path, &mut raw)?;
+            (raw, false)
         };
+        if reusable {
+            if let Ok(mut pool) = self.pool.lock() {
+                if pool.len() < 4 {
+                    pool.push((pid, reader));
+                }
+            }
+        }
         Ok(HttpResponse { status, body })
     }
 
@@ -715,6 +769,38 @@ fn percent_encode_segment(input: &str) -> String {
     out
 }
 
+fn read_to_end_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Option<Instant>,
+    method: &str,
+    path: &str,
+    out: &mut Vec<u8>,
+) -> io::Result<()> {
+    if let Some(dl) = deadline {
+        let mut buf = [0u8; 8192];
+        loop {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{method} {path} exceeded overall timeout"),
+                ));
+            }
+            reader.get_mut().set_read_timeout(Some(rem))?;
+            match reader.read(&mut buf) {
+                Ok(0) => return Ok(()),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    } else {
+        reader.get_mut().set_read_timeout(None)?;
+        reader.read_to_end(out)?;
+        Ok(())
+    }
+}
+
 fn decode_chunked(raw: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut offset = 0usize;
@@ -949,5 +1035,40 @@ mod tests {
             "expected timeout error, got {err:?}"
         );
         server.join().expect("trickle server thread");
+    }
+
+    #[test]
+    fn sim_client_reuses_keep_alive_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind keep-alive server");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept single socket");
+            let mut reader = std::io::BufReader::new(stream);
+            for i in 0..3u32 {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    let n = std::io::BufRead::read_line(&mut reader, &mut line).expect("read");
+                    assert!(n > 0, "unexpected eof on request {i}");
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = format!("{{\"seq\":{i}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(resp.as_bytes()).expect("write");
+                reader.get_mut().flush().expect("flush");
+            }
+        });
+
+        let client = SimClient::new(addr.to_string());
+        for i in 0..3u32 {
+            assert_eq!(client.meta().expect("meta"), json!({"seq": i}));
+        }
+        drop(client);
+        server.join().expect("keep-alive server thread");
     }
 }

@@ -2,13 +2,15 @@
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use futures_util::FutureExt;
-use http_body_util::{BodyExt, Full, Limited};
-use hyper::{Request, StatusCode, body::Bytes, client::conn::http1};
-use hyper_util::rt::TokioIo;
+use hyper::StatusCode;
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
-use tokio::net::TcpStream;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::sync::{Mutex, OnceLock};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader as AsyncBufReader};
+use tokio::net::TcpStream as AsyncTcpStream;
 
 mod audit;
 pub use audit::{AuditVariant, Observation, audit, audit_async, audit_map, audit_map_async};
@@ -32,70 +34,301 @@ fn encode_request(path: &str, body: Option<Value>) -> Result<Option<Vec<u8>>> {
     Ok(bytes)
 }
 
+fn control_addr() -> Result<SocketAddr> {
+    static ADDR: OnceLock<SocketAddr> = OnceLock::new();
+    if let Some(&addr) = ADDR.get() {
+        return Ok(addr);
+    }
+    let addr = ("falsim", 80u16)
+        .to_socket_addrs()
+        .context("resolving falsim:80")?
+        .next()
+        .context("no address resolved for falsim:80")?;
+    let _ = ADDR.set(addr);
+    Ok(addr)
+}
+
+fn format_keep_alive_request(path: &str, body: Option<&[u8]>) -> Vec<u8> {
+    let mut out = Vec::with_capacity(128 + path.len() + body.map_or(0, <[u8]>::len));
+    match body {
+        Some(payload) => {
+            let _ = write!(
+                out,
+                "POST {path} HTTP/1.1\r\nHost: falsim\r\nConnection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                payload.len()
+            );
+            out.extend_from_slice(payload);
+        }
+        None => {
+            let _ = write!(
+                out,
+                "GET {path} HTTP/1.1\r\nHost: falsim\r\nConnection: keep-alive\r\n\r\n"
+            );
+        }
+    }
+    out
+}
+
+fn parse_response_headers(head: &str) -> Result<(StatusCode, Option<usize>, bool, bool)> {
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().context("empty HTTP response")?;
+    let code: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .context("missing HTTP status code")?
+        .parse()
+        .context("invalid HTTP status code")?;
+    let status = StatusCode::from_u16(code).context("out-of-range HTTP status code")?;
+    let mut content_length = None;
+    let mut chunked = false;
+    let mut keep_alive = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = Some(val.parse::<usize>().context("invalid Content-Length")?);
+            } else if key.eq_ignore_ascii_case("transfer-encoding")
+                && val.eq_ignore_ascii_case("chunked")
+            {
+                chunked = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                keep_alive = val
+                    .split(',')
+                    .any(|t| t.trim().eq_ignore_ascii_case("keep-alive"));
+            }
+        }
+    }
+    Ok((status, content_length, chunked, keep_alive))
+}
+
+fn sync_pool() -> &'static Mutex<Vec<(u32, BufReader<TcpStream>)>> {
+    static POOL: OnceLock<Mutex<Vec<(u32, BufReader<TcpStream>)>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_sync_conn(pid: u32) -> Option<BufReader<TcpStream>> {
+    let mut pool = sync_pool().lock().ok()?;
+    while let Some((owner_pid, reader)) = pool.pop() {
+        if owner_pid == pid {
+            return Some(reader);
+        }
+    }
+    None
+}
+
+fn put_sync_conn(pid: u32, reader: BufReader<TcpStream>) {
+    if let Ok(mut pool) = sync_pool().lock()
+        && pool.len() < 4
+    {
+        pool.push((pid, reader));
+    }
+}
+
+fn sync_exchange(
+    reader: &mut BufReader<TcpStream>,
+    raw_req: &[u8],
+) -> Result<(StatusCode, Vec<u8>, bool)> {
+    reader.get_mut().write_all(raw_req)?;
+    reader.get_mut().flush()?;
+
+    let mut head = Vec::with_capacity(256);
+    loop {
+        let n = reader.read_until(b'\n', &mut head)?;
+        ensure!(n > 0, "unexpected EOF reading HTTP response headers");
+        ensure!(head.len() <= 64 * 1024, "HTTP response headers too large");
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head_str = std::str::from_utf8(&head[..head.len() - 4])
+        .context("non-UTF-8 HTTP response headers")?;
+    let (status, content_length, chunked, keep_alive) = parse_response_headers(head_str)?;
+    let (body, reusable) = if chunked {
+        let mut out = Vec::new();
+        loop {
+            let mut line = String::new();
+            ensure!(reader.read_line(&mut line)? > 0, "truncated chunk header");
+            let hex = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16).context("invalid chunk size")?;
+            if size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    ensure!(reader.read_line(&mut trailer)? > 0, "truncated chunk trailer");
+                    if trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            ensure!(
+                out.len().saturating_add(size) <= MAX_RESPONSE,
+                "HTTP response exceeds {MAX_RESPONSE} bytes"
+            );
+            let start = out.len();
+            out.resize(start + size, 0);
+            reader.read_exact(&mut out[start..])?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf)?;
+            ensure!(&crlf == b"\r\n", "missing CRLF after chunk");
+        }
+        (out, keep_alive)
+    } else if let Some(len) = content_length {
+        ensure!(
+            len <= MAX_RESPONSE,
+            "HTTP response ({len} bytes) exceeds {MAX_RESPONSE} bytes"
+        );
+        let mut out = vec![0u8; len];
+        reader.read_exact(&mut out)?;
+        (out, keep_alive)
+    } else {
+        let mut out = Vec::new();
+        reader.take((MAX_RESPONSE + 1) as u64).read_to_end(&mut out)?;
+        ensure!(
+            out.len() <= MAX_RESPONSE,
+            "HTTP response exceeds {MAX_RESPONSE} bytes"
+        );
+        (out, false)
+    };
+    Ok((status, body, reusable))
+}
+
 fn request(path: &str, body: Option<Value>) -> Result<Value> {
     let body = encode_request(path, body)?;
-    let agent: ureq::Agent = ureq::Agent::config_builder()
-        .proxy(None)
-        .http_status_as_error(false)
-        .max_redirects(0)
-        .build()
-        .into();
-    let url = format!("http://falsim{path}");
-    let mut response = match body {
-        Some(payload) => agent
-            .post(&url)
-            .content_type("application/json")
-            .send(payload)?,
-        None => agent.get(&url).call()?,
+    let raw_req = format_keep_alive_request(path, body.as_deref());
+    let pid = std::process::id();
+    let mut reader = match take_sync_conn(pid) {
+        Some(r) => r,
+        None => {
+            let stream = TcpStream::connect(control_addr()?)?;
+            let _ = stream.set_nodelay(true);
+            BufReader::with_capacity(8192, stream)
+        }
     };
-    let status = response.status();
-    let bytes = response
-        .body_mut()
-        .with_config()
-        .limit(MAX_RESPONSE as u64)
-        .read_to_vec()?;
+    let (status, bytes, reusable) = sync_exchange(&mut reader, &raw_req)?;
+    if reusable {
+        put_sync_conn(pid, reader);
+    }
     decode_response(path, status, &bytes)
+}
+
+fn async_pool() -> &'static Mutex<Vec<(u32, AsyncBufReader<AsyncTcpStream>)>> {
+    static POOL: OnceLock<Mutex<Vec<(u32, AsyncBufReader<AsyncTcpStream>)>>> = OnceLock::new();
+    POOL.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn take_async_conn(pid: u32) -> Option<AsyncBufReader<AsyncTcpStream>> {
+    let mut pool = async_pool().lock().ok()?;
+    while let Some((owner_pid, reader)) = pool.pop() {
+        if owner_pid == pid {
+            return Some(reader);
+        }
+    }
+    None
+}
+
+fn put_async_conn(pid: u32, reader: AsyncBufReader<AsyncTcpStream>) {
+    if let Ok(mut pool) = async_pool().lock()
+        && pool.len() < 8
+    {
+        pool.push((pid, reader));
+    }
+}
+
+async fn exchange_async(
+    reader: &mut AsyncBufReader<AsyncTcpStream>,
+    raw_req: &[u8],
+) -> Result<(StatusCode, Vec<u8>, bool)> {
+    reader.get_mut().write_all(raw_req).await?;
+    reader.get_mut().flush().await?;
+
+    let mut head = Vec::with_capacity(256);
+    loop {
+        let n = reader.read_until(b'\n', &mut head).await?;
+        ensure!(n > 0, "unexpected EOF reading HTTP response headers");
+        ensure!(head.len() <= 64 * 1024, "HTTP response headers too large");
+        if head.ends_with(b"\r\n\r\n") {
+            break;
+        }
+    }
+    let head_str = std::str::from_utf8(&head[..head.len() - 4])
+        .context("non-UTF-8 HTTP response headers")?;
+    let (status, content_length, chunked, keep_alive) = parse_response_headers(head_str)?;
+    let (bytes, reusable) = if chunked {
+        let mut out = Vec::new();
+        loop {
+            let mut line = String::new();
+            ensure!(
+                reader.read_line(&mut line).await? > 0,
+                "truncated chunk header"
+            );
+            let hex = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(hex, 16).context("invalid chunk size")?;
+            if size == 0 {
+                loop {
+                    let mut trailer = String::new();
+                    ensure!(
+                        reader.read_line(&mut trailer).await? > 0,
+                        "truncated chunk trailer"
+                    );
+                    if trailer == "\r\n" || trailer == "\n" {
+                        break;
+                    }
+                }
+                break;
+            }
+            ensure!(
+                out.len().saturating_add(size) <= MAX_RESPONSE,
+                "HTTP response exceeds {MAX_RESPONSE} bytes"
+            );
+            let start = out.len();
+            out.resize(start + size, 0);
+            reader.read_exact(&mut out[start..]).await?;
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await?;
+            ensure!(&crlf == b"\r\n", "missing CRLF after chunk");
+        }
+        (out, keep_alive)
+    } else if let Some(len) = content_length {
+        ensure!(
+            len <= MAX_RESPONSE,
+            "HTTP response ({len} bytes) exceeds {MAX_RESPONSE} bytes"
+        );
+        let mut out = vec![0u8; len];
+        reader.read_exact(&mut out).await?;
+        (out, keep_alive)
+    } else {
+        let mut out = Vec::new();
+        let mut limited = (&mut *reader).take((MAX_RESPONSE + 1) as u64);
+        limited.read_to_end(&mut out).await?;
+        ensure!(
+            out.len() <= MAX_RESPONSE,
+            "HTTP response exceeds {MAX_RESPONSE} bytes"
+        );
+        (out, false)
+    };
+    Ok((status, bytes, reusable))
 }
 
 async fn request_async(path: &str, body: Option<Value>) -> Result<Value> {
     let body = encode_request(path, body)?;
-    let stream = TcpStream::connect(("falsim", 80)).await?;
-    exchange(stream, path, body).await
-}
-
-async fn exchange(stream: TcpStream, path: &str, body: Option<Vec<u8>>) -> Result<Value> {
-    let builder = Request::builder()
-        .uri(path)
-        .header("Host", "falsim")
-        .header("Connection", "close");
-    let request = match body {
-        Some(payload) => builder
-            .method("POST")
-            .header("Content-Type", "application/json")
-            .body(Full::new(Bytes::from(payload)))?,
-        None => builder.body(Full::new(Bytes::new()))?,
-    };
-    let (mut sender, connection) = http1::handshake(TokioIo::new(stream)).await?;
-    // Drive the socket in this future. Dropping the request also drops its
-    // connection, even when the switch has parked a fork or barrier.
-    let response = async move {
-        let response = sender.send_request(request).await?;
-        let status = response.status();
-        let bytes = Limited::new(response.into_body(), MAX_RESPONSE)
-            .collect()
-            .await
-            .map_err(anyhow::Error::from_boxed)?
-            .to_bytes();
-        decode_response(path, status, &bytes)
-    };
-    tokio::pin!(response);
-    tokio::select! {
-        result = &mut response => result,
-        done = connection => {
-            done?;
-            response.await
+    let raw_req = format_keep_alive_request(path, body.as_deref());
+    let pid = std::process::id();
+    // Drive the socket directly inside this future so dropping/cancelling the
+    // future immediately drops the connection without returning it to the pool.
+    let mut reader = match take_async_conn(pid) {
+        Some(r) => r,
+        None => {
+            let stream = AsyncTcpStream::connect(control_addr()?).await?;
+            let _ = stream.set_nodelay(true);
+            AsyncBufReader::with_capacity(8192, stream)
         }
+    };
+    let (status, bytes, reusable) = exchange_async(&mut reader, &raw_req).await?;
+    if reusable {
+        put_async_conn(pid, reader);
     }
+    decode_response(path, status, &bytes)
 }
 
 fn decode_response(path: &str, status: StatusCode, bytes: &[u8]) -> Result<Value> {
@@ -235,7 +468,7 @@ fn operation_request<T: Serialize>(seeds: &[Vec<T>]) -> Result<(String, Value)> 
     let path = format!("/barrier/{}", crate::spec::RUST_OPERATIONS_BARRIER);
     let body = serde_json::to_value(seeds)?;
     // A second barrier would never get a second root release.
-    static CHECKPOINT: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    static CHECKPOINT: OnceLock<()> = OnceLock::new();
     ensure!(
         CHECKPOINT.set(()).is_ok(),
         "only one operation checkpoint per test"
@@ -436,10 +669,12 @@ mod tests {
     #[tokio::test]
     async fn cancelling_a_parked_request_closes_its_socket() -> Result<()> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let client = TcpStream::connect(listener.local_addr()?).await?;
+        let client = AsyncTcpStream::connect(listener.local_addr()?).await?;
         let (peer, _) = listener.accept().await?;
         let mut peer = BufReader::new(peer);
-        let mut pending = Box::pin(exchange(client, "/meta", None));
+        let raw_req = format_keep_alive_request("/meta", None);
+        let mut reader = AsyncBufReader::with_capacity(8192, client);
+        let mut pending = Box::pin(async move { exchange_async(&mut reader, &raw_req).await });
         let read_headers = async {
             let mut line = String::new();
             loop {
@@ -460,6 +695,47 @@ mod tests {
             timeout(Duration::from_secs(5), peer.read(&mut byte)).await??,
             0
         );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn keep_alive_reuses_single_tcp_connection_for_multiple_requests() -> Result<()> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let mut reader = AsyncBufReader::new(stream);
+            for i in 0..3u32 {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    ensure!(reader.read_line(&mut line).await? > 0, "unexpected eof");
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = format!("{{\"seq\":{i}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{body}",
+                    body.len()
+                );
+                reader.get_mut().write_all(resp.as_bytes()).await?;
+                reader.get_mut().flush().await?;
+            }
+            Ok::<_, anyhow::Error>(())
+        });
+
+        let client = AsyncTcpStream::connect(addr).await?;
+        let mut reader = AsyncBufReader::with_capacity(8192, client);
+        let raw_req = format_keep_alive_request("/meta", None);
+        for i in 0..3u32 {
+            let (status, body, reusable) = exchange_async(&mut reader, &raw_req).await?;
+            assert_eq!(status, StatusCode::OK);
+            assert!(reusable);
+            assert_eq!(serde_json::from_slice::<Value>(&body)?, json!({"seq": i}));
+        }
+        drop(reader);
+        server.await??;
         Ok(())
     }
 

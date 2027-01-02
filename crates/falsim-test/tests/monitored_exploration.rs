@@ -198,7 +198,7 @@ fn audit_abandons_a_monitor() -> Result<()> {
 }
 
 #[falsim_test::test(Suite::from_path("tests/services.json").seed(7)
-    .explore(Explore::new(1).from_checkpoint().time_budget_ms(1_000).minimize(1)))]
+    .explore(Explore::new(1).from_checkpoint().time_budget_ms(150).minimize(1)))]
 #[ignore = "requires Falsim guest images and virtualization"]
 fn cut_off() -> Result<()> {
     let seen = |key: &'static str| {
@@ -213,7 +213,7 @@ fn cut_off() -> Result<()> {
     sim::checkpoint()?;
     monitor.observe(None, "lost", true)?;
     // Keep the host busy past the campaign's budget with both outcomes known.
-    for _ in 0..2_000 {
+    for _ in 0..4_000 {
         let next = monitor.cluster_ns() + 1_000_000;
         monitor.wait_next(Some(next))?;
     }

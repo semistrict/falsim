@@ -22,8 +22,9 @@ import hashlib
 import json
 import os
 import pickle
+import socket
 import threading
-from typing import Any, Awaitable, Callable, Dict, Iterable, Literal, Mapping, Optional, Tuple, TypeVar, overload
+from typing import Any, Awaitable, Callable, Dict, Iterable, List, Literal, Mapping, Optional, Tuple, TypeVar, overload
 from urllib.parse import quote, urlsplit
 
 from .cov import (
@@ -61,10 +62,16 @@ def _mark_after_parent() -> None:
     _mark_lock.release()
 
 
+_HTTP_POOL: Dict[
+    Tuple[str, int, int, int], List[Tuple[asyncio.StreamReader, asyncio.StreamWriter]]
+] = {}
+
+
 def _mark_after_child() -> None:
     global _mark_lock
     _mark_lock = threading.Lock()
     _mark_sent.clear()
+    _HTTP_POOL.clear()
 
 
 if hasattr(os, "register_at_fork"):
@@ -219,12 +226,31 @@ async def _http_request(
     target = f"{prefix}{path}"
 
     async def _exchange() -> Tuple[int, Dict[str, str], bytes]:
-        reader, writer = await asyncio.open_connection(host, port)
+        pool_key = (host, port, os.getpid(), id(asyncio.get_running_loop()))
+        bucket = _HTTP_POOL.get(pool_key)
+        reader: Optional[asyncio.StreamReader] = None
+        writer: Optional[asyncio.StreamWriter] = None
+        while bucket:
+            cand_r, cand_w = bucket.pop()
+            if not cand_w.is_closing() and not cand_r.at_eof():
+                reader, writer = cand_r, cand_w
+                break
+            cand_w.close()
+        if reader is None or writer is None:
+            reader, writer = await asyncio.open_connection(host, port)
+            sock = writer.get_extra_info("socket")
+            if sock is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                except OSError:
+                    pass
+
+        reusable = False
         try:
             headers = [
                 f"{method} {target} HTTP/1.1",
                 f"Host: {host}",
-                "Connection: close",
+                "Connection: keep-alive",
             ]
             if body:
                 headers.append(f"Content-Type: {content_type}")
@@ -233,49 +259,70 @@ async def _http_request(
             writer.write(raw_req)
             await writer.drain()
 
-            raw_resp = await reader.read()
-        finally:
-            writer.close()
             try:
-                await writer.wait_closed()
-            except Exception:
-                pass
-
-        sep = raw_resp.find(b"\r\n\r\n")
-        if sep < 0:
-            raise ClusterError(
-                f"malformed HTTP response from {base_url}{path}: {raw_resp!r}"
-            )
-        head = raw_resp[:sep].decode("iso-8859-1")
-        resp_body = raw_resp[sep + 4 :]
-        lines = head.split("\r\n")
-        parts = lines[0].split(" ", 2)
-        if len(parts) < 2:
-            raise ClusterError(f"invalid HTTP status line: {lines[0]!r}")
-        status = int(parts[1])
-        resp_headers: Dict[str, str] = {}
-        for line in lines[1:]:
-            if ":" in line:
-                k, v = line.split(":", 1)
-                resp_headers[k.strip().lower()] = v.strip()
-        te = resp_headers.get("transfer-encoding", "").strip().lower()
-        if te:
-            if te != "chunked":
-                raise ClusterError(f"unsupported Transfer-Encoding {te!r} from {base_url}{path}")
-            resp_body = _decode_chunked_body(resp_body, f"{base_url}{path}")
-        elif "content-length" in resp_headers:
-            try:
-                expected = int(resp_headers["content-length"])
-            except ValueError as exc:
+                raw_head = await reader.readuntil(b"\r\n\r\n")
+            except asyncio.IncompleteReadError as exc:
                 raise ClusterError(
-                    f"invalid Content-Length {resp_headers['content-length']!r} from {base_url}{path}"
+                    f"malformed HTTP response from {base_url}{path}: {exc.partial!r}"
                 ) from exc
-            if expected < 0 or len(resp_body) != expected:
-                raise ClusterError(
-                    f"incomplete HTTP response body from {base_url}{path}: "
-                    f"expected {expected} bytes, got {len(resp_body)}"
-                )
-        return status, resp_headers, resp_body
+            head = raw_head[:-4].decode("iso-8859-1")
+            lines = head.split("\r\n")
+            parts = lines[0].split(" ", 2)
+            if len(parts) < 2:
+                raise ClusterError(f"invalid HTTP status line: {lines[0]!r}")
+            status = int(parts[1])
+            resp_headers: Dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+            te = resp_headers.get("transfer-encoding", "").strip().lower()
+            conn_hdr = resp_headers.get("connection", "").strip().lower()
+            server_keep_alive = any(
+                t.strip() == "keep-alive" for t in conn_hdr.split(",")
+            )
+            if te:
+                if te != "chunked":
+                    raise ClusterError(
+                        f"unsupported Transfer-Encoding {te!r} from {base_url}{path}"
+                    )
+                raw_body = await reader.read()
+                resp_body = _decode_chunked_body(raw_body, f"{base_url}{path}")
+            elif "content-length" in resp_headers:
+                try:
+                    expected = int(resp_headers["content-length"])
+                except ValueError as exc:
+                    raise ClusterError(
+                        f"invalid Content-Length {resp_headers['content-length']!r} from {base_url}{path}"
+                    ) from exc
+                if expected < 0:
+                    raise ClusterError(
+                        f"invalid Content-Length {resp_headers['content-length']!r} from {base_url}{path}"
+                    )
+                try:
+                    resp_body = await reader.readexactly(expected)
+                except asyncio.IncompleteReadError as exc:
+                    raise ClusterError(
+                        f"incomplete HTTP response body from {base_url}{path}: "
+                        f"expected {expected} bytes, got {len(exc.partial)}"
+                    ) from exc
+                reusable = server_keep_alive
+            else:
+                resp_body = await reader.read()
+            if reusable:
+                pool = _HTTP_POOL.setdefault(pool_key, [])
+                if len(pool) < 8:
+                    pool.append((reader, writer))
+                else:
+                    reusable = False
+            return status, resp_headers, resp_body
+        finally:
+            if not reusable:
+                writer.close()
+                try:
+                    await writer.wait_closed()
+                except Exception:
+                    pass
 
     if timeout is None:
         return await _exchange()

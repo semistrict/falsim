@@ -67,7 +67,8 @@ const CKF_VERSION_V8: u32 = 8;
 /// active branch network settings survive snapshot/keyframe round-trips.
 /// Version 17 stores device, branch, nested, root disk, incarnation and
 /// disk fault state. Versions 9 through 16 used a retired device layout.
-const CKF_VERSION: u32 = 17;
+const CKF_VERSION_V17: u32 = 17;
+const CKF_VERSION: u32 = 18;
 
 /// Error returned when a persisted cluster manifest, keyframe, or saved
 /// snapshot carries a format version newer than this build supports.
@@ -409,6 +410,35 @@ pub(crate) struct NodeDiskFaultExtension {
     pub(crate) disk_mounted: bool,
     pub(crate) transient_io_error_ppm: Option<u32>,
     pub(crate) blk_stalled: bool,
+}
+
+/// Out-of-band keep-alive control-plane connection IDs persisted in `.ckf` v18
+/// so parked barriers and multi-segment keep-alive replies survive saved
+/// keyframes and snapshots without modifying the v3..v17 `ControlConn` bincode.
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct ClusterKeepAliveExtension {
+    pub(crate) keep_alive_conns: std::collections::BTreeSet<u64>,
+}
+
+pub(crate) fn extract_keep_alive_ext(ckf: &ClusterKeyframe) -> ClusterKeepAliveExtension {
+    ClusterKeepAliveExtension {
+        keep_alive_conns: ckf.switch.control.keep_alive_conns().clone(),
+    }
+}
+
+pub(crate) fn restore_keep_alive_ext(
+    ckf: &mut ClusterKeyframe,
+    ext: ClusterKeepAliveExtension,
+) -> Result<()> {
+    for &conn_id in &ext.keep_alive_conns {
+        if !ckf.switch.control.has_conn_id(conn_id) {
+            bail!(
+                "cluster keyframe keep-alive extension references unknown control connection {conn_id}"
+            );
+        }
+    }
+    ckf.switch.control.set_keep_alive_conns(ext.keep_alive_conns);
+    Ok(())
 }
 
 /// Out-of-band switch + per-node disk stall / transient disk error / arming
@@ -827,6 +857,7 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     out.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(ckf))?);
     out.extend_from_slice(&bincode::serialize(&extract_disk_fault_ext(ckf))?);
+    out.extend_from_slice(&bincode::serialize(&extract_keep_alive_ext(ckf))?);
     Ok(out)
 }
 
@@ -912,7 +943,7 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             .expect("four bytes"),
     );
     match version {
-        CKF_VERSION => {
+        CKF_VERSION | CKF_VERSION_V17 => {
             let mut rest = &bytes[header_len..];
             let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
             let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
@@ -923,7 +954,16 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
                 bincode::deserialize_from(&mut rest)?;
             let root_blk_ext: ClusterRootBlkExtension = bincode::deserialize_from(&mut rest)?;
             let inc_ext: ClusterIncarnationExtension = bincode::deserialize_from(&mut rest)?;
-            let disk_fault_ext: ClusterDiskFaultExtension = bincode_deserialize_exact(rest)?;
+            let disk_fault_ext: ClusterDiskFaultExtension = if version == CKF_VERSION {
+                bincode::deserialize_from(&mut rest)?
+            } else {
+                bincode_deserialize_exact(rest)?
+            };
+            let keep_alive_ext = if version == CKF_VERSION {
+                Some(bincode_deserialize_exact::<ClusterKeepAliveExtension>(rest)?)
+            } else {
+                None
+            };
             ckf.switch_config = switch_cfg_json
                 .map(|json| {
                     serde_json::from_str(&json)
@@ -937,6 +977,9 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             restore_root_blk_ext(&mut ckf, root_blk_ext)?;
             restore_incarnation_ext(&mut ckf, inc_ext)?;
             restore_disk_fault_ext(&mut ckf, disk_fault_ext)?;
+            if let Some(ka) = keep_alive_ext {
+                restore_keep_alive_ext(&mut ckf, ka)?;
+            }
             validate_keyframe(&ckf)?;
             Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
         }
@@ -9776,6 +9819,28 @@ mod keyframe_file_tests {
             );
         }
 
+        // Keyframe v18 rejects keep_alive_conns referencing a nonexistent connection
+        // in both restore and GC, and decodes v17 keyframes without the trailer.
+        let mut bad_ka_kf = root_kf.clone();
+        bad_ka_kf
+            .switch
+            .control
+            .set_keep_alive_conns([999u64].into_iter().collect());
+        let bad_ka_bytes = encode_keyframe(&bad_ka_kf).expect("encode bad keep_alive");
+        assert!(decode_keyframe(&bad_ka_bytes).is_err());
+        assert!(decode_keyframe_live_assets(&bad_ka_bytes).is_err());
+
+        // Construct a valid v17 payload by stripping the empty v18 keep_alive trailer
+        // (8-byte bincode u64 length = 0) and stamping CKF_VERSION_V17.
+        let v18_bytes = encode_keyframe(&root_kf).expect("encode v18");
+        assert!(v18_bytes.ends_with(&0u64.to_le_bytes()));
+        let mut v17_bytes = v18_bytes[..v18_bytes.len() - 8].to_vec();
+        v17_bytes[CKF_MAGIC.len()..CKF_MAGIC.len() + 4]
+            .copy_from_slice(&CKF_VERSION_V17.to_le_bytes());
+        let back_v17 = decode_keyframe(&v17_bytes).expect("decode v17");
+        assert!(back_v17.switch.control.keep_alive_conns().is_empty());
+        decode_keyframe_live_assets(&v17_bytes).expect("gc accepts v17");
+
         // Restore-vs-GC rejection parity on truncated, trailing-garbage, and
         // count-mismatched ClusterIncarnationExtension.
         let trunc_incarnation = &incarnation_bytes[..incarnation_bytes.len() - 1];
@@ -9787,14 +9852,22 @@ mod keyframe_file_tests {
         assert!(decode_keyframe(&trail_incarnation).is_err());
         assert!(decode_keyframe_live_assets(&trail_incarnation).is_err());
 
+        let ka = bincode::serialize(&extract_keep_alive_ext(&incarnation_kf)).unwrap();
         let disk = bincode::serialize(&extract_disk_fault_ext(&incarnation_kf)).unwrap();
         let inc = bincode::serialize(&extract_incarnation_ext(&incarnation_kf)).unwrap();
-        let mut mismatch_incarnation = incarnation_bytes.strip_suffix(disk.as_slice()).unwrap()
-            .strip_suffix(inc.as_slice()).unwrap().to_vec();
+        let mut mismatch_incarnation = incarnation_bytes
+            .strip_suffix(ka.as_slice())
+            .unwrap()
+            .strip_suffix(disk.as_slice())
+            .unwrap()
+            .strip_suffix(inc.as_slice())
+            .unwrap()
+            .to_vec();
         mismatch_incarnation.extend(bincode::serialize(&ClusterIncarnationExtension {
             node_incarnations: vec![1, 2],
         }).unwrap());
         mismatch_incarnation.extend(disk);
+        mismatch_incarnation.extend(ka);
         assert!(decode_keyframe(&mismatch_incarnation).is_err());
         assert!(decode_keyframe_live_assets(&mismatch_incarnation).is_err());
 

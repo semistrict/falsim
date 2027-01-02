@@ -15,7 +15,7 @@
 //! partitions between peer nodes never block a node from reaching the
 //! coordinator.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -159,6 +159,12 @@ pub struct ControlPlaneState {
     /// so legacy `.ckf` and saved cluster snapshots decode cleanly.
     #[serde(skip)]
     pub(crate) node_incarnations: BTreeMap<usize, u32>,
+    /// Out-of-band set of `conn_id`s whose current in-flight request (`WaitingBarrier`
+    /// or multi-segment `Sending`) opted into HTTP/1.1 `Connection: keep-alive`.
+    /// Skipped from `ControlConn` bincode so v3..v17 layouts stay untouched;
+    /// preserved in memory across checkpoints/forks and in `.ckf` v18 trailers.
+    #[serde(skip)]
+    pub(crate) keep_alive_conns: BTreeSet<u64>,
 }
 
 impl ControlPlaneState {
@@ -180,6 +186,23 @@ impl ControlPlaneState {
         } else {
             self.node_incarnations.insert(node, incarnation);
         }
+    }
+
+    /// Connection IDs with an in-flight keep-alive request (`WaitingBarrier` or
+    /// multi-segment `Sending`).
+    pub fn keep_alive_conns(&self) -> &BTreeSet<u64> {
+        &self.keep_alive_conns
+    }
+
+    /// Returns whether `conn_id` matches a live open control connection.
+    pub fn has_conn_id(&self, conn_id: u64) -> bool {
+        self.conns.values().any(|c| c.conn_id == conn_id)
+    }
+
+    /// Replaces the out-of-band keep-alive connection set after decoding a
+    /// versioned cluster keyframe.
+    pub fn set_keep_alive_conns(&mut self, conns: BTreeSet<u64>) {
+        self.keep_alive_conns = conns;
     }
 }
 
@@ -315,6 +338,9 @@ impl ControlPlane {
     /// starts with a clean slate.
     pub(crate) fn drop_node(&mut self, node: usize) {
         self.state.conns.retain(|k, _| k.node != node);
+        self.state
+            .keep_alive_conns
+            .retain(|id| self.state.conns.values().any(|c| c.conn_id == *id));
     }
 
     /// Handles an inbound Ethernet frame from `src_node` at `now_ns`.
@@ -436,24 +462,29 @@ impl ControlPlane {
             .collect();
 
         for key in matching_keys {
-            let resp = format_http_response(status, content_type, body);
             let mut frames_to_push = Vec::new();
             let base_ns;
             if let Some(conn) = self.state.conns.get_mut(&key) {
+                let keep_alive = self.state.keep_alive_conns.contains(&conn.conn_id);
+                let resp = format_http_response(status, content_type, body, keep_alive);
                 base_ns = now_ns.max(conn.last_rx_ns);
                 conn.tx_buf = resp;
                 conn.tx_offset = 0;
                 conn.state = ControlConnState::Sending { fin_sent: false };
                 self.state.next_ip_id = self.state.next_ip_id.wrapping_add(1);
                 let credit = conn.guest_wnd as usize;
-                flush_tx_segments_with_credit(
+                let done_keep_alive = flush_tx_segments_with_credit(
                     ctrl_ip,
                     key,
                     conn,
                     credit,
+                    keep_alive,
                     &mut self.state.next_ip_id,
                     &mut frames_to_push,
                 );
+                if done_keep_alive {
+                    self.state.keep_alive_conns.remove(&conn.conn_id);
+                }
                 out.released += 1;
                 for frame in frames_to_push {
                     out.frames.push((base_ns, key.node, frame));
@@ -549,7 +580,9 @@ impl ControlPlane {
         }
 
         if (flags & TCP_RST) != 0 {
-            self.state.conns.remove(&key);
+            if let Some(removed) = self.state.conns.remove(&key) {
+                self.state.keep_alive_conns.remove(&removed.conn_id);
+            }
             return;
         }
 
@@ -617,10 +650,12 @@ impl ControlPlane {
                     match try_parse_http_request(&conn.req_buf) {
                         ParseHttp::Incomplete { expect_continue } => {
                             if overflowed || conn.req_buf.len() >= MAX_REQ_BYTES {
+                                self.state.keep_alive_conns.remove(&conn.conn_id);
                                 conn.tx_buf = format_http_response(
                                     413,
                                     "application/json",
                                     br#"{"ok":false,"error":"request exceeds 64 KiB control buffer limit"}"#,
+                                    false,
                                 );
                                 conn.tx_offset = 0;
                                 conn.state = ControlConnState::Sending { fin_sent: false };
@@ -631,6 +666,7 @@ impl ControlPlane {
                                     key,
                                     &mut conn,
                                     credit,
+                                    false,
                                     &mut self.state.next_ip_id,
                                     &mut frames,
                                 );
@@ -677,13 +713,23 @@ impl ControlPlane {
                             }
                         }
                         ParseHttp::Complete(req) => {
+                            let consumed = req.consumed;
+                            conn.req_buf.drain(..consumed);
+                            conn.continue_sent = false;
+                            if req.keep_alive {
+                                self.state.keep_alive_conns.insert(conn.conn_id);
+                            } else {
+                                self.state.keep_alive_conns.remove(&conn.conn_id);
+                            }
                             self.dispatch_http(now_ns, src_node, ctrl_ip, key, &mut conn, req, out);
                         }
                         ParseHttp::TooLarge => {
+                            self.state.keep_alive_conns.remove(&conn.conn_id);
                             conn.tx_buf = format_http_response(
                                 413,
                                 "application/json",
                                 br#"{"ok":false,"error":"request exceeds 64 KiB control buffer limit"}"#,
+                                false,
                             );
                             conn.tx_offset = 0;
                             conn.state = ControlConnState::Sending { fin_sent: false };
@@ -694,6 +740,7 @@ impl ControlPlane {
                                 key,
                                 &mut conn,
                                 credit,
+                                false,
                                 &mut self.state.next_ip_id,
                                 &mut frames,
                             );
@@ -702,10 +749,12 @@ impl ControlPlane {
                             }
                         }
                         ParseHttp::Invalid => {
+                            self.state.keep_alive_conns.remove(&conn.conn_id);
                             conn.tx_buf = format_http_response(
                                 400,
                                 "application/json",
                                 br#"{"error":"bad request"}"#,
+                                false,
                             );
                             conn.tx_offset = 0;
                             conn.state = ControlConnState::Sending { fin_sent: false };
@@ -716,6 +765,7 @@ impl ControlPlane {
                                 key,
                                 &mut conn,
                                 credit,
+                                false,
                                 &mut self.state.next_ip_id,
                                 &mut frames,
                             );
@@ -728,6 +778,12 @@ impl ControlPlane {
                 if (flags & TCP_FIN) != 0 {
                     conn.guest_seq = conn.guest_seq.wrapping_add(1);
                     self.state.next_ip_id = self.state.next_ip_id.wrapping_add(1);
+                    let idle_close = matches!(conn.state, ControlConnState::Established);
+                    let fin_flags = if idle_close {
+                        TCP_FIN | TCP_ACK
+                    } else {
+                        TCP_ACK
+                    };
                     let ack_f = build_tcp_frame(
                         conn.src_mac,
                         ctrl_ip,
@@ -736,24 +792,28 @@ impl ControlPlane {
                         src_port,
                         conn.ctrl_seq,
                         conn.guest_seq,
-                        TCP_ACK,
+                        fin_flags,
                         65_535,
                         &[],
                         &[],
                         self.state.next_ip_id,
                     );
-                    out.frames.push((now_ns, src_node, ack_f));
-                    if matches!(conn.state, ControlConnState::Established) {
+                    if idle_close {
+                        conn.ctrl_seq = conn.ctrl_seq.wrapping_add(1);
+                        self.state.keep_alive_conns.remove(&conn.conn_id);
                         remove_conn = true;
                     }
+                    out.frames.push((now_ns, src_node, ack_f));
                 }
             }
             ControlConnState::WaitingBarrier { .. } => {
                 if (flags & TCP_FIN) != 0 {
                     // Half-close from guest (e.g. `printf ... | nc falsim 80`
                     // closing stdin via shutdown(SHUT_WR) while still reading
-                    // the HTTP response): ACK the FIN and keep the barrier
-                    // open until `release_barrier` sends the HTTP response.
+                    // the HTTP response): ACK the FIN, drop keep-alive so the
+                    // eventual reply closes cleanly, and keep the barrier open
+                    // until `release_barrier` sends the HTTP response.
+                    self.state.keep_alive_conns.remove(&conn.conn_id);
                     if seq == conn.guest_seq {
                         conn.guest_seq = conn.guest_seq.wrapping_add(1);
                     }
@@ -781,6 +841,7 @@ impl ControlPlane {
                 // receive window (`credit = guest_wnd - in_flight`), so all sender
                 // state lives in `ControlConn` and survives snapshot/fork restores
                 // bit-for-bit with zero out-of-band tracker state.
+                let keep_alive = self.state.keep_alive_conns.contains(&conn.conn_id);
                 if !fin_sent && conn.tx_offset < conn.tx_buf.len() && (flags & TCP_ACK) != 0 {
                     let tx_base_seq = conn.ctrl_seq.wrapping_sub(conn.tx_offset as u32);
                     let acked_rel = ack.wrapping_sub(tx_base_seq) as usize;
@@ -789,14 +850,18 @@ impl ControlPlane {
                         let credit = (conn.guest_wnd as usize).saturating_sub(in_flight);
                         if credit > 0 {
                             let mut frames = Vec::new();
-                            flush_tx_segments_with_credit(
+                            let done_keep_alive = flush_tx_segments_with_credit(
                                 ctrl_ip,
                                 key,
                                 &mut conn,
                                 credit,
+                                keep_alive,
                                 &mut self.state.next_ip_id,
                                 &mut frames,
                             );
+                            if done_keep_alive {
+                                self.state.keep_alive_conns.remove(&conn.conn_id);
+                            }
                             for f in frames {
                                 out.frames.push((now_ns, src_node, f));
                             }
@@ -804,8 +869,15 @@ impl ControlPlane {
                     }
                 }
                 if (flags & TCP_FIN) != 0 {
+                    self.state.keep_alive_conns.remove(&conn.conn_id);
                     conn.guest_seq = conn.guest_seq.wrapping_add(1);
                     self.state.next_ip_id = self.state.next_ip_id.wrapping_add(1);
+                    let close_idle = matches!(conn.state, ControlConnState::Established);
+                    let fin_flags = if close_idle {
+                        TCP_FIN | TCP_ACK
+                    } else {
+                        TCP_ACK
+                    };
                     let ack_f = build_tcp_frame(
                         conn.src_mac,
                         ctrl_ip,
@@ -814,12 +886,16 @@ impl ControlPlane {
                         src_port,
                         conn.ctrl_seq,
                         conn.guest_seq,
-                        TCP_ACK,
+                        fin_flags,
                         65_535,
                         &[],
                         &[],
                         self.state.next_ip_id,
                     );
+                    if close_idle {
+                        conn.ctrl_seq = conn.ctrl_seq.wrapping_add(1);
+                        remove_conn = true;
+                    }
                     out.frames.push((now_ns, src_node, ack_f));
                     if matches!(conn.state, ControlConnState::Sending { fin_sent: true }) {
                         remove_conn = true;
@@ -828,7 +904,9 @@ impl ControlPlane {
             }
         }
 
-        if !remove_conn {
+        if remove_conn {
+            self.state.keep_alive_conns.remove(&conn.conn_id);
+        } else {
             self.state.conns.insert(key, conn);
         }
     }
@@ -847,7 +925,12 @@ impl ControlPlane {
 
         if path_only == "/recovery" && let Some(start) = self.recovery_at_ns {
             let body = format!(r#"{{"at_ns":{start},"now_ns":{now_ns},"ready":{}}}"#, now_ns >= start);
-            return HttpAction::Respond(format_http_response(200, "application/json", body.as_bytes()));
+            return HttpAction::Respond(format_http_response(
+                200,
+                "application/json",
+                body.as_bytes(),
+                req.keep_alive,
+            ));
         }
 
         if path_only == "/meta" || path_only == "/meta/" {
@@ -856,6 +939,7 @@ impl ControlPlane {
                 200,
                 "application/json",
                 body.as_bytes(),
+                req.keep_alive,
             ));
         }
 
@@ -881,6 +965,7 @@ impl ControlPlane {
                     200,
                     "application/json",
                     body.as_bytes(),
+                    req.keep_alive,
                 ));
             }
         }
@@ -953,6 +1038,7 @@ impl ControlPlane {
                     200,
                     "application/json",
                     body.as_bytes(),
+                    req.keep_alive,
                 ));
             }
         }
@@ -971,6 +1057,7 @@ impl ControlPlane {
                     200,
                     "application/json",
                     body.as_bytes(),
+                    req.keep_alive,
                 ));
             }
         }
@@ -979,6 +1066,7 @@ impl ControlPlane {
             404,
             "application/json",
             br#"{"error":"not found"}"#,
+            req.keep_alive,
         ))
     }
 
@@ -996,6 +1084,7 @@ impl ControlPlane {
         req: HttpRequest,
         out: &mut ControlOutput,
     ) {
+        let keep_alive = req.keep_alive;
         match self.route_http(now_ns, src_node, ctrl_ip, conn.conn_id, &req, out) {
             HttpAction::Respond(resp) => {
                 conn.tx_buf = resp;
@@ -1003,14 +1092,18 @@ impl ControlPlane {
                 conn.state = ControlConnState::Sending { fin_sent: false };
                 let credit = conn.guest_wnd as usize;
                 let mut frames = Vec::new();
-                flush_tx_segments_with_credit(
+                let done_keep_alive = flush_tx_segments_with_credit(
                     ctrl_ip,
                     key,
                     conn,
                     credit,
+                    keep_alive,
                     &mut self.state.next_ip_id,
                     &mut frames,
                 );
+                if done_keep_alive {
+                    self.state.keep_alive_conns.remove(&conn.conn_id);
+                }
                 for f in frames {
                     out.frames.push((now_ns, src_node, f));
                 }
@@ -1163,6 +1256,8 @@ enum HttpAction {
 struct HttpRequest {
     path: String,
     body: Vec<u8>,
+    consumed: usize,
+    keep_alive: bool,
 }
 
 enum ParseHttp {
@@ -1196,6 +1291,8 @@ fn try_parse_http_request(buf: &[u8]) -> ParseHttp {
 
     let mut content_len: usize = 0;
     let mut expect_continue = false;
+    let mut saw_keep_alive = false;
+    let mut saw_close = false;
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
             let key = k.trim();
@@ -1210,6 +1307,15 @@ fn try_parse_http_request(buf: &[u8]) -> ParseHttp {
                 && val.to_ascii_lowercase().contains("100-continue")
             {
                 expect_continue = true;
+            } else if key.eq_ignore_ascii_case("connection") {
+                for token in val.split(',') {
+                    let t = token.trim();
+                    if t.eq_ignore_ascii_case("keep-alive") {
+                        saw_keep_alive = true;
+                    } else if t.eq_ignore_ascii_case("close") {
+                        saw_close = true;
+                    }
+                }
             }
         }
     }
@@ -1224,10 +1330,17 @@ fn try_parse_http_request(buf: &[u8]) -> ParseHttp {
     ParseHttp::Complete(HttpRequest {
         path: target.to_string(),
         body: buf[body_start..body_start + content_len].to_vec(),
+        consumed: body_start + content_len,
+        keep_alive: saw_keep_alive && !saw_close,
     })
 }
 
-fn format_http_response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
+fn format_http_response(
+    status: u16,
+    content_type: &str,
+    body: &[u8],
+    keep_alive: bool,
+) -> Vec<u8> {
     let reason = match status {
         200 => "OK",
         201 => "Created",
@@ -1239,8 +1352,9 @@ fn format_http_response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8>
         500 => "Internal Server Error",
         _ => "OK",
     };
+    let conn_hdr = if keep_alive { "keep-alive" } else { "close" };
     let header = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn_hdr}\r\n\r\n",
         body.len()
     );
     let mut resp = Vec::with_capacity(header.len() + body.len());
@@ -1249,25 +1363,31 @@ fn format_http_response(status: u16, content_type: &str, body: &[u8]) -> Vec<u8>
     resp
 }
 
+/// Flushes outbound HTTP response segments up to `credit`. Returns `true` when
+/// a `keep_alive` response has finished sending all bytes and returned the
+/// connection to [`ControlConnState::Established`].
 fn flush_tx_segments_with_credit(
     ctrl_ip: [u8; 4],
     key: ControlConnKey,
     conn: &mut ControlConn,
     credit: usize,
+    keep_alive: bool,
     ip_id: &mut u16,
     out: &mut Vec<Vec<u8>>,
-) {
+) -> bool {
     // Cap burst to remaining guest receive credit (and at most 16 MSS segments
     // per ACK so we never overflow the guest's 64-slot paravirtual RX ring).
     let max_burst = credit.min(16 * TCP_MSS);
     let mut sent = 0usize;
+    let mut finished_keep_alive = false;
     while conn.tx_offset < conn.tx_buf.len() && sent < max_burst {
         let rem = conn.tx_buf.len() - conn.tx_offset;
         let chunk_len = rem.min(TCP_MSS).min(max_burst - sent);
         let chunk = &conn.tx_buf[conn.tx_offset..conn.tx_offset + chunk_len];
         let is_last = conn.tx_offset + chunk_len == conn.tx_buf.len();
         let mut flags = TCP_PSH | TCP_ACK;
-        if is_last {
+        let send_fin = is_last && !keep_alive;
+        if send_fin {
             flags |= TCP_FIN;
         }
         *ip_id = ip_id.wrapping_add(1);
@@ -1287,34 +1407,47 @@ fn flush_tx_segments_with_credit(
         );
         conn.ctrl_seq = conn
             .ctrl_seq
-            .wrapping_add(chunk_len as u32 + u32::from(is_last));
+            .wrapping_add(chunk_len as u32 + u32::from(send_fin));
         conn.tx_offset += chunk_len;
         sent += chunk_len;
         if is_last {
-            conn.state = ControlConnState::Sending { fin_sent: true };
+            if keep_alive {
+                conn.tx_buf.clear();
+                conn.tx_offset = 0;
+                conn.state = ControlConnState::Established;
+                finished_keep_alive = true;
+            } else {
+                conn.state = ControlConnState::Sending { fin_sent: true };
+            }
         }
         out.push(frame);
     }
     if conn.tx_buf.is_empty() && matches!(conn.state, ControlConnState::Sending { fin_sent: false }) {
-        *ip_id = ip_id.wrapping_add(1);
-        let frame = build_tcp_frame(
-            conn.src_mac,
-            ctrl_ip,
-            key.src_ip,
-            CONTROL_PORT,
-            key.src_port,
-            conn.ctrl_seq,
-            conn.guest_seq,
-            TCP_FIN | TCP_ACK,
-            65_535,
-            &[],
-            &[],
-            *ip_id,
-        );
-        conn.ctrl_seq = conn.ctrl_seq.wrapping_add(1);
-        conn.state = ControlConnState::Sending { fin_sent: true };
-        out.push(frame);
+        if keep_alive {
+            conn.state = ControlConnState::Established;
+            finished_keep_alive = true;
+        } else {
+            *ip_id = ip_id.wrapping_add(1);
+            let frame = build_tcp_frame(
+                conn.src_mac,
+                ctrl_ip,
+                key.src_ip,
+                CONTROL_PORT,
+                key.src_port,
+                conn.ctrl_seq,
+                conn.guest_seq,
+                TCP_FIN | TCP_ACK,
+                65_535,
+                &[],
+                &[],
+                *ip_id,
+            );
+            conn.ctrl_seq = conn.ctrl_seq.wrapping_add(1);
+            conn.state = ControlConnState::Sending { fin_sent: true };
+            out.push(frame);
+        }
     }
+    finished_keep_alive
 }
 
 fn handle_arp(ctrl_ip: [u8; 4], src_mac: [u8; 6], arp: &[u8]) -> Option<Vec<u8>> {
@@ -2232,5 +2365,125 @@ pub(crate) mod tests {
             }
         }
         assert!(got_413, "expected HTTP 413 for oversized incomplete request");
+    }
+
+    #[test]
+    fn keep_alive_reuses_connection_across_requests_barriers_forks_and_large_replies() {
+        let ctrl_ip = [10, 0, 0, 254];
+        let guest_ip = [10, 0, 0, 1];
+        let guest_mac = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+        let mut cp = ControlPlane::new(
+            Some(ctrl_ip),
+            vec![ControlNodeMeta {
+                name: "n0".into(),
+                ip: "10.0.0.1".into(),
+                zone: None,
+                rack: None,
+                dc: None,
+            }],
+            false,
+            42,
+        );
+        let sport = 47000;
+        let syn_out = cp.on_frame(
+            100,
+            0,
+            &guest_tcp_win(guest_mac, guest_ip, ctrl_ip, sport, 5000, 0, TCP_SYN, 65535, &[]),
+        );
+        let (_, _, ctrl_isn) = tcp_payload_from_frame(&syn_out.frames[0].2);
+        let mut gseq = 5001u32;
+        let mut cseq = ctrl_isn.wrapping_add(1);
+
+        // 1. First keep-alive request: GET /meta -> 200 OK with Connection: keep-alive, NO FIN.
+        let req1 = b"GET /meta HTTP/1.1\r\nHost: falsim\r\nConnection: keep-alive\r\n\r\n";
+        let out1 = cp.on_frame(
+            200,
+            0,
+            &guest_tcp_win(guest_mac, guest_ip, ctrl_ip, sport, gseq, cseq, TCP_ACK | TCP_PSH, 65535, req1),
+        );
+        gseq = gseq.wrapping_add(req1.len() as u32);
+        let (p1, f1, _) = tcp_payload_from_frame(&out1.frames[0].2);
+        let s1 = String::from_utf8_lossy(p1);
+        assert!(s1.starts_with("HTTP/1.1 200 OK") && s1.contains("Connection: keep-alive"), "{s1}");
+        assert_eq!(f1 & TCP_FIN, 0, "keep-alive response must not send FIN");
+        cseq = cseq.wrapping_add(p1.len() as u32);
+        assert!(cp.snapshot().keep_alive_conns().is_empty());
+
+        // 2. Second request on the SAME TCP connection: parked /fork barrier.
+        let req2 = b"POST /fork HTTP/1.1\r\nHost: falsim\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\n{}";
+        let out2 = cp.on_frame(
+            300,
+            0,
+            &guest_tcp_win(guest_mac, guest_ip, ctrl_ip, sport, gseq, cseq, TCP_ACK | TCP_PSH, 65535, req2),
+        );
+        gseq = gseq.wrapping_add(req2.len() as u32);
+        assert_eq!(out2.signals.len(), 1);
+        let barrier_name = out2.signals[0].name.clone();
+        // Snapshot while parked: keep_alive_conns carries the in-flight conn_id!
+        let snap = cp.snapshot();
+        assert_eq!(snap.keep_alive_conns().len(), 1);
+
+        // Fork A and Fork B both restore from `snap` and release with different bodies.
+        let mut fork_b = ControlPlane::restore(Some(ctrl_ip), cp.nodes.clone(), 42, snap);
+
+        let rel_a = cp.release_barrier(400, &barrier_name, Some(0), 200, "application/json", br#"{"branch":"A"}"#);
+        let (pa, fa, _) = tcp_payload_from_frame(&rel_a.frames[0].2);
+        let sa = String::from_utf8_lossy(pa);
+        assert!(sa.contains("Connection: keep-alive") && sa.ends_with(r#"{"branch":"A"}"#), "{sa}");
+        assert_eq!(fa & TCP_FIN, 0);
+        let mut cseq_a = cseq.wrapping_add(pa.len() as u32);
+
+        // Fork A immediately sends a 3rd request on the SAME socket, receiving a large
+        // multi-segment response (> 16 * MSS) that spans ACKs.
+        let req3 = b"POST /sim/cat HTTP/1.1\r\nHost: falsim\r\nConnection: keep-alive\r\nContent-Length: 2\r\n\r\n{}";
+        let out3 = cp.on_frame(
+            500,
+            0,
+            &guest_tcp_win(guest_mac, guest_ip, ctrl_ip, sport, gseq, cseq_a, TCP_ACK | TCP_PSH, 65535, req3),
+        );
+        let gseq_a = gseq.wrapping_add(req3.len() as u32);
+        let cat_barrier = out3.signals[0].name.clone();
+        let big_body = vec![b'Z'; 40_000];
+        let rel_big = cp.release_barrier(600, &cat_barrier, Some(0), 200, "application/octet-stream", &big_body);
+        assert!(!cp.snapshot().keep_alive_conns().is_empty(), "mid-send keep-alive must be tracked");
+        let mut total_rx = 0usize;
+        for (_, _, frame) in &rel_big.frames {
+            let (pl, fl, _) = tcp_payload_from_frame(frame);
+            assert_eq!(fl & TCP_FIN, 0);
+            total_rx += pl.len();
+            cseq_a = cseq_a.wrapping_add(pl.len() as u32);
+        }
+        // Snapshot mid-send and restore before ACK finishes remaining segments.
+        let mid_snap = cp.snapshot();
+        cp = ControlPlane::restore(Some(ctrl_ip), cp.nodes.clone(), 42, mid_snap);
+        let ack_out = cp.on_frame(
+            700,
+            0,
+            &guest_tcp_win(guest_mac, guest_ip, ctrl_ip, sport, gseq_a, cseq_a, TCP_ACK, 65535, &[]),
+        );
+        for (_, _, frame) in &ack_out.frames {
+            let (pl, fl, _) = tcp_payload_from_frame(frame);
+            assert_eq!(fl & TCP_FIN, 0);
+            total_rx += pl.len();
+            cseq_a = cseq_a.wrapping_add(pl.len() as u32);
+        }
+        assert!(total_rx > 40_000);
+        assert!(cp.snapshot().keep_alive_conns().is_empty());
+
+        // Idle guest FIN cleanly receives FIN|ACK and removes the connection.
+        let fin_out = cp.on_frame(
+            800,
+            0,
+            &guest_tcp_win(guest_mac, guest_ip, ctrl_ip, sport, gseq_a, cseq_a, TCP_FIN | TCP_ACK, 65535, &[]),
+        );
+        let (_, f_fin, _) = tcp_payload_from_frame(&fin_out.frames[0].2);
+        assert_eq!(f_fin & (TCP_FIN | TCP_ACK), TCP_FIN | TCP_ACK);
+
+        // Fork B independently releases with branch B and stays open too.
+        let rel_b = fork_b.release_barrier(400, &barrier_name, Some(0), 200, "application/json", br#"{"branch":"B"}"#);
+        let (pb, fb, _) = tcp_payload_from_frame(&rel_b.frames[0].2);
+        let sb = String::from_utf8_lossy(pb);
+        assert!(sb.contains("Connection: keep-alive") && sb.ends_with(r#"{"branch":"B"}"#), "{sb}");
+        assert_eq!(fb & TCP_FIN, 0);
     }
 }

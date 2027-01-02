@@ -219,6 +219,52 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(ValueError):
                 await guest.sim.node("db").files("/etc", pid=bad_pid)  # type: ignore[arg-type] -- intentionally passing invalid runtime PID types
 
+    async def test_http_request_reuses_keep_alive_connection(self) -> None:
+        accepted = 0
+        handled = 0
+
+        async def handle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            nonlocal accepted, handled
+            accepted += 1
+            try:
+                while True:
+                    try:
+                        await reader.readuntil(b"\r\n\r\n")
+                    except asyncio.IncompleteReadError:
+                        break
+                    handled += 1
+                    body = f'{{"seq":{handled}}}'.encode()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                        + body
+                    )
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            for expected in (1, 2, 3):
+                self.assertEqual(
+                    await guest.meta(base_url=base_url), {"seq": expected}
+                )
+            self.assertEqual(accepted, 1)
+            self.assertEqual(handled, 3)
+        finally:
+            pool = guest._HTTP_POOL.pop(
+                ("127.0.0.1", port, guest.os.getpid(), id(asyncio.get_running_loop())),
+                [],
+            )
+            for _r, w in pool:
+                w.close()
+            server.close()
+            await server.wait_closed()
+
 
 if __name__ == "__main__":
     unittest.main()
