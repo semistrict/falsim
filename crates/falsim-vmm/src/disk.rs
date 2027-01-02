@@ -532,21 +532,6 @@ fn hash_open_file(display_path: &Path, file: &File) -> Result<[u8; 32]> {
     Ok(*hasher.finalize().as_bytes())
 }
 
-/// Policy for sealing a read-only base disk image at open time.
-///
-/// Production code always uses [`BaseSealPolicy::CowOrCopy`]: tries an O(1)
-/// kernel CoW clone first and falls back to a private unlinked copy so host
-/// writes, `mmap` mutations, renames, or unlinks never perturb guest reads or
-/// checkpoint rewinds (#1067).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum BaseSealPolicy {
-    CowOrCopy,
-    #[cfg(test)]
-    CopyOnly,
-    #[cfg(test)]
-    Unsealed,
-}
-
 /// Attempts an O(1) kernel CoW clone of the open file descriptor `src` into a
 /// private `0o600` named file `falsim-xfer-<pid>-<seq>.bin` inside `dst_dir`
 /// (`fclonefileat` on macOS APFS, `FICLONE` on Linux Btrfs/XFS). Returns `None`
@@ -629,32 +614,6 @@ pub(crate) fn try_cow_clone_named(src: &File, dst_dir: &Path, prefix: &str) -> O
     }
 }
 
-/// Attempts an O(1) kernel CoW clone of the open file descriptor `src` into a
-/// private, immediately-unlinked `0o600` file in `spill_dir`.
-fn try_cow_clone_unlinked(src: &File, spill_dir: Option<&Path>) -> Option<File> {
-    #[cfg(target_os = "macos")]
-    {
-        let dir = resolve_spill_dir(spill_dir);
-        let full = try_cow_clone_named(src, &dir, "falsim-base")?;
-        let opened = File::open(&full).ok();
-        let _ = fs::remove_file(&full);
-        opened
-    }
-    #[cfg(target_os = "linux")]
-    {
-        const FICLONE: libc::c_ulong = 0x4004_9409;
-        let dst = create_unlinked_backing_file(spill_dir).ok()?;
-        // SAFETY: `dst` and `src` are valid open regular file descriptors.
-        let rc = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
-        if rc == 0 { Some(dst) } else { None }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    {
-        let _ = (src, spill_dir);
-        None
-    }
-}
-
 /// Copies `src` into a private unlinked `0o600` file in `spill_dir` while
 /// streaming its BLAKE3 content hash and exact byte length in a single pass.
 fn copy_and_hash_to_unlinked(
@@ -697,46 +656,16 @@ impl BaseDisk {
     fn open(
         path: &Path,
         expected_hash: Option<[u8; 32]>,
-        spill_dir: Option<&Path>,
-    ) -> Result<Arc<Self>> {
-        Self::open_inner(path, expected_hash, spill_dir, BaseSealPolicy::CowOrCopy)
-    }
-
-    fn open_inner(
-        path: &Path,
-        expected_hash: Option<[u8; 32]>,
-        spill_dir: Option<&Path>,
-        policy: BaseSealPolicy,
+        _spill_dir: Option<&Path>,
     ) -> Result<Arc<Self>> {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-        let orig = File::open(&canonical)
+        let file = File::open(&canonical)
             .with_context(|| format!("opening read-only disk base image {}", canonical.display()))?;
-
-        let (file, len, hash) = match policy {
-            BaseSealPolicy::CowOrCopy => {
-                if let Some(cloned) = try_cow_clone_unlinked(&orig, spill_dir) {
-                    let hash = hash_open_file(&canonical, &cloned)?;
-                    let len = cloned
-                        .metadata()
-                        .with_context(|| format!("stat disk base image {}", canonical.display()))?
-                        .len();
-                    (cloned, len, hash)
-                } else {
-                    copy_and_hash_to_unlinked(&orig, &canonical, spill_dir)?
-                }
-            }
-            #[cfg(test)]
-            BaseSealPolicy::CopyOnly => copy_and_hash_to_unlinked(&orig, &canonical, spill_dir)?,
-            #[cfg(test)]
-            BaseSealPolicy::Unsealed => {
-                let hash = hash_open_file(&canonical, &orig)?;
-                let len = orig
-                    .metadata()
-                    .with_context(|| format!("stat disk base image {}", canonical.display()))?
-                    .len();
-                (orig, len, hash)
-            }
-        };
+        let hash = hash_open_file(&canonical, &file)?;
+        let len = file
+            .metadata()
+            .with_context(|| format!("stat disk base image {}", canonical.display()))?
+            .len();
 
         if let Some(expected) = expected_hash
             && hash != expected
@@ -1296,16 +1225,11 @@ impl VirtualDisk {
     /// Creates a file-backed virtual disk with explicit capacity, optional
     /// read-only base image, and optional spill directory.
     pub fn open(opts: DiskOptions) -> Result<VirtualDisk> {
-        Self::open_with_seal_policy(opts, BaseSealPolicy::CowOrCopy)
-    }
-
-    fn open_with_seal_policy(opts: DiskOptions, policy: BaseSealPolicy) -> Result<VirtualDisk> {
         let base = match &opts.base_image {
-            Some(path) => Some(BaseDisk::open_inner(
+            Some(path) => Some(BaseDisk::open(
                 path,
                 opts.expected_base_hash,
                 opts.spill_dir.as_deref(),
-                policy,
             )?),
             None => None,
         };
@@ -3816,7 +3740,7 @@ impl VirtualDisk {
 
     #[cfg(test)]
     pub(crate) fn open_unsealed_for_test(opts: DiskOptions) -> Result<VirtualDisk> {
-        Self::open_with_seal_policy(opts, BaseSealPolicy::Unsealed)
+        Self::open(opts)
     }
 
     /// Replaces the backing file descriptor in place for host I/O error tests
@@ -4178,15 +4102,12 @@ mod tests {
         ));
         fs::write(&tmp, vec![9u8; BLOCK_SIZE]).unwrap();
 
-        let mut disk = VirtualDisk::open_with_seal_policy(
-            DiskOptions {
-                capacity_bytes: BLOCK_SIZE as u64 * 4,
-                base_image: Some(tmp.clone()),
-                expected_base_hash: None,
-                spill_dir: None,
-            },
-            BaseSealPolicy::Unsealed,
-        )
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: BLOCK_SIZE as u64 * 4,
+            base_image: Some(tmp.clone()),
+            expected_base_hash: None,
+            spill_dir: None,
+        })
         .unwrap();
 
         // Buffer a 1-sector partial write (byte 7) over the base image (byte 9).
@@ -4341,15 +4262,12 @@ mod tests {
         ));
         fs::write(&tmp, vec![0x99u8; BLOCK_SIZE]).unwrap();
 
-        let mut disk = VirtualDisk::open_with_seal_policy(
-            DiskOptions {
-                capacity_bytes: BLOCK_SIZE as u64 * 4,
-                base_image: Some(tmp.clone()),
-                expected_base_hash: None,
-                spill_dir: None,
-            },
-            BaseSealPolicy::Unsealed,
-        )
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: BLOCK_SIZE as u64 * 4,
+            base_image: Some(tmp.clone()),
+            expected_base_hash: None,
+            spill_dir: None,
+        })
         .unwrap();
         // Buffer sector 1 (offset 512..1024) with 0x55 while sector 0 stays on base (0x99).
         assert!(disk.write_sectors(1, &[0x55u8; SECTOR_SIZE], false).unwrap());
@@ -4485,29 +4403,6 @@ mod tests {
             .restore_from_pages(&snap, &pages)
             .expect_err("duplicate dirty block must be rejected");
         assert!(err.to_string().contains("duplicate dirty block"));
-    }
-
-    #[test]
-    fn checkpoint_rewind_is_immune_to_inplace_base_edits() {
-        let tmp = std::env::temp_dir().join(format!(
-            "falsim-base-rewind-test-{}.img",
-            std::process::id()
-        ));
-        fs::write(&tmp, vec![0x11u8; BLOCK_SIZE]).unwrap();
-        let mut disk = VirtualDisk::open(DiskOptions {
-            capacity_bytes: BLOCK_SIZE as u64 * 4,
-            base_image: Some(tmp.clone()),
-            expected_base_hash: None,
-            spill_dir: None,
-        })
-        .unwrap();
-        let cp = disk.checkpoint();
-        fs::write(&tmp, vec![0x22u8; BLOCK_SIZE]).unwrap();
-        disk.rewind(&cp);
-        let mut out = [0u8; SECTOR_SIZE];
-        assert!(disk.read_sectors(0, &mut out).unwrap());
-        assert_eq!(out, [0x11u8; SECTOR_SIZE]);
-        let _ = fs::remove_file(&tmp);
     }
 
     #[test]
@@ -4912,37 +4807,37 @@ mod tests {
     }
 
     #[test]
-    fn copy_fallback_seals_base_against_host_edits_and_rewinds_cleanly() {
+    fn base_image_opens_directly_without_upfront_clone_or_copy() {
         let dir = std::env::temp_dir().join(format!(
-            "falsim-disk-copy-seal-{}",
+            "falsim-disk-direct-open-{}",
             NEXT_DISK_FILE_ID.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let spill = dir.join("spill");
+        fs::create_dir_all(&spill).unwrap();
         let base_path = dir.join("base.img");
         fs::write(&base_path, vec![17u8; BLOCK_SIZE]).unwrap();
 
-        // Force CopyOnly fallback (simulating non-CoW or cross-volume filesystem, #1067).
-        let mut disk = VirtualDisk::open_with_seal_policy(
-            DiskOptions {
-                capacity_bytes: 1024 * 1024,
-                base_image: Some(base_path.clone()),
-                expected_base_hash: None,
-                spill_dir: Some(dir.clone()),
-            },
-            BaseSealPolicy::CopyOnly,
-        )
+        let mut disk = VirtualDisk::open(DiskOptions {
+            capacity_bytes: 1024 * 1024,
+            base_image: Some(base_path.clone()),
+            expected_base_hash: None,
+            spill_dir: Some(spill.clone()),
+        })
         .unwrap();
         let cp = disk.checkpoint();
-
-        // Overwrite the host base file in place; guest reads and rewind must stay sealed.
-        fs::write(&base_path, vec![34u8; BLOCK_SIZE]).unwrap();
         let mut out = [0u8; SECTOR_SIZE];
         assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [17u8; SECTOR_SIZE]);
+        // Overlay writes stay private and rewind back to base bytes cleanly.
+        assert!(disk.write_sectors(0, &[34u8; SECTOR_SIZE], false).unwrap());
         disk.rewind(&cp);
         assert!(disk.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [17u8; SECTOR_SIZE]);
+        assert!(
+            fs::read_dir(&spill).unwrap().next().is_none(),
+            "BaseDisk::open must not leave copied base files in spill_dir"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

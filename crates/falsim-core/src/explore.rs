@@ -4245,7 +4245,7 @@ fn warm_root_cache_key_with_digests(
     for (node, (kh, ih, dh, layers)) in base_config.nodes.iter().zip(node_digests.iter()) {
         // Normalize host-specific input file paths before serializing `node`
         // because exact content digests (`kh`, `ih`, `dh`) uniquely identify
-        // those inputs independently of sealed path location.
+        // those inputs independently of their host path.
         let mut norm = node.clone();
         if let Some(sources) = &mut norm.config.sources {
             *sources = falsim_vmm::source_fs::SourceConfig::recorded(PathBuf::new(), sources.root);
@@ -4737,8 +4737,7 @@ impl WarmCluster {
         let always_sample = should_always_sample(cluster.cluster_ns(), &cluster.coverage()?);
         cluster.enable_dirty_log()?;
         if let Some((parent, key)) = save_warm_root_target {
-            // Best-effort cache publication using the exact immutable inputs
-            // sealed by the coordinator before worker spawn (#3022).
+            // Best-effort cache publication keyed by the configured inputs.
             let _ = save_warm_root(
                 &mut cluster,
                 &root_observer,
@@ -10218,8 +10217,8 @@ pub struct ExplorePool {
     /// by executed lineage, so reproducer export verifies directory mounts even
     /// when no cluster recording was written.
     failure_source_inputs: HashMap<Vec<LineageStep>, Vec<Option<falsim_store::Hash>>>,
-    /// Keeps an ephemeral sibling-sharing temp directory (and its `.inputs`
-    /// sealed copies) alive until all workers exit (#3022).
+    /// Keeps an ephemeral sibling-sharing warm-root directory alive until all
+    /// workers exit when no persistent warm-cache directory is configured.
     _ephemeral_dir: Option<EphemeralWarmDir>,
 }
 
@@ -10319,8 +10318,8 @@ impl ExplorePool {
 
         let pin_for = |wid: usize| (!pin_cpus.is_empty()).then(|| pin_cpus[wid % pin_cpus.len()]);
 
-        // Only the database and packs persist. Keep sealed input files in a
-        // private directory until every worker has exited, including reboots.
+        // When no persistent warm-cache directory is configured, hold the
+        // ephemeral sibling-sharing database and packs until every worker exits.
         let mut ephemeral_dir: Option<EphemeralWarmDir> = None;
         let mut effective_config: Option<ClusterConfig> = None;
         let can_key_host_cpu = !base_config
@@ -20014,6 +20013,18 @@ mod tests {
         assert!(warm_cache::generation(&bad, &k_disk).unwrap().unwrap() > previous);
         assert_eq!(warm_cache::read(&bad, "sibling").unwrap().1, b"snapshot");
         drop(db);
+
+        // An existing fork_tree DB created before warm_cache::prepare (e.g. by
+        // prepare_sources) has a null manifest_json until backfilled.
+        let pre_existing = dir.join("pre-existing-entry");
+        std::fs::create_dir_all(&pre_existing).unwrap();
+        let pre_db_path = cluster_db_path(&pre_existing);
+        let mut pre_db = SessionDb::create(&pre_db_path, "fork_tree").unwrap();
+        assert!(!pre_db.has_cluster_manifest().unwrap());
+        pre_db.write_raw_manifest_json("{}").unwrap();
+        assert!(pre_db.has_cluster_manifest().unwrap());
+        drop(pre_db);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
