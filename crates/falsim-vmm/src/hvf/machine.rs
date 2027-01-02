@@ -531,7 +531,7 @@ impl Machine {
         }
 
         for p in touched {
-            self.checkpoints.since.insert(p as u32);
+            self.checkpoints.since.insert(p);
             self.dev.keyframe_dirty_pages.insert(p);
         }
         self.checkpoints.dirty_log_synced = false;
@@ -1199,7 +1199,7 @@ impl Machine {
             let last_page = ((off as usize) + 4 + frame.len().saturating_sub(1)) / PAGE_SIZE;
             for p in first_page..=last_page {
                 self.dev.monitor_dirty_pages.insert(p);
-                self.checkpoints.since.insert(p as u32);
+                self.checkpoints.since.insert(p);
             }
         }
 
@@ -1225,7 +1225,7 @@ impl Machine {
             if self.dirty_log == DirtyLog::On {
                 for &page in &outcome.dirty_pages {
                     self.dev.monitor_dirty_pages.insert(page);
-                    self.checkpoints.since.insert(page as u32);
+                    self.checkpoints.since.insert(page);
                 }
             }
             if self.dev.fast_virtio {
@@ -1371,7 +1371,7 @@ impl Machine {
         {
             let page = (off as usize) / PAGE_SIZE;
             self.dev.monitor_dirty_pages.insert(page);
-            self.checkpoints.since.insert(page as u32);
+            self.checkpoints.since.insert(page);
         }
         let _ = self.inject(pv::PENDING_HID)?;
         self.dev.idle = false;
@@ -2154,7 +2154,7 @@ impl Machine {
             if self.dirty_log == DirtyLog::On {
                 for &page in &outcome.dirty_pages {
                     self.dev.monitor_dirty_pages.insert(page);
-                    self.checkpoints.since.insert(page as u32);
+                    self.checkpoints.since.insert(page);
                 }
             }
             if self.dev.fast_virtio {
@@ -2226,7 +2226,7 @@ impl Machine {
         {
             let page = (off as usize) / PAGE_SIZE;
             self.dev.monitor_dirty_pages.insert(page);
-            self.checkpoints.since.insert(page as u32);
+            self.checkpoints.since.insert(page);
         }
     }
 

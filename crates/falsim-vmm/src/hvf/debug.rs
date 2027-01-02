@@ -483,7 +483,7 @@ impl Machine {
                 let last_page = ((off as usize) + staged.len() - 1) / PAGE_SIZE;
                 for p in first_page..=last_page {
                     self.dev.monitor_dirty_pages.insert(p);
-                    self.checkpoints.since.insert(p as u32);
+                    self.checkpoints.since.insert(p);
                 }
             }
             done += chunk;
