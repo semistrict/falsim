@@ -273,9 +273,8 @@ impl SimClient {
                     format!("unsupported Transfer-Encoding: {te:?}"),
                 ));
             }
-            let mut raw = Vec::new();
-            read_to_end_with_deadline(&mut reader, deadline, method, path, &mut raw)?;
-            (decode_chunked(&raw)?, false)
+            let decoded = read_chunked_with_deadline(&mut reader, deadline, method, path)?;
+            (decoded, server_keep_alive)
         } else if let Some(expected) = content_length {
             let mut out = vec![0u8; expected];
             let mut got = 0usize;
@@ -771,6 +770,131 @@ fn percent_encode_segment(input: &str) -> String {
     out
 }
 
+fn read_line_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Option<Instant>,
+    method: &str,
+    path: &str,
+    out: &mut String,
+) -> io::Result<usize> {
+    out.clear();
+    loop {
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{method} {path} exceeded overall timeout"),
+                ));
+            }
+            reader.get_mut().set_read_timeout(Some(rem))?;
+        } else {
+            reader.get_mut().set_read_timeout(None)?;
+        }
+        match reader.read_line(out) {
+            Ok(n) => return Ok(n),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn read_exact_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Option<Instant>,
+    method: &str,
+    path: &str,
+    buf: &mut [u8],
+) -> io::Result<()> {
+    let mut got = 0usize;
+    while got < buf.len() {
+        if let Some(dl) = deadline {
+            let rem = dl.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("{method} {path} exceeded overall timeout"),
+                ));
+            }
+            reader.get_mut().set_read_timeout(Some(rem))?;
+        } else {
+            reader.get_mut().set_read_timeout(None)?;
+        }
+        match reader.read(&mut buf[got..]) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "truncated chunked HTTP response body",
+                ));
+            }
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_chunked_with_deadline(
+    reader: &mut BufReader<TcpStream>,
+    deadline: Option<Instant>,
+    method: &str,
+    path: &str,
+) -> io::Result<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut line = String::new();
+    loop {
+        if read_line_with_deadline(reader, deadline, method, path, &mut line)? == 0
+            || !line.ends_with("\r\n")
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "truncated chunk header",
+            ));
+        }
+        let hex = line
+            .trim_end_matches("\r\n")
+            .split(';')
+            .next()
+            .unwrap_or("")
+            .trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("invalid chunk size: {hex:?}"),
+            ));
+        }
+        let size = usize::from_str_radix(hex, 16)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "chunk size overflow"))?;
+        if size == 0 {
+            loop {
+                if read_line_with_deadline(reader, deadline, method, path, &mut line)? == 0
+                    || !line.ends_with("\r\n")
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "truncated chunk trailer",
+                    ));
+                }
+                if line == "\r\n" {
+                    return Ok(out);
+                }
+            }
+        }
+        let start = out.len();
+        out.resize(start + size, 0);
+        read_exact_with_deadline(reader, deadline, method, path, &mut out[start..])?;
+        let mut crlf = [0u8; 2];
+        read_exact_with_deadline(reader, deadline, method, path, &mut crlf)?;
+        if &crlf != b"\r\n" {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing CRLF after chunk body",
+            ));
+        }
+    }
+}
+
 fn read_to_end_with_deadline(
     reader: &mut BufReader<TcpStream>,
     deadline: Option<Instant>,
@@ -803,6 +927,7 @@ fn read_to_end_with_deadline(
     }
 }
 
+#[cfg(test)]
 fn decode_chunked(raw: &[u8]) -> io::Result<Vec<u8>> {
     let mut out = Vec::new();
     let mut offset = 0usize;
@@ -1072,5 +1197,39 @@ mod tests {
         }
         drop(client);
         server.join().expect("keep-alive server thread");
+    }
+
+    #[test]
+    fn sim_client_handles_chunked_keep_alive_without_waiting_for_eof() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind chunked server");
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().expect("accept");
+            let mut reader = std::io::BufReader::new(stream);
+            for i in 0..2u32 {
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    assert!(std::io::BufRead::read_line(&mut reader, &mut line).unwrap() > 0);
+                    if line == "\r\n" {
+                        break;
+                    }
+                }
+                let body = format!("{{\"seq\":{i}}}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n{:x}\r\n{body}\r\n0\r\n\r\n",
+                    body.len()
+                );
+                reader.get_mut().write_all(resp.as_bytes()).unwrap();
+                reader.get_mut().flush().unwrap();
+            }
+        });
+
+        let client = SimClient::new(addr.to_string())
+            .with_timeout(Some(std::time::Duration::from_secs(2)));
+        assert_eq!(client.meta().unwrap(), json!({"seq": 0}));
+        assert_eq!(client.meta().unwrap(), json!({"seq": 1}));
+        drop(client);
+        server.join().expect("chunked server thread");
     }
 }

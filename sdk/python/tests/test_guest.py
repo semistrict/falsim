@@ -256,14 +256,153 @@ class GuestTransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(accepted, 1)
             self.assertEqual(handled, 3)
         finally:
-            pool = guest._HTTP_POOL.pop(
+            entry = guest._HTTP_POOL.pop(
                 ("127.0.0.1", port, guest.os.getpid(), id(asyncio.get_running_loop())),
-                [],
+                None,
             )
-            for _r, w in pool:
-                w.close()
+            if entry is not None:
+                for _r, w in entry[1]:
+                    w.close()
             server.close()
             await server.wait_closed()
+
+    async def test_chunked_keep_alive_returns_without_waiting_for_eof(self) -> None:
+        accepted = 0
+        handled = 0
+
+        async def handle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            nonlocal accepted, handled
+            accepted += 1
+            try:
+                while True:
+                    try:
+                        await reader.readuntil(b"\r\n\r\n")
+                    except asyncio.IncompleteReadError:
+                        break
+                    handled += 1
+                    body = f'{{"seq":{handled}}}'.encode()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        b"Transfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n"
+                        + f"{len(body):x}\r\n".encode()
+                        + body
+                        + b"\r\n0\r\n\r\n"
+                    )
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            for expected in (1, 2):
+                self.assertEqual(
+                    await guest.meta(base_url=base_url, timeout=2.0), {"seq": expected}
+                )
+            self.assertEqual(accepted, 1)
+            self.assertEqual(handled, 2)
+        finally:
+            entry = guest._HTTP_POOL.pop(
+                ("127.0.0.1", port, guest.os.getpid(), id(asyncio.get_running_loop())),
+                None,
+            )
+            if entry is not None:
+                for _r, w in entry[1]:
+                    w.close()
+            server.close()
+            await server.wait_closed()
+
+    async def test_os_fork_does_not_hang_parent_pooled_connection(self) -> None:
+        if not hasattr(guest.os, "fork"):
+            self.skipTest("requires os.fork")
+        handled = 0
+
+        async def handle(
+            reader: asyncio.StreamReader, writer: asyncio.StreamWriter
+        ) -> None:
+            nonlocal handled
+            try:
+                while True:
+                    try:
+                        await reader.readuntil(b"\r\n\r\n")
+                    except asyncio.IncompleteReadError:
+                        break
+                    handled += 1
+                    body = f'{{"seq":{handled}}}'.encode()
+                    writer.write(
+                        b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+                        + f"Content-Length: {len(body)}\r\nConnection: keep-alive\r\n\r\n".encode()
+                        + body
+                    )
+                    await writer.drain()
+            finally:
+                writer.close()
+
+        server = await asyncio.start_server(handle, "127.0.0.1", 0)
+        port = server.sockets[0].getsockname()[1]
+        base_url = f"http://127.0.0.1:{port}"
+        try:
+            self.assertEqual(await guest.meta(base_url=base_url, timeout=2.0), {"seq": 1})
+            pid = guest.os.fork()
+            if pid == 0:
+                import gc
+
+                gc.collect()
+                guest.os._exit(0)
+            _, status = guest.os.waitpid(pid, 0)
+            self.assertEqual(status, 0)
+            # Parent's pooled socket must still work without hanging on epoll.
+            self.assertEqual(await guest.meta(base_url=base_url, timeout=2.0), {"seq": 2})
+        finally:
+            entry = guest._HTTP_POOL.pop(
+                ("127.0.0.1", port, guest.os.getpid(), id(asyncio.get_running_loop())),
+                None,
+            )
+            if entry is not None:
+                for _r, w in entry[1]:
+                    w.close()
+            server.close()
+            await server.wait_closed()
+
+    def test_asyncio_run_prunes_closed_loop_sockets(self) -> None:
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_GET(self) -> None:
+                body = b'{"ok":true}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "keep-alive")
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, format: str, *args: object) -> None:
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            for _ in range(3):
+                res = asyncio.run(guest.meta(base_url=f"http://127.0.0.1:{port}", timeout=2.0))
+                self.assertEqual(res, {"ok": True})
+            # Only the most recent closed loop can remain before the next prune.
+            guest._prune_closed_http_pools()
+            self.assertFalse(
+                any(k[0] == "127.0.0.1" and k[1] == port for k in guest._HTTP_POOL)
+            )
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

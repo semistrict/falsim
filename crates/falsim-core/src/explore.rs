@@ -1194,6 +1194,11 @@ struct RunResult {
     /// worker executions so unexecuted suffixes are never kept or forked).
     #[serde(default)]
     executed_steps: Option<usize>,
+    /// Sealed per-node VirtioFS input roots captured for failing branches so
+    /// reproducer export can verify directory mounts even when `record_limit`
+    /// is 0 or recording fails.
+    #[serde(default)]
+    source_inputs: Vec<Option<falsim_store::Hash>>,
 }
 
 /// Applies the worker's actually-executed prefix of `requested` onto `outcome`
@@ -3432,6 +3437,7 @@ impl WarmCluster {
                     coverage: RunCoverage::default(),
                     trace: None,
                     executed_steps: Some(0),
+                    source_inputs: Vec::new(),
                 });
             }
         };
@@ -3903,6 +3909,12 @@ impl WarmCluster {
             trial.observed.mismatch = true;
         }
         trial.observed.virtual_endpoint = self.stop_when == StopWhen::All;
+        let source_inputs = if !failure_reasons.is_empty() {
+            self.cluster.commit_source_inputs()?;
+            self.cluster.source_inputs()?
+        } else {
+            Vec::new()
+        };
         Ok(RunResult {
             alternatives: std::mem::take(trial.observed),
             outcome: BranchOutcome {
@@ -3930,6 +3942,7 @@ impl WarmCluster {
             coverage,
             trace,
             executed_steps: Some(executed_len),
+            source_inputs,
         })
     }
 }
@@ -5022,6 +5035,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                         coverage: RunCoverage::default(),
                         trace: None,
                         executed_steps: None,
+                        source_inputs: Vec::new(),
                     }),
                     other => other,
                 };
@@ -9031,6 +9045,7 @@ impl<'a> Search<'a> {
             coverage,
             trace: _,
             executed_steps,
+            source_inputs: _,
         } = result;
         if let Some(error) = outcome.error.take() {
             self.alternatives
@@ -10250,6 +10265,10 @@ pub struct ExplorePool {
     node_count: usize,
     disk_nodes: Vec<bool>,
     warm_cache_hit: bool,
+    /// Sealed per-node VirtioFS input roots captured on failing branches keyed
+    /// by executed lineage, so reproducer export verifies directory mounts even
+    /// when no cluster recording was written.
+    failure_source_inputs: HashMap<Vec<LineageStep>, Vec<Option<falsim_store::Hash>>>,
     /// Keeps an ephemeral sibling-sharing temp directory (and its `.inputs`
     /// sealed copies) alive until all workers exit (#3022).
     _ephemeral_dir: Option<EphemeralWarmDir>,
@@ -10569,8 +10588,13 @@ impl ExplorePool {
             node_count: base_config.nodes.len(),
             disk_nodes: base_config.nodes.iter().map(node_has_disk).collect(),
             warm_cache_hit,
+            failure_source_inputs: HashMap::new(),
             _ephemeral_dir: ephemeral_dir,
         })
+    }
+
+    fn source_inputs_for(&self, lineage: &[LineageStep]) -> Option<&[Option<falsim_store::Hash>]> {
+        self.failure_source_inputs.get(lineage).map(Vec::as_slice)
     }
 
     /// True when this pool restored its workers from a pre-existing persistent
@@ -10727,10 +10751,13 @@ impl ExplorePool {
         };
         let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
         let mut first_err: Option<anyhow::Error> = None;
+        let mut captured_inputs = std::mem::take(&mut self.failure_source_inputs);
+        let captured_lock = Mutex::new(&mut captured_inputs);
         std::thread::scope(|s| {
             for (wid, worker) in self.workers.iter_mut().enumerate() {
                 let tx = tx.clone();
                 let search = &search;
+                let captured_lock = &captured_lock;
                 s.spawn(move || {
                     let mut burst: Option<Burst> = None;
                     loop {
@@ -10809,7 +10836,17 @@ impl ExplorePool {
                         let res = run_out.map(|r| {
                             let mut st = search.lock().expect("explore search lock");
                             match r {
-                                Ok(r) => st.take_on(wid, job, r),
+                                Ok(mut r) => {
+                                    let inputs = std::mem::take(&mut r.source_inputs);
+                                    let outcome = st.take_on(wid, job, r);
+                                    if !outcome.passed
+                                        && !inputs.is_empty()
+                                        && let Ok(mut map) = captured_lock.lock()
+                                    {
+                                        map.insert(outcome.lineage.clone(), inputs);
+                                    }
+                                    outcome
+                                }
                                 Err(e) => st.take_error(job, e),
                             }
                         });
@@ -10833,6 +10870,7 @@ impl ExplorePool {
                 }
             }
         });
+        self.failure_source_inputs = captured_inputs;
         if let Some(e) = first_err {
             return Err(e);
         }
@@ -10874,9 +10912,12 @@ impl ExplorePool {
         }
         let next_idx = AtomicUsize::new(0);
         let stop_flag = AtomicBool::new(false);
-        let (tx, rx) = mpsc::channel::<Result<(usize, BranchOutcome)>>();
+        let (tx, rx) = mpsc::channel::<
+            Result<(usize, BranchOutcome, Vec<Option<falsim_store::Hash>>)>,
+        >();
         let mut results: Vec<Option<BranchOutcome>> = vec![None; lineages.len()];
         let mut first_err: Option<anyhow::Error> = None;
+        let mut captured_inputs = std::mem::take(&mut self.failure_source_inputs);
         std::thread::scope(|s| {
             for worker in &mut self.workers {
                 let tx = tx.clone();
@@ -10910,8 +10951,9 @@ impl ExplorePool {
                                 None,
                             )
                             .map(|r| {
-                                let outcome = match r {
+                                let (outcome, inputs) = match r {
                                     Ok(mut r) => {
+                                        let inputs = std::mem::take(&mut r.source_inputs);
                                         apply_executed_lineage(
                                             &mut r.outcome,
                                             lineage,
@@ -10921,11 +10963,11 @@ impl ExplorePool {
                                             r.outcome.failure_reasons.clear();
                                         }
                                         alternatives::apply(&mut r.outcome, r.alternatives);
-                                        r.outcome
+                                        (r.outcome, inputs)
                                     }
-                                    Err(e) => BranchOutcome::errored(lineage.clone(), e),
+                                    Err(e) => (BranchOutcome::errored(lineage.clone(), e), Vec::new()),
                                 };
-                                (idx, outcome)
+                                (idx, outcome, inputs)
                             });
                         if res.is_err() {
                             stop_ref.store(true, Ordering::Release);
@@ -10939,7 +10981,12 @@ impl ExplorePool {
             drop(tx);
             for msg in rx {
                 match msg {
-                    Ok((idx, o)) => results[idx] = Some(o),
+                    Ok((idx, o, inputs)) => {
+                        if !o.passed && !inputs.is_empty() {
+                            captured_inputs.insert(o.lineage.clone(), inputs);
+                        }
+                        results[idx] = Some(o);
+                    }
                     Err(e) => {
                         first_err.get_or_insert(e);
                         stop_flag.store(true, Ordering::Release);
@@ -10947,6 +10994,7 @@ impl ExplorePool {
                 }
             }
         });
+        self.failure_source_inputs = captured_inputs;
         if first_err.is_none()
             && !deadline_expired(deadline)
             && let Some(idx) = results.iter().position(Option::is_none)
@@ -11362,8 +11410,12 @@ impl ReproducerNodeInput {
                 let input_hash = recorded_source_inputs
                     .and_then(|s| s.get(idx))
                     .and_then(|h| *h)
-                    .or(node.source_inputs)
-                    .unwrap_or(sources.root);
+                    .with_context(|| {
+                        format!(
+                            "missing recorded VirtioFS input root for directory mount on node {:?}",
+                            node.name
+                        )
+                    })?;
                 let recorded = falsim_vmm::source_fs::SourceConfig::recorded(
                     db.clone(),
                     sources.root,
@@ -14886,6 +14938,12 @@ pub fn explore_cluster_spec(
         None
     };
     let min_root_ns = pool.root_ns();
+    let captured_source_inputs: Option<Vec<Option<falsim_store::Hash>>> = minimized_failure
+        .as_ref()
+        .map(|m| &m.outcome)
+        .or(witness.as_ref())
+        .and_then(|o| pool.source_inputs_for(&o.lineage))
+        .map(|s| s.to_vec());
     drop(pool);
 
     let total_branches = found.outcomes.len();
@@ -14950,11 +15008,16 @@ pub fn explore_cluster_spec(
         || (opts.repro_out.is_some()
             && (minimized_failure.is_some() || witness.is_some()))
     {
-        Some(ReproducerNodeInput::from_template_frozen(
-            home,
-            &template,
-            recorded_source_inputs.as_deref(),
-        )?)
+        let effective_inputs = recorded_source_inputs
+            .as_deref()
+            .or(captured_source_inputs.as_deref());
+        match ReproducerNodeInput::from_template_frozen(home, &template, effective_inputs) {
+            Ok(inputs) => Some(inputs),
+            Err(err) => {
+                eprintln!("falsim: skipping reproducer export: {err:#}");
+                None
+            }
+        }
     } else {
         None
     };
@@ -15934,6 +15997,7 @@ mod tests {
                 coverage: RunCoverage::default(),
                 trace: None,
                 executed_steps: Some(1),
+                source_inputs: Vec::new(),
             },
             forced,
             budget_cut,
@@ -16075,6 +16139,7 @@ mod tests {
             },
             trace: None,
             executed_steps: None,
+            source_inputs: Vec::new(),
         }
     }
 

@@ -712,10 +712,16 @@ impl ControlPlane {
                                 out.frames.push((now_ns, src_node, ack_f));
                             }
                         }
-                        ParseHttp::Complete(req) => {
+                        ParseHttp::Complete(mut req) => {
                             let consumed = req.consumed;
                             conn.req_buf.drain(..consumed);
                             conn.continue_sent = false;
+                            // Reject pipelined extra bytes by answering this
+                            // request with `Connection: close` so the client
+                            // retries on a fresh connection rather than hanging.
+                            if !conn.req_buf.is_empty() {
+                                req.keep_alive = false;
+                            }
                             if req.keep_alive {
                                 self.state.keep_alive_conns.insert(conn.conn_id);
                             } else {

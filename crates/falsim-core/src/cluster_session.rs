@@ -7475,12 +7475,15 @@ mod saved_snapshot_tests {
     }
 
     #[test]
-    fn saved_snapshot_accepts_v17_with_or_without_feed_and_rejects_retired_v16() -> Result<()> {
+    fn saved_snapshot_accepts_v18_and_v17_and_rejects_retired_v16() -> Result<()> {
         let tmp = tempfile::tempdir()?;
         let snapshot = sample_snapshot(vec![sample_node_kf(None)]);
-        let v17_kf = encode_keyframe(&snapshot.keyframes[0])?;
-        assert_eq!(u32::from_le_bytes(v17_kf[8..12].try_into().unwrap()), 17);
-        let mut retired_v16_kf = v17_kf.clone();
+        let v18_kf = encode_keyframe(&snapshot.keyframes[0])?;
+        assert_eq!(u32::from_le_bytes(v18_kf[8..12].try_into().unwrap()), 18);
+        assert!(v18_kf.ends_with(&0u64.to_le_bytes()));
+        let mut v17_kf = v18_kf[..v18_kf.len() - 8].to_vec();
+        v17_kf[8..12].copy_from_slice(&17u32.to_le_bytes());
+        let mut retired_v16_kf = v18_kf.clone();
         retired_v16_kf[8..12].copy_from_slice(&16u32.to_le_bytes());
         let legacy_state = test_encode_saved_session_state(1, "[]");
         let (state, _) = decode_session_state(&legacy_state)?;
@@ -7527,18 +7530,24 @@ mod saved_snapshot_tests {
                 Ok(snap_path)
             };
 
-        // Both v17 with guest feed (merged #102+#109) and v17 without feed
-        // (#109-only) restore cleanly and pass GC inspection.
-        let with_feed = write_exported("v17-with-feed.db", &feed_state, &v17_kf)?;
-        let (validated, _, _) = parse_and_validate_saved_snapshot_sqlite(&with_feed, false)?;
+        // Both v18 (with/without guest feed) and v17 (without the keep-alive
+        // trailer) restore cleanly and pass GC inspection.
+        let v18_with_feed = write_exported("v18-with-feed.db", &feed_state, &v18_kf)?;
+        let (validated, _, _) = parse_and_validate_saved_snapshot_sqlite(&v18_with_feed, false)?;
         assert_eq!(validated.sim_events.latest_seq(), 1);
-        decode_saved_snapshot_file_live_assets(&with_feed)?;
+        decode_saved_snapshot_file_live_assets(&v18_with_feed)?;
 
-        let without_feed = write_exported("v17-without-feed.db", &legacy_state, &v17_kf)?;
+        let v18_without_feed = write_exported("v18-without-feed.db", &legacy_state, &v18_kf)?;
         let (validated_legacy, _, _) =
-            parse_and_validate_saved_snapshot_sqlite(&without_feed, false)?;
+            parse_and_validate_saved_snapshot_sqlite(&v18_without_feed, false)?;
         assert_eq!(validated_legacy.sim_events.latest_seq(), 0);
-        decode_saved_snapshot_file_live_assets(&without_feed)?;
+        decode_saved_snapshot_file_live_assets(&v18_without_feed)?;
+
+        let v17_with_feed = write_exported("v17-with-feed.db", &feed_state, &v17_kf)?;
+        let (validated_v17, _, _) =
+            parse_and_validate_saved_snapshot_sqlite(&v17_with_feed, false)?;
+        assert_eq!(validated_v17.sim_events.latest_seq(), 1);
+        decode_saved_snapshot_file_live_assets(&v17_with_feed)?;
 
         // Pre-#109 retired keyframe layout (v16) must be refused by both
         // restore and GC, whether or not the session state carries the #102
@@ -7555,7 +7564,7 @@ mod saved_snapshot_tests {
                     .expect("retired v16 snapshot must fail restore")
             );
             assert!(
-                restore_err.contains("cluster keyframe version 16 is not supported (expected 17)"),
+                restore_err.contains("cluster keyframe version 16 is not supported (expected 18)"),
                 "{name}: {restore_err}"
             );
             let gc_err = format!(
@@ -7564,7 +7573,7 @@ mod saved_snapshot_tests {
                     .expect_err("retired v16 snapshot must fail GC")
             );
             assert!(
-                gc_err.contains("cluster keyframe version 16 is not supported (expected 17)"),
+                gc_err.contains("cluster keyframe version 16 is not supported (expected 18)"),
                 "{name}: {gc_err}"
             );
         }

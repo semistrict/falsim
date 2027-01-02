@@ -63,15 +63,48 @@ def _mark_after_parent() -> None:
 
 
 _HTTP_POOL: Dict[
-    Tuple[str, int, int, int], List[Tuple[asyncio.StreamReader, asyncio.StreamWriter]]
+    Tuple[str, int, int, int],
+    Tuple[asyncio.AbstractEventLoop, List[Tuple[asyncio.StreamReader, asyncio.StreamWriter]]],
 ] = {}
+# Keep inherited asyncio transports referenced in forked children so GC never
+# runs their close path and unregisters sockets from the parent's shared epoll.
+_FORKED_HTTP_ORPHANS: List[Any] = []
 
 
 def _mark_after_child() -> None:
     global _mark_lock
     _mark_lock = threading.Lock()
     _mark_sent.clear()
-    _HTTP_POOL.clear()
+    if _HTTP_POOL:
+        _FORKED_HTTP_ORPHANS.extend(_HTTP_POOL.values())
+        _HTTP_POOL.clear()
+
+
+def _prune_closed_http_pools() -> None:
+    pid = os.getpid()
+    for key in list(_HTTP_POOL.keys()):
+        entry = _HTTP_POOL.get(key)
+        if entry is None:
+            continue
+        owner_loop, bucket = entry
+        if key[2] != pid:
+            _HTTP_POOL.pop(key, None)
+            _FORKED_HTTP_ORPHANS.append(entry)
+        elif owner_loop.is_closed():
+            _HTTP_POOL.pop(key, None)
+            for _r, w in bucket:
+                sock = w.get_extra_info("socket")
+                if sock is not None:
+                    try:
+                        fd = sock.fileno()
+                        if fd >= 0:
+                            os.close(fd)
+                    except OSError:
+                        pass
+                try:
+                    w.close()
+                except Exception:
+                    pass
 
 
 if hasattr(os, "register_at_fork"):
@@ -226,8 +259,11 @@ async def _http_request(
     target = f"{prefix}{path}"
 
     async def _exchange() -> Tuple[int, Dict[str, str], bytes]:
-        pool_key = (host, port, os.getpid(), id(asyncio.get_running_loop()))
-        bucket = _HTTP_POOL.get(pool_key)
+        _prune_closed_http_pools()
+        loop = asyncio.get_running_loop()
+        pool_key = (host, port, os.getpid(), id(loop))
+        entry = _HTTP_POOL.get(pool_key)
+        bucket = entry[1] if entry is not None else None
         reader: Optional[asyncio.StreamReader] = None
         writer: Optional[asyncio.StreamWriter] = None
         while bucket:
@@ -286,8 +322,8 @@ async def _http_request(
                     raise ClusterError(
                         f"unsupported Transfer-Encoding {te!r} from {base_url}{path}"
                     )
-                raw_body = await reader.read()
-                resp_body = _decode_chunked_body(raw_body, f"{base_url}{path}")
+                resp_body = await _read_chunked_stream(reader, f"{base_url}{path}")
+                reusable = server_keep_alive
             elif "content-length" in resp_headers:
                 try:
                     expected = int(resp_headers["content-length"])
@@ -310,9 +346,12 @@ async def _http_request(
             else:
                 resp_body = await reader.read()
             if reusable:
-                pool = _HTTP_POOL.setdefault(pool_key, [])
-                if len(pool) < 8:
-                    pool.append((reader, writer))
+                pool_entry = _HTTP_POOL.get(pool_key)
+                if pool_entry is None:
+                    pool_entry = (loop, [])
+                    _HTTP_POOL[pool_key] = pool_entry
+                if len(pool_entry[1]) < 8:
+                    pool_entry[1].append((reader, writer))
                 else:
                     reusable = False
             return status, resp_headers, resp_body
@@ -339,6 +378,34 @@ def _validate_pid(pid: Optional[int]) -> Optional[int]:
     if isinstance(pid, bool) or not isinstance(pid, int) or pid < 1 or pid > _MAX_GUEST_PID:
         raise ValueError(f"pid must be an integer between 1 and {_MAX_GUEST_PID}, got {pid!r}")
     return pid
+
+
+async def _read_chunked_stream(reader: asyncio.StreamReader, target: str) -> bytes:
+    parts: List[bytes] = []
+    while True:
+        try:
+            line = await reader.readuntil(b"\r\n")
+        except asyncio.IncompleteReadError as exc:
+            raise ClusterError(f"truncated chunk header from {target}") from exc
+        size_hex = line[:-2].decode("iso-8859-1").split(";", 1)[0].strip()
+        if not size_hex or not all(ch in _HEX_DIGITS for ch in size_hex):
+            raise ClusterError(f"invalid chunk size {size_hex!r} from {target}")
+        size = int(size_hex, 16)
+        if size == 0:
+            while True:
+                try:
+                    trailer = await reader.readuntil(b"\r\n")
+                except asyncio.IncompleteReadError as exc:
+                    raise ClusterError(f"truncated final chunk trailer from {target}") from exc
+                if trailer == b"\r\n":
+                    return b"".join(parts)
+        try:
+            chunk = await reader.readexactly(size + 2)
+        except asyncio.IncompleteReadError as exc:
+            raise ClusterError(f"truncated chunk body from {target}") from exc
+        if not chunk.endswith(b"\r\n"):
+            raise ClusterError(f"missing CRLF after chunk body from {target}")
+        parts.append(chunk[:-2])
 
 
 def _decode_chunked_body(raw: bytes, target: str) -> bytes:

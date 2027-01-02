@@ -92,6 +92,43 @@ function encodePayload(payload: unknown): { body: Buffer; contentType: string } 
   };
 }
 
+function tryDecodeChunkedIncremental(
+  raw: Buffer,
+): { complete: false } | { complete: true; body: Buffer; consumed: number } {
+  const parts: Buffer[] = [];
+  let offset = 0;
+  while (offset < raw.length) {
+    const lineEnd = raw.indexOf("\r\n", offset);
+    if (lineEnd < 0) return { complete: false };
+    const sizeHex = raw.subarray(offset, lineEnd).toString("latin1").split(";", 1)[0].trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeHex)) {
+      throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
+    }
+    const size = Number.parseInt(sizeHex, 16);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
+    }
+    offset = lineEnd + 2;
+    if (size === 0) {
+      while (true) {
+        const trailerEnd = raw.indexOf("\r\n", offset);
+        if (trailerEnd < 0) return { complete: false };
+        if (trailerEnd === offset) {
+          return { complete: true, body: Buffer.concat(parts), consumed: trailerEnd + 2 };
+        }
+        offset = trailerEnd + 2;
+      }
+    }
+    if (raw.length - offset < size + 2) return { complete: false };
+    if (raw.subarray(offset + size, offset + size + 2).toString("latin1") !== "\r\n") {
+      throw new GuestError("truncated chunk body in HTTP response");
+    }
+    parts.push(raw.subarray(offset, offset + size));
+    offset += size + 2;
+  }
+  return { complete: false };
+}
+
 function decodeChunkedBody(raw: Buffer): Buffer {
   const parts: Buffer[] = [];
   let offset = 0;
@@ -375,7 +412,24 @@ async function httpRequest(
     const onData = (chunk: Buffer) => {
       acc = acc.length === 0 ? chunk : Buffer.concat([acc, chunk]);
       if (!tryParseHeader() || parsedHeader === null) return;
-      if (!parsedHeader.chunked && parsedHeader.contentLength !== null) {
+      if (parsedHeader.chunked) {
+        const rawBody = acc.subarray(parsedHeader.bodyOffset);
+        try {
+          const decoded = tryDecodeChunkedIncremental(rawBody);
+          if (decoded.complete) {
+            const keep = parsedHeader.keepAlive && decoded.consumed === rawBody.length;
+            finish(
+              null,
+              { status: parsedHeader.status, headers: parsedHeader.headers, body: decoded.body },
+              keep,
+            );
+          }
+        } catch (err) {
+          finish(err instanceof Error ? err : new GuestError(String(err)));
+        }
+        return;
+      }
+      if (parsedHeader.contentLength !== null) {
         const have = acc.length - parsedHeader.bodyOffset;
         if (have >= parsedHeader.contentLength) {
           const respBody = acc.subarray(

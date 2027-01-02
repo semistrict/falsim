@@ -214,28 +214,27 @@ fn request(path: &str, body: Option<Value>) -> Result<Value> {
     decode_response(path, status, &bytes)
 }
 
-type AsyncConnPool = Mutex<Vec<(u32, AsyncBufReader<AsyncTcpStream>)>>;
+type AsyncConnPool = Mutex<Vec<(u32, tokio::runtime::Id, AsyncBufReader<AsyncTcpStream>)>>;
 
 fn async_pool() -> &'static AsyncConnPool {
     static POOL: OnceLock<AsyncConnPool> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
-fn take_async_conn(pid: u32) -> Option<AsyncBufReader<AsyncTcpStream>> {
+fn take_async_conn(pid: u32, rt: tokio::runtime::Id) -> Option<AsyncBufReader<AsyncTcpStream>> {
     let mut pool = async_pool().lock().ok()?;
-    while let Some((owner_pid, reader)) = pool.pop() {
-        if owner_pid == pid {
-            return Some(reader);
-        }
-    }
-    None
+    // Keep connections belonging to other live Tokio runtimes intact, dropping
+    // only entries inherited across a POSIX fork.
+    pool.retain(|(owner_pid, _, _)| *owner_pid == pid);
+    let pos = pool.iter().rposition(|(_, owner_rt, _)| *owner_rt == rt)?;
+    Some(pool.remove(pos).2)
 }
 
-fn put_async_conn(pid: u32, reader: AsyncBufReader<AsyncTcpStream>) {
+fn put_async_conn(pid: u32, rt: tokio::runtime::Id, reader: AsyncBufReader<AsyncTcpStream>) {
     if let Ok(mut pool) = async_pool().lock()
         && pool.len() < 8
     {
-        pool.push((pid, reader));
+        pool.push((pid, rt, reader));
     }
 }
 
@@ -318,9 +317,10 @@ async fn request_async(path: &str, body: Option<Value>) -> Result<Value> {
     let body = encode_request(path, body)?;
     let raw_req = format_keep_alive_request(path, body.as_deref());
     let pid = std::process::id();
+    let rt = tokio::runtime::Handle::current().id();
     // Drive the socket directly inside this future so dropping/cancelling the
     // future immediately drops the connection without returning it to the pool.
-    let mut reader = match take_async_conn(pid) {
+    let mut reader = match take_async_conn(pid, rt) {
         Some(r) => r,
         None => {
             let stream = AsyncTcpStream::connect(control_addr()?).await?;
@@ -330,7 +330,7 @@ async fn request_async(path: &str, body: Option<Value>) -> Result<Value> {
     };
     let (status, bytes, reusable) = exchange_async(&mut reader, &raw_req).await?;
     if reusable {
-        put_async_conn(pid, reader);
+        put_async_conn(pid, rt, reader);
     }
     decode_response(path, status, &bytes)
 }
@@ -740,6 +740,37 @@ mod tests {
         }
         drop(reader);
         server.await??;
+        Ok(())
+    }
+
+    #[test]
+    fn async_pool_isolates_sockets_by_tokio_runtime_id() -> Result<()> {
+        let rt1 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let rt2 = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        let pid = std::process::id();
+        let (addr, id1, _keep_listener) = rt1.block_on(async {
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let stream = AsyncTcpStream::connect(addr).await?;
+            let id1 = tokio::runtime::Handle::current().id();
+            put_async_conn(pid, id1, AsyncBufReader::with_capacity(8192, stream));
+            Ok::<_, anyhow::Error>((addr, id1, listener))
+        })?;
+        // A different Tokio runtime must not borrow rt1's socket.
+        rt2.block_on(async {
+            let id2 = tokio::runtime::Handle::current().id();
+            assert_ne!(id1, id2);
+            assert!(take_async_conn(pid, id2).is_none());
+        });
+        // rt1 can still retrieve its own pooled socket.
+        rt1.block_on(async {
+            assert!(take_async_conn(pid, id1).is_some());
+        });
+        let _ = addr;
         Ok(())
     }
 
