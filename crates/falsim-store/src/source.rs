@@ -5,10 +5,81 @@ use crate::Hash;
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params, types::ValueRef};
 use std::{
+    cell::RefCell,
+    collections::{HashMap, VecDeque},
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::Duration,
 };
+
+const SHARED_BLOCK_CACHE_BYTES: usize = 64 * 1024 * 1024;
+const LOCAL_BLOCK_CACHE_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Default)]
+struct CacheInner<K> {
+    map: HashMap<K, Arc<[u8]>>,
+    order: VecDeque<K>,
+    bytes: usize,
+}
+
+impl<K: Eq + std::hash::Hash + Copy> CacheInner<K> {
+    fn get(&self, key: &K) -> Option<Arc<[u8]>> {
+        self.map.get(key).cloned()
+    }
+
+    fn insert(&mut self, key: K, value: Arc<[u8]>, limit: usize) {
+        if value.len() > limit {
+            return;
+        }
+        if let Some(prev) = self.map.insert(key, value.clone()) {
+            self.bytes = self.bytes.saturating_sub(prev.len());
+            self.bytes += value.len();
+            return;
+        }
+        self.order.push_back(key);
+        self.bytes += value.len();
+        while self.bytes > limit {
+            let Some(evict) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(removed) = self.map.remove(&evict) {
+                self.bytes = self.bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+
+    fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+        self.bytes = 0;
+    }
+}
+
+/// Bounded in-memory cache of `blake3`-verified blocks belonging to immutable,
+/// content-addressed parent layers (`(layer_root_hash, blob_id)`). Scoped per
+/// [`SourceConfig`] so different runs never share state and mutable branch
+/// layers never enter this cache.
+#[derive(Debug, Default)]
+pub struct BlockCache {
+    inner: Mutex<CacheInner<(Hash, u64)>>,
+}
+
+impl BlockCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, root: Hash, blob: u64) -> Option<Arc<[u8]>> {
+        self.inner.lock().ok()?.get(&(root, blob))
+    }
+
+    fn insert(&self, root: Hash, blob: u64, bytes: Arc<[u8]>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.insert((root, blob), bytes, SHARED_BLOCK_CACHE_BYTES);
+        }
+    }
+}
 
 const SCHEMA: &str = include_str!("source.sql");
 const TABLES: &[(&str, &str)] = &[
@@ -184,33 +255,42 @@ impl Objects {
             return restore();
         }
         let store = Self::open(db, true)?;
-        let mut previous = Vec::new();
-        for (id, key) in updates {
+        let mut previous = Vec::with_capacity(updates.len());
+        for &(id, key) in updates {
             ensure!(
-                layer_path(db, key).is_file(),
+                layer_path(db, &key).is_file(),
                 "missing VirtioFS restore layer"
             );
-            previous.push((*id, store.head(*id)?));
+            previous.push((id, store.cursor(id)?));
         }
-        let replace = |entries: &[(i64, Hash)]| -> Result<()> {
-            let tx = store.conn.unchecked_transaction()?;
-            for (id, key) in entries {
-                ensure!(
-                    tx.execute(
-                        "UPDATE source_heads SET root=?, epoch=epoch+1 WHERE id=?",
-                        params![key, id]
-                    )? == 1,
-                    "missing VirtioFS branch"
-                );
-            }
-            tx.commit()?;
-            Ok(())
-        };
-        replace(updates)?;
+        let tx = store.conn.unchecked_transaction()?;
+        for &(id, key) in updates {
+            ensure!(
+                tx.execute(
+                    "UPDATE source_heads SET root=?, epoch=epoch+1 WHERE id=?",
+                    params![key, id]
+                )? == 1,
+                "missing VirtioFS branch"
+            );
+        }
+        tx.commit()?;
         match restore() {
-            Ok(v) => Ok(v),
+            Ok(v) => {
+                for (id, old) in previous {
+                    let _ = fs::remove_file(working(db, id, old.epoch));
+                }
+                Ok(v)
+            }
             Err(e) => {
-                replace(&previous)?;
+                if let Ok(tx) = store.conn.unchecked_transaction() {
+                    for (id, old) in previous.into_iter().rev() {
+                        let _ = tx.execute(
+                            "UPDATE source_heads SET root=?, epoch=? WHERE id=?",
+                            params![old.root, old.epoch, id],
+                        );
+                    }
+                    let _ = tx.commit();
+                }
                 Err(e)
             }
         }
@@ -313,10 +393,25 @@ pub struct Layer {
     pub state: Info,
     pub key: Hash,
     pub schemas: Vec<String>,
+    // Content-addressed root hash for each attached immutable parent schema
+    // (`None` at index 0 for mutable `main`).
+    schema_roots: Vec<Option<Hash>>,
     // Each child allocates above every inherited ID. Siblings may reuse
     // numbers. The immutable ranges also identify the owning database.
     blob_ranges: Vec<(u64, usize)>,
     pub next_blob: u64,
+    // Layer-local verified blocks for mutable `main` only; dropped when the
+    // layer is closed or rewound so sibling branches never share mutable blocks.
+    local_blocks: RefCell<CacheInner<u64>>,
+    commit_on_drop: bool,
+}
+
+impl Drop for Layer {
+    fn drop(&mut self) {
+        if self.commit_on_drop && !self.sql.is_autocommit() {
+            let _ = self.sql.execute_batch("COMMIT");
+        }
+    }
 }
 
 impl Layer {
@@ -345,8 +440,11 @@ impl Layer {
             },
             key: [0; 32],
             schemas: vec!["main".into()],
+            schema_roots: vec![None],
             blob_ranges: Vec::new(),
             next_blob: 1,
+            local_blocks: RefCell::new(CacheInner::default()),
+            commit_on_drop: false,
         })
     }
 
@@ -377,17 +475,34 @@ impl Layer {
     }
 
     pub fn inputs(db: &Path, id: i64, head: Head) -> Result<Self> {
+        Self::open_inputs(db, id, head, false)
+    }
+
+    /// Opens the per-branch input observation layer for exclusive live writes
+    /// inside an explicit transaction. Call [`Self::commit`] (or drop the
+    /// layer) before sealing via [`Objects::head`].
+    pub fn inputs_writer(db: &Path, id: i64, head: Head) -> Result<Self> {
+        Self::open_inputs(db, id, head, true)
+    }
+
+    fn open_inputs(db: &Path, id: i64, head: Head, open_tx: bool) -> Result<Self> {
         let path = working(db, id, head.epoch);
         if !path.try_exists()? {
             let mut layer = Self::child(db, head.root, false)?;
             fs::hard_link(
                 layer.file.take().context("missing input delta")?.path(),
-                path,
+                &path,
             )?;
+            if open_tx {
+                layer.sql.execute_batch("BEGIN")?;
+                layer.commit_on_drop = true;
+            }
             return Ok(layer);
         }
         let sql = connect(&path, true)?;
-        sql.execute_batch("PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF")?;
+        sql.execute_batch(
+            "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-4096",
+        )?;
         let state = info(&sql, "main")?.context("missing VirtioFS input state")?;
         let mut layer = Self {
             sql,
@@ -396,12 +511,43 @@ impl Layer {
             file: None,
             key: head.root,
             schemas: vec!["main".into()],
+            schema_roots: vec![None],
             blob_ranges: Vec::new(),
             next_blob: 1,
+            local_blocks: RefCell::new(CacheInner::default()),
+            commit_on_drop: false,
         };
         layer.attach(head.root)?;
         layer.state = state;
+        if open_tx {
+            layer.sql.execute_batch("BEGIN")?;
+            layer.commit_on_drop = true;
+        }
         Ok(layer)
+    }
+
+    pub fn commit(&self) -> Result<()> {
+        if !self.sql.is_autocommit() {
+            self.sql.execute_batch("COMMIT")?;
+        }
+        Ok(())
+    }
+
+    pub fn commit_and_begin(&self) -> Result<()> {
+        if !self.sql.is_autocommit() {
+            self.sql.execute_batch("COMMIT; BEGIN")?;
+        }
+        Ok(())
+    }
+
+    pub fn cache_local_block(&self, id: u64, bytes: Arc<[u8]>) {
+        self.local_blocks
+            .borrow_mut()
+            .insert(id, bytes, LOCAL_BLOCK_CACHE_BYTES);
+    }
+
+    pub fn clear_local_blocks(&self) {
+        self.local_blocks.borrow_mut().clear();
     }
 
     fn attach(&mut self, key: Hash) -> Result<()> {
@@ -430,6 +576,7 @@ impl Layer {
                 };
             }
             self.schemas.push(schema);
+            self.schema_roots.push(Some(hash));
             parent = state.parent;
         }
         for (index, schema) in self.schemas.iter().enumerate().rev() {
@@ -457,7 +604,8 @@ impl Layer {
 
     pub fn get(&self, id: u64) -> Result<Option<Vec<u8>>> {
         let schema = &self.schemas[self.owner(id)];
-        let row: Option<(Hash,Vec<u8>)> = self.sql
+        let row: Option<(Hash, Vec<u8>)> = self
+            .sql
             .prepare_cached(&format!(
                 "SELECT checksum,data FROM {schema}.source_objects WHERE branch_id=1 AND blob_id=? AND length(data) BETWEEN 1 AND 65536"
             ))?
@@ -471,6 +619,32 @@ impl Layer {
             "corrupt VirtioFS block"
         );
         Ok(Some(bytes))
+    }
+
+    pub fn get_shared(&self, id: u64, cache: Option<&BlockCache>) -> Result<Option<Arc<[u8]>>> {
+        let owner = self.owner(id);
+        if owner == 0 {
+            if let Some(hit) = self.local_blocks.borrow().get(&id) {
+                return Ok(Some(hit));
+            }
+        } else if let Some(shared) = cache
+            && let Some(root) = self.schema_roots[owner]
+            && let Some(hit) = shared.get(root, id)
+        {
+            return Ok(Some(hit));
+        }
+        let Some(bytes) = self.get(id)? else {
+            return Ok(None);
+        };
+        let arc: Arc<[u8]> = Arc::from(bytes);
+        if owner == 0 {
+            self.cache_local_block(id, arc.clone());
+        } else if let Some(shared) = cache
+            && let Some(root) = self.schema_roots[owner]
+        {
+            shared.insert(root, id, arc.clone());
+        }
+        Ok(Some(arc))
     }
 
     pub fn seal(&self, key: Option<Hash>) -> Result<Hash> {

@@ -59,7 +59,7 @@ fn campaign() -> Suite {
             ]},
             "nodes":[
                 {"name":"reader","command":[],"env":["AUDIT_CASE=restart"]},
-                {"name":"peer","env":["TICKING_PEER=1"],"entrypoint":["/app/.falsim-test"],
+                {"name":"peer","env":["TICKING_PEER=1"],"entrypoint":["/.falsim-test"],
                  "command":["--exact","ticking_peer","--ignored","--nocapture","--test-threads=1"]}
             ]
         }))

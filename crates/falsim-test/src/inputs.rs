@@ -1,8 +1,8 @@
-//! Freeze each declared input once. The local engine sees a stable path and
-//! Hotbed sees an immutable reference to the same archive.
+//! Mount host inputs directly via `source_fs` for local runs, and package
+//! portable tar archives at the Hotbed transport boundary (`remote = true`).
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 
@@ -10,9 +10,24 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use tar::{Builder, EntryType, Header};
 
-use crate::{ClusterSpecFile, SourceMount, hotbed};
+use crate::{ClusterSpecFile, SourceMount, driver, hotbed};
 
-const TEST: &str = ".falsim-test";
+struct HashTee<'a> {
+    file: &'a File,
+    hasher: Sha256,
+}
+
+impl Write for HashTee<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.file.write(buf)?;
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.file.flush()
+    }
+}
 
 fn is_internal_link(link: &Path, name: &Path) -> bool {
     if link.is_absolute() {
@@ -32,8 +47,8 @@ fn is_internal_link(link: &Path, name: &Path) -> bool {
     true
 }
 
-fn append(
-    out: &mut Builder<&File>,
+fn append<W: Write>(
+    out: &mut Builder<W>,
     src: &Path,
     name: &Path,
     ancestors: &mut BTreeSet<PathBuf>,
@@ -60,8 +75,8 @@ fn append(
     append_resolved(out, src, &meta, name, ancestors)
 }
 
-fn append_resolved(
-    out: &mut Builder<&File>,
+fn append_resolved<W: Write>(
+    out: &mut Builder<W>,
     src: &Path,
     meta: &fs::Metadata,
     name: &Path,
@@ -91,8 +106,8 @@ fn append_resolved(
     Ok(())
 }
 
-fn children(
-    out: &mut Builder<&File>,
+fn children<W: Write>(
+    out: &mut Builder<W>,
     src: &Path,
     name: &Path,
     ancestors: &mut BTreeSet<PathBuf>,
@@ -116,68 +131,61 @@ fn cache() -> Result<PathBuf> {
     Ok(root)
 }
 
-fn pin(source: Option<&Path>, driver: Option<&Path>, remote: bool) -> Result<PathBuf> {
+fn publish_remote(source: &Path) -> Result<PathBuf> {
     let root = cache()?;
     let archive = tempfile::NamedTempFile::new_in(&root)?;
-    let mut out = Builder::new(archive.as_file());
+    let tee = HashTee {
+        file: archive.as_file(),
+        hasher: Sha256::new(),
+    };
+    let mut out = Builder::new(tee);
     let mut suffix = None;
     let mut ancestors = BTreeSet::new();
-    if let Some(path) = source {
-        let meta = path
-            .metadata()
-            .with_context(|| format!("mounting {}", path.display()))?;
-        if meta.is_dir() {
-            ensure!(
-                driver.is_none()
-                    || !path.join(TEST).is_symlink() && !path.join(TEST).try_exists()?,
-                "the runtime reserves {TEST}"
-            );
-            ancestors.insert(fs::canonicalize(path)?);
-            children(&mut out, path, Path::new(""), &mut ancestors)?;
-        } else {
-            ensure!(
-                driver.is_none() && meta.is_file(),
-                "expected directory or regular file: {}",
-                path.display()
-            );
-            append(&mut out, path, Path::new("input"), &mut ancestors)?;
-            suffix = Some("input");
-        }
-    }
-    if let Some(exe) = driver {
-        ensure!(
-            exe.is_file() && exe.metadata()?.permissions().mode() & 0o111 != 0,
-            "missing executable {}",
-            exe.display()
-        );
-        append(&mut out, exe, Path::new(TEST), &mut ancestors)?;
-    }
-    out.finish()?;
-    drop(out);
-    let mut hash = Sha256::new();
-    io::copy(&mut archive.reopen()?, &mut hash)?;
-    let digest = format!("{:x}", hash.finalize());
-    let mut dest = if remote {
-        hotbed::publish_mount(archive.path(), &digest)?
+    let meta = source
+        .metadata()
+        .with_context(|| format!("mounting {}", source.display()))?;
+    if meta.is_dir() {
+        ancestors.insert(fs::canonicalize(source)?);
+        children(&mut out, source, Path::new(""), &mut ancestors)?;
     } else {
-        let path = root.join(&digest);
-        if !path.try_exists()? {
-            let stage = tempfile::tempdir_in(&root)?;
-            tar::Archive::new(archive.reopen()?).unpack(stage.path())?;
-            fs::set_permissions(stage.path(), fs::Permissions::from_mode(0o755))?;
-            // Concurrent nextest processes may publish the same complete input.
-            if let Err(error) = fs::rename(stage.path(), &path)
-                && !(error.kind() == io::ErrorKind::DirectoryNotEmpty && path.is_dir())
-            {
-                return Err(error.into());
-            }
-        }
-        path
-    };
+        ensure!(
+            meta.is_file(),
+            "expected directory or regular file: {}",
+            source.display()
+        );
+        append(&mut out, source, Path::new("input"), &mut ancestors)?;
+        suffix = Some("input");
+    }
+    let tee = out.into_inner()?;
+    let digest = format!("{:x}", tee.hasher.finalize());
+    let mut dest = hotbed::publish_mount(archive.path(), &digest)?;
     if let Some(file) = suffix {
         dest.push(file);
     }
     Ok(dest)
+}
+
+fn resolve_local(path: &Path) -> Result<PathBuf> {
+    let resolved =
+        fs::canonicalize(path).with_context(|| format!("mounting {}", path.display()))?;
+    let meta = resolved
+        .symlink_metadata()
+        .with_context(|| format!("mounting {}", resolved.display()))?;
+    ensure!(
+        meta.is_file() || meta.is_dir(),
+        "expected directory or regular file: {}",
+        path.display()
+    );
+    Ok(resolved)
+}
+
+fn node_runs_driver_program(node: &crate::spec::NodeSpecFile) -> bool {
+    let first = node
+        .entrypoint
+        .as_deref()
+        .and_then(|e| e.first())
+        .or_else(|| node.command.first());
+    first.is_some_and(|program| program == driver::PROGRAM)
 }
 
 pub(super) fn prepare(
@@ -187,11 +195,38 @@ pub(super) fn prepare(
     driver: Option<(&str, &Path)>,
     remote: bool,
 ) -> Result<()> {
-    let app = if runtime.is_some() || driver.is_some() {
-        Some(pin(runtime, driver.map(|(_, exe)| exe), remote)?)
-    } else {
-        None
+    let resolve = |path: &Path| -> Result<PathBuf> {
+        if remote {
+            publish_remote(path)
+        } else {
+            resolve_local(path)
+        }
     };
+    let runtime_mount = match runtime {
+        Some(dir) => {
+            let meta = dir
+                .metadata()
+                .with_context(|| format!("mounting {}", dir.display()))?;
+            ensure!(meta.is_dir(), "expected directory: {}", dir.display());
+            Some(resolve(dir)?)
+        }
+        None => None,
+    };
+    let driver_mount = match driver {
+        Some((node_name, exe)) => {
+            let meta = exe
+                .metadata()
+                .with_context(|| format!("mounting {}", exe.display()))?;
+            ensure!(
+                meta.is_file() && meta.permissions().mode() & 0o111 != 0,
+                "missing executable {}",
+                exe.display()
+            );
+            Some((node_name, resolve(exe)?))
+        }
+        None => None,
+    };
+
     let mut inputs = BTreeMap::new();
     for node in &mut spec.nodes {
         for src in node
@@ -208,21 +243,28 @@ pub(super) fn prepare(
                 continue;
             }
             let original = base.join(&*src);
-            let pinned = match inputs.entry(original) {
+            let resolved = match inputs.entry(original) {
                 std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
                 std::collections::btree_map::Entry::Vacant(e) => {
-                    let path = pin(Some(e.key()), None, remote)?;
+                    let path = resolve(e.key())?;
                     e.insert(path)
                 }
             };
-            src.clone_from(pinned);
+            src.clone_from(resolved);
         }
-        if let Some(source) = &app
-            && (runtime.is_some() || driver.is_some_and(|(name, _)| node.name == name))
-        {
+        if let Some(source) = &runtime_mount {
             node.mounts.push(SourceMount {
                 source: source.clone(),
                 target: "/app".into(),
+                read_only: true,
+            });
+        }
+        if let Some((driver_node, source)) = &driver_mount
+            && (node.name == *driver_node || node_runs_driver_program(node))
+        {
+            node.mounts.push(SourceMount {
+                source: source.clone(),
+                target: driver::PROGRAM.into(),
                 read_only: true,
             });
         }
@@ -278,6 +320,43 @@ mod tests {
         let alias_meta = unpacked.join("bin/alias").symlink_metadata()?;
         assert!(alias_meta.is_symlink());
         assert_eq!(fs::read_link(unpacked.join("bin/alias"))?, Path::new("tool"));
+        Ok(())
+    }
+
+    #[test]
+    fn local_prepare_mounts_runtime_and_driver_directly_without_copying() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let runtime = tmp.path().join("runtime");
+        fs::create_dir_all(&runtime)?;
+        fs::write(runtime.join("cfg.txt"), b"ok")?;
+        let exe = tmp.path().join("test-bin");
+        fs::write(&exe, b"#!/bin/sh\n")?;
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755))?;
+
+        let mut spec: ClusterSpecFile = serde_json::from_value(serde_json::json!({
+            "name": "local-direct",
+            "nodes": [
+                {"name": "svc", "command": ["/bin/true"]},
+                {"name": "helper", "entrypoint": [driver::PROGRAM], "command": ["--exact", "h"]},
+                {"name": "driver", "command": [driver::PROGRAM, "--exact", "d"]}
+            ]
+        }))?;
+        prepare(&mut spec, tmp.path(), Some(&runtime), Some(("driver", &exe)), false)?;
+
+        let canon_runtime = fs::canonicalize(&runtime)?;
+        let canon_exe = fs::canonicalize(&exe)?;
+        // Service gets /app only, not the test binary.
+        assert_eq!(spec.nodes[0].mounts.len(), 1);
+        assert_eq!(spec.nodes[0].mounts[0].target, "/app");
+        assert_eq!(spec.nodes[0].mounts[0].source, canon_runtime);
+        // Helper running driver::PROGRAM and driver both get /app and /.falsim-test directly.
+        for idx in [1, 2] {
+            assert_eq!(spec.nodes[idx].mounts.len(), 2);
+            assert_eq!(spec.nodes[idx].mounts[0].target, "/app");
+            assert_eq!(spec.nodes[idx].mounts[0].source, canon_runtime);
+            assert_eq!(spec.nodes[idx].mounts[1].target, driver::PROGRAM);
+            assert_eq!(spec.nodes[idx].mounts[1].source, canon_exe);
+        }
         Ok(())
     }
 }

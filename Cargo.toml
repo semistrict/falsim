@@ -45,6 +45,14 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 
+# Keep crypto hashing optimized in dev/test builds so VirtioFS block
+# checksums and remote archive digests never run scalar opt-level = 0 code.
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
 [profile.release]
 opt-level = 3
 lto = "thin"

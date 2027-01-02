@@ -1,9 +1,9 @@
 //! VirtioFS source mounts. Guest edits and observed inputs have independent
 //! lifetimes. Restart keeps observations and drops guest edits.
 mod sql;
-use falsim_store::source::{EXTENT_PAGE, Head, Layer};
+use falsim_store::source::{BlockCache, EXTENT_PAGE, Layer};
 use sql::{inode as read_inode, save};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::FileExt;
@@ -32,40 +32,117 @@ const LINK: u32 = 0o120000;
 #[derive(Debug, Default)]
 struct RequestStore(Mutex<Option<Device>>);
 
+const CACHED_OPEN_FILES: usize = 32;
+
+#[derive(Debug)]
+struct CachedHostFile {
+    path: PathBuf,
+    file: fs::File,
+    fingerprint: Hash,
+    pinned: bool,
+}
+
+#[derive(Debug)]
+struct SharedInput {
+    layer: Layer,
+    dirty: bool,
+    cursors: VecDeque<HostCursor>,
+    // Cached resolved `(host_path, is_pinned)` per input inode id; cleared
+    // whenever the input head changes or the device resets.
+    input_paths: BTreeMap<u64, (PathBuf, bool)>,
+    // Bounded LRU of already-opened host file descriptors for gap reads.
+    // Unpinned mounts re-verify `symlink_metadata` + `fstat` stamp before reuse.
+    open_files: VecDeque<(u64, CachedHostFile)>,
+}
+
+impl SharedInput {
+    fn new(layer: Layer) -> Self {
+        Self {
+            layer,
+            dirty: false,
+            cursors: VecDeque::new(),
+            input_paths: BTreeMap::new(),
+            open_files: VecDeque::new(),
+        }
+    }
+
+    fn take_cached_file(&mut self, id: u64) -> Option<CachedHostFile> {
+        let pos = self.open_files.iter().position(|(k, _)| *k == id)?;
+        self.open_files.remove(pos).map(|(_, v)| v)
+    }
+
+    fn put_cached_file(&mut self, id: u64, entry: CachedHostFile) {
+        if let Some(pos) = self.open_files.iter().position(|(k, _)| *k == id) {
+            self.open_files.remove(pos);
+        }
+        if self.open_files.len() >= CACHED_OPEN_FILES {
+            self.open_files.pop_front();
+        }
+        self.open_files.push_back((id, entry));
+    }
+}
+
 #[derive(Debug)]
 struct Device {
     guest: Option<Layer>,
+    observed_files: BTreeMap<u64, (usize, Times)>,
     observations: Observations,
 }
 
 #[derive(Debug)]
 struct Observations {
     catalog: Objects,
-    input: Option<(Head, Layer)>,
+    // Used when `config.owner` is `None` (replay / unowned branch). When
+    // `config.owner` is `Some`, the live `SharedInput` lives on `Arc<Branch>`
+    // so same-process clones share one exclusive SQLite connection.
+    local_input: Option<SharedInput>,
     // During a finished recording fork the parent supplies host responses
     // only for the prefix. The new head accumulates exactly those requests.
     parent: Option<Layer>,
-    cursors: std::collections::VecDeque<HostCursor>,
 }
 
 impl Observations {
-    fn inputs(&mut self, config: &SourceConfig) -> Result<&mut Layer> {
-        let head = match config.branch {
-            Some(id) => self.catalog.cursor(id)?,
-            None => Head {
-                root: config.inputs,
-                epoch: 0,
-            },
-        };
-        if self.input.as_ref().is_none_or(|(old, _)| *old != head) {
-            let db = match config.branch {
-                Some(id) => Layer::inputs(&config.database, id, head)?,
-                None => Layer::child(&config.database, head.root, true)?,
-            };
-            self.cursors.clear();
-            self.input = Some((head, db));
+    fn with_input<R>(
+        &mut self,
+        config: &SourceConfig,
+        f: impl FnOnce(&Objects, Option<&Layer>, &mut SharedInput) -> Result<R>,
+    ) -> Result<R> {
+        let parent = self.parent.as_ref();
+        if let Some(owner) = &config.owner {
+            let mut guard = owner
+                .input
+                .lock()
+                .map_err(|_| anyhow::anyhow!("VirtioFS input lock poisoned"))?;
+            if guard.is_none() {
+                let id = config.branch.context("missing VirtioFS branch id")?;
+                let head = self.catalog.cursor(id)?;
+                let db = Layer::inputs_writer(&config.database, id, head)?;
+                *guard = Some(SharedInput::new(db));
+            }
+            let shared = guard.as_mut().context("missing source inputs")?;
+            f(&self.catalog, parent, shared)
+        } else {
+            if self.local_input.is_none() {
+                let db = match config.branch {
+                    Some(id) => {
+                        let head = self.catalog.cursor(id)?;
+                        Layer::inputs_writer(&config.database, id, head)?
+                    }
+                    None => Layer::child(&config.database, config.inputs, true)?,
+                };
+                self.local_input = Some(SharedInput::new(db));
+            }
+            let shared = self.local_input.as_mut().context("missing source inputs")?;
+            f(&self.catalog, parent, shared)
         }
-        Ok(&mut self.input.as_mut().context("missing source inputs")?.1)
+    }
+
+    fn flush_local_input(&mut self) -> Result<()> {
+        if let Some(shared) = self.local_input.take() {
+            shared.layer.commit()?;
+            drop(shared);
+        }
+        Ok(())
     }
 }
 
@@ -88,6 +165,8 @@ pub struct SourceConfig {
     owner: Option<Arc<Branch>>,
     #[serde(skip)]
     requests: RequestStore,
+    #[serde(skip)]
+    block_cache: Arc<BlockCache>,
 }
 
 #[derive(Debug)]
@@ -95,10 +174,14 @@ struct Branch {
     database: PathBuf,
     id: i64,
     pid: u32,
+    input: Mutex<Option<SharedInput>>,
 }
 
 impl Drop for Branch {
     fn drop(&mut self) {
+        if let Ok(mut guard) = self.input.lock() {
+            *guard = None;
+        }
         if self.pid == std::process::id()
             && let Ok(store) = Objects::open(&self.database, true)
         {
@@ -368,6 +451,7 @@ impl FileData {
         store: &Layer,
         start: usize,
         out: &mut [u8],
+        cache: Option<&BlockCache>,
     ) -> Result<Vec<std::ops::Range<usize>>> {
         self.validate()?;
         let end = start + out.len();
@@ -388,7 +472,7 @@ impl FileData {
             if pos < a.min(self.base) {
                 gaps.push(pos..a.min(self.base));
             }
-            let bytes = bytes(store, extent.blob, extent.size as u64)?;
+            let bytes = bytes(store, extent.blob, extent.size as u64, cache)?;
             let skip = extent.skip + (a - at);
             out[a - start..b - start].copy_from_slice(&bytes[skip..skip + b - a]);
             pos = b;
@@ -400,9 +484,14 @@ impl FileData {
     }
 }
 
-fn bytes(store: &Layer, blob: u64, len: u64) -> Result<Vec<u8>> {
+fn bytes(
+    store: &Layer,
+    blob: u64,
+    len: u64,
+    cache: Option<&BlockCache>,
+) -> Result<Arc<[u8]>> {
     let data = store
-        .get(blob)?
+        .get_shared(blob, cache)?
         .context("missing recorded VirtioFS content")?;
     ensure!(data.len() as u64 == len, "incorrect source block length");
     Ok(data)
@@ -461,6 +550,47 @@ struct Listing {
     added: Vec<(String, u32)>,
 }
 
+// True when `link` is a relative symlink that never escapes the root above
+// `relative` (depth is the number of parent directory components of `relative`).
+fn is_internal_link(link: &Path, relative: &Path) -> bool {
+    if link.is_absolute() {
+        return false;
+    }
+    let Some(mut depth) = relative.components().count().checked_sub(1) else {
+        return false;
+    };
+    for part in link.components() {
+        match part {
+            std::path::Component::Normal(_) => depth += 1,
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir if depth > 0 => depth -= 1,
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn resolve_external_symlink(
+    dir_path: &Path,
+    mount_root: Option<&Path>,
+    name: &str,
+) -> Result<(PathBuf, fs::Metadata)> {
+    let link_path = dir_path.join(name);
+    let resolved = fs::canonicalize(&link_path)
+        .with_context(|| format!("resolving external symlink {}", link_path.display()))?;
+    let target_meta = fs::metadata(&resolved)
+        .with_context(|| format!("reading external symlink target {}", resolved.display()))?;
+    if target_meta.is_dir() {
+        ensure!(
+            !dir_path.starts_with(&resolved)
+                && !mount_root.is_some_and(|root| root.starts_with(&resolved)),
+            "directory symlink cycle at {}",
+            link_path.display()
+        );
+    }
+    Ok((resolved, target_meta))
+}
+
 // Host offsets belong to a single open directory. Only guest cookies and
 // the observed sequence cross snapshots. On a cache miss, walk from the
 // beginning once and skip previously returned names by indexed lookup.
@@ -469,6 +599,10 @@ struct HostCursor {
     id: u64,
     stamp: Hash,
     file: fs::File,
+    dir_path: PathBuf,
+    mount_root: Option<PathBuf>,
+    dir_relative: String,
+    parent_external: bool,
     stream: at::Dir,
     sorted: Option<std::vec::IntoIter<(String, u32)>>,
     pending: Option<(String, u32)>,
@@ -481,7 +615,15 @@ thread_local! {
 }
 
 impl HostCursor {
-    fn open(id: u64, file: fs::File, pinned: bool) -> Result<Self> {
+    fn open(
+        id: u64,
+        file: fs::File,
+        dir_path: PathBuf,
+        mount_root: Option<PathBuf>,
+        dir_relative: String,
+        parent_external: bool,
+        pinned: bool,
+    ) -> Result<Self> {
         #[cfg(test)]
         CURSOR_OPENS.set(CURSOR_OPENS.get() + 1);
         let mut cursor = Self {
@@ -489,6 +631,10 @@ impl HostCursor {
             stamp: stamp(&file.metadata()?),
             stream: at::Dir::read_from(&file)?,
             file,
+            dir_path,
+            mount_root,
+            dir_relative,
+            parent_external,
             sorted: None,
             pending: None,
             after: String::new(),
@@ -512,7 +658,7 @@ impl HostCursor {
                 continue;
             }
             ensure!(valid_name(name), "invalid source directory");
-            let mode = match item.file_type() {
+            let mut mode = match item.file_type() {
                 at::FileType::Directory => DIR,
                 at::FileType::RegularFile => REG,
                 at::FileType::Symlink => LINK,
@@ -523,6 +669,20 @@ impl HostCursor {
                     host_mode(meta.st_mode) & 0o170000
                 }
             };
+            if mode == LINK {
+                let link_bytes = at::readlinkat(&self.file, name, Vec::new())?.into_bytes();
+                let link_os = std::ffi::OsStr::from_bytes(&link_bytes);
+                let check_rel = if self.parent_external || self.dir_relative.is_empty() {
+                    PathBuf::from(name)
+                } else {
+                    PathBuf::from(format!("{}/{name}", self.dir_relative))
+                };
+                if !is_internal_link(Path::new(link_os), &check_rel) {
+                    let (_, target_meta) =
+                        resolve_external_symlink(&self.dir_path, self.mount_root.as_deref(), name)?;
+                    mode = target_meta.mode() & 0o170000;
+                }
+            }
             return Ok(Some((name.to_owned(), mode >> 12)));
         }
         Ok(None)
@@ -634,15 +794,21 @@ fn mount_root_mode(meta: &fs::Metadata, ro: bool, pinned: Option<&str>) -> u32 {
     raw & if ro { 0o170555 } else { 0o170777 }
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "host_child takes mount context, parent path, and listing metadata to materialize external symlinks uniformly"
+)]
 fn host_child(
     path: &Path,
+    mount_root: Option<&Path>,
+    parent_external: bool,
     name: &str,
     origin: &Origin,
     source: &Inode,
     id: u64,
     listed: Option<u32>,
     pinned: bool,
-) -> Result<Option<Inode>> {
+) -> Result<Option<(Inode, Option<PathBuf>)>> {
     let fd =
         open_file(path).with_context(|| format!("opening source directory {}", path.display()))?;
     let Some(meta) = child_stat(&fd, name)? else {
@@ -661,30 +827,77 @@ fn host_child(
         valid_relative(&relative) && id < LOCAL_COOKIE,
         "source tree exceeds VirtioFS limits"
     );
-    let mode = host_mode(meta.st_mode) & if source.read_only { 0o170555 } else { 0o170777 };
-    ensure!(
-        listed.is_none_or(|kind| kind == mode >> 12),
-        "previously listed source changed type: {name}"
-    );
-    let data = match mode & 0o170000 {
-        DIR => Data::Directory(Directory::default()),
-        REG => input_data(meta.st_size as u64, true)?,
-        LINK => {
-            let link = at::readlinkat(&fd, name, Vec::new())?.into_bytes();
-            ensure!(link.len() <= 4095, "source symlink too long");
-            Data::Link(link)
+    let raw_kind = host_mode(meta.st_mode) & 0o170000;
+    let mask = if source.read_only { 0o170555 } else { 0o170777 };
+    let (mode, times, data, external_path) = if raw_kind == LINK {
+        let link = at::readlinkat(&fd, name, Vec::new())?.into_bytes();
+        ensure!(link.len() <= 4095, "source symlink too long");
+        let link_os = std::ffi::OsStr::from_bytes(&link);
+        let check_rel = if parent_external {
+            Path::new(name)
+        } else {
+            Path::new(&relative)
+        };
+        if is_internal_link(Path::new(link_os), check_rel) {
+            let mode = host_mode(meta.st_mode) & mask;
+            ensure!(
+                listed.is_none_or(|kind| kind == mode >> 12),
+                "previously listed source changed type: {name}"
+            );
+            let times = if pinned {
+                Times::default()
+            } else {
+                Times::child(&meta)
+            };
+            (mode, times, Data::Link(link), None)
+        } else {
+            // Materialize external symlinks (such as Bazel runfiles trees)
+            // uniformly in source_fs while guarding against directory cycles.
+            let (resolved, target_meta) = resolve_external_symlink(path, mount_root, name)?;
+            let mode = target_meta.mode() & mask;
+            ensure!(
+                listed.is_none_or(|kind| kind == mode >> 12),
+                "previously listed source changed type: {name}"
+            );
+            let data = match mode & 0o170000 {
+                DIR => Data::Directory(Directory::default()),
+                REG => input_data(target_meta.len(), true)?,
+                _ => anyhow::bail!(
+                    "unsupported external symlink target at {}",
+                    resolved.display()
+                ),
+            };
+            let times = if pinned {
+                Times::default()
+            } else {
+                Times::host(&target_meta)
+            };
+            (mode, times, data, Some(resolved))
         }
-        _ => anyhow::bail!(
-            "unsupported source file type at {}",
-            path.join(name).display()
-        ),
-    };
-    let child = Inode {
-        times: if pinned {
+    } else {
+        let mode = host_mode(meta.st_mode) & mask;
+        ensure!(
+            listed.is_none_or(|kind| kind == mode >> 12),
+            "previously listed source changed type: {name}"
+        );
+        let data = match mode & 0o170000 {
+            DIR => Data::Directory(Directory::default()),
+            REG => input_data(meta.st_size as u64, true)?,
+            _ => anyhow::bail!(
+                "unsupported source file type at {}",
+                path.join(name).display()
+            ),
+        };
+        let times = if pinned {
             Times::default()
         } else {
             Times::child(&meta)
-        },
+        };
+        let ext = parent_external.then(|| path.join(name));
+        (mode, times, data, ext)
+    };
+    let child = Inode {
+        times,
         origin: Some(Origin {
             input: id,
             relative,
@@ -697,7 +910,7 @@ fn host_child(
         uid: source.uid,
         gid: source.gid,
     };
-    Ok(Some(child))
+    Ok(Some((child, external_path)))
 }
 
 impl Inode {
@@ -831,6 +1044,7 @@ impl SourceConfig {
             branch: None,
             owner: None,
             requests: RequestStore::default(),
+            block_cache: Arc::new(BlockCache::new()),
         }
     }
 
@@ -850,12 +1064,53 @@ impl SourceConfig {
             database: self.database.clone(),
             id,
             pid: std::process::id(),
+            input: Mutex::new(None),
         }));
         self.branch = Some(id);
         Ok(())
     }
 
+    fn flush_inputs(&self) -> Result<()> {
+        let mut guard = self
+            .requests
+            .0
+            .lock()
+            .map_err(|_| anyhow::anyhow!("VirtioFS connection poisoned"))?;
+        if let Some(device) = guard.as_mut() {
+            device.observed_files.clear();
+            device.observations.flush_local_input()?;
+        }
+        if let Some(owner) = &self.owner {
+            let mut input_guard = owner
+                .input
+                .lock()
+                .map_err(|_| anyhow::anyhow!("VirtioFS input lock poisoned"))?;
+            if let Some(shared) = input_guard.take() {
+                shared.layer.commit()?;
+                drop(shared);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn commit_inputs(&self) -> Result<()> {
+        if let Some(owner) = &self.owner {
+            let mut input_guard = owner
+                .input
+                .lock()
+                .map_err(|_| anyhow::anyhow!("VirtioFS input lock poisoned"))?;
+            if let Some(shared) = input_guard.as_mut()
+                && shared.dirty
+            {
+                shared.layer.commit_and_begin()?;
+                shared.dirty = false;
+            }
+        }
+        Ok(())
+    }
+
     pub fn inputs(&self) -> Result<Hash> {
+        self.flush_inputs()?;
         match self.branch {
             Some(id) => Objects::open(&self.database, true)?.head(id),
             None => Ok(self.inputs),
@@ -911,6 +1166,15 @@ impl SourceConfig {
             }
             let origin = node.origin.as_ref().context("missing input origin")?;
             let path = self.input_path(catalog, &node)?;
+            let is_external =
+                origin.input != node.mount + 2 && catalog.path(&self.root, origin.input)?.is_some();
+            if is_external {
+                let mount_root = self.mount_root_path(catalog, node.mount)?;
+                let mount_entry = mount_root.join(&origin.relative);
+                if fs::canonicalize(&mount_entry).ok().as_deref() != Some(path.as_path()) {
+                    return Ok(false);
+                }
+            }
             let Ok(meta) = fs::symlink_metadata(&path) else {
                 return Ok(false);
             };
@@ -941,7 +1205,15 @@ impl SourceConfig {
             }
             match node.data {
                 Data::Directory(dir) => {
-                    if !dir.listing.matches(&store, &path, pinned.is_some())? {
+                    let mount_root = self.mount_root_path(catalog, node.mount).ok();
+                    if !dir.listing.matches(
+                        &store,
+                        &path,
+                        mount_root,
+                        origin.relative.clone(),
+                        is_external,
+                        pinned.is_some(),
+                    )? {
                         return Ok(false);
                     }
                     let mut after = String::new();
@@ -968,16 +1240,23 @@ impl SourceConfig {
         Ok(true)
     }
 
+    fn mount_root_path(&self, store: &Objects, mount: u64) -> Result<PathBuf> {
+        let path = store
+            .path(&self.root, mount + 2)?
+            .context("uncaptured VirtioFS input requires the original local entry store")?;
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(path)))
+    }
+
     fn input_path(&self, store: &Objects, node: &Inode) -> Result<PathBuf> {
         let origin = node.origin.as_ref().context("missing input origin")?;
+        if let Some(exact) = store.path(&self.root, origin.input)? {
+            return Ok(PathBuf::from(std::ffi::OsString::from_vec(exact)));
+        }
         ensure!(
             valid_relative(&origin.relative),
             "invalid VirtioFS source path"
         );
-        let path = store
-            .path(&self.root, node.mount + 2)?
-            .context("uncaptured VirtioFS input requires the original local entry store")?;
-        let mut path = PathBuf::from(std::ffi::OsString::from_vec(path));
+        let mut path = self.mount_root_path(store, node.mount)?;
         if !origin.relative.is_empty() {
             path.push(&origin.relative);
         }
@@ -1009,61 +1288,87 @@ impl SourceConfig {
         if local.entries.contains_key(name) || local.missing.contains(name) {
             return Ok(());
         }
-        let inputs = device.inputs(self)?;
-        let mut source = read_inode(inputs, origin.input)?;
-        let Data::Directory(saved) = &mut source.data else {
-            anyhow::bail!("invalid source directory")
-        };
-        saved.lookup(inputs, name)?;
-        let mut node = if let Some(id) = saved.entries.get(name) {
-            read_inode(inputs, *id)?
-        } else {
-            let listed = saved.listing.kind(inputs, name)?;
-            if saved.missing.contains(name) || (listed.is_none() && saved.listing.eof) {
-                return Ok(());
-            }
-            self.branch
-                .context("uncaptured VirtioFS input during replay")?;
-            let id = inputs.state.next;
-            let child = if let Some(parent) = &device.parent {
-                let Data::Directory(mut original) = read_inode(parent, origin.input)?.data else {
-                    anyhow::bail!("invalid recorded directory")
-                };
-                original.lookup(parent, name)?;
-                if let Some(&recorded) = original.entries.get(name) {
-                    ensure!(recorded == id, "VirtioFS prefix lookup order changed");
-                    let mut child = read_inode(parent, recorded)?;
-                    child.metadata_only()?;
-                    Some(child)
-                } else {
-                    ensure!(
-                        original.missing.contains(name),
-                        "uncaptured VirtioFS prefix lookup"
-                    );
-                    None
-                }
-            } else {
-                let path = self.input_path(&device.catalog, &source)?;
-                let pinned = pinned_mount_digest(&device.catalog, &self.root, source.mount)?.is_some();
-                host_child(&path, name, origin, &source, id, listed, pinned)?
-            };
-            let inputs = device.inputs(self)?;
+        let node = device.with_input(self, |catalog, parent_layer, shared| {
+            let inputs = &mut shared.layer;
+            let mut source = read_inode(inputs, origin.input)?;
             let Data::Directory(saved) = &mut source.data else {
-                unreachable!()
+                anyhow::bail!("invalid source directory")
             };
-            let Some(child) = child else {
-                saved.missing.insert(name.to_owned());
-                save(inputs, id, Changes::from([(origin.input, source)]), &[])?;
-                return Ok(());
+            saved.lookup(inputs, name)?;
+            let node = if let Some(id) = saved.entries.get(name) {
+                Some(read_inode(inputs, *id)?)
+            } else {
+                let listed = saved.listing.kind(inputs, name)?;
+                if saved.missing.contains(name) || (listed.is_none() && saved.listing.eof) {
+                    return Ok(None);
+                }
+                self.branch
+                    .context("uncaptured VirtioFS input during replay")?;
+                let id = inputs.state.next;
+                let child = if let Some(parent) = parent_layer {
+                    let Data::Directory(mut original) = read_inode(parent, origin.input)?.data
+                    else {
+                        anyhow::bail!("invalid recorded directory")
+                    };
+                    original.lookup(parent, name)?;
+                    if let Some(&recorded) = original.entries.get(name) {
+                        ensure!(recorded == id, "VirtioFS prefix lookup order changed");
+                        let mut child = read_inode(parent, recorded)?;
+                        child.metadata_only()?;
+                        Some((child, None))
+                    } else {
+                        ensure!(
+                            original.missing.contains(name),
+                            "uncaptured VirtioFS prefix lookup"
+                        );
+                        None
+                    }
+                } else {
+                    let path = self.input_path(catalog, &source)?;
+                    let mount_root = self.mount_root_path(catalog, source.mount).ok();
+                    let parent_external = origin.input != source.mount + 2
+                        && catalog.path(&self.root, origin.input)?.is_some();
+                    let pinned =
+                        pinned_mount_digest(catalog, &self.root, source.mount)?.is_some();
+                    host_child(
+                        &path,
+                        mount_root.as_deref(),
+                        parent_external,
+                        name,
+                        origin,
+                        &source,
+                        id,
+                        listed,
+                        pinned,
+                    )?
+                };
+                let Data::Directory(saved) = &mut source.data else {
+                    unreachable!()
+                };
+                let Some((child, external_path)) = child else {
+                    saved.missing.insert(name.to_owned());
+                    save(inputs, id, Changes::from([(origin.input, source)]), &[])?;
+                    shared.dirty = true;
+                    return Ok(None);
+                };
+                if let Some(resolved) = external_path {
+                    Objects::open(&self.database, true)?
+                        .register(&self.root, &[(id, resolved.into_os_string().into_vec())])?;
+                }
+                saved.entries.insert(name.to_owned(), id);
+                save(
+                    inputs,
+                    id + 1,
+                    Changes::from([(origin.input, source), (id, child.clone())]),
+                    &[],
+                )?;
+                shared.dirty = true;
+                Some(child)
             };
-            saved.entries.insert(name.to_owned(), id);
-            save(
-                inputs,
-                id + 1,
-                Changes::from([(origin.input, source), (id, child.clone())]),
-                &[],
-            )?;
-            child
+            Ok(node)
+        })?;
+        let Some(mut node) = node else {
+            return Ok(());
         };
         node.metadata_only()?;
         ensure!(
@@ -1103,113 +1408,127 @@ impl SourceConfig {
         }
         let mut listing = Listing::default();
         if let Some(origin) = &inode.origin {
-            let inputs = device.inputs(self)?;
-            let mut source = read_inode(inputs, origin.input)?;
-            let Data::Directory(saved) = &source.data else {
-                anyhow::bail!("invalid source directory")
-            };
-            listing = saved.listing.clone();
-            let mut pos = offset;
-            while pos < listing.count {
-                pos += 1;
-                let (name, kind, boundary) = listing.entry(inputs, pos)?;
-                if !append_entry(&mut reply, size, pos, &name, local, live, kind)? {
-                    return Ok(reply);
-                }
-                if boundary && !reply.is_empty() {
-                    return Ok(reply);
-                }
-            }
-            if !listing.eof && offset <= listing.count && size - reply.len() >= 32 {
-                self.branch
-                    .context("uncaptured VirtioFS listing during replay")?;
-                let mut cursor = None;
-                if let Some(parent) = &device.parent {
-                    let Data::Directory(original) = read_inode(parent, origin.input)?.data else {
-                        anyhow::bail!("invalid recorded listing")
-                    };
-                    loop {
-                        if pos == original.listing.count {
-                            ensure!(original.listing.eof, "uncaptured VirtioFS prefix listing");
-                            listing.eof = true;
-                            break;
-                        }
-                        let (name, kind, boundary) = original.listing.entry(parent, pos + 1)?;
-                        ensure!(
-                            append_entry(&mut reply, size, pos + 1, &name, local, live, kind)?,
-                            "VirtioFS prefix listing changed"
-                        );
-                        pos += 1;
-                        listing.added.push((name, kind));
-                        if boundary {
-                            break;
-                        }
-                    }
-                } else {
-                    let path = self.input_path(&device.catalog, &source)?;
-                    let file = open_file(&path)?;
-                    let fingerprint = stamp(&file.metadata()?);
-                    let cached = device
-                        .cursors
-                        .iter()
-                        .position(|c| c.id == origin.input)
-                        .and_then(|index| device.cursors.remove(index))
-                        .filter(|c| c.stamp == fingerprint);
-                    let pinned =
-                        pinned_mount_digest(&device.catalog, &self.root, source.mount)?.is_some();
-                    let mut active = match cached {
-                        Some(c) => c,
-                        None => HostCursor::open(origin.input, file, pinned)?,
-                    };
-                    let inputs = device.inputs(self)?;
-                    let mut page = BTreeSet::new();
-                    while size - reply.len() >= 32 {
-                        let Some((name, kind)) = active.next_name(inputs, saved)? else {
-                            listing.eof = true;
-                            break;
-                        };
-                        if page.contains(&name) {
-                            continue;
-                        }
-                        let before = reply.len();
-                        if !append_entry(&mut reply, size, pos + 1, &name, local, live, kind)? {
-                            active.pending = Some((name, kind));
-                            break;
-                        }
-                        if reply.len() != before {
-                            pos += 1;
-                            page.insert(name.clone());
-                            listing.added.push((name, kind));
-                        }
-                    }
-                    if !listing.eof {
-                        cursor = Some(active);
-                    }
-                }
-                ensure!(pos < LOCAL_COOKIE as usize, "source directory too large");
-                listing.count = pos;
-                let Data::Directory(saved) = &mut source.data else {
-                    unreachable!()
+            let early = device.with_input(self, |catalog, parent_layer, shared| {
+                let mut source = read_inode(&shared.layer, origin.input)?;
+                let Data::Directory(saved) = &source.data else {
+                    anyhow::bail!("invalid source directory")
                 };
-                saved.listing = listing.clone();
-                let inputs = device.inputs(self)?;
-                save(
-                    inputs,
-                    inputs.state.next,
-                    Changes::from([(origin.input, source)]),
-                    &[],
-                )?;
-                // A failed request drops its advanced cursor. The previously
-                // committed prefix is sufficient to resume on retry.
-                if let Some(cursor) = cursor {
-                    const CACHED_DIRECTORIES: usize = 16;
-                    if device.cursors.len() == CACHED_DIRECTORIES {
-                        device.cursors.pop_front();
+                listing = saved.listing.clone();
+                let mut pos = offset;
+                while pos < listing.count {
+                    pos += 1;
+                    let (name, kind, boundary) = listing.entry(&shared.layer, pos)?;
+                    if !append_entry(&mut reply, size, pos, &name, local, live, kind)? {
+                        return Ok(true);
                     }
-                    device.cursors.push_back(cursor);
+                    if boundary && !reply.is_empty() {
+                        return Ok(true);
+                    }
                 }
-            }
-            if !listing.eof {
+                if !listing.eof && offset <= listing.count && size - reply.len() >= 32 {
+                    self.branch
+                        .context("uncaptured VirtioFS listing during replay")?;
+                    let mut cursor = None;
+                    if let Some(parent) = parent_layer {
+                        let Data::Directory(original) = read_inode(parent, origin.input)?.data
+                        else {
+                            anyhow::bail!("invalid recorded listing")
+                        };
+                        loop {
+                            if pos == original.listing.count {
+                                ensure!(original.listing.eof, "uncaptured VirtioFS prefix listing");
+                                listing.eof = true;
+                                break;
+                            }
+                            let (name, kind, boundary) = original.listing.entry(parent, pos + 1)?;
+                            ensure!(
+                                append_entry(&mut reply, size, pos + 1, &name, local, live, kind)?,
+                                "VirtioFS prefix listing changed"
+                            );
+                            pos += 1;
+                            listing.added.push((name, kind));
+                            if boundary {
+                                break;
+                            }
+                        }
+                    } else {
+                        let path = self.input_path(catalog, &source)?;
+                        let mount_root = self.mount_root_path(catalog, source.mount).ok();
+                        let parent_external = origin.input != source.mount + 2
+                            && catalog.path(&self.root, origin.input)?.is_some();
+                        let file = open_file(&path)?;
+                        let fingerprint = stamp(&file.metadata()?);
+                        let cached = shared
+                            .cursors
+                            .iter()
+                            .position(|c| c.id == origin.input)
+                            .and_then(|index| shared.cursors.remove(index))
+                            .filter(|c| c.stamp == fingerprint);
+                        let pinned =
+                            pinned_mount_digest(catalog, &self.root, source.mount)?.is_some();
+                        let mut active = match cached {
+                            Some(c) => c,
+                            None => HostCursor::open(
+                                origin.input,
+                                file,
+                                path,
+                                mount_root,
+                                origin.relative.clone(),
+                                parent_external,
+                                pinned,
+                            )?,
+                        };
+                        let mut page = BTreeSet::new();
+                        while size - reply.len() >= 32 {
+                            let Some((name, kind)) = active.next_name(&shared.layer, saved)? else {
+                                listing.eof = true;
+                                break;
+                            };
+                            if page.contains(&name) {
+                                continue;
+                            }
+                            let before = reply.len();
+                            if !append_entry(&mut reply, size, pos + 1, &name, local, live, kind)? {
+                                active.pending = Some((name, kind));
+                                break;
+                            }
+                            if reply.len() != before {
+                                pos += 1;
+                                page.insert(name.clone());
+                                listing.added.push((name, kind));
+                            }
+                        }
+                        if !listing.eof {
+                            cursor = Some(active);
+                        }
+                    }
+                    ensure!(pos < LOCAL_COOKIE as usize, "source directory too large");
+                    listing.count = pos;
+                    let Data::Directory(saved) = &mut source.data else {
+                        unreachable!()
+                    };
+                    saved.listing = listing.clone();
+                    let inputs = &mut shared.layer;
+                    save(
+                        inputs,
+                        inputs.state.next,
+                        Changes::from([(origin.input, source)]),
+                        &[],
+                    )?;
+                    shared.dirty = true;
+                    // A failed request drops its advanced cursor. The previously
+                    // committed prefix is sufficient to resume on retry.
+                    if let Some(cursor) = cursor {
+                        const CACHED_DIRECTORIES: usize = 16;
+                        if shared.cursors.len() == CACHED_DIRECTORIES {
+                            shared.cursors.pop_front();
+                        }
+                        shared.cursors.push_back(cursor);
+                    }
+                }
+                Ok(!listing.eof)
+            })?;
+            if early {
                 return Ok(reply);
             }
         }
@@ -1219,7 +1538,11 @@ impl SourceConfig {
                 break;
             };
             after = id;
-            if inode.origin.is_some() && listing.kind(device.inputs(self)?, &name)?.is_some() {
+            if inode.origin.is_some()
+                && device.with_input(self, |_, _, shared| {
+                    Ok(listing.kind(&shared.layer, &name)?.is_some())
+                })?
+            {
                 continue;
             }
             if !append_entry(&mut reply, size, LOCAL + id as usize, &name, local, live, 0)? {
@@ -1239,53 +1562,54 @@ impl SourceConfig {
         if file.observed {
             return Ok(());
         }
-        let root = device.inputs(self)?;
-        let mut input = read_inode(root, origin.input)?;
-        let Data::File(saved) = &input.data else {
-            anyhow::bail!("invalid source input")
-        };
-        let len = if saved.observed {
-            inode.times = input.times;
-            saved.len
-        } else {
-            self.branch
-                .context("uncaptured VirtioFS metadata during replay")?;
-            let (times, len) = if let Some(parent) = &device.parent {
-                let original = read_inode(parent, origin.input)?;
-                let Data::File(file) = original.data else {
-                    anyhow::bail!("invalid recorded file")
-                };
-                ensure!(file.observed, "uncaptured VirtioFS prefix metadata");
-                (original.times, file.len as u64)
-            } else {
-                let path = self.input_path(&device.catalog, &input)?;
-                let meta = fs::symlink_metadata(&path)?;
-                ensure!(
-                    meta.is_file(),
-                    "expected regular file at {}",
-                    path.display()
-                );
-                let pinned =
-                    pinned_mount_digest(&device.catalog, &self.root, input.mount)?.is_some();
-                let times = if pinned {
-                    Times::default()
-                } else {
-                    Times::host(&meta)
-                };
-                (times, meta.len())
+        let (times, len) = device.with_input(self, |catalog, parent_layer, shared| {
+            let root = &mut shared.layer;
+            let mut input = read_inode(root, origin.input)?;
+            let Data::File(saved) = &input.data else {
+                anyhow::bail!("invalid source input")
             };
-            input.times = times;
-            inode.times = times;
-            input.data = input_data(len, true)?;
-            let root = device.inputs(self)?;
-            save(
-                root,
-                root.state.next,
-                Changes::from([(origin.input, input)]),
-                &[],
-            )?;
-            len as usize
-        };
+            if saved.observed {
+                Ok((input.times, saved.len))
+            } else {
+                self.branch
+                    .context("uncaptured VirtioFS metadata during replay")?;
+                let (times, len) = if let Some(parent) = parent_layer {
+                    let original = read_inode(parent, origin.input)?;
+                    let Data::File(file) = original.data else {
+                        anyhow::bail!("invalid recorded file")
+                    };
+                    ensure!(file.observed, "uncaptured VirtioFS prefix metadata");
+                    (original.times, file.len as u64)
+                } else {
+                    let path = self.input_path(catalog, &input)?;
+                    let meta = fs::symlink_metadata(&path)?;
+                    ensure!(
+                        meta.is_file(),
+                        "expected regular file at {}",
+                        path.display()
+                    );
+                    let pinned =
+                        pinned_mount_digest(catalog, &self.root, input.mount)?.is_some();
+                    let times = if pinned {
+                        Times::default()
+                    } else {
+                        Times::host(&meta)
+                    };
+                    (times, meta.len())
+                };
+                input.times = times;
+                input.data = input_data(len, true)?;
+                save(
+                    root,
+                    root.state.next,
+                    Changes::from([(origin.input, input)]),
+                    &[],
+                )?;
+                shared.dirty = true;
+                Ok((times, len as usize))
+            }
+        })?;
+        inode.times = times;
         file.len = len;
         file.base = len;
         file.observed = true;
@@ -1309,97 +1633,152 @@ impl SourceConfig {
         let mut out = vec![0; size.min(live.len - offset)];
         let mut live = live.clone();
         live.fetch_range(store, offset, offset + out.len(), false)?;
-        let original = live.fill(store, offset, &mut out)?;
+        let original = live.fill(store, offset, &mut out, Some(&self.block_cache))?;
         if original.is_empty() {
             return Ok(out);
         }
         let id = node.origin.as_ref().context("missing input origin")?.input;
-        let root = device.inputs(self)?;
-        let mut input = read_inode(root, id)?;
-        let Data::File(saved) = &mut input.data else {
-            anyhow::bail!("invalid source input")
-        };
-        saved.fetch(root, offset, offset + out.len())?;
-        let mut gaps = Vec::new();
-        for span in original {
-            gaps.extend(saved.fill(
-                root,
-                span.start,
-                &mut out[span.start - offset..span.end - offset],
-            )?);
-        }
-        if gaps.is_empty() {
-            return Ok(out);
-        }
-
-        self.branch
-            .context("uncaptured VirtioFS input during replay")?;
-        let fingerprint = if let Some(parent) = &device.parent {
-            let original = read_inode(parent, id)?;
-            let Data::File(mut file) = original.data else {
-                anyhow::bail!("invalid recorded file")
+        device.with_input(self, |catalog, parent_layer, shared| {
+            let mut input = read_inode(&shared.layer, id)?;
+            let Data::File(saved) = &mut input.data else {
+                anyhow::bail!("invalid source input")
             };
-            file.fetch_range(parent, offset, offset + out.len(), false)?;
-            for span in &gaps {
-                let bytes = &mut out[span.start - offset..span.end - offset];
-                ensure!(
-                    file.fill(parent, span.start, bytes)?.is_empty(),
-                    "uncaptured VirtioFS prefix bytes"
+            saved.fetch(&shared.layer, offset, offset + out.len())?;
+            let mut gaps = Vec::new();
+            for span in original {
+                gaps.extend(saved.fill(
+                    &shared.layer,
+                    span.start,
+                    &mut out[span.start - offset..span.end - offset],
+                    Some(&self.block_cache),
+                )?);
+            }
+            if gaps.is_empty() {
+                return Ok(());
+            }
+
+            self.branch
+                .context("uncaptured VirtioFS input during replay")?;
+            let fingerprint = if let Some(parent) = parent_layer {
+                let original = read_inode(parent, id)?;
+                let Data::File(mut file) = original.data else {
+                    anyhow::bail!("invalid recorded file")
+                };
+                file.fetch_range(parent, offset, offset + out.len(), false)?;
+                for span in &gaps {
+                    let bytes = &mut out[span.start - offset..span.end - offset];
+                    ensure!(
+                        file.fill(parent, span.start, bytes, Some(&self.block_cache))?
+                            .is_empty(),
+                        "uncaptured VirtioFS prefix bytes"
+                    );
+                }
+                original
+                    .origin
+                    .and_then(|o| o.captured)
+                    .context("missing recorded stat")?
+            } else {
+                let (path, pinned) = if let Some(cached) = shared.input_paths.get(&id) {
+                    cached.clone()
+                } else {
+                    let path = self.input_path(catalog, &input)?;
+                    let pinned =
+                        pinned_mount_digest(catalog, &self.root, input.mount)?.is_some();
+                    shared.input_paths.insert(id, (path.clone(), pinned));
+                    (path, pinned)
+                };
+                // Reuse a cached host FD when safe:
+                // - Content-addressed pinned mounts are immutable, so skip the
+                //   per-read path walk and stat check.
+                // - Unpinned mounts re-verify `symlink_metadata(&path)` (catching
+                //   symlinks, swaps, unlinks, and in-place edits) plus `fstat`
+                //   against the cached fingerprint before reusing the FD; any
+                //   mismatch falls back to the full `open_file` path walk.
+                let mut cached = shared.take_cached_file(id).filter(|entry| {
+                    if entry.path != path {
+                        return false;
+                    }
+                    if entry.pinned && pinned {
+                        return true;
+                    }
+                    let Ok(path_meta) = fs::symlink_metadata(&path) else {
+                        return false;
+                    };
+                    if !path_meta.is_file() || stamp(&path_meta) != entry.fingerprint {
+                        return false;
+                    }
+                    entry
+                        .file
+                        .metadata()
+                        .is_ok_and(|fd_meta| stamp(&fd_meta) == entry.fingerprint)
+                });
+                let (host, fingerprint, was_cached_pinned) = if let Some(entry) = cached.take() {
+                    let is_pinned = entry.pinned && pinned;
+                    (entry.file, entry.fingerprint, is_pinned)
+                } else {
+                    let host = open_file(&path)
+                        .with_context(|| format!("opening mounted source {}", path.display()))?;
+                    let meta = host.metadata()?;
+                    ensure!(
+                        meta.is_file(),
+                        "expected regular source file at {}",
+                        path.display()
+                    );
+                    let fingerprint = stamp(&meta);
+                    (host, fingerprint, false)
+                };
+                for span in &gaps {
+                    let bytes = &mut out[span.start - offset..span.end - offset];
+                    host.read_exact_at(bytes, span.start as u64)
+                        .with_context(|| {
+                            format!(
+                                "reading mounted source {} at {}",
+                                path.display(),
+                                span.start
+                            )
+                        })?;
+                }
+                if !was_cached_pinned {
+                    ensure!(
+                        stamp(&host.metadata()?) == fingerprint,
+                        "source changed during read: {}",
+                        path.display()
+                    );
+                }
+                shared.put_cached_file(
+                    id,
+                    CachedHostFile {
+                        path,
+                        file: host,
+                        fingerprint,
+                        pinned,
+                    },
                 );
+                fingerprint
+            };
+            let root = &mut shared.layer;
+            let Data::File(saved) = &mut input.data else {
+                unreachable!()
+            };
+            let mut batch = Vec::new();
+            for span in gaps {
+                let bytes = &out[span.start - offset..span.end - offset];
+                saved.write(span.start, bytes, root.next_blob, &mut batch);
             }
-            original
-                .origin
-                .and_then(|o| o.captured)
-                .context("missing recorded stat")?
-        } else {
-            let path = self.input_path(&device.catalog, &input)?;
-            let host = open_file(&path)
-                .with_context(|| format!("opening mounted source {}", path.display()))?;
-            let meta = host.metadata()?;
-            ensure!(
-                meta.is_file(),
-                "expected regular source file at {}",
-                path.display()
-            );
-            for span in &gaps {
-                let bytes = &mut out[span.start - offset..span.end - offset];
-                host.read_exact_at(bytes, span.start as u64)
-                    .with_context(|| {
-                        format!(
-                            "reading mounted source {} at {}",
-                            path.display(),
-                            span.start
-                        )
-                    })?;
+            let origin = input.origin.as_mut().context("missing input origin")?;
+            // A snapshot that spans multiple host revisions is valid for replay,
+            // but cannot be reused as a fresh setup for one checkout revision.
+            if let Some(old) = origin.captured
+                && old != fingerprint
+            {
+                origin.captured = Some([0; 32]);
+            } else {
+                origin.captured = Some(fingerprint);
             }
-            let fingerprint = stamp(&meta);
-            ensure!(
-                stamp(&host.metadata()?) == fingerprint,
-                "source changed during read: {}",
-                path.display()
-            );
-            fingerprint
-        };
-        let root = device.inputs(self)?;
-        let Data::File(saved) = &mut input.data else {
-            unreachable!()
-        };
-        let mut batch = Vec::new();
-        for span in gaps {
-            let bytes = &out[span.start - offset..span.end - offset];
-            saved.write(span.start, bytes, root.next_blob, &mut batch);
-        }
-        let origin = input.origin.as_mut().context("missing input origin")?;
-        // A snapshot that spans multiple host revisions is valid for replay,
-        // but cannot be reused as a fresh setup for one checkout revision.
-        if let Some(old) = origin.captured
-            && old != fingerprint
-        {
-            origin.captured = Some([0; 32]);
-        } else {
-            origin.captured = Some(fingerprint);
-        }
-        save(root, root.state.next, Changes::from([(id, input)]), &batch)?;
+            save(root, root.state.next, Changes::from([(id, input)]), &batch)?;
+            shared.dirty = true;
+            Ok(())
+        })?;
         Ok(out)
     }
 }
@@ -1506,6 +1885,11 @@ impl SourceConfig {
         if let Ok(mut guard) = self.requests.0.lock() {
             *guard = None;
         }
+        if let Some(owner) = &self.owner
+            && let Ok(mut input_guard) = owner.input.lock()
+        {
+            *input_guard = None;
+        }
     }
 
     pub(crate) fn flush(&self, current: &Hash) -> Result<()> {
@@ -1517,6 +1901,20 @@ impl SourceConfig {
             .0
             .lock()
             .map_err(|_| anyhow::anyhow!("VirtioFS connection poisoned"))?;
+        if let Some(device) = guard.as_mut() {
+            device.observed_files.clear();
+            device.observations.flush_local_input()?;
+        }
+        if let Some(owner) = &self.owner {
+            let mut input_guard = owner
+                .input
+                .lock()
+                .map_err(|_| anyhow::anyhow!("VirtioFS input lock poisoned"))?;
+            if let Some(shared) = input_guard.take() {
+                shared.layer.commit()?;
+                drop(shared);
+            }
+        }
         if let Some(device) = guard.as_mut()
             && let Some(db) = &device.guest
         {
@@ -1583,11 +1981,11 @@ impl SourceConfig {
             Some(d) => d,
             None => connection.insert(Device {
                 guest: None,
+                observed_files: BTreeMap::new(),
                 observations: Observations {
                     catalog: Objects::open(&self.database, false)?,
-                    input: None,
+                    local_input: None,
                     parent: None,
-                    cursors: Default::default(),
                 },
             }),
         };
@@ -1595,8 +1993,10 @@ impl SourceConfig {
             let layer = Layer::child(&self.database, *current, self.branch.is_none())?;
             layer.sql.execute_batch("BEGIN")?;
             device.guest = Some(layer);
+            device.observed_files.clear();
         }
         let store = device.guest.as_mut().context("missing source device")?;
+        let observed_files = &mut device.observed_files;
         let device = &mut device.observations;
         if let Some((cut, parent)) = self.prefix {
             if slice_ns > cut || cut == 0 {
@@ -1645,6 +2045,7 @@ impl SourceConfig {
                     if body.len() < 88 {
                         return err(22);
                     }
+                    observed_files.remove(&id);
                     self.observe(device, &mut inode)?;
                     let valid = le_u32(body);
                     if valid & 1 != 0 {
@@ -1902,7 +2303,23 @@ impl SourceConfig {
                     if size == 0 {
                         return ok(&[]);
                     }
-                    self.observe(device, &mut inode)?;
+                    if let (Some(_), Data::File(file)) = (&inode.origin, &mut inode.data)
+                        && !file.observed
+                    {
+                        if let Some(&(len, times)) = observed_files.get(&id) {
+                            inode.times = times;
+                            file.len = len;
+                            file.base = len;
+                            file.observed = true;
+                        } else {
+                            self.observe(device, &mut inode)?;
+                            if let Data::File(file) = &inode.data
+                                && file.observed
+                            {
+                                observed_files.insert(id, (file.len, inode.times));
+                            }
+                        }
+                    }
                     return ok(&self.read(device, store, &inode, offset, size)?);
                 }
                 if offset.checked_add(size).is_none_or(|end| end > MAX_FILE) {
@@ -1912,6 +2329,7 @@ impl SourceConfig {
                     return err(22);
                 }
                 if size != 0 {
+                    observed_files.remove(&id);
                     self.observe(device, &mut inode)?;
                     inode.times.touch(now);
                     let Data::File(file) = &mut inode.data else {
@@ -2226,6 +2644,272 @@ mod tests {
 
         drop((cfg_a, cfg_b));
         fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    fn init_source_db(dir: &Path) -> Result<PathBuf> {
+        let db = dir.join(falsim_store::DATABASE);
+        fs::create_dir_all(dir)?;
+        use diesel::connection::SimpleConnection;
+        falsim_store::connect_sqlite(&db, "rwc")?.batch_execute(include_str!(
+            "../../falsim-core/migrations/0005_source_objects/up.sql"
+        ))?;
+        Ok(db)
+    }
+
+    #[test]
+    fn external_symlinks_materialize_in_source_fs_and_track_freshness() -> Result<()> {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-extlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let outside = dir.join("outside");
+        let mount = dir.join("runfiles");
+        fs::create_dir_all(outside.join("nested"))?;
+        fs::write(outside.join("tool"), b"#!/bin/sh\necho ok\n")?;
+        fs::set_permissions(outside.join("tool"), fs::Permissions::from_mode(0o755))?;
+        fs::write(outside.join("nested/data"), b"payload-bytes")?;
+        fs::write(outside.join("other"), b"replacement")?;
+
+        fs::create_dir_all(mount.join("bin"))?;
+        symlink(outside.join("tool"), mount.join("bin/tool"))?;
+        symlink(outside.join("nested"), mount.join("extdir"))?;
+        symlink("tool", mount.join("bin/alias"))?;
+        symlink(&mount, mount.join("cycle"))?;
+
+        let db = init_source_db(&dir)?;
+        let cfg = SourceConfig::prepare(db.clone(), &[(mount.clone(), true)], 0, 0)?;
+        let mut root = cfg.root;
+
+        // Lookup external file symlink -> materialized regular executable file.
+        let bin = lookup(&cfg, &mut root, 3, "bin")?;
+        let tool = lookup(&cfg, &mut root, bin, "tool")?;
+        assert_eq!(
+            read_inode_bytes(&cfg, &mut root, tool, 0, 32)?,
+            b"#!/bin/sh\necho ok\n"
+        );
+
+        // Internal relative symlink stays a symlink (`FUSE_READLINK` op 5).
+        let alias = lookup(&cfg, &mut root, bin, "alias")?;
+        let mut readlink_req = vec![0; 40];
+        readlink_req[4..8].copy_from_slice(&5u32.to_le_bytes());
+        readlink_req[16..24].copy_from_slice(&alias.to_le_bytes());
+        let resp = cfg
+            .request(&mut root, &readlink_req, Timestamp::default())?
+            .unwrap();
+        assert_eq!(&resp[4..8], &[0; 4]);
+        assert_eq!(&resp[16..], b"tool");
+
+        // External directory symlink -> materialized directory with readable child.
+        let extdir = lookup(&cfg, &mut root, 3, "extdir")?;
+        let data = lookup(&cfg, &mut root, extdir, "data")?;
+        assert_eq!(
+            read_inode_bytes(&cfg, &mut root, data, 0, 32)?,
+            b"payload-bytes"
+        );
+
+        // Directory symlink cycle is rejected.
+        let mut cycle_req = vec![0; 40];
+        cycle_req[4..8].copy_from_slice(&1u32.to_le_bytes());
+        cycle_req[16..24].copy_from_slice(&3u64.to_le_bytes());
+        cycle_req.extend_from_slice(b"cycle\0");
+        assert!(cfg.request(&mut root, &cycle_req, Timestamp::default()).is_err());
+
+        // Offline replay serves materialized bytes even after host targets vanish.
+        let inputs = cfg.inputs()?;
+        assert!(cfg.matches_snapshot(cfg.root, inputs)?);
+        // Retargeting the external symlink invalidates freshness.
+        fs::remove_file(mount.join("bin/tool"))?;
+        symlink(outside.join("other"), mount.join("bin/tool"))?;
+        assert!(!cfg.matches_snapshot(cfg.root, inputs)?);
+
+        fs::remove_dir_all(&outside)?;
+        let replay = SourceConfig::recorded(db, cfg.root).with_inputs(inputs);
+        let mut rroot = replay.root;
+        let rbin = lookup(&replay, &mut rroot, 3, "bin")?;
+        let rtool = lookup(&replay, &mut rroot, rbin, "tool")?;
+        assert_eq!(
+            read_inode_bytes(&replay, &mut rroot, rtool, 0, 32)?,
+            b"#!/bin/sh\necho ok\n"
+        );
+        let rext = lookup(&replay, &mut rroot, 3, "extdir")?;
+        let rdata = lookup(&replay, &mut rroot, rext, "data")?;
+        assert_eq!(
+            read_inode_bytes(&replay, &mut rroot, rdata, 0, 32)?,
+            b"payload-bytes"
+        );
+
+        drop((cfg, replay));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cached_host_fd_detects_unpinned_edits_swaps_and_symlinks() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-fdcache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mount = dir.join("app");
+        fs::create_dir_all(&mount)?;
+        let target = mount.join("data");
+        let mut content = vec![b'A'; EXTENT_PAGE * 2];
+        content[EXTENT_PAGE..].fill(b'B');
+        fs::write(&target, &content)?;
+
+        let db = init_source_db(&dir)?;
+        let cfg = SourceConfig::prepare(db.clone(), &[(mount.clone(), true)], 0, 0)?;
+        let mut root = cfg.root;
+        let ino = lookup(&cfg, &mut root, 3, "data")?;
+
+        // First read warms the host FD cache.
+        assert_eq!(read_inode_bytes(&cfg, &mut root, ino, 0, 4)?, b"AAAA");
+
+        // Swap the host file via atomic rename; cached FD MUST notice the swap
+        // and mark the snapshot stale for reuse.
+        let mut replacement = vec![b'X'; EXTENT_PAGE * 2];
+        replacement[EXTENT_PAGE..].fill(b'Z');
+        let tmp = mount.join("data.new");
+        fs::write(&tmp, &replacement)?;
+        fs::rename(&tmp, &target)?;
+        assert_eq!(
+            read_inode_bytes(&cfg, &mut root, ino, EXTENT_PAGE as u64, 4)?,
+            b"ZZZZ"
+        );
+        let inputs = cfg.inputs()?;
+        assert!(
+            !cfg.matches_snapshot(cfg.root, inputs)?,
+            "mid-run host file swap must invalidate snapshot freshness"
+        );
+
+        // Replacing the file with a symlink MUST fail closed on the next gap read.
+        let other = dir.join("other");
+        fs::write(&other, vec![b'Q'; EXTENT_PAGE * 3])?;
+        fs::write(&target, vec![b'M'; EXTENT_PAGE * 3])?;
+        let cfg2 = SourceConfig::prepare(db, &[(mount.clone(), true)], 0, 0)?;
+        let mut root2 = cfg2.root;
+        let ino2 = lookup(&cfg2, &mut root2, 3, "data")?;
+        assert_eq!(read_inode_bytes(&cfg2, &mut root2, ino2, 0, 4)?, b"MMMM");
+        fs::remove_file(&target)?;
+        symlink(&other, &target)?;
+        assert!(
+            read_inode_bytes(&cfg2, &mut root2, ino2, EXTENT_PAGE as u64, 4).is_err(),
+            "replacing an unpinned file with a symlink must be rejected even with a cached FD"
+        );
+
+        drop((cfg, cfg2));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn cached_blocks_do_not_leak_across_rewinds_and_verify_catches_corruption() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-rewind-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("blob");
+        let mut content = vec![b'1'; EXTENT_PAGE * 2];
+        content[EXTENT_PAGE..].fill(b'2');
+        fs::create_dir_all(&dir)?;
+        fs::write(&file, &content)?;
+
+        let db = init_source_db(&dir)?;
+        let cfg = SourceConfig::prepare(db.clone(), &[(file.clone(), true)], 0, 0)?;
+        let mut root = cfg.root;
+
+        // Warmup records page 0 only, then seals `warm_inputs`.
+        assert_eq!(io(&cfg, &mut root, 0, 4, None)?, b"1111");
+        let warm_inputs = cfg.inputs()?;
+        let branch_id = cfg.branch.unwrap();
+
+        // Sibling A reads page 1 (offset EXTENT_PAGE), warming its local cache.
+        assert_eq!(io(&cfg, &mut root, EXTENT_PAGE as u64, 4, None)?, b"2222");
+
+        // Rewind back to `warm_inputs` and reset the device.
+        Objects::restore_heads(&db, &[(branch_id, warm_inputs)], || {
+            cfg.reset();
+            Ok(())
+        })?;
+        root = cfg.root;
+
+        // Replay at `warm_inputs` MUST serve page 0 and reject page 1 (sibling A
+        // must not leak into `warm_inputs` or the shared block cache).
+        let replay = SourceConfig::recorded(db.clone(), cfg.root).with_inputs(warm_inputs);
+        let mut rroot = replay.root;
+        assert_eq!(io(&replay, &mut rroot, 0, 4, None)?, b"1111");
+        let mut bad_req = vec![0; 80];
+        bad_req[4..8].copy_from_slice(&15u32.to_le_bytes());
+        bad_req[16..24].copy_from_slice(&3u64.to_le_bytes());
+        bad_req[48..56].copy_from_slice(&(EXTENT_PAGE as u64).to_le_bytes());
+        bad_req[56..60].copy_from_slice(&4u32.to_le_bytes());
+        assert!(
+            replay.request(&mut rroot, &bad_req, Timestamp::default()).is_err(),
+            "sibling block must not be visible at warm_inputs"
+        );
+
+        // Live rewound branch B also hits the immutable block cache for page 0
+        // and reads freshly from the host for page 1 (seeing updated host bytes).
+        assert_eq!(io(&cfg, &mut root, 0, 4, None)?, b"1111");
+        let mut updated = vec![b'1'; EXTENT_PAGE * 2];
+        updated[EXTENT_PAGE..].fill(b'9');
+        fs::write(&file, &updated)?;
+        assert_eq!(io(&cfg, &mut root, EXTENT_PAGE as u64, 4, None)?, b"9999");
+
+        // Corrupting the published `warm_inputs` layer on disk MUST still fail
+        // `Layer::verify()` even after the immutable block cache saw it.
+        let layer_file = falsim_store::source::layer_path(&db, &warm_inputs);
+        drop((cfg, replay));
+        {
+            let mut conn = falsim_store::connect_sqlite(&layer_file, "rw")?;
+            use diesel::connection::SimpleConnection;
+            conn.batch_execute(
+                "UPDATE source_objects SET data = zeroblob(length(data)) WHERE branch_id = 1",
+            )?;
+        }
+        let reopened = Layer::child(&db, warm_inputs, true)?;
+        assert!(
+            reopened.verify().is_err(),
+            "Layer::verify must bypass block caches and catch on-disk corruption"
+        );
+        drop(reopened);
+
+        // GC sweeps cleanly once all live branches are dropped.
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn exclusive_input_layer_commits_on_drop_and_releases_locks() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-drop-commit-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let file = dir.join("input");
+        fs::create_dir_all(&dir)?;
+        fs::write(&file, b"COMMIT_ON_DROP")?;
+
+        let db = init_source_db(&dir)?;
+        let owner = SourceConfig::prepare(db.clone(), &[(file.clone(), true)], 0, 0)?;
+        let worker = owner.clone();
+        let mut root = worker.root;
+        assert_eq!(io(&worker, &mut root, 0, 14, None)?, b"COMMIT_ON_DROP");
+        // Drop the worker clone without calling flush(); owner's `inputs()` must
+        // commit/seal cleanly without SQLITE_BUSY and preserve the read bytes.
+        drop(worker);
+        let sealed = owner.inputs()?;
+        let replay = SourceConfig::recorded(db.clone(), owner.root).with_inputs(sealed);
+        let mut rroot = replay.root;
+        assert_eq!(io(&replay, &mut rroot, 0, 14, None)?, b"COMMIT_ON_DROP");
+
+        drop((owner, replay));
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

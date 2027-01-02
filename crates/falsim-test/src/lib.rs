@@ -143,7 +143,7 @@ impl Suite {
         self
     }
 
-    /// Mount this application's files and the guest test read-only at /app on every node.
+    /// Mount this application's files read-only at /app on every node.
     pub fn runtime_dir(mut self, directory: impl Into<PathBuf>) -> Self {
         self.runtime = Some(directory.into());
         self
@@ -382,7 +382,6 @@ impl Suite {
                 name,
                 self.explore.is_some(),
                 self.test_node.as_deref(),
-                runtime.is_some(),
             )
             .await?;
             workload = serde_json::from_value(spec)?;

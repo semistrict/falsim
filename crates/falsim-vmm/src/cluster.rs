@@ -8690,16 +8690,6 @@ impl Cluster {
         if self.dirty_log != DirtyLog::On {
             bail!("Cluster::checkpoint requires DirtyLog::On");
         }
-        // Workers are quiescent here. Checkpoint each input head alongside
-        // the writable root already kept in the VirtioFS device state.
-        let mut source_heads = Vec::new();
-        for node in &self.nodes {
-            if let Some(fs) = &node.cfg.config.sources
-                && let Some(id) = fs.branch
-            {
-                source_heads.push((id, fs.inputs()?));
-            }
-        }
         let mut first_err: Option<anyhow::Error> = None;
         let mut any_promotion_poisoned = false;
         let mut dispatched: Vec<usize> = Vec::new();
@@ -8792,6 +8782,25 @@ impl Cluster {
                     }
                     if first_err.is_none() {
                         first_err = Some(e);
+                    }
+                }
+            }
+        }
+        // Workers have flushed VirtioFS inputs during checkpoint capture; now
+        // seal each input head alongside the writable root already kept in the
+        // VirtioFS device state.
+        let mut source_heads = Vec::new();
+        if first_err.is_none() {
+            for node in &self.nodes {
+                if let Some(fs) = &node.cfg.config.sources
+                    && let Some(id) = fs.branch
+                {
+                    match fs.inputs() {
+                        Ok(head) => source_heads.push((id, head)),
+                        Err(e) => {
+                            first_err = Some(e);
+                            break;
+                        }
                     }
                 }
             }
@@ -13024,6 +13033,29 @@ impl Cluster {
     /// A late deadline is shared by scheduled commands with the baseline
     /// that determines their time budget after they have started.
     pub fn run_with_deadline(
+        &mut self,
+        obs: &mut dyn ClusterObserver,
+        until_ns: Option<u64>,
+        limit: Option<crate::Deadline>,
+    ) -> Result<ClusterOutcome> {
+        let res = self.run_with_deadline_inner(obs, until_ns, limit);
+        let mut commit_err = None;
+        for node in &self.nodes {
+            if let Some(fs) = &node.cfg.config.sources
+                && let Err(e) = fs.commit_inputs()
+                && commit_err.is_none()
+            {
+                commit_err = Some(e);
+            }
+        }
+        let outcome = res?;
+        if let Some(e) = commit_err {
+            return Err(e);
+        }
+        Ok(outcome)
+    }
+
+    fn run_with_deadline_inner(
         &mut self,
         obs: &mut dyn ClusterObserver,
         until_ns: Option<u64>,

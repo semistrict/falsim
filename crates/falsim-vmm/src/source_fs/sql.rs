@@ -259,11 +259,27 @@ impl Listing {
         }
         anyhow::bail!("missing source listing")
     }
-    pub(super) fn matches(&self, db: &Layer, path: &Path, pinned: bool) -> Result<bool> {
+    pub(super) fn matches(
+        &self,
+        db: &Layer,
+        path: &Path,
+        mount_root: Option<PathBuf>,
+        dir_relative: String,
+        parent_external: bool,
+        pinned: bool,
+    ) -> Result<bool> {
         if self.count == 0 && !self.eof {
             return Ok(true);
         }
-        let mut cursor = HostCursor::open(self.id, open_file(path)?, pinned)?;
+        let mut cursor = HostCursor::open(
+            self.id,
+            open_file(path)?,
+            path.to_path_buf(),
+            mount_root,
+            dir_relative,
+            parent_external,
+            pinned,
+        )?;
         for cookie in 1..=self.count {
             let (name, kind, _) = self.entry(db, cookie)?;
             if cursor.next_host()? != Some((name, kind)) {
@@ -387,10 +403,17 @@ pub(super) fn save(
     h.update(&db.key).update(&next.to_le_bytes());
     bincode::serialize_into(&mut h, &changes)?;
     let key = *h.finalize().as_bytes();
+    let invalidates_local = changes.values().any(|node| {
+        matches!(
+            &node.data,
+            Data::File(f) if f.cut.is_some() || !f.local.is_empty()
+        )
+    });
+    let first_blob = db.next_blob;
     let tx = db.sql.savepoint()?;
     for (i, (checksum, data)) in batch.iter().enumerate() {
         tx.prepare_cached("INSERT INTO source_objects VALUES(1,?,?,?)")?
-            .execute(params![db.next_blob + i as u64, checksum, data])?;
+            .execute(params![first_blob + i as u64, checksum, data])?;
     }
     for (id, node) in changes {
         node.save(&tx, id)?;
@@ -400,6 +423,12 @@ pub(super) fn save(
             .execute([next])?;
     }
     tx.commit()?;
+    if invalidates_local {
+        db.clear_local_blocks();
+    }
+    for (i, (_, data)) in batch.iter().enumerate() {
+        db.cache_local_block(first_blob + i as u64, Arc::from(data.as_slice()));
+    }
     db.next_blob += batch.len() as u64;
     db.state.next = next;
     db.key = key;

@@ -86,7 +86,7 @@ fn alternatives() -> Result<()> {
 
 fn store_suite() -> Suite {
     let spec = serde_json::from_value(json!({"name":"monitored-reply","nodes":[
-        {"name":"store","env":["STORE=1"],"entrypoint":["/app/.falsim-test"],"command":[
+        {"name":"store","env":["STORE=1"],"entrypoint":["/.falsim-test"],"command":[
             "--exact","store","--ignored","--nocapture","--test-threads=1"]},
         {"name":"falsim-test","command":[]}
     ]}))
