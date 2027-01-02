@@ -1,4 +1,4 @@
-//! Samples of the file formats falsim writes and later builds must read:
+//! Samples of the file formats falsim writes and later builds must recognize:
 //! a run's manifest, its trace and its keyframes, and the page store. Each
 //! sample under tests/formats/ is named for the version of its format, and
 //! its BLAKE3 hash is pinned below.
@@ -7,8 +7,8 @@
 //! byte for byte, so changing what a format holds without changing its
 //! version fails here. A sample never changes once its version is
 //! released: a new format is a new version with a sample of its own, and
-//! the old samples stay, for the code that reads old versions to be tested
-//! against. `FALSIM_WRITE_SAMPLES=1` writes the samples of the current
+//! the old samples stay to test decoding or rejection of retired formats.
+//! `FALSIM_WRITE_SAMPLES=1` writes the samples of the current
 //! versions that the tests make up (the keyframe). The v1 store is frozen. The
 //! manifest and the trace are copied from a run recorded with the build.
 
@@ -247,6 +247,11 @@ fn the_keyframe_sample_reads_and_writes_back() {
         (kf.step, kf.parent, &kf.pages),
         (want.step, want.parent, &want.pages)
     );
+    assert_eq!(kf.monitor_idle(), want.monitor_idle());
+    assert_eq!(
+        kf.virtio_state().state_fields(),
+        want.virtio_state().state_fields()
+    );
     assert_eq!(keyframes::encode(&kf).unwrap(), bytes);
 
     // Pre-VirtIO v1 keyframe sample decodes cleanly and re-encodes back as v1.
@@ -256,12 +261,18 @@ fn the_keyframe_sample_reads_and_writes_back() {
         (v1_kf.step, v1_kf.parent, &v1_kf.pages),
         (want.step, want.parent, &want.pages)
     );
+    assert!(!v1_kf.monitor_idle());
+    assert!(v1_kf.virtio_state().is_empty());
     assert_eq!(keyframes::encode(&v1_kf).unwrap(), v1_bytes);
+}
 
-    for version in 2..KEYFRAME_VERSION {
+#[test]
+fn keyframes_with_the_retired_device_layout_require_rerecording() {
+    for version in 2..=5 {
         let old = fs::read(samples().join(format!("keyframe-{version}.kf"))).unwrap();
-        let err = keyframes::decode(&old).unwrap_err();
-        assert!(err.to_string().contains(&format!("format {version}")));
+        let err = keyframes::decode(&old).unwrap_err().to_string();
+        assert!(err.contains(&format!("format {version}")), "{err}");
+        assert!(err.contains("record the run again"), "{err}");
     }
 }
 
