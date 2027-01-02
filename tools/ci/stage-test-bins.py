@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 import tarfile
@@ -62,6 +63,22 @@ SDK_ONLY_CARGO_ARGS = [
     "explore",
 ]
 
+ETCD_EXAMPLE_CARGO_ARGS = [
+    "cargo",
+    "test",
+    "--locked",
+    "--manifest-path",
+    "examples/etcd-rust/Cargo.toml",
+    "--no-run",
+    "--message-format=json-render-diagnostics",
+    "--test",
+    "etcd",
+]
+
+ETCD_EXAMPLE_TARGETS = {
+    "etcd_example": (True, "test", "etcd"),
+}
+
 # Maps logical binary name -> (profile.test, target.kind[0], target.name)
 FULL_TARGETS = {
     "falsim": (False, "bin", "falsim"),
@@ -101,6 +118,7 @@ FULL_BUNDLES = {
         ("falsim", "target/debug/falsim"),
         ("explore", ".ci-bins/explore"),
         ("rust_suite", ".ci-bins/rust_suite"),
+        ("etcd_example", ".ci-bins/etcd_example"),
     ],
     "vm-bins-nested-kvm-x86.tar": [
         ("nested_kvm_x86", ".ci-bins/nested_kvm_x86"),
@@ -116,13 +134,14 @@ SDK_ONLY_BUNDLES = {
 }
 
 
-def build_and_collect(cargo_args, wanted):
+def build_and_collect(cargo_args, wanted, *, env=None):
     want_by_key = {spec: name for name, spec in wanted.items()}
     found = {}
 
     proc = subprocess.Popen(
         cargo_args,
         cwd=ROOT,
+        env=env,
         stdout=subprocess.PIPE,
         stderr=sys.stderr,
         text=True,
@@ -187,11 +206,20 @@ def main():
     )
     args = ap.parse_args()
 
+    example_env = os.environ.copy()
+    example_env.setdefault("CARGO_TARGET_DIR", str(ROOT / "target"))
+
     if args.sdk_only:
         found = build_and_collect(SDK_ONLY_CARGO_ARGS, SDK_ONLY_TARGETS)
+        found.update(
+            build_and_collect(ETCD_EXAMPLE_CARGO_ARGS, ETCD_EXAMPLE_TARGETS, env=example_env)
+        )
         pack_bundles(found, SDK_ONLY_BUNDLES)
     else:
         found = build_and_collect(FULL_CARGO_ARGS, FULL_TARGETS)
+        found.update(
+            build_and_collect(ETCD_EXAMPLE_CARGO_ARGS, ETCD_EXAMPLE_TARGETS, env=example_env)
+        )
         pack_bundles(found, FULL_BUNDLES)
 
 

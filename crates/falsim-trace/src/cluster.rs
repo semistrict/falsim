@@ -100,7 +100,7 @@ pub struct ForkRunReport<R = ()> {
 }
 
 /// User-facing declarative cluster specification (loaded from `.toml` or `.json`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClusterSpecFile {
     pub name: String,
     #[serde(default)]
@@ -326,7 +326,7 @@ pub struct DockerBuildSpec {
 }
 
 /// One node entry in a cluster spec file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeSpecFile {
     pub name: String,
     #[serde(default)]
