@@ -4912,18 +4912,31 @@ mod tests {
             b"FILE_C_BYTES"
         );
 
+        let edit_preserving_mtime_until_ctime_changes =
+            |path: &Path, offset: u64, bytes: &[u8], orig_mtime: std::time::SystemTime| -> Result<()> {
+                let before = stamp(&fs::metadata(path)?);
+                for _ in 0..50 {
+                    {
+                        let mut f = fs::OpenOptions::new().write(true).open(path)?;
+                        f.write_all_at(bytes, offset)?;
+                        f.flush()?;
+                        f.set_modified(orig_mtime)?;
+                    }
+                    if stamp(&fs::metadata(path)?) != before {
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                anyhow::bail!("ctime did not advance after editing {}", path.display())
+            };
+
         // 2. Finding #3: local first GETATTR fails closed on an mtime-preserving
         // edit, matching the descriptor-less worker.
         let getattr_bin = sub.join("getattr-bin");
         fs::write(&getattr_bin, vec![b'G'; BLOCK])?;
         let orig_mtime = fs::metadata(&getattr_bin)?.modified()?;
         let gcfg = SourceConfig::prepare(db.clone(), &[(getattr_bin.clone(), true)], 0, 0)?;
-        {
-            let mut f = fs::OpenOptions::new().write(true).open(&getattr_bin)?;
-            f.write_all_at(b"X", 10)?;
-            f.flush()?;
-            f.set_modified(orig_mtime)?;
-        }
+        edit_preserving_mtime_until_ctime_changes(&getattr_bin, 10, b"X", orig_mtime)?;
         let mut getattr = vec![0u8; 40];
         getattr[4] = 3; // FUSE_GETATTR
         getattr[16] = 3;
@@ -4942,21 +4955,23 @@ mod tests {
         pcfg.set_ephemeral_inputs(true);
         let mut proberoot = pcfg.root;
         assert_eq!(io(&pcfg, &mut proberoot, 0, 4, None)?, b"PPPP");
-        {
-            let mut f = fs::OpenOptions::new().write(true).open(&probe_bin)?;
-            f.write_all_at(b"Q", BLOCK as u64)?;
-            f.flush()?;
-            f.set_modified(probe_mtime)?;
-        }
+        edit_preserving_mtime_until_ctime_changes(&probe_bin, BLOCK as u64, b"Q", probe_mtime)?;
         // Make parent dir unsearchable (`0o000`) when not running as root.
         // SAFETY: `geteuid` has no preconditions and never fails.
         if unsafe { libc::geteuid() } != 0 {
             fs::set_permissions(&sub, fs::Permissions::from_mode(0o000))?;
             let probe_res = io(&pcfg, &mut proberoot, BLOCK as u64, 4, None);
             fs::set_permissions(&sub, fs::Permissions::from_mode(0o755))?;
+            let probe_err = probe_res.expect_err(
+                "EACCES on pinned path verification must fail closed, not assume rename",
+            );
             assert!(
-                probe_res.is_err(),
-                "EACCES on pinned path verification must fail closed, not assume rename"
+                probe_err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
+                }),
+                "expected PermissionDenied error chain, got: {probe_err:#}"
             );
         }
 
