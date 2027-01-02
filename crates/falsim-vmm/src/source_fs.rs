@@ -473,7 +473,6 @@ impl Timestamp {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 struct Times {
-    access: Timestamp,
     modified: Timestamp,
     changed: Timestamp,
 }
@@ -481,10 +480,6 @@ struct Times {
 impl Times {
     fn host(meta: &fs::Metadata) -> Self {
         Self {
-            access: Timestamp {
-                seconds: meta.atime(),
-                nanos: meta.atime_nsec() as u32,
-            },
             modified: Timestamp {
                 seconds: meta.mtime(),
                 nanos: meta.mtime_nsec() as u32,
@@ -498,8 +493,8 @@ impl Times {
 
     fn to_raw(self) -> [i64; 6] {
         [
-            self.access.seconds,
-            i64::from(self.access.nanos),
+            self.modified.seconds,
+            i64::from(self.modified.nanos),
             self.modified.seconds,
             i64::from(self.modified.nanos),
             self.changed.seconds,
@@ -509,10 +504,6 @@ impl Times {
 
     fn from_raw(raw: [i64; 6]) -> Self {
         Self {
-            access: Timestamp {
-                seconds: raw[0],
-                nanos: raw[1] as u32,
-            },
             modified: Timestamp {
                 seconds: raw[2],
                 nanos: raw[3] as u32,
@@ -526,10 +517,6 @@ impl Times {
 
     fn child(meta: &at::Stat) -> Self {
         Self {
-            access: Timestamp {
-                seconds: meta.st_atime,
-                nanos: meta.st_atime_nsec as u32,
-            },
             modified: Timestamp {
                 seconds: meta.st_mtime,
                 nanos: meta.st_mtime_nsec as u32,
@@ -547,28 +534,26 @@ impl Times {
     }
 
     // Linux fuse_setattr_in. UTIME_OMIT clears the corresponding valid bit.
+    // Separate access times are not stored; FUSE fakes atime = mtime on read.
     fn setattr(&mut self, body: &[u8], now: Timestamp) -> bool {
         const ATIME: u32 = 1 << 4;
         const MTIME: u32 = 1 << 5;
-        const ATIME_NOW: u32 = 1 << 7;
         const MTIME_NOW: u32 = 1 << 8;
         let valid = le_u32(body);
-        for (i, field, flag, current) in [
-            (0, &mut self.access, ATIME, ATIME_NOW),
-            (1, &mut self.modified, MTIME, MTIME_NOW),
-        ] {
-            if valid & current != 0 {
-                *field = now;
-            } else if valid & flag != 0 {
-                let nanos = le_u32(&body[56 + 4 * i..]);
-                if nanos >= 1_000_000_000 {
-                    return false;
-                }
-                *field = Timestamp {
-                    seconds: le_u64(&body[32 + 8 * i..]) as i64,
-                    nanos,
-                };
+        if valid & ATIME != 0 && le_u32(&body[56..]) >= 1_000_000_000 {
+            return false;
+        }
+        if valid & MTIME_NOW != 0 {
+            self.modified = now;
+        } else if valid & MTIME != 0 {
+            let nanos = le_u32(&body[60..]);
+            if nanos >= 1_000_000_000 {
+                return false;
             }
+            self.modified = Timestamp {
+                seconds: le_u64(&body[40..]) as i64,
+                nanos,
+            };
         }
         self.changed = now;
         true
@@ -2615,7 +2600,7 @@ impl Inode {
         a[..8].copy_from_slice(&id.to_le_bytes());
         a[8..16].copy_from_slice(&len.to_le_bytes());
         a[16..24].copy_from_slice(&len.div_ceil(512).to_le_bytes());
-        for (i, t) in [self.times.access, self.times.modified, self.times.changed]
+        for (i, t) in [self.times.modified, self.times.modified, self.times.changed]
             .into_iter()
             .enumerate()
         {
@@ -2948,7 +2933,6 @@ impl SourceConfig {
                 next += 1;
                 let node = Inode {
                     times: Times {
-                        access: now,
                         modified: now,
                         changed: now,
                     },

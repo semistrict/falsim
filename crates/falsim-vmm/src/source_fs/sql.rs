@@ -49,10 +49,6 @@ impl Inode {
         };
         Ok(Self {
             times: Times {
-                access: Timestamp {
-                    seconds: row.get(6)?,
-                    nanos: row.get(7)?,
-                },
                 modified: Timestamp {
                     seconds: row.get(8)?,
                     nanos: row.get(9)?,
@@ -154,8 +150,8 @@ impl Inode {
             self.mode,
             self.uid,
             self.gid,
-            self.times.access.seconds,
-            self.times.access.nanos,
+            0i64,
+            0u32,
             self.times.modified.seconds,
             self.times.modified.nanos,
             self.times.changed.seconds,
