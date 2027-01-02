@@ -307,7 +307,22 @@ fn run() -> Result<()> {
         prepare_uid_range(&job)?;
     }
 
-    let ebpf_guards = ebpf::load_and_attach(&job.ebpf, root, swcount_active)?;
+    // Resolve the job's own executable inside `root` so uprobe hooks with an
+    // empty binary path (`uprobe/:<symbol>`) attach directly to it.
+    let default_uprobe_bin = if job.ebpf.is_empty() {
+        None
+    } else {
+        job.boot
+            .as_ref()
+            .map(PathBuf::from)
+            .or_else(|| resolve(&job, root).ok())
+    };
+    let ebpf_guards = ebpf::load_and_attach(
+        &job.ebpf,
+        root,
+        default_uprobe_bin.as_deref(),
+        swcount_active,
+    )?;
 
     if let Some(program) = &job.boot {
         return boot(program, &job, root, swcount_active, ebpf_guards);

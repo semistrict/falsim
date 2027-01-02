@@ -302,6 +302,10 @@ pub(crate) struct ClusterExploreArgs {
     /// timestamp (repeatable).
     #[arg(long = "trigger-probe", value_name = "NAME")]
     pub(crate) trigger_probes: Vec<String>,
+    /// Automatically add every declarative uprobe/uretprobe hook's probe name
+    /// (or glob pattern) from the cluster spec as a trigger probe.
+    #[arg(long = "trigger-uprobes")]
+    pub(crate) trigger_uprobes: bool,
     /// Attach a declarative eBPF JSON spec, precompiled `.bpf.o` object, or
     /// Aya `.rs` source file (compiled on the host) to every node in the
     /// cluster (repeatable).
@@ -1267,6 +1271,9 @@ pub(crate) fn cmd_explore(
         if !args.trigger_probes.is_empty() {
             options.insert("trigger_probes".into(), serde_json::json!(args.trigger_probes));
         }
+        if args.trigger_uprobes {
+            options.insert("trigger_uprobes".into(), serde_json::json!(true));
+        }
         options.insert("all".into(), serde_json::json!(args.all));
         if let Some(mfg) = args.max_failure_groups {
             options.insert("max_failure_groups".into(), serde_json::json!(mfg));
@@ -1539,6 +1546,7 @@ pub(crate) fn cmd_explore(
         corpus_in: args.corpus_in.clone(),
         corpus_out: args.corpus_out.clone(),
         trigger_probes: args.trigger_probes.clone(),
+        trigger_uprobes: args.trigger_uprobes,
     };
 
     let print_progress = !args.json;

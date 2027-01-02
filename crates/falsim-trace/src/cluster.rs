@@ -148,6 +148,11 @@ pub struct ClusterSpecFile {
     /// trigger high-priority targeted fault forks during `falsim explore`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub trigger_probes: Vec<String>,
+    /// When true, automatically registers every attached uprobe's symbol or
+    /// glob pattern from `ebpf` / `nodes[*].ebpf` into `trigger_probes` during
+    /// guided exploration.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub trigger_uprobes: bool,
     /// Cluster-wide declarative eBPF tracing & invariant detection programs
     /// attached by `falsim-init` on every node (merged before each node's `ebpf`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -197,7 +202,7 @@ pub struct LinkSpecFile {
 }
 
 /// One scripted fault entry in a cluster spec file.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FaultSpecFile {
     /// Reapply on each matching guest signal. Both times are offsets from its timestamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,6 +210,14 @@ pub struct FaultSpecFile {
     /// Reapply on each matching named probe crossing. Both times are offsets from its committed slice end.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub after_probe: Option<String>,
+    /// Optional source node name restricting `after_probe` to events emitted by
+    /// that specific node (when omitted, any node emitting `after_probe` matches).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_probe_node: Option<String>,
+    /// When true on an `after_probe` or `after_signal` fault, fires only on
+    /// the first matching event and then disarms deterministically.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub once: bool,
     pub at_ms: u64,
     /// `"partition"`, `"asymmetric_partition"`, `"heal"`, `"crash"`,
     /// `"restart"`, `"replace_node"`, `"stall_disk"`, `"unstall_disk"`,
@@ -224,6 +237,128 @@ pub struct FaultSpecFile {
     /// `"set_disk_error"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub io_error_ppm: Option<u32>,
+}
+
+impl FaultSpecFile {
+    /// Crashes `node` (simulated power loss).
+    pub fn crash(node: impl Into<String>) -> Self {
+        Self {
+            kind: "crash".into(),
+            node: Some(node.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Restarts a previously crashed `node`.
+    pub fn restart(node: impl Into<String>) -> Self {
+        Self {
+            kind: "restart".into(),
+            node: Some(node.into()),
+            ..Self::default()
+        }
+    }
+
+    /// Stalls `node`'s VirtIO disk for `duration_ms` virtual milliseconds.
+    pub fn stall_disk(node: impl Into<String>, duration_ms: u64) -> Self {
+        Self {
+            kind: "stall_disk".into(),
+            node: Some(node.into()),
+            until_ms: Some(duration_ms),
+            ..Self::default()
+        }
+    }
+
+    /// Injects disk I/O errors on `node` at `io_error_ppm` (`0..=1_000_000`)
+    /// for `duration_ms` virtual milliseconds.
+    pub fn disk_error(node: impl Into<String>, io_error_ppm: u32, duration_ms: u64) -> Self {
+        Self {
+            kind: "set_disk_error".into(),
+            node: Some(node.into()),
+            until_ms: Some(duration_ms),
+            io_error_ppm: Some(io_error_ppm),
+            ..Self::default()
+        }
+    }
+
+    /// Partitions the cluster into mutually isolated `groups`.
+    pub fn partition(
+        groups: impl IntoIterator<Item = impl IntoIterator<Item = impl Into<String>>>,
+    ) -> Self {
+        Self {
+            kind: "partition".into(),
+            groups: groups
+                .into_iter()
+                .map(|g| g.into_iter().map(Into::into).collect())
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Blocks directed links `(from, to)` asymmetrically.
+    pub fn asymmetric_partition(
+        blocked: impl IntoIterator<Item = (impl Into<String>, impl Into<String>)>,
+    ) -> Self {
+        Self {
+            kind: "asymmetric_partition".into(),
+            blocked: blocked
+                .into_iter()
+                .map(|(a, b)| (a.into(), b.into()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Heals all active network partitions.
+    pub fn heal() -> Self {
+        Self {
+            kind: "heal".into(),
+            ..Self::default()
+        }
+    }
+
+    /// Schedules this fault at `ms` virtual milliseconds (or offset `ms` after
+    /// `after_probe` / `after_signal`), preserving bounded duration for
+    /// `stall_disk` / `set_disk_error`.
+    pub fn at_ms(mut self, ms: u64) -> Self {
+        if let Some(until) = &mut self.until_ms {
+            let duration = until.saturating_sub(self.at_ms);
+            *until = ms.saturating_add(duration);
+        }
+        self.at_ms = ms;
+        self
+    }
+
+    /// Alias for [`Self::at_ms`] that reads naturally on triggered faults
+    /// (e.g. `Fault::restart("etcd2").after_probe(...).delay_ms(600)`).
+    pub fn delay_ms(self, ms: u64) -> Self {
+        self.at_ms(ms)
+    }
+
+    /// Triggers this fault on each matching guest control signal.
+    pub fn after_signal(mut self, signal: impl Into<String>) -> Self {
+        self.after_signal = Some(signal.into());
+        self
+    }
+
+    /// Triggers this fault at the committed slice end of matching named probe
+    /// bucket crossings.
+    pub fn after_probe(mut self, probe: impl Into<String>) -> Self {
+        self.after_probe = Some(probe.into());
+        self
+    }
+
+    /// Restricts an `after_probe` fault so only events emitted by `source_node`
+    /// trigger it.
+    pub fn on_node(mut self, source_node: impl Into<String>) -> Self {
+        self.after_probe_node = Some(source_node.into());
+        self
+    }
+
+    /// Fires this `after_probe` or `after_signal` fault at most once.
+    pub fn once(mut self) -> Self {
+        self.once = true;
+        self
+    }
 }
 
 fn is_zero_u32(v: &u32) -> bool {

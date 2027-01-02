@@ -146,6 +146,8 @@ enum Command {
     FromCompose(cmd::cluster::ClusterFromComposeArgs),
     /// Pre-pull and cache OCI/Docker images referenced by a cluster spec or Compose file into `$FALSIM_HOME/blobs/sha256/`.
     Pull(cmd::cluster::ClusterPullArgs),
+    /// List uprobe-attachable ELF64 function symbols in a local binary, shared library, or OCI image.
+    Symbols(cmd::symbols::SymbolsArgs),
     /// Replay an exported standalone reproducer JSON artifact (from `explore --repro-out` or `--minimize-out`).
     #[command(name = "replay-repro")]
     ReplayRepro(cmd::cluster::ClusterReplayReproArgs),
@@ -467,6 +469,7 @@ impl Command {
             Command::Run(_)
             | Command::Serve(_)
             | Command::Pull(_)
+            | Command::Symbols(_)
             | Command::Explore(_)
             | Command::ReplayRepro(_)
             | Command::Minimize(_)
@@ -539,10 +542,12 @@ impl Command {
             | Command::Import(_) => HomeHold::InUse,
             // Reading files boots each run's VM, as `cat` does.
             Command::Diff(args) if args.reads_files() => HomeHold::InUse,
+            Command::Symbols(args) if args.needs_home() => HomeHold::InUse,
             // `build` holds the home it picks for itself.
             Command::Build(_)
             | Command::MergeReports(_)
             | Command::FromCompose(_)
+            | Command::Symbols(_)
             | Command::Net(_)
             | Command::Worker
             | Command::ExploreWorker
@@ -658,6 +663,8 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::Build(args) => return cmd::build::build(args),
         // A layer is packed in a Nix build too, and takes no home.
         Command::Layer(args) => return cmd::build::layer(&args),
+        // Inspecting a local ELF binary needs no home.
+        Command::Symbols(args) if !args.needs_home() => return cmd::symbols::run(None, args),
         command => command,
     };
     let home = Home::open()?;
@@ -680,6 +687,7 @@ fn run(cli: Cli) -> Result<ExitCode> {
         Command::MergeReports(a) => cmd::cluster::cmd_merge_reports(a),
         Command::FromCompose(a) => cmd::cluster::cmd_from_compose(a),
         Command::Pull(a) => cmd::cluster::cmd_pull(&home, a),
+        Command::Symbols(a) => cmd::symbols::run(Some(&home), a),
         Command::ReplayRepro(a) => cmd::cluster::cmd_replay_repro(&home, a),
         Command::Minimize(a) => cmd::cluster::cmd_minimize(&home, a),
         Command::Net(a) => cmd::cluster::cmd_net(&home, a),

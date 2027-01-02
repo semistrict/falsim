@@ -30,13 +30,18 @@
 //! - Graceful skipping of hooks whose kernel symbol or tracepoint is absent in
 //!   the running kernel's BTF, with a deterministic summary log.
 
-use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
-use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 use falsim_init::JobEbpf;
+use falsim_init::symbols::{
+    MatchLimits, ResolvedSymbol, SymbolSource, is_uprobe_glob, resolve_elf_uprobes,
+};
+#[cfg(test)]
+use falsim_init::symbols::{
+    MAX_UPROBE_GLOB_MATCHES, MAX_UPROBE_GLOB_SINGLE_NAME_BYTES, uprobe_glob_match,
+};
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -47,39 +52,33 @@ const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 const ELFCLASS64: u8 = 2;
 const ELFDATA2LSB: u8 = 1;
 const ET_REL: u16 = 1;
-const ET_EXEC: u16 = 2;
+#[cfg(test)]
 const ET_DYN: u16 = 3;
 const EM_BPF: u16 = 247;
+#[cfg(test)]
 const PT_LOAD: u32 = 1;
+#[cfg(test)]
 const PF_X: u32 = 0x1;
 const SHT_PROGBITS: u32 = 1;
 const SHT_SYMTAB: u32 = 2;
 #[cfg(test)]
 const SHT_STRTAB: u32 = 3;
+#[cfg(test)]
 const SHT_RELA: u32 = 4;
 const SHT_NOBITS: u32 = 8;
 const SHT_REL: u32 = 9;
-const SHT_DYNSYM: u32 = 11;
 const SHF_EXECINSTR: u64 = 0x4;
 const STT_FUNC: u8 = 2;
 const STT_SECTION: u8 = 3;
 
+#[cfg(test)]
 const R_X86_64_RELATIVE: u32 = 8;
-const R_AARCH64_RELATIVE: u32 = 1027;
-
-const GO_PCLN_MAGIC_118: u32 = 0xffff_fff0;
+#[cfg(test)]
 const GO_PCLN_MAGIC_120: u32 = 0xffff_fff1;
+#[cfg(test)]
 const GO_MODDATA_BYTES: usize = 24 * 8;
-const GO_MAX_CANDS: usize = 16;
-const GO_MAX_NFUNC: u64 = 1_000_000;
 
-const MAX_ELF_TABLE_BYTES: u64 = 64 * 1024 * 1024;
-const MAX_ELF_PHDRS: usize = 512;
-const MAX_ELF_SHDRS: usize = 8192;
 const MAX_SYMLINK_HOPS: usize = 40;
-const MAX_UPROBE_GLOB_MATCHES: usize = 128;
-const MAX_UPROBE_GLOB_SINGLE_NAME_BYTES: usize = 4096;
-const MAX_UPROBE_GLOB_NAME_BYTES: usize = 64 * 1024;
 const MAX_PROBE_NAME_LEN: usize = 256;
 
 // BPF relocation types.
@@ -204,6 +203,7 @@ const BPF_CORE_ENUMVAL_VALUE: u32 = 11;
 const BPF_CORE_TYPE_MATCHES: u32 = 12;
 
 const TRACKED_TGIDS_SECTION: &str = ".falsim.tracked_tgids";
+const UPROBE_SYM_SECTION: &str = ".falsim.uprobe_sym";
 const MAX_TRACKED_PROCS: usize = 64;
 const MAX_COMM_LEN: usize = 15;
 
@@ -243,6 +243,7 @@ impl Drop for EbpfAttachments {
 pub(crate) fn load_and_attach(
     objects: &[JobEbpf],
     root: &str,
+    default_binary: Option<&Path>,
     swcount_active: bool,
 ) -> Result<EbpfAttachments> {
     if objects.is_empty() {
@@ -269,6 +270,7 @@ pub(crate) fn load_and_attach(
             &elf,
             &btf,
             root,
+            default_binary,
             swcount_active,
             &mut guards,
             &mut attached_count,
@@ -327,16 +329,16 @@ enum AttachKind<'a> {
 
 fn parse_uprobe_spec(rest: &str) -> Option<(&str, &str)> {
     let (path, target) = rest.split_once(':')?;
-    let trimmed = path.trim_start_matches('/');
-    // Accept both `/usr/bin/app` (declarative/libbpf form) and `usr/bin/app`
-    // (Aya 0.4 `#[uprobe]` strips the leading slash from section names).
-    // Reject empty paths, relative dot prefixes, and NUL/control bytes.
-    if trimmed.is_empty()
-        || path.starts_with('.')
-        || target.is_empty()
-        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
-        || target.bytes().any(|b| b < 0x20 || b == 0x7f)
-    {
+    // Accept:
+    // - empty `path` (`uprobe/:<symbol>` -> node's own spawned executable)
+    // - `/usr/bin/app` (declarative/libbpf form)
+    // - `usr/bin/app` (Aya 0.4 `#[uprobe]` strips leading slash)
+    // Reject slashes-only paths, relative dot prefixes, and control bytes.
+    let valid_path = path.is_empty()
+        || (!path.trim_start_matches('/').is_empty()
+            && !path.starts_with('.')
+            && !path.bytes().any(|b| b < 0x20 || b == 0x7f));
+    if !valid_path || target.is_empty() || target.bytes().any(|b| b < 0x20 || b == 0x7f) {
         return None;
     }
     Some((path, target))
@@ -519,6 +521,7 @@ fn load_object(
     elf: &[u8],
     btf: &Btf<'_>,
     root: &str,
+    default_binary: Option<&Path>,
     swcount_active: bool,
     guards: &mut EbpfAttachments,
     attached_count: &mut usize,
@@ -710,12 +713,22 @@ fn load_object(
                 }
                 let is_retprobe = matches!(attach, AttachKind::Uretprobe { .. });
                 let is_glob = is_uprobe_glob(target);
-                let Some(resolved_path) = resolve_path_in_root(root, path)
+                let effective_path: String = if path.is_empty() {
+                    let Some(bin) = default_binary else {
+                        return Err(format!(
+                            "ebpf object {label:?}: {sec_name:?}: uprobe omits binary path (targeting the node's own executable), but the job has no resolvable binary"
+                        ));
+                    };
+                    bin.to_string_lossy().into_owned()
+                } else {
+                    path.to_string()
+                };
+                let Some(resolved_path) = resolve_path_in_root(root, &effective_path)
                     .map_err(|e| format!("ebpf object {label:?}: resolving {sec_name:?}: {e}"))?
                 else {
                     if is_glob {
                         return Err(format!(
-                            "ebpf object {label:?}: {sec_name:?}: uprobe glob {target:?} matched 0 symbols: binary {path:?} not found"
+                            "ebpf object {label:?}: {sec_name:?}: uprobe glob {target:?} matched 0 symbols: binary {effective_path:?} not found"
                         ));
                     }
                     skipped_hooks.push(sec_name.to_string());
@@ -929,18 +942,42 @@ struct CodeSegment {
 }
 
 fn section_uses_uprobe_sym(parsed: &Elf64Object<'_>, shndx: usize) -> bool {
-    for rel_sh in &parsed.shdrs {
-        if rel_sh.sh_type != SHT_REL || rel_sh.sh_info as usize != shndx {
-            continue;
-        }
-        let Ok(rel_bytes) = parsed.section_bytes(rel_sh) else {
-            continue;
-        };
-        for chunk in rel_bytes.as_chunks::<16>().0 {
-            let r_info = read_u64(chunk, 8);
-            let rtype = (r_info & 0xffff_ffff) as u32;
-            if rtype == R_FALSIM_UPROBE_SYM {
-                return true;
+    let mut visited = vec![shndx];
+    let mut cursor = 0usize;
+    while cursor < visited.len() {
+        let cur_shndx = visited[cursor];
+        cursor += 1;
+        for rel_sh in &parsed.shdrs {
+            if rel_sh.sh_type != SHT_REL || rel_sh.sh_info as usize != cur_shndx {
+                continue;
+            }
+            let Ok(rel_bytes) = parsed.section_bytes(rel_sh) else {
+                continue;
+            };
+            for chunk in rel_bytes.as_chunks::<16>().0 {
+                let r_info = read_u64(chunk, 8);
+                let sym_idx = (r_info >> 32) as usize;
+                let rtype = (r_info & 0xffff_ffff) as u32;
+                if rtype == R_FALSIM_UPROBE_SYM {
+                    return true;
+                }
+                if let Some(sym) = parsed.sym(sym_idx) {
+                    let target_shndx = sym.st_shndx as usize;
+                    if let Some(target_sh) = parsed.shdrs.get(target_shndx) {
+                        if rtype == R_BPF_64_64
+                            && parsed.shstr(target_sh.sh_name) == UPROBE_SYM_SECTION
+                        {
+                            return true;
+                        }
+                        if (rtype == R_BPF_64_32 || rtype == R_BPF_64_64)
+                            && target_sh.sh_type == SHT_PROGBITS
+                            && (target_sh.sh_flags & SHF_EXECINSTR) != 0
+                            && !visited.contains(&target_shndx)
+                        {
+                            visited.push(target_shndx);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1062,6 +1099,17 @@ fn relocate_program(
                                     insns[idx + 1].imm = 0;
                                 }
                             }
+                        } else if let Some(target_sh) = parsed.shdrs.get(target_shndx)
+                            && parsed.shstr(target_sh.sh_name) == UPROBE_SYM_SECTION
+                        {
+                            let Some((sym_map_fd, sym_off)) = uprobe_sym else {
+                                return Err(format!(
+                                    "ebpf object {label:?}: probe_uprobe_symbol() (.falsim.uprobe_sym) is only valid in uprobe/uretprobe sections (referenced by {entry_sec_name:?})"
+                                ));
+                            };
+                            insns[idx].set_src_reg(BPF_PSEUDO_MAP_VALUE);
+                            insns[idx].imm = sym_map_fd;
+                            insns[idx + 1].imm = sym_off as i32;
                         } else if let Some(target_sh) = parsed.shdrs.get(target_shndx)
                             && target_sh.sh_type == SHT_PROGBITS
                             && (target_sh.sh_flags & SHF_EXECINSTR) != 0
@@ -3392,315 +3440,10 @@ fn attach_uprobe_prog(
     Ok(perf_fd)
 }
 
-fn read_bounded_range(
-    file: &mut fs::File,
-    file_len: u64,
-    offset: u64,
-    len: u64,
-    what: &str,
-) -> Result<Vec<u8>> {
-    if len > MAX_ELF_TABLE_BYTES {
-        return Err(format!(
-            "{what} size {len} exceeds limit {MAX_ELF_TABLE_BYTES}"
-        ));
-    }
-    let end = offset
-        .checked_add(len)
-        .ok_or_else(|| format!("{what} range {offset:#x}+{len} overflows u64"))?;
-    if end > file_len {
-        return Err(format!(
-            "{what} range {offset:#x}..{end:#x} exceeds file size {file_len:#x}"
-        ));
-    }
-    let len_usize = usize::try_from(len)
-        .map_err(|_| format!("{what} size {len} exceeds addressable memory"))?;
-    let mut buf = vec![0u8; len_usize];
-    file.seek(SeekFrom::Start(offset))
-        .map_err(|e| format!("seek {what} at {offset:#x}: {e}"))?;
-    file.read_exact(&mut buf)
-        .map_err(|e| format!("read {what} ({len} bytes at {offset:#x}): {e}"))?;
-    Ok(buf)
-}
-
-#[derive(Clone, Copy)]
-struct ElfSecRange {
-    addr: u64,
-    off: u64,
-    size: u64,
-}
-
-#[derive(Clone, Copy)]
-struct GoPclnHeader {
-    nfunc: u64,
-    text_start: u64,
-    funcname_off: u64,
-    cu_off: u64,
-    filetab_off: u64,
-    pcln_off: u64,
-}
-
-fn parse_go_pcln_header(pc: &[u8]) -> Option<GoPclnHeader> {
-    if pc.len() < 72 {
-        return None;
-    }
-    let magic = read_u32(pc, 0);
-    let ptr_size = pc[7];
-    if (magic != GO_PCLN_MAGIC_118 && magic != GO_PCLN_MAGIC_120) || ptr_size != 8 {
-        return None;
-    }
-    let nfunc = read_u64(pc, 8);
-    if nfunc == 0 || nfunc > GO_MAX_NFUNC {
-        return None;
-    }
-    Some(GoPclnHeader {
-        nfunc,
-        text_start: read_u64(pc, 24),
-        funcname_off: read_u64(pc, 32),
-        cu_off: read_u64(pc, 40),
-        filetab_off: read_u64(pc, 48),
-        pcln_off: read_u64(pc, 64),
-    })
-}
-
-fn check_go_moduledata(buf: &[u8], pcln_addr: u64, hdr: &GoPclnHeader) -> Option<u64> {
-    if buf.len() < GO_MODDATA_BYTES {
-        return None;
-    }
-    if read_u64(buf, 0) != pcln_addr {
-        return None;
-    }
-    if read_u64(buf, 8) != pcln_addr.checked_add(hdr.funcname_off)? {
-        return None;
-    }
-    if read_u64(buf, 32) != pcln_addr.checked_add(hdr.cu_off)? {
-        return None;
-    }
-    if read_u64(buf, 56) != pcln_addr.checked_add(hdr.filetab_off)? {
-        return None;
-    }
-    if read_u64(buf, 128) != pcln_addr.checked_add(hdr.pcln_off)? {
-        return None;
-    }
-    if read_u64(buf, 136) != hdr.nfunc.checked_add(1)? {
-        return None;
-    }
-    let minpc = read_u64(buf, 160);
-    let maxpc = read_u64(buf, 168);
-    (minpc != 0 && minpc < maxpc).then_some(minpc)
-}
-
-fn find_go_moduledata_rela(
-    file: &mut fs::File,
-    file_len: u64,
-    secs: &[Option<ElfSecRange>],
-    rela: ElfSecRange,
-    pcln_addr: u64,
-    hdr: &GoPclnHeader,
-) -> Result<Option<u64>> {
-    if rela.size < 24 || rela.size > (16 * 1024 * 1024) {
-        return Ok(None);
-    }
-    let rela_bytes = read_bounded_range(file, file_len, rela.off, rela.size, ".rela.dyn")?;
-    let mut cands: Vec<(u64, u64)> = Vec::new();
-
-    for chunk in rela_bytes.as_chunks::<24>().0 {
-        if cands.len() >= GO_MAX_CANDS {
-            break;
-        }
-        let roff = read_u64(chunk, 0);
-        let rinfo = read_u64(chunk, 8);
-        let raddend = read_u64(chunk, 16);
-        let rtype = (rinfo & 0xffff_ffff) as u32;
-        if (rtype != R_X86_64_RELATIVE && rtype != R_AARCH64_RELATIVE) || raddend != pcln_addr {
-            continue;
-        }
-        for sec in secs.iter().flatten() {
-            if sec.size < GO_MODDATA_BYTES as u64 || sec.size > (8 * 1024 * 1024) {
-                continue;
-            }
-            if let Some(rel) = roff.checked_sub(sec.addr)
-                && rel <= sec.size - GO_MODDATA_BYTES as u64
-            {
-                if !cands.iter().any(|&(v, _)| v == roff)
-                    && let Some(foff) = sec.off.checked_add(rel)
-                {
-                    cands.push((roff, foff));
-                }
-                break;
-            }
-        }
-    }
-
-    if cands.is_empty() {
-        return Ok(None);
-    }
-
-    let mut bufs: Vec<Vec<u8>> = Vec::with_capacity(cands.len());
-    for &(_, foff) in &cands {
-        let buf = read_bounded_range(
-            file,
-            file_len,
-            foff,
-            GO_MODDATA_BYTES as u64,
-            "go moduledata candidate",
-        )?;
-        bufs.push(buf);
-    }
-
-    for chunk in rela_bytes.as_chunks::<24>().0 {
-        let roff = read_u64(chunk, 0);
-        let rinfo = read_u64(chunk, 8);
-        let raddend = read_u64(chunk, 16);
-        let rtype = (rinfo & 0xffff_ffff) as u32;
-        if rtype != R_X86_64_RELATIVE && rtype != R_AARCH64_RELATIVE {
-            continue;
-        }
-        for (idx, &(base, _)) in cands.iter().enumerate() {
-            if let Some(delta) = roff.checked_sub(base)
-                && delta <= (GO_MODDATA_BYTES - 8) as u64
-            {
-                let d = delta as usize;
-                bufs[idx][d..d + 8].copy_from_slice(&raddend.to_le_bytes());
-            }
-        }
-    }
-
-    for buf in &bufs {
-        if let Some(minpc) = check_go_moduledata(buf, pcln_addr, hdr) {
-            return Ok(Some(minpc));
-        }
-    }
-    Ok(None)
-}
-
-fn find_go_moduledata_raw(
-    file: &mut fs::File,
-    file_len: u64,
-    sec: ElfSecRange,
-    pcln_addr: u64,
-    hdr: &GoPclnHeader,
-) -> Result<Option<u64>> {
-    if sec.size < GO_MODDATA_BYTES as u64 || sec.size > (8 * 1024 * 1024) {
-        return Ok(None);
-    }
-    let bytes = read_bounded_range(file, file_len, sec.off, sec.size, "go moduledata section")?;
-    let mut off = 0usize;
-    while off + GO_MODDATA_BYTES <= bytes.len() {
-        if let Some(minpc) = check_go_moduledata(&bytes[off..off + GO_MODDATA_BYTES], pcln_addr, hdr)
-        {
-            return Ok(Some(minpc));
-        }
-        off += 8;
-    }
-    Ok(None)
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct ResolvedUprobe {
-    name: String,
-    offset: u64,
-}
-
-fn is_uprobe_glob(symbol: &str) -> bool {
-    if symbol.starts_with("0x") || symbol.starts_with("0X") {
-        return false;
-    }
-    let chars: Vec<char> = symbol.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '?' {
-            return true;
-        }
-        if c == '*' {
-            let is_go_ptr = i > 0
-                && chars[i - 1] == '('
-                && chars
-                    .get(i + 1)
-                    .is_some_and(|&next| next.is_alphabetic() || next == '_');
-            if !is_go_ptr {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum GlobTok {
-    Star,
-    AnyChar,
-    Literal(char),
-}
-
-fn parse_uprobe_glob(pattern: &str) -> Vec<GlobTok> {
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut out = Vec::with_capacity(chars.len());
-    for (i, &c) in chars.iter().enumerate() {
-        match c {
-            '?' => out.push(GlobTok::AnyChar),
-            '*' => {
-                let is_go_ptr = i > 0
-                    && chars[i - 1] == '('
-                    && chars
-                        .get(i + 1)
-                        .is_some_and(|&next| next.is_alphabetic() || next == '_');
-                if is_go_ptr {
-                    out.push(GlobTok::Literal('*'));
-                } else if !matches!(out.last(), Some(GlobTok::Star)) {
-                    out.push(GlobTok::Star);
-                }
-            }
-            other => out.push(GlobTok::Literal(other)),
-        }
-    }
-    out
-}
-
-fn uprobe_glob_match(pattern: &str, text: &str) -> bool {
-    let pat = parse_uprobe_glob(pattern);
-    let txt: Vec<char> = text.chars().collect();
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let (mut star_pi, mut star_ti): (Option<usize>, usize) = (None, 0);
-
-    while ti < txt.len() {
-        if pi < pat.len() {
-            match pat[pi] {
-                GlobTok::Star => {
-                    star_pi = Some(pi);
-                    star_ti = ti;
-                    pi += 1;
-                    continue;
-                }
-                GlobTok::AnyChar => {
-                    pi += 1;
-                    ti += 1;
-                    continue;
-                }
-                GlobTok::Literal(c) if c == txt[ti] => {
-                    pi += 1;
-                    ti += 1;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        if let Some(sp) = star_pi {
-            pi = sp + 1;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
-        }
-    }
-    while pi < pat.len() && pat[pi] == GlobTok::Star {
-        pi += 1;
-    }
-    pi == pat.len()
-}
-
 fn open_and_resolve_uprobes(
     binary_path: &Path,
     target: &str,
-) -> Result<Option<(fs::File, Vec<ResolvedUprobe>)>> {
+) -> Result<Option<(fs::File, Vec<ResolvedSymbol>)>> {
     let is_glob = is_uprobe_glob(target);
     let mut file = match fs::File::open(binary_path) {
         Ok(f) => f,
@@ -3740,19 +3483,27 @@ fn open_and_resolve_uprobes(
         }
         return Ok(Some((
             file,
-            vec![ResolvedUprobe {
+            vec![ResolvedSymbol {
                 name: target.to_string(),
                 offset: off,
+                source: SymbolSource::RawOffset,
             }],
         )));
     }
 
-    let matches =
-        resolve_elf_uprobe_matches(&mut file, file_len, binary_path, target, is_glob)?;
+    let (matches, stats) = resolve_elf_uprobes(
+        &mut file,
+        file_len,
+        binary_path,
+        target,
+        is_glob,
+        MatchLimits::guest(),
+    )?;
     if matches.is_empty() {
         if is_glob {
             return Err(format!(
-                "uprobe glob {target:?} matched 0 symbols in {binary_path:?}"
+                "uprobe glob {target:?} matched 0 symbols in {binary_path:?} (scanned .symtab={}, .dynsym={}, .gopclntab={})",
+                stats.symtab, stats.dynsym, stats.gopclntab
             ));
         }
         return Ok(None);
@@ -3769,512 +3520,6 @@ fn open_and_resolve_uprobe_offset(
         return Ok(None);
     };
     Ok(matches.first().map(|m| (file, m.offset)))
-}
-
-fn record_glob_match(
-    matches: &mut BTreeMap<u64, String>,
-    total_name_bytes: &mut usize,
-    foff: u64,
-    sym_name: &str,
-    target: &str,
-    binary_path: &Path,
-) -> Result<()> {
-    if sym_name.len() > MAX_UPROBE_GLOB_SINGLE_NAME_BYTES {
-        return Err(format!(
-            "uprobe glob {target:?} matched oversized symbol ({} bytes > {MAX_UPROBE_GLOB_SINGLE_NAME_BYTES}) in {binary_path:?}",
-            sym_name.len()
-        ));
-    }
-    match matches.get_mut(&foff) {
-        Some(existing) => {
-            if sym_name < existing.as_str() {
-                let new_total = total_name_bytes
-                    .saturating_sub(existing.len())
-                    .checked_add(sym_name.len())
-                    .ok_or_else(|| {
-                        format!(
-                            "uprobe glob {target:?} retained symbol names exceed {MAX_UPROBE_GLOB_NAME_BYTES} bytes in {binary_path:?}"
-                        )
-                    })?;
-                if new_total > MAX_UPROBE_GLOB_NAME_BYTES {
-                    return Err(format!(
-                        "uprobe glob {target:?} retained symbol names exceed {MAX_UPROBE_GLOB_NAME_BYTES} bytes in {binary_path:?}; narrow the pattern"
-                    ));
-                }
-                *total_name_bytes = new_total;
-                existing.clear();
-                existing.push_str(sym_name);
-            }
-        }
-        None => {
-            if matches.len() >= MAX_UPROBE_GLOB_MATCHES {
-                return Err(format!(
-                    "uprobe glob {target:?} matched more than {MAX_UPROBE_GLOB_MATCHES} symbols in {binary_path:?}; narrow the pattern"
-                ));
-            }
-            let new_total = total_name_bytes
-                .checked_add(sym_name.len())
-                .ok_or_else(|| {
-                    format!(
-                        "uprobe glob {target:?} retained symbol names exceed {MAX_UPROBE_GLOB_NAME_BYTES} bytes in {binary_path:?}"
-                    )
-                })?;
-            if new_total > MAX_UPROBE_GLOB_NAME_BYTES {
-                return Err(format!(
-                    "uprobe glob {target:?} retained symbol names exceed {MAX_UPROBE_GLOB_NAME_BYTES} bytes in {binary_path:?}; narrow the pattern"
-                ));
-            }
-            *total_name_bytes = new_total;
-            matches.insert(foff, sym_name.to_string());
-        }
-    }
-    Ok(())
-}
-
-fn resolve_elf_uprobe_matches(
-    file: &mut fs::File,
-    file_len: u64,
-    binary_path: &Path,
-    target: &str,
-    is_glob: bool,
-) -> Result<Vec<ResolvedUprobe>> {
-    if file_len < 64 {
-        return Err(format!("binary {binary_path:?} too small for ELF64 header"));
-    }
-
-    let ehdr = read_bounded_range(file, file_len, 0, 64, "ELF64 header")?;
-    if ehdr[0..4] != ELF_MAGIC || ehdr[4] != ELFCLASS64 || ehdr[5] != ELFDATA2LSB {
-        return Err(format!("{binary_path:?} is not a 64-bit little-endian ELF"));
-    }
-    let e_type = read_u16(&ehdr, 16);
-    if e_type != ET_EXEC && e_type != ET_DYN {
-        return Err(format!(
-            "{binary_path:?} has unsupported ELF type {e_type} (expected ET_EXEC or ET_DYN)"
-        ));
-    }
-    let e_phoff = read_u64(&ehdr, 32);
-    let e_shoff = read_u64(&ehdr, 40);
-    let e_phentsize = read_u16(&ehdr, 54) as usize;
-    let e_phnum = read_u16(&ehdr, 56) as usize;
-    let e_shentsize = read_u16(&ehdr, 58) as usize;
-    let e_shnum = read_u16(&ehdr, 60) as usize;
-    let e_shstrndx = read_u16(&ehdr, 62) as usize;
-
-    if e_phentsize < 56 || e_phnum == 0 || e_phnum > MAX_ELF_PHDRS {
-        return Err(format!(
-            "{binary_path:?} has invalid ELF64 program headers (entsize={e_phentsize}, num={e_phnum})"
-        ));
-    }
-    let ph_len = (e_phentsize as u64)
-        .checked_mul(e_phnum as u64)
-        .ok_or_else(|| format!("{binary_path:?} program header table size overflows"))?;
-    let ph_bytes = read_bounded_range(file, file_len, e_phoff, ph_len, "program headers")?;
-    let mut exec_loads: Vec<(u64, u64, u64)> = Vec::new();
-    for i in 0..e_phnum {
-        let base = i * e_phentsize;
-        let p_type = read_u32(&ph_bytes, base);
-        let p_flags = read_u32(&ph_bytes, base + 4);
-        if p_type == PT_LOAD && (p_flags & PF_X) != 0 {
-            let p_offset = read_u64(&ph_bytes, base + 8);
-            let p_vaddr = read_u64(&ph_bytes, base + 16);
-            let p_filesz = read_u64(&ph_bytes, base + 32);
-            if p_filesz > 0
-                && p_offset
-                    .checked_add(p_filesz)
-                    .is_some_and(|end| end <= file_len)
-            {
-                exec_loads.push((p_vaddr, p_offset, p_filesz));
-            }
-        }
-    }
-
-    if e_shoff == 0 || e_shentsize < 64 || e_shnum == 0 || e_shnum > MAX_ELF_SHDRS {
-        return Ok(Vec::new());
-    }
-    if e_shstrndx >= e_shnum {
-        return Err(format!(
-            "{binary_path:?} has out-of-range e_shstrndx {e_shstrndx} >= {e_shnum}"
-        ));
-    }
-    let sh_len = (e_shentsize as u64)
-        .checked_mul(e_shnum as u64)
-        .ok_or_else(|| format!("{binary_path:?} section header table size overflows"))?;
-    let sh_bytes = read_bounded_range(file, file_len, e_shoff, sh_len, "section headers")?;
-    let mut shdrs: Vec<(u32, u32, u64, u64, u64, u32, u64)> = Vec::with_capacity(e_shnum);
-    for i in 0..e_shnum {
-        let base = i * e_shentsize;
-        shdrs.push((
-            read_u32(&sh_bytes, base),      // sh_name
-            read_u32(&sh_bytes, base + 4),  // sh_type
-            read_u64(&sh_bytes, base + 16), // sh_addr
-            read_u64(&sh_bytes, base + 24), // sh_offset
-            read_u64(&sh_bytes, base + 32), // sh_size
-            read_u32(&sh_bytes, base + 40), // sh_link
-            read_u64(&sh_bytes, base + 56), // sh_entsize
-        ));
-    }
-
-    let (_, _, _, shstr_off, shstr_size, _, _) = shdrs[e_shstrndx];
-    let shstrtab = read_bounded_range(file, file_len, shstr_off, shstr_size, ".shstrtab")?;
-
-    let mut glob_matches: BTreeMap<u64, String> = BTreeMap::new();
-    let mut total_name_bytes = 0usize;
-
-    // 1. Scan ELF `.symtab` and `.dynsym` (executable STT_FUNC symbols only).
-    for &(_, sh_type, _, sh_offset, sh_size, sh_link, sh_entsize) in &shdrs {
-        if (sh_type != SHT_SYMTAB && sh_type != SHT_DYNSYM) || sh_size == 0 {
-            continue;
-        }
-        let entsize_u64 = if sh_entsize == 0 { 24 } else { sh_entsize };
-        let Ok(entsize) = usize::try_from(entsize_u64) else {
-            return Err(format!(
-                "{binary_path:?} has invalid symbol table stride {entsize_u64}"
-            ));
-        };
-        if entsize < 24 || entsize_u64 > sh_size || (sh_link as usize) >= shdrs.len() {
-            return Err(format!(
-                "{binary_path:?} has malformed symbol table header (entsize={entsize_u64}, size={sh_size}, link={sh_link})"
-            ));
-        }
-        let (_, _, _, str_off, str_size, _, _) = shdrs[sh_link as usize];
-        let sym_bytes = read_bounded_range(file, file_len, sh_offset, sh_size, "symtab")?;
-        let str_bytes = read_bounded_range(file, file_len, str_off, str_size, "strtab")?;
-        if is_glob {
-            collect_elf_glob_symbols(
-                &sym_bytes,
-                entsize,
-                &str_bytes,
-                target,
-                &exec_loads,
-                file_len,
-                binary_path,
-                &mut glob_matches,
-                &mut total_name_bytes,
-            )?;
-        } else if let Some(vaddr) = find_elf_symbol_vaddr(&sym_bytes, entsize, &str_bytes, target) {
-            if let Some(foff) = vaddr_to_file_offset(&exec_loads, file_len, vaddr) {
-                return Ok(vec![ResolvedUprobe {
-                    name: target.to_string(),
-                    offset: foff,
-                }]);
-            }
-            return Ok(Vec::new());
-        }
-    }
-
-    // 2. Scan Go `.gopclntab` (for stripped Go binaries such as etcd, or Go
-    //    binaries with both `.symtab` and `.gopclntab`).
-    let mut text_sec: Option<ElfSecRange> = None;
-    let mut pcln_sec: Option<ElfSecRange> = None;
-    let mut gomod_sec: Option<ElfSecRange> = None;
-    let mut relro_sec: Option<ElfSecRange> = None;
-    let mut noptr_sec: Option<ElfSecRange> = None;
-    let mut data_sec: Option<ElfSecRange> = None;
-    let mut rela_sec: Option<ElfSecRange> = None;
-    let mut has_interp = false;
-
-    for &(sh_name, sh_type, sh_addr, sh_offset, sh_size, _, _) in &shdrs {
-        let name = cstr_at(&shstrtab, sh_name as usize);
-        let sec = ElfSecRange {
-            addr: sh_addr,
-            off: sh_offset,
-            size: sh_size,
-        };
-        match name {
-            ".text" => text_sec = Some(sec),
-            ".gopclntab" | ".data.rel.ro.gopclntab" if sh_size >= 72 => pcln_sec = Some(sec),
-            ".go.module" => gomod_sec = Some(sec),
-            ".data.rel.ro" => relro_sec = Some(sec),
-            ".noptrdata" => noptr_sec = Some(sec),
-            ".data" => data_sec = Some(sec),
-            ".rela.dyn" if sh_type == SHT_RELA => rela_sec = Some(sec),
-            ".interp" => has_interp = true,
-            _ => {}
-        }
-    }
-
-    if let Some(pcln) = pcln_sec {
-        let pc_bytes = read_bounded_range(file, file_len, pcln.off, pcln.size, ".gopclntab")?;
-        if let Some(hdr) = parse_go_pcln_header(&pc_bytes) {
-            let mut text_base = hdr.text_start;
-            let mod_secs = [gomod_sec, relro_sec, noptr_sec, data_sec];
-            if text_base == 0
-                && let Some(rela) = rela_sec
-                && let Some(found) =
-                    find_go_moduledata_rela(file, file_len, &mod_secs, rela, pcln.addr, &hdr)?
-            {
-                text_base = found;
-            }
-            if text_base == 0 {
-                for sec in mod_secs.into_iter().flatten() {
-                    if let Some(found) =
-                        find_go_moduledata_raw(file, file_len, sec, pcln.addr, &hdr)?
-                    {
-                        text_base = found;
-                        break;
-                    }
-                }
-            }
-            if text_base == 0 {
-                if !has_interp
-                    && let Some(text) = text_sec
-                {
-                    text_base = text.addr;
-                } else {
-                    return Err(format!(
-                        "{binary_path:?}: stripped externally linked Go PIE has zero textStart and no recoverable runtime.moduledata text base"
-                    ));
-                }
-            }
-
-            if is_glob {
-                collect_gopclntab_glob_symbols(
-                    &pc_bytes,
-                    text_base,
-                    target,
-                    &exec_loads,
-                    file_len,
-                    binary_path,
-                    &mut glob_matches,
-                    &mut total_name_bytes,
-                )?;
-            } else if let Some(vaddr) = find_gopclntab_symbol_vaddr(&pc_bytes, text_base, target) {
-                if let Some(foff) = vaddr_to_file_offset(&exec_loads, file_len, vaddr) {
-                    return Ok(vec![ResolvedUprobe {
-                        name: target.to_string(),
-                        offset: foff,
-                    }]);
-                }
-                return Ok(Vec::new());
-            }
-        }
-    }
-
-    if !is_glob {
-        return Ok(Vec::new());
-    }
-
-    let mut out: Vec<ResolvedUprobe> = glob_matches
-        .into_iter()
-        .map(|(offset, name)| ResolvedUprobe { name, offset })
-        .collect();
-    out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.offset.cmp(&b.offset)));
-    Ok(out)
-}
-
-fn vaddr_to_file_offset(
-    exec_loads: &[(u64, u64, u64)],
-    file_len: u64,
-    vaddr: u64,
-) -> Option<u64> {
-    for &(p_vaddr, p_offset, p_filesz) in exec_loads {
-        if let Some(rel) = vaddr.checked_sub(p_vaddr)
-            && rel < p_filesz
-            && let Some(foff) = p_offset.checked_add(rel)
-            && foff < file_len
-            && uprobe_offset_aligned(foff)
-        {
-            return Some(foff);
-        }
-    }
-    None
-}
-
-fn find_elf_symbol_vaddr(
-    sym_bytes: &[u8],
-    entsize: usize,
-    str_bytes: &[u8],
-    target: &str,
-) -> Option<u64> {
-    if entsize < 24 {
-        return None;
-    }
-    let mut off = 0usize;
-    while let Some(end) = off.checked_add(24) {
-        if end > sym_bytes.len() {
-            break;
-        }
-        let st_name = read_u32(sym_bytes, off) as usize;
-        let st_info = sym_bytes[off + 4];
-        let st_shndx = read_u16(sym_bytes, off + 6);
-        let st_value = read_u64(sym_bytes, off + 8);
-        let sym_type = st_info & 0x0f;
-        if st_shndx != 0
-            && st_value != 0
-            && sym_type == STT_FUNC
-            && cstr_at(str_bytes, st_name) == target
-        {
-            return Some(st_value);
-        }
-        let Some(next) = off.checked_add(entsize) else {
-            break;
-        };
-        off = next;
-    }
-    None
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "ELF glob scan threads symbol/string tables, executable load ranges, and match map"
-)]
-fn collect_elf_glob_symbols(
-    sym_bytes: &[u8],
-    entsize: usize,
-    str_bytes: &[u8],
-    pattern: &str,
-    exec_loads: &[(u64, u64, u64)],
-    file_len: u64,
-    binary_path: &Path,
-    matches: &mut BTreeMap<u64, String>,
-    total_name_bytes: &mut usize,
-) -> Result<()> {
-    if entsize < 24 {
-        return Ok(());
-    }
-    let mut off = 0usize;
-    while let Some(end) = off.checked_add(24) {
-        if end > sym_bytes.len() {
-            break;
-        }
-        let st_name = read_u32(sym_bytes, off) as usize;
-        let st_info = sym_bytes[off + 4];
-        let st_shndx = read_u16(sym_bytes, off + 6);
-        let st_value = read_u64(sym_bytes, off + 8);
-        let sym_type = st_info & 0x0f;
-        if st_shndx != 0 && st_value != 0 && sym_type == STT_FUNC {
-            let name = cstr_at(str_bytes, st_name);
-            if !name.is_empty()
-                && uprobe_glob_match(pattern, name)
-                && let Some(foff) = vaddr_to_file_offset(exec_loads, file_len, st_value)
-            {
-                record_glob_match(matches, total_name_bytes, foff, name, pattern, binary_path)?;
-            }
-        }
-        let Some(next) = off.checked_add(entsize) else {
-            break;
-        };
-        off = next;
-    }
-    Ok(())
-}
-
-#[allow(
-    clippy::too_many_arguments,
-    reason = "gopclntab glob scan threads table bytes, text base, executable load ranges, and match map"
-)]
-fn collect_gopclntab_glob_symbols(
-    pc: &[u8],
-    text_base: u64,
-    pattern: &str,
-    exec_loads: &[(u64, u64, u64)],
-    file_len: u64,
-    binary_path: &Path,
-    matches: &mut BTreeMap<u64, String>,
-    total_name_bytes: &mut usize,
-) -> Result<()> {
-    let Some(hdr) = parse_go_pcln_header(pc) else {
-        return Ok(());
-    };
-    if text_base == 0 {
-        return Ok(());
-    }
-    let Ok(nfunc) = usize::try_from(hdr.nfunc) else {
-        return Ok(());
-    };
-    let Ok(funcname_off) = usize::try_from(hdr.funcname_off) else {
-        return Ok(());
-    };
-    let Ok(pcln_off) = usize::try_from(hdr.pcln_off) else {
-        return Ok(());
-    };
-    if funcname_off >= pc.len() || pcln_off >= pc.len() {
-        return Ok(());
-    }
-    let Some(ftab_bytes) = nfunc.checked_mul(8) else {
-        return Ok(());
-    };
-    if pcln_off.checked_add(ftab_bytes).is_none_or(|e| e > pc.len()) {
-        return Ok(());
-    }
-    for i in 0..nfunc {
-        let idx = pcln_off + i * 8;
-        let entry_off = read_u32(pc, idx) as u64;
-        let func_off = read_u32(pc, idx + 4) as usize;
-        let Some(name_field_off) = pcln_off.checked_add(func_off).and_then(|o| o.checked_add(4))
-        else {
-            continue;
-        };
-        if name_field_off
-            .checked_add(4)
-            .is_none_or(|e| e > pc.len())
-        {
-            continue;
-        }
-        let name_off = i32::from_le_bytes([
-            pc[name_field_off],
-            pc[name_field_off + 1],
-            pc[name_field_off + 2],
-            pc[name_field_off + 3],
-        ]);
-        if name_off < 0 {
-            continue;
-        }
-        let Some(str_pos) = funcname_off.checked_add(name_off as usize) else {
-            continue;
-        };
-        if str_pos < pc.len() {
-            let name = cstr_at(pc, str_pos);
-            if !name.is_empty()
-                && uprobe_glob_match(pattern, name)
-                && let Some(vaddr) = text_base.checked_add(entry_off)
-                && let Some(foff) = vaddr_to_file_offset(exec_loads, file_len, vaddr)
-            {
-                record_glob_match(matches, total_name_bytes, foff, name, pattern, binary_path)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn find_gopclntab_symbol_vaddr(pc: &[u8], text_base: u64, target: &str) -> Option<u64> {
-    let hdr = parse_go_pcln_header(pc)?;
-    if text_base == 0 {
-        return None;
-    }
-    let nfunc = usize::try_from(hdr.nfunc).ok()?;
-    let funcname_off = usize::try_from(hdr.funcname_off).ok()?;
-    let pcln_off = usize::try_from(hdr.pcln_off).ok()?;
-    if funcname_off >= pc.len() || pcln_off >= pc.len() {
-        return None;
-    }
-    let ftab_bytes = nfunc.checked_mul(8)?;
-    if pcln_off.checked_add(ftab_bytes)? > pc.len() {
-        return None;
-    }
-    for i in 0..nfunc {
-        let idx = pcln_off + i * 8;
-        let entry_off = read_u32(pc, idx) as u64;
-        let func_off = read_u32(pc, idx + 4) as usize;
-        let name_field_off = pcln_off.checked_add(func_off)?.checked_add(4)?;
-        if name_field_off.checked_add(4)? > pc.len() {
-            continue;
-        }
-        let name_off = i32::from_le_bytes([
-            pc[name_field_off],
-            pc[name_field_off + 1],
-            pc[name_field_off + 2],
-            pc[name_field_off + 3],
-        ]);
-        if name_off < 0 {
-            continue;
-        }
-        let str_pos = funcname_off.checked_add(name_off as usize)?;
-        if str_pos < pc.len() && cstr_at(pc, str_pos) == target {
-            return text_base.checked_add(entry_off);
-        }
-    }
-    None
 }
 
 // ---------------------------------------------------------------------------
@@ -6276,86 +5521,15 @@ mod tests {
         );
         assert_eq!(parse_section_attach("uprobe/./app:sym"), None);
         assert_eq!(parse_section_attach("uprobe/../app:sym"), None);
-        assert_eq!(parse_section_attach("uprobe/:sym"), None);
+        assert_eq!(
+            parse_section_attach("uprobe/:sym"),
+            Some(AttachKind::Uprobe {
+                path: "",
+                target: "sym",
+            })
+        );
+        assert_eq!(parse_section_attach("uprobe//:sym"), None);
         assert_eq!(parse_section_attach("uprobe//bin/app:"), None);
-
-        // Synthetic Go 1.20+ `.gopclntab` with one function.
-        let func_name = b"go.etcd.io/etcd/server/v3/wal.(*WAL).Save\0";
-        let funcname_off = 72u64;
-        let pcln_off = (72 + func_name.len() + 7) & !7;
-        let mut pc = vec![0u8; pcln_off + 16 + 8];
-        pc[0..4].copy_from_slice(&GO_PCLN_MAGIC_120.to_le_bytes());
-        pc[7] = 8; // ptr_size
-        pc[8..16].copy_from_slice(&1u64.to_le_bytes()); // nfunc
-        pc[24..32].copy_from_slice(&0x401000u64.to_le_bytes()); // textStart
-        pc[32..40].copy_from_slice(&funcname_off.to_le_bytes());
-        pc[64..72].copy_from_slice(&(pcln_off as u64).to_le_bytes());
-        pc[72..72 + func_name.len()].copy_from_slice(func_name);
-        // ftab[0]: entryOff = 0x1200, funcOff = 16
-        pc[pcln_off..pcln_off + 4].copy_from_slice(&0x1200u32.to_le_bytes());
-        pc[pcln_off + 4..pcln_off + 8].copy_from_slice(&16u32.to_le_bytes());
-        // _func at pcln_off + 16: entryOff=0x1200, nameOff=0
-        pc[pcln_off + 16..pcln_off + 20].copy_from_slice(&0x1200u32.to_le_bytes());
-        pc[pcln_off + 20..pcln_off + 24].copy_from_slice(&0i32.to_le_bytes());
-
-        let vaddr = find_gopclntab_symbol_vaddr(
-            &pc,
-            0x401000,
-            "go.etcd.io/etcd/server/v3/wal.(*WAL).Save",
-        );
-        assert_eq!(vaddr, Some(0x402200));
-        assert_eq!(
-            vaddr_to_file_offset(&[(0x401000, 0x1000, 0x20000)], 0x30000, 0x402200),
-            Some(0x2200)
-        );
-        // Out-of-file offset must be rejected even if p_filesz covers it.
-        assert_eq!(
-            vaddr_to_file_offset(&[(0x401000, 0x1000, 0x20000)], 0x2000, 0x402200),
-            None
-        );
-
-        // Malformed .gopclntab fails closed to None.
-        let mut bad_magic = pc.clone();
-        bad_magic[0..4].copy_from_slice(&0xdead_beefu32.to_le_bytes());
-        assert_eq!(
-            find_gopclntab_symbol_vaddr(&bad_magic, 0x401000, "x"),
-            None
-        );
-        assert_eq!(find_gopclntab_symbol_vaddr(&pc[..16], 0x401000, "x"), None);
-        let mut huge_nfunc = pc.clone();
-        huge_nfunc[8..16].copy_from_slice(&u64::MAX.to_le_bytes());
-        assert_eq!(
-            find_gopclntab_symbol_vaddr(&huge_nfunc, 0x401000, "x"),
-            None
-        );
-
-        // ELF .symtab symbol resolution requires STT_FUNC and rejects STT_NOTYPE data labels.
-        let mut strtab = Vec::new();
-        strtab.push(0);
-        let fn_name_off = strtab.len() as u32;
-        strtab.extend_from_slice(b"uprobe_stage_one\0");
-        let data_name_off = strtab.len() as u32;
-        strtab.extend_from_slice(b"data_label\0");
-        let mut symtab = vec![0u8; 72];
-        // Entry 1: defined STT_FUNC at vaddr 0x401234.
-        symtab[24..28].copy_from_slice(&fn_name_off.to_le_bytes());
-        symtab[28] = (1 << 4) | STT_FUNC;
-        symtab[30..32].copy_from_slice(&1u16.to_le_bytes());
-        symtab[32..40].copy_from_slice(&0x401234u64.to_le_bytes());
-        // Entry 2: defined STT_NOTYPE (must NOT match).
-        symtab[48..52].copy_from_slice(&data_name_off.to_le_bytes());
-        symtab[52] = 1 << 4;
-        symtab[54..56].copy_from_slice(&2u16.to_le_bytes());
-        symtab[56..64].copy_from_slice(&0x600000u64.to_le_bytes());
-        assert_eq!(
-            find_elf_symbol_vaddr(&symtab, 24, &strtab, "uprobe_stage_one"),
-            Some(0x401234)
-        );
-        assert_eq!(find_elf_symbol_vaddr(&symtab, 24, &strtab, "data_label"), None);
-        assert_eq!(
-            find_elf_symbol_vaddr(&symtab, 24, &strtab, "missing_symbol"),
-            None
-        );
 
         // Missing binary returns Ok(None); out-of-file 0x offset and truncated ELF fail closed.
         assert!(
@@ -6676,6 +5850,7 @@ mod tests {
             &elf,
             &btf,
             "/",
+            None,
             true,
             &mut guards,
             &mut attached,
@@ -6683,6 +5858,24 @@ mod tests {
         )
         .expect_err("swcount_active must reject uprobes");
         assert!(err.contains("swcount"), "unexpected error: {err}");
+
+        // Empty-path uprobe (`uprobe/:main.main`) parses cleanly for default
+        // job-binary targeting, while slashes-only (`uprobe//:foo`) is rejected.
+        assert_eq!(
+            parse_section_attach("uprobe/:main.main"),
+            Some(AttachKind::Uprobe {
+                path: "",
+                target: "main.main",
+            })
+        );
+        assert_eq!(
+            parse_section_attach("uretprobe/:handle_req"),
+            Some(AttachKind::Uretprobe {
+                path: "",
+                target: "handle_req",
+            })
+        );
+        assert_eq!(parse_section_attach("uprobe//:foo"), None);
     }
 
     #[test]
@@ -6819,21 +6012,26 @@ mod tests {
         assert_eq!(
             matched,
             vec![
-                ResolvedUprobe {
+                ResolvedSymbol {
                     name: "sqlite3PagerBegin".into(),
                     offset: 0x1010,
+                    source: SymbolSource::Symtab,
                 },
-                ResolvedUprobe {
+                ResolvedSymbol {
                     name: "sqlite3PagerWrite".into(),
                     offset: 0x1040,
+                    source: SymbolSource::Symtab,
                 },
             ]
         );
 
-        // Zero-match glob must fail closed.
+        // Zero-match glob must fail closed and report scanned table counts.
         let err = open_and_resolve_uprobes(&tmp, "nonexistent_*")
             .expect_err("zero-match glob must fail closed");
-        assert!(err.contains("matched 0 symbols"), "unexpected error: {err}");
+        assert!(
+            err.contains("matched 0 symbols") && err.contains(".symtab=4"),
+            "unexpected zero-match diagnostic: {err}"
+        );
 
         // Over-cap glob (> MAX_UPROBE_GLOB_MATCHES) must fail closed.
         let many_names: Vec<String> = (0..=MAX_UPROBE_GLOB_MATCHES)

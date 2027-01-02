@@ -47,13 +47,78 @@ pub enum EbpfSpec {
 
 impl EbpfSpec {
     /// Builds a declarative eBPF program attaching a userspace entry `uprobe`
-    /// to each symbol in `symbols` inside `path`. Each probe defaults its
-    /// name to the full trapped symbol name.
+    /// to each symbol or glob in `symbols` inside `path`. When `path` is empty,
+    /// `falsim-init` targets the node's own spawned executable. Each probe
+    /// defaults its name to the full trapped (or glob-resolved) symbol name.
     pub fn uprobes(
         path: impl Into<String>,
         symbols: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
         Self::Program(EbpfProgram::uprobes(path, symbols))
+    }
+
+    /// Builds a declarative eBPF program attaching a userspace entry `uprobe`
+    /// to each symbol or glob in `symbols` on the node's own spawned executable
+    /// (`path = ""`), without repeating the binary path.
+    pub fn uprobes_self(symbols: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::Program(EbpfProgram::uprobes_self(symbols))
+    }
+
+    /// Returns the probe names (or glob patterns) recorded by every `Uprobe`
+    /// and `Uretprobe` hook in this spec, for automatic `trigger_probes`
+    /// registration.
+    pub fn uprobe_probe_names(&self) -> Vec<String> {
+        let Self::Program(prog) = self else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for hook in &prog.hooks {
+            if !matches!(
+                hook.attach,
+                EbpfAttach::Uprobe { .. } | EbpfAttach::Uretprobe { .. }
+            ) {
+                continue;
+            }
+            let default_name = hook.attach.default_probe_name();
+            collect_stmt_probe_names(&hook.ops, default_name, &mut out);
+        }
+        out
+    }
+}
+
+fn collect_stmt_probe_names(stmts: &[EbpfStmt], default_name: &str, out: &mut Vec<String>) {
+    for stmt in stmts {
+        match stmt {
+            EbpfStmt::Probe { name } => {
+                let effective = if name.is_empty() { default_name } else { name };
+                if !effective.is_empty() && !out.iter().any(|existing| existing == effective) {
+                    out.push(effective.to_string());
+                }
+            }
+            EbpfStmt::When {
+                then_ops, else_ops, ..
+            } => {
+                collect_stmt_probe_names(then_ops, default_name, out);
+                collect_stmt_probe_names(else_ops, default_name, out);
+            }
+            _ => {}
+        }
+    }
+}
+
+impl From<EbpfProgram> for EbpfSpec {
+    fn from(program: EbpfProgram) -> Self {
+        Self::Program(program)
+    }
+}
+
+impl From<EbpfHook> for EbpfSpec {
+    fn from(hook: EbpfHook) -> Self {
+        Self::Program(EbpfProgram {
+            name: None,
+            track_procs: Vec::new(),
+            hooks: vec![hook],
+        })
     }
 }
 
@@ -73,9 +138,48 @@ pub struct EbpfProgram {
 }
 
 impl EbpfProgram {
-    /// Builds a program attaching a userspace entry `uprobe` to each symbol in
-    /// `symbols` inside `path`, defaulting each probe name to the full trapped
-    /// symbol name.
+    /// Creates an empty declarative eBPF program builder.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Sets the diagnostic name of this eBPF program.
+    pub fn name(mut self, name: impl Into<String>) -> Self {
+        self.name = Some(name.into());
+        self
+    }
+
+    /// Tracks a process basename (`comm`, <= 15 bytes) by TGID across `exec`
+    /// and thread renames.
+    pub fn track_proc(mut self, comm: impl Into<String>) -> Self {
+        let comm = comm.into();
+        if !self.track_procs.contains(&comm) {
+            self.track_procs.push(comm);
+        }
+        self
+    }
+
+    /// Appends a hook to this program.
+    pub fn hook(mut self, hook: EbpfHook) -> Self {
+        self.hooks.push(hook);
+        self
+    }
+
+    /// Appends multiple hooks to this program.
+    pub fn hooks(mut self, hooks: impl IntoIterator<Item = EbpfHook>) -> Self {
+        self.hooks.extend(hooks);
+        self
+    }
+
+    /// Converts this program into an [`EbpfSpec::Program`].
+    pub fn into_spec(self) -> EbpfSpec {
+        EbpfSpec::Program(self)
+    }
+
+    /// Builds a program attaching a userspace entry `uprobe` to each symbol or
+    /// glob in `symbols` inside `path` (or the node's own executable when
+    /// `path` is empty), defaulting each probe name to the full trapped symbol
+    /// name.
     pub fn uprobes(
         path: impl Into<String>,
         symbols: impl IntoIterator<Item = impl Into<String>>,
@@ -90,6 +194,12 @@ impl EbpfProgram {
             track_procs: Vec::new(),
             hooks,
         }
+    }
+
+    /// Builds a program attaching a userspace entry `uprobe` to each symbol or
+    /// glob in `symbols` on the node's own spawned executable (`path = ""`).
+    pub fn uprobes_self(symbols: impl IntoIterator<Item = impl Into<String>>) -> Self {
+        Self::uprobes(String::new(), symbols)
     }
 }
 
@@ -117,8 +227,39 @@ pub struct EbpfHook {
 }
 
 impl EbpfHook {
+    /// Creates a kernel `fentry/<func>` hook recording a probe named after `func`.
+    pub fn fentry(func: impl Into<String>) -> Self {
+        let func = func.into();
+        Self {
+            attach: EbpfAttach::Fentry { func: func.clone() },
+            filter: None,
+            ops: vec![EbpfStmt::Probe { name: func }],
+        }
+    }
+
+    /// Creates a kernel `fexit/<func>` hook recording a probe named after `func`.
+    pub fn fexit(func: impl Into<String>) -> Self {
+        let func = func.into();
+        Self {
+            attach: EbpfAttach::Fexit { func: func.clone() },
+            filter: None,
+            ops: vec![EbpfStmt::Probe { name: func }],
+        }
+    }
+
+    /// Creates a kernel `raw_tp/<name>` hook recording a probe named after `name`.
+    pub fn raw_tp(name: impl Into<String>) -> Self {
+        let name = name.into();
+        Self {
+            attach: EbpfAttach::RawTp { name: name.clone() },
+            filter: None,
+            ops: vec![EbpfStmt::Probe { name }],
+        }
+    }
+
     /// Creates a userspace entry `uprobe` hook that records a probe named after
-    /// the trapped `symbol`.
+    /// the trapped `symbol`. When `path` is empty, targets the node's own
+    /// spawned executable.
     pub fn uprobe(path: impl Into<String>, symbol: impl Into<String>) -> Self {
         let symbol = symbol.into();
         Self {
@@ -131,8 +272,15 @@ impl EbpfHook {
         }
     }
 
+    /// Creates a userspace entry `uprobe` hook on the node's own spawned
+    /// executable (`path = ""`), recording a probe named after `symbol`.
+    pub fn uprobe_self(symbol: impl Into<String>) -> Self {
+        Self::uprobe(String::new(), symbol)
+    }
+
     /// Creates a userspace return `uretprobe` hook that records a probe named
-    /// after the trapped `symbol`.
+    /// after the trapped `symbol`. When `path` is empty, targets the node's
+    /// own spawned executable.
     pub fn uretprobe(path: impl Into<String>, symbol: impl Into<String>) -> Self {
         let symbol = symbol.into();
         Self {
@@ -143,6 +291,68 @@ impl EbpfHook {
             filter: None,
             ops: vec![EbpfStmt::Probe { name: symbol }],
         }
+    }
+
+    /// Creates a userspace return `uretprobe` hook on the node's own spawned
+    /// executable (`path = ""`), recording a probe named after `symbol`.
+    pub fn uretprobe_self(symbol: impl Into<String>) -> Self {
+        Self::uretprobe(String::new(), symbol)
+    }
+
+    /// Sets or combines (with logical AND) an entry filter predicate on this hook.
+    pub fn filter(mut self, cond: EbpfCond) -> Self {
+        self.filter = Some(match self.filter.take() {
+            None => cond,
+            Some(EbpfCond::And { mut conds }) => {
+                conds.push(cond);
+                EbpfCond::And { conds }
+            }
+            Some(existing) => EbpfCond::And {
+                conds: vec![existing, cond],
+            },
+        });
+        self
+    }
+
+    /// Filters this hook to a tracked process basename (`proc == name`).
+    pub fn where_proc(self, name: impl Into<String>) -> Self {
+        self.filter(EbpfCond::ProcEq { name: name.into() })
+    }
+
+    /// Filters this hook to threads whose `comm` equals `name`.
+    pub fn where_comm(self, name: impl Into<String>) -> Self {
+        self.filter(EbpfCond::CommEq { name: name.into() })
+    }
+
+    /// Replaces this hook's statements with `ops`.
+    pub fn do_ops(mut self, ops: impl IntoIterator<Item = EbpfStmt>) -> Self {
+        self.ops = ops.into_iter().collect();
+        self
+    }
+
+    /// Appends one statement to this hook's action list.
+    pub fn also(mut self, stmt: EbpfStmt) -> Self {
+        self.ops.push(stmt);
+        self
+    }
+
+    /// Replaces this hook's action with a single named probe (`bpf_falsim_probe`).
+    pub fn probe(self, name: impl Into<String>) -> Self {
+        self.do_ops([EbpfStmt::Probe { name: name.into() }])
+    }
+
+    /// Replaces this hook's action with a fatal invariant failure (`bpf_falsim_fail`).
+    pub fn fail(self, id: impl Into<String>, msg: impl Into<String>) -> Self {
+        self.do_ops([EbpfStmt::Fail {
+            id: id.into(),
+            msg: msg.into(),
+            args: Vec::new(),
+        }])
+    }
+
+    /// Appends a synchronous deterministic schedule point (`bpf_falsim_point`).
+    pub fn point(self) -> Self {
+        self.also(EbpfStmt::Point)
     }
 }
 
@@ -157,18 +367,29 @@ pub enum EbpfAttach {
     /// Raw kernel tracepoint (`raw_tp/<name>`).
     RawTp { name: String },
     /// Userspace function entry probe (`uprobe/<path>:<symbol>`).
+    /// When `path` is empty or omitted, `falsim-init` targets the node's own
+    /// spawned executable (`job.program` or `argv[0]` resolved on `PATH`).
     /// `symbol` may be an exact ELF `.symtab`/`.dynsym` symbol name, a Go
     /// `.gopclntab` function name, a wildcard glob pattern (`*`, `?`, e.g.
     /// `sqlite3Pager*` or `*/wal.(*WAL).*`), or a `0x`-prefixed file offset.
     /// Glob patterns expand deterministically over all matching executable
     /// symbols (failing closed on zero matches or exceeding the match limit),
     /// recording each matched symbol's own resolved name by default.
-    Uprobe { path: String, symbol: String },
+    Uprobe {
+        #[serde(default)]
+        path: String,
+        symbol: String,
+    },
     /// Userspace function return probe (`uretprobe/<path>:<symbol>`).
-    /// Supports exact symbols, wildcard globs, and `0x` file offsets. Avoid on
-    /// Go binaries where goroutine stack growth conflicts with return
-    /// trampolines; use [`EbpfAttach::Uprobe`] instead.
-    Uretprobe { path: String, symbol: String },
+    /// Supports omitted/empty `path` (node's own executable), exact symbols,
+    /// wildcard globs, and `0x` file offsets. Avoid on Go binaries where
+    /// goroutine stack growth conflicts with return trampolines; use
+    /// [`EbpfAttach::Uprobe`] instead.
+    Uretprobe {
+        #[serde(default)]
+        path: String,
+        symbol: String,
+    },
 }
 
 impl EbpfAttach {

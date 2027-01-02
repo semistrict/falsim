@@ -113,6 +113,7 @@ fn explore_record_failure_replays_post_warmup_buggify_lineage() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
@@ -313,6 +314,7 @@ fn explore_guided_grows_corpus_from_uninstrumented_syscall_coverage() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![
             mk_node("n1", "10.0.0.1", "driver"),
@@ -528,6 +530,7 @@ fn explore_semantic_state_pairs_per_branch_max_probes_and_persistent_corpus() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![
             mk_node("n0", "10.0.0.1", "1"),
@@ -708,6 +711,7 @@ fn explore_sched_fuzz_catches_hidden_concurrency_races_and_replays_bit_for_bit()
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "driver".into(),
@@ -950,6 +954,7 @@ fn probe_triggered_explore_hits_narrow_window_and_replays_deterministically() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![
             NodeSpecFile {
@@ -1159,6 +1164,7 @@ fn ebpf_kfunc_explore_trigger_probes_and_fail() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
@@ -1460,6 +1466,7 @@ fn declarative_ebpf_explore_and_cli_flag() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: vec![falsim_trace::ebpf::EbpfSpec::Program(
             falsim_trace::ebpf::EbpfProgram {
                 name: Some("spec-fexit".into()),
@@ -1764,6 +1771,7 @@ fn explore_dispatches_guest_control_and_falsim_test_runs_fork_suite() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![
             mk_sh_node(
@@ -1841,6 +1849,7 @@ fn explore_dispatches_guest_control_and_falsim_test_runs_fork_suite() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![mk_sh_node(
             "driver",

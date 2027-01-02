@@ -210,6 +210,11 @@ fn parse_compose_str_with_profiles(
         );
     }
 
+    let mut cluster_ebpf = x_cluster.ebpf;
+    if let Some(uprobes) = x_cluster.uprobes {
+        cluster_ebpf.extend(uprobes.into_ebpf_specs()?);
+    }
+
     Ok(ClusterSpecFile {
         name: cluster_name,
         mem_mib: x_cluster.mem_mib,
@@ -225,7 +230,8 @@ fn parse_compose_str_with_profiles(
         corpus_in: x_cluster.corpus_in,
         corpus_out: x_cluster.corpus_out,
         trigger_probes: x_cluster.trigger_probes,
-        ebpf: x_cluster.ebpf,
+        trigger_uprobes: x_cluster.trigger_uprobes,
+        ebpf: cluster_ebpf,
         nodes,
     })
 }
@@ -344,7 +350,51 @@ struct ComposeClusterFalsim {
     #[serde(default)]
     trigger_probes: Vec<String>,
     #[serde(default)]
+    trigger_uprobes: bool,
+    #[serde(default)]
     ebpf: Vec<EbpfSpec>,
+    #[serde(default)]
+    uprobes: Option<ComposeUprobes>,
+}
+
+/// Compact YAML shorthand for attaching entry uprobes in `x-falsim.uprobes`.
+///
+/// Supports either:
+/// - a list of symbols/globs on the service's own executable:
+///   `uprobes: ["*/wal.(*WAL).Save*", "runtime.gcStart*"]`
+/// - a mapping from binary/shared-library path to symbol/glob list:
+///   `uprobes: { "/usr/lib/libsqlite3.so.0": ["sqlite3_step", "sqlite3_close*"] }`
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum ComposeUprobes {
+    SelfBinary(Vec<String>),
+    ByPath(BTreeMap<String, Vec<String>>),
+}
+
+impl ComposeUprobes {
+    fn into_ebpf_specs(self) -> Result<Vec<EbpfSpec>> {
+        match self {
+            Self::SelfBinary(symbols) => {
+                if symbols.is_empty() {
+                    bail!("x-falsim.uprobes list must not be empty");
+                }
+                Ok(vec![EbpfSpec::uprobes_self(symbols)])
+            }
+            Self::ByPath(by_path) => {
+                if by_path.is_empty() {
+                    bail!("x-falsim.uprobes mapping must not be empty");
+                }
+                let mut out = Vec::with_capacity(by_path.len());
+                for (path, symbols) in by_path {
+                    if symbols.is_empty() {
+                        bail!("x-falsim.uprobes[{path:?}] must not be empty");
+                    }
+                    out.push(EbpfSpec::uprobes(path, symbols));
+                }
+                Ok(out)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -451,6 +501,8 @@ struct ComposeNodeFalsim {
     mounts: Vec<SourceMount>,
     #[serde(default)]
     ebpf: Vec<EbpfSpec>,
+    #[serde(default)]
+    uprobes: Option<ComposeUprobes>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -832,7 +884,17 @@ fn convert_service(
         mounts,
         aliases,
         extra_hosts,
-        ebpf: x.map(|xr| xr.ebpf.clone()).unwrap_or_default(),
+        ebpf: {
+            let mut specs = x.map(|xr| xr.ebpf.clone()).unwrap_or_default();
+            if let Some(uprobes) = x.and_then(|xr| xr.uprobes.clone()) {
+                specs.extend(
+                    uprobes
+                        .into_ebpf_specs()
+                        .with_context(|| format!("service {name:?}"))?,
+                );
+            }
+            specs
+        },
     })
 }
 

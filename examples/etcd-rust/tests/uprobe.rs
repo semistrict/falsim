@@ -14,12 +14,9 @@ use std::time::Duration;
 use anyhow::{Result, ensure};
 use etcd_rust::client::EtcdClient;
 use etcd_rust::cluster::{self, ETCD_NODES};
-use falsim_test::ebpf::{EbpfAttach, EbpfHook, EbpfProgram, EbpfSpec, EbpfStmt};
-use falsim_test::spec::FaultSpecFile;
-use falsim_test::{Explore, Replay, Suite, sdk, sim};
+use falsim_test::ebpf::{EbpfHook, EbpfProgram};
+use falsim_test::{Explore, Fault, Replay, Suite, sdk, sim};
 use tokio::time::Instant;
-
-const ETCD_BIN: &str = "/usr/local/bin/etcd";
 
 const WAL_SAVE_SYM: &str = "go.etcd.io/etcd/server/v3/wal.(*WAL).Save";
 const APPLY_NORMAL_SYM: &str = "go.etcd.io/etcd/server/v3/etcdserver.(*EtcdServer).applyEntryNormal";
@@ -46,14 +43,14 @@ fn uprobe_suite() -> Suite {
     // Drop the unused reply-proxy node so only etcd1..3 and driver boot.
     spec.nodes.retain(|n| n.name != "proxy");
 
-    // Each glob expands deterministically in `falsim-init` over etcd's
-    // `.gopclntab`, recording each matched symbol's own resolved name.
-    let ebpf = EbpfSpec::uprobes(ETCD_BIN, ETCD_UPROBE_GLOBS);
+    // Each glob expands deterministically in `falsim-init` over each node's own
+    // `etcd` binary (`.gopclntab`) without repeating the binary path, and
+    // `trigger_uprobes()` registers all uprobe hooks as guided trigger probes.
     let explore = Explore::new(10)
         .from_checkpoint()
         .nemesis()
         .sample_ms(25)
-        .trigger_probes(ETCD_UPROBE_GLOBS)
+        .trigger_uprobes()
         .check_coverage(|report| {
             for expected in EXPECTED_RESOLVED_PROBES {
                 ensure!(
@@ -73,17 +70,13 @@ fn uprobe_suite() -> Suite {
             Ok(())
         });
 
-    let mut suite = Suite::new(spec)
+    Suite::new(spec)
         .test_node("driver")
         .seed(42)
         .timeout_ms(60_000)
         .wall_timeout_ms(180_000)
-        .explore(explore);
-
-    for node in ETCD_NODES {
-        suite = suite.node_ebpf(node, ebpf.clone());
-    }
-    suite
+        .uprobes_on(ETCD_NODES, ETCD_UPROBE_GLOBS)
+        .explore(explore)
 }
 
 #[falsim_test::test(uprobe_suite())]
@@ -131,56 +124,37 @@ fn surgical_wal_fault_suite() -> Suite {
     let mut spec = cluster::spec("uprobe-wal-fault");
     spec.nodes.retain(|n| n.name != "proxy");
 
-    // Scope the WAL uprobe exclusively to `etcd1` so `after_probe` schedules
-    // faults at the committed slice end of `etcd1`'s `(*WAL).Save` bucket
-    // crossings (1, 2, 4, ...):
+    // Attach the WAL uprobe across all three etcd nodes, while scoping each
+    // one-shot (`once()`) `after_probe` fault specifically to `etcd1`'s first
+    // `(*WAL).Save` crossing (`on_node("etcd1")`):
     // 1. Stall `etcd1`'s disk for 100 ms.
     // 2. Crash `etcd2` and restart it 600 ms later while `etcd1` + `etcd3`
     //    maintain Raft quorum.
-    spec.faults = vec![
-        FaultSpecFile {
-            after_signal: None,
-            after_probe: Some(WAL_SAVE_SYM.into()),
-            at_ms: 0,
-            kind: "stall_disk".into(),
-            groups: Vec::new(),
-            blocked: Vec::new(),
-            node: Some("etcd1".into()),
-            until_ms: Some(100),
-            io_error_ppm: None,
-        },
-        FaultSpecFile {
-            after_signal: None,
-            after_probe: Some(WAL_SAVE_SYM.into()),
-            at_ms: 0,
-            kind: "crash".into(),
-            groups: Vec::new(),
-            blocked: Vec::new(),
-            node: Some("etcd2".into()),
-            until_ms: None,
-            io_error_ppm: None,
-        },
-        FaultSpecFile {
-            after_signal: None,
-            after_probe: Some(WAL_SAVE_SYM.into()),
-            at_ms: 600,
-            kind: "restart".into(),
-            groups: Vec::new(),
-            blocked: Vec::new(),
-            node: Some("etcd2".into()),
-            until_ms: None,
-            io_error_ppm: None,
-        },
-    ];
-
-    let ebpf = EbpfSpec::uprobes(ETCD_BIN, ["*/wal.(*WAL).Save*"]);
-
     Suite::new(spec)
         .test_node("driver")
         .seed(7)
         .timeout_ms(60_000)
         .wall_timeout_ms(180_000)
-        .node_ebpf("etcd1", ebpf)
+        .uprobes_on(ETCD_NODES, ["*/wal.(*WAL).Save*"])
+        .fault(
+            Fault::stall_disk("etcd1", 100)
+                .after_probe(WAL_SAVE_SYM)
+                .on_node("etcd1")
+                .once(),
+        )
+        .fault(
+            Fault::crash("etcd2")
+                .after_probe(WAL_SAVE_SYM)
+                .on_node("etcd1")
+                .once(),
+        )
+        .fault(
+            Fault::restart("etcd2")
+                .after_probe(WAL_SAVE_SYM)
+                .on_node("etcd1")
+                .once()
+                .delay_ms(600),
+        )
         .verify_replay(Replay::Every)
 }
 
@@ -199,22 +173,25 @@ async fn etcd_uprobe_surgical_wal_fault() -> Result<()> {
         .await?;
 
     // Verify from the cluster event feed that `etcd1`'s `(*WAL).Save` uprobe
-    // actually triggered disk stalls on `etcd1` plus crash and restart of
-    // `etcd2` via `after_probe` (no other fault triggers exist in this spec).
+    // triggered each `once()` fault exactly once (even though all 3 nodes emit
+    // `(*WAL).Save` across many bucket crossings).
     let feed = sim::feed_async(0, None, Some(512)).await?;
     let events = feed["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
-    let saw_stall = events
+    let stall_count = events
         .iter()
-        .any(|e| e["kind"] == "disk_stall" && e["node"] == "etcd1");
-    let saw_crash = events
+        .filter(|e| e["kind"] == "disk_stall" && e["node"] == "etcd1")
+        .count();
+    let crash_count = events
         .iter()
-        .any(|e| e["kind"] == "node_crash" && e["node"] == "etcd2");
-    let saw_restart = events
+        .filter(|e| e["kind"] == "node_crash" && e["node"] == "etcd2")
+        .count();
+    let restart_count = events
         .iter()
-        .any(|e| e["kind"] == "node_restart" && e["node"] == "etcd2");
+        .filter(|e| e["kind"] == "node_restart" && e["node"] == "etcd2")
+        .count();
     ensure!(
-        saw_stall && saw_crash && saw_restart,
-        "expected after_probe(WAL.Save) on etcd1 to trigger etcd1 disk_stall and etcd2 node_crash/node_restart; feed={feed}"
+        stall_count == 1 && crash_count == 1 && restart_count == 1,
+        "expected once() after_probe(WAL.Save) on etcd1 to trigger exactly 1 disk_stall/crash/restart (got stall={stall_count}, crash={crash_count}, restart={restart_count}); feed={feed}"
     );
 
     sdk::always!(
@@ -228,30 +205,19 @@ fn go_runtime_suite() -> Suite {
     let mut spec = cluster::spec("uprobe-go-runtime");
     spec.nodes.retain(|n| n.name != "proxy");
 
-    // Probe unmodified Go runtime internals directly from etcd's `.gopclntab`:
+    // Probe unmodified Go runtime internals directly on each node's own `etcd`
+    // executable (`.gopclntab`) with fluent Rust builders:
     // - `runtime.gcStart*` (garbage collector cycle start, glob fails closed if absent)
     // - `net.(*conn).Read*` (Go netpoller TCP read path)
     // - `runtime.throw` (instant fatal oracle failing the run if Go throws)
-    let ebpf = EbpfSpec::Program(EbpfProgram {
-        name: Some("etcd-go-runtime".into()),
-        track_procs: Vec::new(),
-        hooks: vec![
-            EbpfHook::uprobe(ETCD_BIN, "runtime.gcStart*"),
-            EbpfHook::uprobe(ETCD_BIN, "net.(*conn).Read*"),
-            EbpfHook {
-                attach: EbpfAttach::Uprobe {
-                    path: ETCD_BIN.into(),
-                    symbol: "runtime.throw".into(),
-                },
-                filter: None,
-                ops: vec![EbpfStmt::Fail {
-                    id: "go_runtime_throw".into(),
-                    msg: "unmodified etcd entered runtime.throw".into(),
-                    args: Vec::new(),
-                }],
-            },
-        ],
-    });
+    let ebpf = EbpfProgram::new()
+        .name("etcd-go-runtime")
+        .hook(EbpfHook::uprobe_self("runtime.gcStart*"))
+        .hook(EbpfHook::uprobe_self("net.(*conn).Read*"))
+        .hook(
+            EbpfHook::uprobe_self("runtime.throw")
+                .fail("go_runtime_throw", "unmodified etcd entered runtime.throw"),
+        );
 
     let explore = Explore::new(2)
         .from_checkpoint()
@@ -270,17 +236,13 @@ fn go_runtime_suite() -> Suite {
             Ok(())
         });
 
-    let mut suite = Suite::new(spec)
+    Suite::new(spec)
         .test_node("driver")
         .seed(11)
         .timeout_ms(60_000)
         .wall_timeout_ms(180_000)
-        .explore(explore);
-
-    for node in ETCD_NODES {
-        suite = suite.node_ebpf(node, ebpf.clone());
-    }
-    suite
+        .ebpf_on(ETCD_NODES, ebpf)
+        .explore(explore)
 }
 
 #[falsim_test::test(go_runtime_suite())]

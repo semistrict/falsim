@@ -192,6 +192,7 @@ fn make_spec(name: &str, root: &Path, mode: &str, ebpf: Vec<EbpfSpec>) -> Cluste
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),
@@ -1048,7 +1049,8 @@ fn uprobe_symbol_globs_expand_per_symbol_fail_closed_and_replay() {
         ..ClusterRunOptions::default()
     };
 
-    // 1. Glob `uprobe_stage_*` with default probe naming expands to BOTH
+    // 1. Glob `uprobe_stage_*` with default probe naming and empty path
+    //    (targeting the node's own executable `/cladefsd`) expands to BOTH
     //    `uprobe_stage_one` (4 hits) and `uprobe_stage_two` (1 hit), each
     //    recording its own resolved symbol name, while an explicit custom name
     //    on a second glob records one grouped counter (5 hits).
@@ -1056,10 +1058,10 @@ fn uprobe_symbol_globs_expand_per_symbol_fail_closed_and_replay() {
         name: Some("decl-uprobe-glob".into()),
         track_procs: Vec::new(),
         hooks: vec![
-            EbpfHook::uprobe("/cladefsd", "uprobe_stage_*"),
+            EbpfHook::uprobe_self("uprobe_stage_*"),
             EbpfHook {
                 attach: EbpfAttach::Uprobe {
-                    path: "/cladefsd".into(),
+                    path: String::new(),
                     symbol: "uprobe_stage_*".into(),
                 },
                 filter: None,
@@ -1133,8 +1135,8 @@ fn uprobe_symbol_globs_expand_per_symbol_fail_closed_and_replay() {
         "glob uprobe run must replay bit-for-bit under CompareMachine::Every: {replayed:?}"
     );
 
-    // 2. Zero-match glob must fail closed in falsim-init.
-    let empty_glob = vec![EbpfSpec::uprobes("/cladefsd", ["uprobe_nonexistent_*"])];
+    // 2. Zero-match glob must fail closed in falsim-init with scanned table counts.
+    let empty_glob = vec![EbpfSpec::uprobes_self(["uprobe_nonexistent_*"])];
     let bad_spec = make_spec("decl-uprobe-glob-empty", &root, "uprobe", empty_glob);
     let bad_src = serde_json::to_string(&bad_spec).expect("serialize bad spec");
     let mut bad_prep = prepare_cluster(
@@ -1166,8 +1168,8 @@ fn uprobe_symbol_globs_expand_per_symbol_fail_closed_and_replay() {
     };
     let bad_out = bad_c.run(&mut sink, None, None).expect("run bad glob");
     assert!(
-        sink.stderr.contains("matched 0 symbols"),
-        "zero-match uprobe glob must fail closed with clear diagnostic; stop={bad_out:?}\nstderr:\n{}",
+        sink.stderr.contains("matched 0 symbols") && sink.stderr.contains("scanned .symtab="),
+        "zero-match uprobe glob must fail closed with clear diagnostic and scan stats; stop={bad_out:?}\nstderr:\n{}",
         sink.stderr
     );
 }

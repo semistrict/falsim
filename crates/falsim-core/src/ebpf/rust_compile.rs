@@ -329,11 +329,12 @@ pub fn validate_compiled_aya_elf(bytes: &[u8]) -> Result<()> {
             }
             Some(("uprobe" | "uretprobe", rest))
                 if rest.split_once(':').is_some_and(|(path, target)| {
-                    let trimmed = path.trim_start_matches('/');
-                    !trimmed.is_empty()
-                        && !path.starts_with('.')
+                    let valid_path = path.is_empty()
+                        || (!path.trim_start_matches('/').is_empty()
+                            && !path.starts_with('.')
+                            && !path.bytes().any(|b| b < 0x20 || b == 0x7f));
+                    valid_path
                         && !target.is_empty()
-                        && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
                         && !target.bytes().any(|b| b < 0x20 || b == 0x7f)
                 }) =>
             {
@@ -1951,15 +1952,18 @@ mod tests {
             validate_compiled_aya_elf(&make_elf("uprobe/usr/local/bin/etcd:*.(*EtcdServer).*"))
                 .is_ok()
         );
+        // Empty path (`uprobe/:sym`) targets the node's own spawned executable.
+        assert!(validate_compiled_aya_elf(&make_elf("uprobe/:main.main")).is_ok());
+        assert!(validate_compiled_aya_elf(&make_elf("uretprobe/:handle_req")).is_ok());
 
-        // Bare, sleepable, multi, relative, and missing-symbol forms must be rejected.
+        // Bare, sleepable, multi, relative, slashes-only, and missing-symbol forms must be rejected.
         for bad in [
             "uprobe",
             "uprobe.s/usr/bin/app:foo",
             "uprobe.multi/usr/bin/app:foo",
             "uprobe/./app:foo",
             "uprobe/usr/bin/app:",
-            "uprobe/:foo",
+            "uprobe//:foo",
         ] {
             assert!(
                 validate_compiled_aya_elf(&make_elf(bad)).is_err(),

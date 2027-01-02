@@ -262,13 +262,14 @@ fn validate_kernel_target(kind: &str, target: &str) -> Result<()> {
 }
 
 fn validate_uprobe_target(kind: &str, path: &str, symbol: &str) -> Result<()> {
-    if !path.starts_with('/')
-        || path.len() < 2
-        || path.contains(':')
-        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
+    if !path.is_empty()
+        && (!path.starts_with('/')
+            || path.len() < 2
+            || path.contains(':')
+            || path.bytes().any(|b| b < 0x20 || b == 0x7f))
     {
         bail!(
-            "invalid {kind} binary path {path:?} (must be an absolute path without ':' or control characters)"
+            "invalid {kind} binary path {path:?} (must be empty for the node's own executable or an absolute path without ':' or control characters)"
         );
     }
     if symbol.is_empty() || symbol.bytes().any(|b| b < 0x20 || b == 0x7f) {

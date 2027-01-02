@@ -28,6 +28,23 @@ unsafe impl Sync for TrackedTgidsMap {}
 #[cfg_attr(target_arch = "bpf", unsafe(link_section = ".falsim.tracked_tgids"))]
 static FALSIM_TRACKED_TGIDS: TrackedTgidsMap = TrackedTgidsMap(UnsafeCell::new(0));
 
+// Marker static in `.falsim.uprobe_sym`. When `falsim-init` loads a uprobe or
+// uretprobe referencing this section, it builds a frozen `BPF_F_RDONLY_PROG`
+// array map containing each matched symbol's NUL-terminated name and rewrites
+// references to this symbol into `BPF_PSEUDO_MAP_VALUE` pointing at that
+// instance's resolved symbol string.
+#[repr(transparent)]
+struct UprobeSymMarker(UnsafeCell<u64>);
+
+// SAFETY: BPF programs never dereference `UprobeSymMarker` as a u64; its
+// load instruction is rewritten by `falsim-init` into a frozen `.rodata`
+// `PTR_TO_MAP_VALUE` pointer to a NUL-terminated symbol name before
+// `BPF_PROG_LOAD`.
+unsafe impl Sync for UprobeSymMarker {}
+
+#[cfg_attr(target_arch = "bpf", unsafe(link_section = ".falsim.uprobe_sym"))]
+static FALSIM_UPROBE_SYM: UprobeSymMarker = UprobeSymMarker(UnsafeCell::new(0));
+
 /// Return the raw `(tgid << 32) | tid` from `bpf_get_current_pid_tgid`.
 #[inline(always)]
 pub fn current_pid_tgid() -> u64 {
@@ -291,6 +308,21 @@ unsafe extern "C" {
 pub fn probe(name: &'static CStr) -> i32 {
     // SAFETY: the static C string is NUL-terminated and lives through the call.
     unsafe { bpf_falsim_probe(name.as_ptr()) }
+}
+
+/// Record a coverage probe named after the resolved matched symbol of the
+/// enclosing `#[uprobe]` / `#[uretprobe]` hook (including glob expansions such
+/// as `sqlite3_close*`).
+///
+/// Only valid inside `#[uprobe]` / `#[uretprobe]` hooks; `falsim-init` rejects
+/// references to `.falsim.uprobe_sym` from kernel `fentry`/`fexit`/`raw_tp`
+/// hooks at load time.
+#[inline(always)]
+pub fn probe_uprobe_symbol() -> i32 {
+    // SAFETY: `falsim-init` rewrites `FALSIM_UPROBE_SYM` into a frozen
+    // `BPF_F_RDONLY_PROG` map pointer to the matched NUL-terminated symbol
+    // name before `BPF_PROG_LOAD`.
+    unsafe { bpf_falsim_probe(FALSIM_UPROBE_SYM.0.get().cast()) }
 }
 
 /// Record a coverage event whose name lives in a BPF stack or map buffer.

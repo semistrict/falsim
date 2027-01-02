@@ -97,8 +97,8 @@ export type EbpfAttach =
   | { kind: "fentry"; func: string }
   | { kind: "fexit"; func: string }
   | { kind: "raw_tp"; name: string }
-  | { kind: "uprobe"; path: string; symbol: string }
-  | { kind: "uretprobe"; path: string; symbol: string };
+  | { kind: "uprobe"; path?: string; symbol: string }
+  | { kind: "uretprobe"; path?: string; symbol: string };
 
 export interface EbpfHook {
   attach: EbpfAttach;
@@ -438,6 +438,13 @@ function toWireStmtWithDefault(stmt: EbpfStmt, defaultProbe?: string): EbpfStmt<
   }
 }
 
+function toWireAttach(attach: EbpfAttach): EbpfAttach {
+  if (attach.kind === "uprobe" || attach.kind === "uretprobe") {
+    return { kind: attach.kind, path: attach.path ?? "", symbol: attach.symbol };
+  }
+  return { ...attach };
+}
+
 function toWireHook(hook: EbpfHook): EbpfHook {
   const defaultName = defaultProbeName(hook.attach);
   // Omitted `ops` defaults to probing the trapped function/symbol name;
@@ -447,7 +454,7 @@ function toWireHook(hook: EbpfHook): EbpfHook {
       ? [{ kind: "probe" as const, name: defaultName }]
       : hook.ops.map((s) => toWireStmtWithDefault(s, defaultName));
   const out: EbpfHook = {
-    attach: { ...hook.attach },
+    attach: toWireAttach(hook.attach),
     ops,
   };
   if (hook.filter !== undefined) {
@@ -958,6 +965,10 @@ export function rawTp(
 /**
  * Userspace function entry probe (`uprobe/<path>:<symbol>`).
  *
+ * Omit `path` (`uprobe("runtime.gcStart*")`) to target the node's own spawned
+ * executable automatically, or pass an explicit binary/library path
+ * (`uprobe("/usr/lib/libsqlite3.so.0", "sqlite3_step")`).
+ *
  * `symbol` may be an exact ELF `.symtab`/`.dynsym` symbol name, a Go
  * `.gopclntab` function name, a wildcard glob pattern (`*`, `?`, e.g.
  * `sqlite3Pager*` or `*.(*WAL).*`), or a `0x`-prefixed file offset.
@@ -965,6 +976,11 @@ export function rawTp(
  * trapped symbol (or each matched symbol's own resolved name for globs).
  * Glob patterns fail closed on zero matches or more than 128 matches.
  */
+export function uprobe(symbol: string): EbpfHookBuilder<"any">;
+export function uprobe(
+  symbol: string,
+  bodyOrOpts: readonly EbpfStmt<"any">[] | EbpfHookOptions<"any">,
+): EbpfHook;
 export function uprobe(path: string, symbol: string): EbpfHookBuilder<"any">;
 export function uprobe(
   path: string,
@@ -972,23 +988,33 @@ export function uprobe(
   bodyOrOpts: readonly EbpfStmt<"any">[] | EbpfHookOptions<"any">,
 ): EbpfHook;
 export function uprobe(
-  path: string,
-  symbol: string,
+  pathOrSymbol: string,
+  symbolOrBody?: string | readonly EbpfStmt<"any">[] | EbpfHookOptions<"any">,
   bodyOrOpts?: readonly EbpfStmt<"any">[] | EbpfHookOptions<"any">,
 ): EbpfHookBuilder<"any"> | EbpfHook {
-  const attach: EbpfAttach = { kind: "uprobe", path, symbol };
-  return bodyOrOpts === undefined
-    ? makeHookBuilder<"any">(attach)
-    : buildDirectHook(attach, bodyOrOpts);
+  const hasExplicitPath = typeof symbolOrBody === "string";
+  const attach: EbpfAttach = {
+    kind: "uprobe",
+    path: hasExplicitPath ? pathOrSymbol : "",
+    symbol: hasExplicitPath ? symbolOrBody : pathOrSymbol,
+  };
+  const body = hasExplicitPath ? bodyOrOpts : symbolOrBody;
+  return body === undefined ? makeHookBuilder<"any">(attach) : buildDirectHook(attach, body);
 }
 
 /**
  * Userspace function return probe (`uretprobe/<path>:<symbol>`).
  *
- * Supports exact symbols, wildcard globs (`*`, `?`), and `0x` file offsets.
- * Avoid on Go binaries where goroutine stack growth conflicts with return
- * trampolines; prefer `uprobe(...)`.
+ * Omit `path` (`uretprobe("my_fn")`) to target the node's own spawned
+ * executable, or pass an explicit binary/library path. Supports exact symbols,
+ * wildcard globs (`*`, `?`), and `0x` file offsets. Avoid on Go binaries where
+ * goroutine stack growth conflicts with return trampolines; prefer `uprobe(...)`.
  */
+export function uretprobe(symbol: string): EbpfHookBuilder<"any">;
+export function uretprobe(
+  symbol: string,
+  bodyOrOpts: readonly EbpfStmt<"any">[] | EbpfHookOptions<"any">,
+): EbpfHook;
 export function uretprobe(path: string, symbol: string): EbpfHookBuilder<"any">;
 export function uretprobe(
   path: string,
@@ -996,29 +1022,52 @@ export function uretprobe(
   bodyOrOpts: readonly EbpfStmt<"any">[] | EbpfHookOptions<"any">,
 ): EbpfHook;
 export function uretprobe(
-  path: string,
-  symbol: string,
+  pathOrSymbol: string,
+  symbolOrBody?: string | readonly EbpfStmt<"any">[] | EbpfHookOptions<"any">,
   bodyOrOpts?: readonly EbpfStmt<"any">[] | EbpfHookOptions<"any">,
 ): EbpfHookBuilder<"any"> | EbpfHook {
-  const attach: EbpfAttach = { kind: "uretprobe", path, symbol };
-  return bodyOrOpts === undefined
-    ? makeHookBuilder<"any">(attach)
-    : buildDirectHook(attach, bodyOrOpts);
+  const hasExplicitPath = typeof symbolOrBody === "string";
+  const attach: EbpfAttach = {
+    kind: "uretprobe",
+    path: hasExplicitPath ? pathOrSymbol : "",
+    symbol: hasExplicitPath ? symbolOrBody : pathOrSymbol,
+  };
+  const body = hasExplicitPath ? bodyOrOpts : symbolOrBody;
+  return body === undefined ? makeHookBuilder<"any">(attach) : buildDirectHook(attach, body);
 }
 
 /**
  * Shorthand program attaching a userspace entry `uprobe` to each symbol or
- * wildcard glob pattern in `symbols` inside `binaryPath`, defaulting each
- * probe name to the full trapped (or glob-resolved) symbol name.
+ * wildcard glob pattern in `symbols`.
+ *
+ * Pass `uprobes(symbols, opts?)` to target the node's own spawned executable,
+ * or `uprobes(binaryPath, symbols, opts?)` to target an explicit binary or
+ * shared library path. Each probe defaults its name to the full trapped (or
+ * glob-resolved) symbol name.
  */
+export function uprobes(symbols: readonly string[], opts?: EbpfTrackProcOptions): EbpfProgramSpec;
 export function uprobes(
   binaryPath: string,
   symbols: readonly string[],
-  opts: EbpfTrackProcOptions = {},
+  opts?: EbpfTrackProcOptions,
+): EbpfProgramSpec;
+export function uprobes(
+  pathOrSymbols: string | readonly string[],
+  symbolsOrOpts?: readonly string[] | EbpfTrackProcOptions,
+  maybeOpts?: EbpfTrackProcOptions,
 ): EbpfProgramSpec {
+  if (typeof pathOrSymbols === "string") {
+    const symbols = symbolsOrOpts as readonly string[];
+    const opts = maybeOpts ?? {};
+    return defineEbpf({
+      ...opts,
+      hooks: symbols.map((sym) => uprobe(pathOrSymbols, sym)),
+    });
+  }
+  const opts = (symbolsOrOpts as EbpfTrackProcOptions | undefined) ?? {};
   return defineEbpf({
     ...opts,
-    hooks: symbols.map((sym) => uprobe(binaryPath, sym)),
+    hooks: pathOrSymbols.map((sym) => uprobe(sym)),
   });
 }
 

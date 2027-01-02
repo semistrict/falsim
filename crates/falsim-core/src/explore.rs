@@ -854,35 +854,40 @@ fn extract_branch_max_probes(
     out
 }
 
-/// Simple `*` wildcard matcher for `trigger_probes` names and `syscall:` patterns.
+/// Wildcard matcher (`*` matches any sequence, `?` matches any single char)
+/// for `trigger_probes` names and `syscall:` patterns.
 pub(crate) fn glob_match(pattern: &str, text: &str) -> bool {
     if pattern == "*" {
         return true;
     }
-    if !pattern.contains('*') {
+    if !pattern.contains('*') && !pattern.contains('?') {
         return pattern == text;
     }
-    let parts: Vec<&str> = pattern.split('*').collect();
-    let mut rest = text;
-    for (idx, part) in parts.iter().enumerate() {
-        if part.is_empty() {
-            continue;
-        }
-        if idx == 0 {
-            let Some(after) = rest.strip_prefix(part) else {
-                return false;
-            };
-            rest = after;
-        } else if idx == parts.len() - 1 {
-            return rest.ends_with(part);
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp + 1;
         } else {
-            let Some(pos) = rest.find(part) else {
-                return false;
-            };
-            rest = &rest[pos + part.len()..];
+            return false;
         }
     }
-    true
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 /// Maximum trigger transitions extracted per branch to bound worker IPC.
@@ -2205,7 +2210,7 @@ impl Sampler {
             if trimmed.is_empty() || trimmed.starts_with("syscall:") {
                 continue;
             }
-            if trimmed.contains('*') {
+            if trimmed.contains('*') || trimmed.contains('?') {
                 glob_trigger_patterns.push(trimmed);
             } else {
                 exact_trigger_hashes.insert(falsim_vmm::coverage::name_hash(trimmed.as_bytes()));
@@ -14013,6 +14018,10 @@ pub struct ExploreSpecOptions {
     /// `"syscall:rename"`) that trigger high-priority targeted fault forks at
     /// exact crossing timestamps.
     pub trigger_probes: Vec<String>,
+    /// When `true`, automatically registers every declarative uprobe/uretprobe
+    /// hook's probe name (or glob pattern) from `spec.ebpf` and
+    /// `spec.nodes[*].ebpf` as a trigger probe without repeating the list.
+    pub trigger_uprobes: bool,
 }
 
 /// Hard upper bound on distinct failure signatures recorded to disk when
@@ -14801,10 +14810,24 @@ pub fn explore_cluster_spec(
     };
 
     let mut trigger_probes: Vec<String> = Vec::new();
-    for p in spec.trigger_probes.iter().chain(opts.trigger_probes.iter()) {
-        let trimmed = p.trim();
+    let mut push_trigger = |raw: &str| {
+        let trimmed = raw.trim();
         if !trimmed.is_empty() && !trigger_probes.iter().any(|existing| existing == trimmed) {
             trigger_probes.push(trimmed.to_string());
+        }
+    };
+    for p in spec.trigger_probes.iter().chain(opts.trigger_probes.iter()) {
+        push_trigger(p);
+    }
+    if spec.trigger_uprobes || opts.trigger_uprobes {
+        for ebpf in spec
+            .ebpf
+            .iter()
+            .chain(spec.nodes.iter().flat_map(|node| node.ebpf.iter()))
+        {
+            for name in ebpf.uprobe_probe_names() {
+                push_trigger(&name);
+            }
         }
     }
     let cfg = SearchConfig {
@@ -17879,6 +17902,7 @@ mod tests {
             corpus_in: None,
             corpus_out: None,
             trigger_probes: Vec::new(),
+            trigger_uprobes: false,
             ebpf: Vec::new(),
             nodes: vec![falsim_trace::cluster::NodeSpecFile {
                 name: "n1".into(),
@@ -19190,6 +19214,7 @@ mod tests {
             corpus_in: None,
             corpus_out: None,
             trigger_probes: Vec::new(),
+            trigger_uprobes: false,
             ebpf: Vec::new(),
             nodes: Vec::new(),
         };

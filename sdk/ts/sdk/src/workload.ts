@@ -101,6 +101,7 @@ export interface WorkloadBaseOptions {
   nemesisEnabled?: boolean;
   buggify?: boolean;
   triggerProbes?: readonly string[];
+  triggerUprobes?: boolean;
   /** Cluster-wide declarative eBPF programs attached by `falsim-init` on every node. */
   ebpf?: EbpfInput;
   keyframes?: boolean;
@@ -327,6 +328,7 @@ export function workloadToClusterOptions(def: WorkloadBaseOptions): ClusterOptio
     nemesisEnabled: def.nemesisEnabled,
     buggify: def.buggify,
     triggerProbes: def.triggerProbes,
+    triggerUprobes: def.triggerUprobes,
     ebpf: def.ebpf,
     keyframes: def.keyframes,
     echo: def.echo,

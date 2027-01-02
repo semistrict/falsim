@@ -454,5 +454,89 @@ describe("Drizzle-style eBPF DSL & defineWorkload integration", () => {
       attach: { kind: "uprobe", path: "/usr/lib/libsqlite3.so.0", symbol: "sqlite3_close*" },
       ops: [],
     });
+
+    // Omitting `path` targets the node's own spawned executable (`path: ""`).
+    assert.deepEqual(normalizeEbpfSpecs(uprobe("runtime.gcStart*")), [
+      {
+        kind: "program",
+        hooks: [
+          {
+            attach: { kind: "uprobe", path: "", symbol: "runtime.gcStart*" },
+            ops: [{ kind: "probe", name: "runtime.gcStart*" }],
+          },
+        ],
+      },
+    ]);
+    assert.deepEqual(uprobe("runtime.throw", [fail("go_throw", "fatal throw")]), {
+      attach: { kind: "uprobe", path: "", symbol: "runtime.throw" },
+      ops: [{ kind: "fail", id: "go_throw", msg: "fatal throw" }],
+    });
+    assert.deepEqual(normalizeEbpfSpecs(uretprobe("handle_req")), [
+      {
+        kind: "program",
+        hooks: [
+          {
+            attach: { kind: "uretprobe", path: "", symbol: "handle_req" },
+            ops: [{ kind: "probe", name: "handle_req" }],
+          },
+        ],
+      },
+    ]);
+    assert.deepEqual(uprobes(["*/wal.(*WAL).Save*", "runtime.gcStart*"]), {
+      kind: "program",
+      hooks: [
+        {
+          attach: { kind: "uprobe", path: "", symbol: "*/wal.(*WAL).Save*" },
+          ops: [{ kind: "probe", name: "*/wal.(*WAL).Save*" }],
+        },
+        {
+          attach: { kind: "uprobe", path: "", symbol: "runtime.gcStart*" },
+          ops: [{ kind: "probe", name: "runtime.gcStart*" }],
+        },
+      ],
+    });
+  });
+
+  test("Cluster triggerUprobes and scoped once faults round-trip across spec and explore", async () => {
+    const cluster = new Cluster({
+      name: "uprobe-ergonomics",
+      dedicated: true,
+      triggerUprobes: true,
+      ebpf: uprobes(["*/wal.(*WAL).Save*"]),
+      faults: [
+        {
+          at_ms: 0,
+          after_probe: "wal.Save",
+          after_probe_node: "etcd1",
+          once: true,
+          kind: "crash",
+          node: "etcd2",
+        },
+      ],
+    });
+    try {
+      cluster.addNode("etcd1", ["/usr/local/bin/etcd"]);
+      cluster.addNode("etcd2", ["/usr/local/bin/etcd"]);
+      const spec = cluster.toSpec();
+      assert.equal(spec.trigger_uprobes, true);
+      assert.equal(spec.faults?.[0]?.after_probe_node, "etcd1");
+      assert.equal(spec.faults?.[0]?.once, true);
+
+      const req = cluster.toExploreRequest({ triggerUprobes: true, branches: 4 });
+      assert.equal(req.spec.trigger_uprobes, true);
+      assert.equal(req.options.trigger_uprobes, true);
+
+      const reloaded = new Cluster({ name: "reloaded", dedicated: true });
+      try {
+        reloaded.applySpec(spec);
+        assert.equal(reloaded.toSpec().trigger_uprobes, true);
+        assert.equal(reloaded.toSpec().faults?.[0]?.after_probe_node, "etcd1");
+        assert.equal(reloaded.toSpec().faults?.[0]?.once, true);
+      } finally {
+        await reloaded.close();
+      }
+    } finally {
+      await cluster.close();
+    }
   });
 });
