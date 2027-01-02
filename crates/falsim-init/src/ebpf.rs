@@ -3572,6 +3572,7 @@ fn resolve_elf_uprobe_offset(
     let mut text_sec: Option<ElfSecRange> = None;
     let mut pcln_sec: Option<ElfSecRange> = None;
     let mut gomod_sec: Option<ElfSecRange> = None;
+    let mut relro_sec: Option<ElfSecRange> = None;
     let mut noptr_sec: Option<ElfSecRange> = None;
     let mut data_sec: Option<ElfSecRange> = None;
     let mut rela_sec: Option<ElfSecRange> = None;
@@ -3586,8 +3587,9 @@ fn resolve_elf_uprobe_offset(
         };
         match name {
             ".text" => text_sec = Some(sec),
-            ".gopclntab" if sh_size >= 72 => pcln_sec = Some(sec),
+            ".gopclntab" | ".data.rel.ro.gopclntab" if sh_size >= 72 => pcln_sec = Some(sec),
             ".go.module" => gomod_sec = Some(sec),
+            ".data.rel.ro" => relro_sec = Some(sec),
             ".noptrdata" => noptr_sec = Some(sec),
             ".data" => data_sec = Some(sec),
             ".rela.dyn" if sh_type == SHT_RELA => rela_sec = Some(sec),
@@ -3603,7 +3605,7 @@ fn resolve_elf_uprobe_offset(
         };
 
         let mut text_base = hdr.text_start;
-        let mod_secs = [gomod_sec, noptr_sec, data_sec];
+        let mod_secs = [gomod_sec, relro_sec, noptr_sec, data_sec];
         if text_base == 0
             && let Some(rela) = rela_sec
             && let Some(found) =
@@ -5998,6 +6000,46 @@ mod tests {
             .expect("find main.main");
         // Expected: (0x44b540 + 0x100) - 0x44b440 + 0x1000 = 0x1200 (NOT 0x1100!).
         assert_eq!(foff, 0x1200);
+
+        // Internally linked Go `-buildmode=pie` emits `.data.rel.ro.gopclntab`
+        // and places moduledata in `.data.rel.ro` (or `.noptrdata`). Verify
+        // that spelling resolves identically.
+        let mut internal_pie = img.clone();
+        let mut internal_shstr = vec![0u8];
+        let mut push_s = |s: &str| -> u32 {
+            let o = internal_shstr.len() as u32;
+            internal_shstr.extend_from_slice(s.as_bytes());
+            internal_shstr.push(0);
+            o
+        };
+        let is_text = push_s(".text");
+        let is_pcln = push_s(".data.rel.ro.gopclntab");
+        let is_relro = push_s(".data.rel.ro");
+        let is_rela = push_s(".rela.dyn");
+        let is_interp = push_s(".interp");
+        let is_shstr = push_s(".shstrtab");
+        let new_shstr_foff = internal_pie.len();
+        internal_pie.extend_from_slice(&internal_shstr);
+        for (idx, name_off) in [
+            (1usize, is_text),
+            (2, is_pcln),
+            (3, is_relro),
+            (4, is_rela),
+            (5, is_interp),
+            (6, is_shstr),
+        ] {
+            let b = shoff + idx * 64;
+            internal_pie[b..b + 4].copy_from_slice(&name_off.to_le_bytes());
+        }
+        let b6 = shoff + 6 * 64;
+        internal_pie[b6 + 24..b6 + 32].copy_from_slice(&(new_shstr_foff as u64).to_le_bytes());
+        internal_pie[b6 + 32..b6 + 40]
+            .copy_from_slice(&(internal_shstr.len() as u64).to_le_bytes());
+        fs::write(&tmp, &internal_pie).expect("write internal PIE");
+        let (_, internal_foff) = open_and_resolve_uprobe_offset(&tmp, "main.main")
+            .expect("resolve internally linked Go PIE")
+            .expect("find main.main in .data.rel.ro.gopclntab");
+        assert_eq!(internal_foff, 0x1200);
 
         // If `.rela.dyn` is wiped on an externally linked PIE (`.interp` present),
         // we must fail closed rather than silently guessing `.text.sh_addr`.

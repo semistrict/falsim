@@ -223,6 +223,18 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	if (strcmp(mode, "uprobe_disarm") == 0) {
+		int sum = 0;
+		for (int i = 0; i < 4; i++)
+			sum += uprobe_stage_one(i);
+		usleep(20000);
+		for (int i = 0; i < 4; i++)
+			sum += uprobe_stage_one(i + 10);
+		(void)uprobe_stage_two(sum);
+		FALSIM_PROBE("decl_guest_uprobe_disarm_done");
+		return 0;
+	}
+
 	fprintf(stderr, "unknown mode: %s\n", mode);
 	return 2;
 }
