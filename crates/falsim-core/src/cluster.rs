@@ -4896,7 +4896,6 @@ impl ClusterRun {
         } else {
             load_cluster_keyframes(&self.dir, &self.manifest)?
         };
-        let _ = compare;
         let excluded_counter_pages: Vec<Option<Range<usize>>> = cfg
             .nodes
             .iter()

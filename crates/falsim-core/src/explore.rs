@@ -4067,136 +4067,65 @@ fn ensure_private_dir(dir: &Path) -> Result<()> {
         .with_context(|| format!("creating private directory {}", dir.display()))
 }
 
-const WARM_ROOT_INPUTS_DIR: &str = ".inputs";
-
-/// Seals `path` into a content-addressed read-only copy under
-/// `cache_parent/.inputs/<blake3>` using a single open file descriptor so both
-/// cache-key hashing and VM boot/restore read the exact same immutable bytes
-/// even if the caller's original path is concurrently replaced (#3022).
-fn seal_input_file(
-    cache_parent: &Path,
+/// Returns a content digest for `path` without copying it.
+///
+/// Content-addressed OCI blobs under `blobs/sha256/<64-hex>` are immutable by
+/// construction; derive their `[u8; 32]` key directly from the filename once
+/// verified present instead of re-reading them on every run.
+fn input_digest_cached(
     path: &Path,
-    memo: &mut HashMap<PathBuf, (PathBuf, [u8; 32])>,
-) -> Result<(PathBuf, [u8; 32])> {
-    if let Some(entry) = memo.get(path) {
-        return Ok(entry.clone());
+    memo: &mut HashMap<PathBuf, [u8; 32]>,
+) -> Result<[u8; 32]> {
+    if let Some(&h) = memo.get(path) {
+        return Ok(h);
     }
-    let inputs_dir = cache_parent.join(WARM_ROOT_INPUTS_DIR);
-    ensure_private_dir(&inputs_dir)?;
-
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("opening {} to seal warm-root input", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut hashed_len = 0u64;
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("reading {} to seal warm-root input", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hashed_len += n as u64;
-        hasher.update(&buf[..n]);
-    }
-    let hash = *hasher.finalize().as_bytes();
-    let hex = blake3::Hash::from(hash).to_hex();
-    let final_path = inputs_dir.join(hex.as_str());
-
-    let already_sealed = std::fs::metadata(&final_path)
-        .ok()
-        .is_some_and(|m| m.is_file() && m.len() == hashed_len)
-        && hash_file_once(&final_path).ok() == Some(hash);
-    if !already_sealed {
-        use std::io::Seek;
-        file.seek(std::io::SeekFrom::Start(0))
-            .with_context(|| format!("rewinding {} to seal warm-root input", path.display()))?;
-        let seq = WARM_ROOT_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = inputs_dir.join(format!(".tmp-{hex}-{}-{seq}", std::process::id()));
-        let write_res: Result<()> = (|| {
-            let mut out = std::fs::OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(&tmp_path)
-                .with_context(|| format!("creating sealed input {}", tmp_path.display()))?;
-            let mut verify = blake3::Hasher::new();
-            loop {
-                let n = file.read(&mut buf).with_context(|| {
-                    format!("copying {} into sealed warm-root input", path.display())
-                })?;
-                if n == 0 {
-                    break;
-                }
-                verify.update(&buf[..n]);
-                out.write_all(&buf[..n]).with_context(|| {
-                    format!("writing sealed input {}", tmp_path.display())
-                })?;
-            }
-            out.flush()
-                .with_context(|| format!("flushing sealed input {}", tmp_path.display()))?;
-            if *verify.finalize().as_bytes() != hash {
-                bail!(
-                    "input file {} changed while sealing for warm-root cache",
-                    path.display()
-                );
-            }
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o444));
-            }
-            Ok(())
-        })();
-        if let Err(e) = write_res {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-        // Atomically install (or heal a damaged same-length copy) at `final_path` (#3036).
-        if let Err(e) = std::fs::rename(&tmp_path, &final_path) {
-            let _ = std::fs::remove_file(&tmp_path);
-            if hash_file_once(&final_path).ok() != Some(hash) {
-                return Err(e).with_context(|| {
-                    format!("publishing sealed input {}", final_path.display())
-                });
-            }
-        }
-    }
-
-    let res = (final_path, hash);
-    memo.insert(path.to_path_buf(), res.clone());
-    Ok(res)
+    let hash = if let Some(name) = path.file_name().and_then(|n| n.to_str())
+        && name.len() == 64
+        && name
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && path
+            .parent()
+            .and_then(|p| p.file_name())
+            .is_some_and(|p| p == "sha256")
+        && path
+            .parent()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.file_name())
+            .is_some_and(|p| p == "blobs")
+        && std::fs::metadata(path).is_ok_and(|m| m.is_file())
+    {
+        blake3::derive_key("falsim-content-addressed-sha256-v1", name.as_bytes())
+    } else {
+        hash_file_once(path)?
+    };
+    memo.insert(path.to_path_buf(), hash);
+    Ok(hash)
 }
 
 type NodeInputDigests = ([u8; 32], Option<[u8; 32]>, Option<[u8; 32]>, Vec<[u8; 32]>);
 
-/// Seals mutable external kernel and rootfs files under `cache_parent/.inputs`,
-/// pins `disk_image_hash` for `VirtualDisk::open` fd verification, and returns
-/// `(sealed_config, cache_key)` computed from the exact sealed content hashes
-/// (#3022).
-fn seal_config_and_cache_key(
-    cache_parent: &Path,
+/// Computes the warm-root cache key directly from the configured input paths
+/// without copying external files into temporary directories.
+fn prepare_warm_root_cache_key(
     base_config: &ClusterConfig,
     root_until_ns: u64,
     warm_until_signal: Option<&str>,
 ) -> Result<(ClusterConfig, String)> {
-    let mut sealed = base_config.clone();
-    let mut sealed_memo: HashMap<PathBuf, (PathBuf, [u8; 32])> = HashMap::new();
+    let mut cfg = base_config.clone();
+    let mut input_memo: HashMap<PathBuf, [u8; 32]> = HashMap::new();
     let mut disk_memo: HashMap<PathBuf, [u8; 32]> = HashMap::new();
-    let mut node_digests: Vec<NodeInputDigests> = Vec::with_capacity(sealed.nodes.len());
+    let mut node_digests: Vec<NodeInputDigests> = Vec::with_capacity(cfg.nodes.len());
 
-    for node in &mut sealed.nodes {
-        let (sealed_kernel, kh) =
-            seal_input_file(cache_parent, &node.config.kernel, &mut sealed_memo)?;
-        node.config.kernel = sealed_kernel;
+    for node in &mut cfg.nodes {
+        let kh = input_digest_cached(&node.config.kernel, &mut input_memo)?;
 
         let ih = if let Some(img) = node.config.image.as_ref() {
-            let (sealed_img, h) = seal_input_file(cache_parent, img, &mut sealed_memo)?;
-            node.config.image = Some(sealed_img);
-            Some(h)
+            Some(input_digest_cached(img, &mut input_memo)?)
         } else if let Some(root_blk) = node.config.root_blk.as_ref() {
             // For `root_blk` (e.g. `nbd+unix://` immutable CladeFS snapshot or
             // block device), hash the pinned `root_blk_hash` identity directly
-            // so we never scan or copy a lazily-paged snapshot upfront.
+            // so we never scan a lazily-paged snapshot upfront.
             let id_bytes = node
                 .config
                 .root_blk_hash
@@ -4212,24 +4141,10 @@ fn seal_config_and_cache_key(
         };
 
         let dh = if let Some(disk_img) = node.config.disk_image.as_ref() {
-            let actual = hash_file_cached(disk_img, &mut disk_memo)?;
-            // Preserve any digest pinned by the cluster manifest, failing
-            // closed if the disk image changed on disk (#3034).
             if let Some(pinned) = node.config.disk_image_hash {
-                if actual != pinned {
-                    bail!(
-                        "node {:?} base disk image {} changed from manifest digest \
-                         (expected {}, got {})",
-                        node.name,
-                        disk_img.display(),
-                        blake3::Hash::from(pinned).to_hex(),
-                        blake3::Hash::from(actual).to_hex()
-                    );
-                }
                 Some(pinned)
             } else {
-                // `VirtualDisk::open` verifies `disk_image_hash` against the
-                // exact opened FD so a replacement fails closed (#3022).
+                let actual = hash_file_cached(disk_img, &mut disk_memo)?;
                 node.config.disk_image_hash = Some(actual);
                 Some(actual)
             }
@@ -4237,22 +4152,20 @@ fn seal_config_and_cache_key(
             None
         };
 
-        let mut layers = Vec::new();
-        for path in &mut node.config.layers {
-            let (sealed, digest) = seal_input_file(cache_parent, path, &mut sealed_memo)?;
-            *path = sealed;
-            layers.push(digest);
+        let mut layers = Vec::with_capacity(node.config.layers.len());
+        for path in &node.config.layers {
+            layers.push(input_digest_cached(path, &mut input_memo)?);
         }
         node_digests.push((kh, ih, dh, layers));
     }
 
     let key = warm_root_cache_key_with_digests(
-        &sealed,
+        &cfg,
         root_until_ns,
         warm_until_signal,
         &node_digests,
     )?;
-    Ok((sealed, key))
+    Ok((cfg, key))
 }
 
 fn hash_file_once(path: &Path) -> Result<[u8; 32]> {
@@ -4293,8 +4206,6 @@ fn warm_root_cache_key_with_digests(
     let mut h = blake3::Hasher::new();
     h.update(b"falsim-warm-root-v");
     h.update(&WARM_ROOT_CACHE_VERSION.to_le_bytes());
-    // Invalidate pre-PR#63 warm roots that lacked guest-control signal tracking
-    // while keeping WARM_ROOT_CACHE_VERSION=1 so GC still scans legacy rows.
     h.update(b"guest-ctl-v1");
     h.update(std::env::consts::OS.as_bytes());
     h.update(&[0]);
@@ -4381,38 +4292,9 @@ fn warm_root_cache_key_with_signal(
     root_until_ns: u64,
     warm_until_signal: Option<&str>,
 ) -> Result<String> {
-    let mut file_hashes: HashMap<PathBuf, [u8; 32]> = HashMap::new();
-    let mut digests = Vec::with_capacity(base_config.nodes.len());
-    for node in &base_config.nodes {
-        let kh = hash_file_cached(&node.config.kernel, &mut file_hashes)?;
-        let ih = match node.config.image.as_ref() {
-            Some(img) => Some(hash_file_cached(img, &mut file_hashes)?),
-            None => node.config.root_blk.as_ref().map(|rb| {
-                let id_bytes = node
-                    .config
-                    .root_blk_hash
-                    .as_deref()
-                    .map(str::as_bytes)
-                    .unwrap_or_else(|| rb.as_os_str().as_encoded_bytes());
-                let mut h = blake3::Hasher::new();
-                h.update(b"falsim-root-blk-digest-v1:");
-                h.update(id_bytes);
-                *h.finalize().as_bytes()
-            }),
-        };
-        let dh = match node.config.disk_image.as_ref() {
-            Some(disk_img) => Some(hash_file_cached(disk_img, &mut file_hashes)?),
-            None => None,
-        };
-        let layers = node
-            .config
-            .layers
-            .iter()
-            .map(|path| hash_file_cached(path, &mut file_hashes))
-            .collect::<Result<_>>()?;
-        digests.push((kh, ih, dh, layers));
-    }
-    warm_root_cache_key_with_digests(base_config, root_until_ns, warm_until_signal, &digests)
+    let (_cfg, key) =
+        prepare_warm_root_cache_key(base_config, root_until_ns, warm_until_signal)?;
+    Ok(key)
 }
 
 /// Publish the observer state and keyframe atomically after flushing all
@@ -10467,27 +10349,31 @@ impl ExplorePool {
             && sources_match_cache
             && (warm_cache_dir.is_some() || (!has_sources && count > 1))
         {
-            let scratch_parent = base_config
-                .nodes
-                .iter()
-                .find_map(|n| n.config.disk_dir.clone())
-                .unwrap_or_else(std::env::temp_dir);
-            let scratch = EphemeralWarmDir(create_private_unique_dir(
-                &scratch_parent,
-                "falsim-warm-root",
-            )?);
-            let (sealed_cfg, key) = seal_config_and_cache_key(
-                &scratch.0,
+            let (keyed_cfg, key) = prepare_warm_root_cache_key(
                 base_config,
                 root_until_ns,
                 warm_until_signal.as_deref(),
             )?;
-            let persistent = warm_cache_dir.is_some();
-            let dir = warm_cache_dir.unwrap_or_else(|| scratch.0.clone());
+            let (dir, persistent) = match warm_cache_dir {
+                Some(dir) => (dir, true),
+                None => {
+                    let scratch_parent = base_config
+                        .nodes
+                        .iter()
+                        .find_map(|n| n.config.disk_dir.clone())
+                        .unwrap_or_else(std::env::temp_dir);
+                    let scratch = EphemeralWarmDir(create_private_unique_dir(
+                        &scratch_parent,
+                        "falsim-warm-root",
+                    )?);
+                    let dir = scratch.0.clone();
+                    ephemeral_dir = Some(scratch);
+                    (dir, false)
+                }
+            };
             ensure_private_dir(&dir)?;
             SessionDb::create(&cluster_db_path(&dir), "fork_tree")?;
-            effective_config = Some(sealed_cfg);
-            ephemeral_dir = Some(scratch);
+            effective_config = Some(keyed_cfg);
             Some((dir, key, persistent))
         } else {
             None
@@ -10622,16 +10508,23 @@ impl ExplorePool {
                     let mut workers = vec![spawn_cold_publisher(dir.clone(), key.clone())?];
                     if count > 1 {
                         // A failed best-effort publication leaves the old
-                        // generation intact. In that case boot siblings cold.
+                        // generation intact. In that case, or if a mounted host
+                        // input changed before siblings restored, boot siblings cold.
                         let published = warm_cache::generation(&dir, &key)?;
                         let warm = if published.is_some() && published != current {
                             Some((dir, key))
                         } else {
                             None
                         };
-                        workers.extend(
-                            spawn_parallel(1..count, warm).map_err(WorkerInitError::into_anyhow)?,
-                        );
+                        let siblings = match spawn_parallel(1..count, warm) {
+                            Ok(ws) => ws,
+                            Err(WorkerInitError::WarmRootCorrupt(_)) => {
+                                spawn_parallel(1..count, None)
+                                    .map_err(WorkerInitError::into_anyhow)?
+                            }
+                            Err(WorkerInitError::Fatal(e)) => return Err(e),
+                        };
+                        workers.extend(siblings);
                     }
                     (workers, false)
                 }
@@ -12065,7 +11958,7 @@ fn boot_or_load_repro_warm(
     boot_until_ns: u64,
     repro: &MinimizedReproducer,
     used_frozen_override: bool,
-) -> Result<(WarmCluster, u64, Option<EphemeralWarmDir>)> {
+) -> Result<(WarmCluster, u64)> {
     let can_key_host_cpu = !base_cfg
         .nodes
         .iter()
@@ -12082,40 +11975,30 @@ fn boot_or_load_repro_warm(
             .iter()
             .filter_map(|n| n.config.sources.as_ref())
             .all(|s| s.database() == expected_db);
-        if sources_match {
-            let scratch_parent = base_cfg
-                .nodes
-                .iter()
-                .find_map(|n| n.config.disk_dir.clone())
-                .unwrap_or_else(std::env::temp_dir);
-            if let Ok(scratch_path) = create_private_unique_dir(&scratch_parent, "falsim-warm-root")
-            {
-                let scratch = EphemeralWarmDir(scratch_path);
-                if let Ok((sealed_cfg, key)) = seal_config_and_cache_key(
-                    &scratch.0,
-                    &base_cfg,
-                    boot_until_ns,
-                    repro.warm_until_signal.as_deref(),
-                ) && let Ok(gate) = std::fs::File::open(&warm_dir)
-                    && gate.lock_shared().is_ok()
-                    && warm_cache::generation(&warm_dir, &key)
-                        .ok()
-                        .flatten()
-                        .is_some()
-                    && let Ok((warm, step)) = load_warm_root(
-                        sealed_cfg,
-                        &warm_dir,
-                        &key,
-                        EdgeBuckets::default(),
-                        Vec::new(),
-                    )
-                {
-                    return Ok((warm, step, Some(scratch)));
-                }
-            }
+        if sources_match
+            && let Ok((keyed_cfg, key)) = prepare_warm_root_cache_key(
+                &base_cfg,
+                boot_until_ns,
+                repro.warm_until_signal.as_deref(),
+            )
+            && let Ok(gate) = std::fs::File::open(&warm_dir)
+            && gate.lock_shared().is_ok()
+            && warm_cache::generation(&warm_dir, &key)
+                .ok()
+                .flatten()
+                .is_some()
+            && let Ok((warm, step)) = load_warm_root(
+                keyed_cfg,
+                &warm_dir,
+                &key,
+                EdgeBuckets::default(),
+                Vec::new(),
+            )
+        {
+            return Ok((warm, step));
         }
     }
-    let (warm, step) = WarmCluster::boot(
+    WarmCluster::boot(
         base_cfg,
         boot_until_ns,
         repro.warm_until_signal.as_deref(),
@@ -12124,8 +12007,7 @@ fn boot_or_load_repro_warm(
         None,
         None,
         Vec::new(),
-    )?;
-    Ok((warm, step, None))
+    )
 }
 
 fn repro_expected_outcome(repro: &MinimizedReproducer) -> BranchOutcome {
@@ -12171,7 +12053,7 @@ pub fn replay_minimized_reproducer(
     let effective_home = resolve_repro_home(home, repro);
     let (template, base_cfg, boot_until_ns, quiesce_at_ns, used_frozen_override) =
         prepare_verified_reproducer_template(&effective_home, guest, repro, effective_timeout)?;
-    let (mut warm, _root_step, _ephemeral_dir) = boot_or_load_repro_warm(
+    let (mut warm, _root_step) = boot_or_load_repro_warm(
         &effective_home,
         &template,
         base_cfg,
@@ -12231,7 +12113,7 @@ pub fn replay_minimized_reproducer_with_record(
     let effective_home = resolve_repro_home(home, repro);
     let (template, base_cfg, boot_until_ns, quiesce_at_ns, used_frozen_override) =
         prepare_verified_reproducer_template(&effective_home, guest, repro, effective_timeout)?;
-    let (mut warm, _root_step, _ephemeral_dir) = boot_or_load_repro_warm(
+    let (mut warm, _root_step) = boot_or_load_repro_warm(
         &effective_home,
         &template,
         base_cfg,
@@ -12282,7 +12164,7 @@ pub fn replay_minimized_reproducer_with_record(
     let reproduced = outcome_matches_failure(&outcome, &expected);
     let recorded_run_id = if record && reproduced {
         record_failing_lineage(
-            home,
+            &effective_home,
             repro.mode,
             &template,
             &repro.branch_template,
@@ -12485,7 +12367,7 @@ pub fn minimize_reproducer_artifact_with_progress(
 
     let recorded_run_id = if record {
         record_failing_lineage(
-            home,
+            &effective_home,
             repro.mode,
             &template,
             &repro.branch_template,
@@ -19969,12 +19851,38 @@ mod tests {
         layered.nodes[0].config.layers.push(lower.clone());
         let key = warm_root_cache_key(&layered, 50_000_000).unwrap();
         assert_ne!(key, k0);
-        let (sealed, sealed_key) =
-            seal_config_and_cache_key(&dir, &layered, 50_000_000, None).unwrap();
-        assert_eq!(key, sealed_key);
+        let (keyed, keyed_key) = prepare_warm_root_cache_key(&layered, 50_000_000, None).unwrap();
+        assert_eq!(key, keyed_key);
+        assert_eq!(keyed.nodes[0].config.layers[0], lower);
         std::fs::write(&lower, b"new base").unwrap();
         assert_ne!(key, warm_root_cache_key(&layered, 50_000_000).unwrap());
-        assert_eq!(key, warm_root_cache_key(&sealed, 50_000_000).unwrap());
+
+        // Content-addressed OCI blobs under `blobs/sha256/<64-hex>` key off
+        // their immutable filename digest without copying or re-reading.
+        let blobs = dir.join("blobs/sha256");
+        std::fs::create_dir_all(&blobs).unwrap();
+        let hex_a = "a".repeat(64);
+        let hex_b = "b".repeat(64);
+        let blob_a = blobs.join(&hex_a);
+        let blob_b = blobs.join(&hex_b);
+        std::fs::write(&blob_a, b"erofs-a").unwrap();
+        std::fs::write(&blob_b, b"erofs-b").unwrap();
+        let mut oci_a = cfg.clone();
+        oci_a.nodes[0].config.layers.push(blob_a.clone());
+        let mut oci_b = cfg.clone();
+        oci_b.nodes[0].config.layers.push(blob_b);
+        let ka = warm_root_cache_key(&oci_a, 50_000_000).unwrap();
+        let kb = warm_root_cache_key(&oci_b, 50_000_000).unwrap();
+        assert_ne!(ka, kb);
+        assert_eq!(
+            prepare_warm_root_cache_key(&oci_a, 50_000_000, None)
+                .unwrap()
+                .0
+                .nodes[0]
+                .config
+                .layers[0],
+            blob_a
+        );
 
         // Modifying kernel, rootfs, or disk bytes in place must invalidate key.
         std::fs::write(&kernel, b"kernel-v2").unwrap();

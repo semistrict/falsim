@@ -231,9 +231,11 @@ fn take_async_conn(pid: u32, rt: tokio::runtime::Id) -> Option<AsyncBufReader<As
 }
 
 fn put_async_conn(pid: u32, rt: tokio::runtime::Id, reader: AsyncBufReader<AsyncTcpStream>) {
-    if let Ok(mut pool) = async_pool().lock()
-        && pool.len() < 8
-    {
+    if let Ok(mut pool) = async_pool().lock() {
+        pool.retain(|(owner_pid, _, _)| *owner_pid == pid);
+        if pool.len() >= 8 {
+            pool.remove(0);
+        }
         pool.push((pid, rt, reader));
     }
 }
@@ -770,7 +772,28 @@ mod tests {
         rt1.block_on(async {
             assert!(take_async_conn(pid, id1).is_some());
         });
-        let _ = addr;
+        // Finished runtimes must not permanently saturate the pool.
+        for _ in 0..10 {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(async {
+                let stream = AsyncTcpStream::connect(addr).await?;
+                let id = tokio::runtime::Handle::current().id();
+                put_async_conn(pid, id, AsyncBufReader::with_capacity(8192, stream));
+                Ok::<_, anyhow::Error>(())
+            })?;
+        }
+        let fresh = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        fresh.block_on(async {
+            let stream = AsyncTcpStream::connect(addr).await?;
+            let id = tokio::runtime::Handle::current().id();
+            put_async_conn(pid, id, AsyncBufReader::with_capacity(8192, stream));
+            assert!(take_async_conn(pid, id).is_some());
+            Ok::<_, anyhow::Error>(())
+        })?;
         Ok(())
     }
 

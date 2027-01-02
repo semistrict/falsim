@@ -47,9 +47,8 @@ pub(super) fn prepare(home: &Home, template: &PreparedClusterTemplate) -> Result
     };
     super::ensure_private_dir(&dir)?;
     let path = cluster_db_path(&dir);
-    let new = !path.try_exists()?;
     let mut db = SessionDb::create(&path, "fork_tree")?;
-    if new {
+    if !db.has_cluster_manifest()? {
         db.write_cluster_manifest(manifest)?;
     }
     Ok(dir)
