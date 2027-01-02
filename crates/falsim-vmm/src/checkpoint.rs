@@ -128,11 +128,46 @@ pub(crate) struct StagedInPlaceRestore {
 }
 
 /// Compact bitset of guest physical page indices dirtied since the last
-/// committed keyframe or full restore. Uses O(RAM / 32 KiB) memory with O(1)
-/// insertion and zero per-page heap allocations.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// committed keyframe, checkpoint, or full restore. Uses O(RAM / 32 KiB) memory
+/// with O(1) insertion/membership and zero per-page heap allocations.
+#[derive(Clone, Debug, Default)]
 pub struct PageBitmap {
     words: Vec<u64>,
+}
+
+impl PartialEq for PageBitmap {
+    fn eq(&self, other: &Self) -> bool {
+        let common = self.words.len().min(other.words.len());
+        self.words[..common] == other.words[..common]
+            && self.words[common..].iter().all(|&w| w == 0)
+            && other.words[common..].iter().all(|&w| w == 0)
+    }
+}
+
+impl Eq for PageBitmap {}
+
+pub(crate) struct PageBitmapIter<'a> {
+    words: &'a [u64],
+    word_idx: usize,
+    cur: u64,
+}
+
+impl Iterator for PageBitmapIter<'_> {
+    type Item = Page;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        while self.cur == 0 {
+            if self.word_idx >= self.words.len() {
+                return None;
+            }
+            self.cur = self.words[self.word_idx];
+            self.word_idx += 1;
+        }
+        let tz = self.cur.trailing_zeros();
+        self.cur &= self.cur - 1;
+        Some((((self.word_idx - 1) << 6) + tz as usize) as Page)
+    }
 }
 
 impl PageBitmap {
@@ -145,9 +180,38 @@ impl PageBitmap {
         self.words[word] |= 1u64 << (page & 63);
     }
 
+    #[inline]
+    pub fn insert_page(&mut self, page: Page) {
+        self.insert(page as usize);
+    }
+
+    #[inline]
+    pub fn contains(&self, page: usize) -> bool {
+        let word = page >> 6;
+        self.words
+            .get(word)
+            .is_some_and(|&w| (w & (1u64 << (page & 63))) != 0)
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.words.iter().all(|&w| w == 0)
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.words.iter().map(|w| w.count_ones() as usize).sum()
+    }
+
     pub fn extend<I: IntoIterator<Item = usize>>(&mut self, pages: I) {
         for page in pages {
             self.insert(page);
+        }
+    }
+
+    pub fn extend_u32<I: IntoIterator<Item = Page>>(&mut self, pages: I) {
+        for page in pages {
+            self.insert(page as usize);
         }
     }
 
@@ -164,6 +228,14 @@ impl PageBitmap {
     #[inline]
     pub fn clear(&mut self) {
         self.words.fill(0);
+    }
+
+    pub(crate) fn iter_pages(&self) -> PageBitmapIter<'_> {
+        PageBitmapIter {
+            words: &self.words,
+            word_idx: 0,
+            cur: 0,
+        }
     }
 
     pub fn to_vec(&self) -> Vec<usize> {
@@ -297,7 +369,7 @@ struct Tree {
     /// Each live checkpoint's parent, None for the origin, by id.
     parents: BTreeMap<CheckpointId, Option<CheckpointId>>,
     /// The pages written between each live checkpoint's parent and it, by id.
-    written: BTreeMap<CheckpointId, BTreeSet<Page>>,
+    written: BTreeMap<CheckpointId, PageBitmap>,
     /// Number of non-released direct children of each live checkpoint, by id.
     live_children: BTreeMap<CheckpointId, u32>,
 }
@@ -313,7 +385,7 @@ enum Source {
 
 impl Tree {
     /// Adds a checkpoint over `parent`, holding `written`.
-    fn add(&mut self, parent: Option<CheckpointId>, written: BTreeSet<Page>) -> CheckpointId {
+    fn add(&mut self, parent: Option<CheckpointId>, written: PageBitmap) -> CheckpointId {
         let id = CheckpointId(self.next_id);
         self.next_id += 1;
         if let Some(p) = parent {
@@ -367,9 +439,9 @@ impl Tree {
     fn to_write_back(
         &self,
         anchor: Option<CheckpointId>,
-        since: &BTreeSet<Page>,
+        since: &PageBitmap,
         target: CheckpointId,
-    ) -> BTreeSet<Page> {
+    ) -> PageBitmap {
         let from = self.line(anchor);
         let to = self.line(Some(target));
         let shared: BTreeSet<CheckpointId> =
@@ -377,7 +449,7 @@ impl Tree {
         let mut pages = since.clone();
         for id in from.iter().chain(&to).filter(|id| !shared.contains(id)) {
             if let Some(w) = self.written.get(id) {
-                pages.extend(w);
+                pages.union_with(w);
             }
         }
         pages
@@ -390,7 +462,7 @@ impl Tree {
     fn source_along(&self, line: &[CheckpointId], page: Page) -> Source {
         line.iter()
             .copied()
-            .find(|id| self.written.get(id).is_some_and(|w| w.contains(&page)))
+            .find(|id| self.written.get(id).is_some_and(|w| w.contains(page as usize)))
             .map_or(Source::Origin, Source::Checkpoint)
     }
 }
@@ -647,7 +719,7 @@ pub(crate) struct Checkpoints {
     anchor: Option<CheckpointId>,
     /// The pages written since the anchor, by the guest as the dirty log
     /// names them, or by the monitor.
-    pub(crate) since: BTreeSet<Page>,
+    pub(crate) since: PageBitmap,
     /// The origin's pages read so far, each once.
     origin_pages: KeptPages,
     /// Snapshot of `Mapping::written` immediately after `write_boot_ram()`.
@@ -753,6 +825,20 @@ impl crate::Observer for PreMountObserver {
 const HOT_COLD_REPROTECT_THRESHOLD: u8 = 8;
 
 /// The guest RAM page that holds the physical address `gpa`.
+fn validated_shared_page(shared: Option<u64>, ram_len: usize) -> Result<Option<Page>> {
+    let Some(gpa) = shared else {
+        return Ok(None);
+    };
+    let off = gpa
+        .checked_sub(RAM_BASE)
+        .context("keyframe shared page address is outside guest RAM")?;
+    anyhow::ensure!(
+        off < ram_len as u64,
+        "keyframe shared page address {gpa:#x} exceeds guest RAM"
+    );
+    Ok(Some((off / PAGE_SIZE as u64) as Page))
+}
+
 fn page_of(gpa: Option<u64>) -> Option<Page> {
     gpa.and_then(|gpa| gpa.checked_sub(RAM_BASE))
         .map(|offset| (offset as usize / PAGE_SIZE) as Page)
@@ -799,9 +885,7 @@ impl Machine {
             pages.dedup();
         }
         self.dev.exclude_cov_counter_pages(&mut pages);
-        self.checkpoints
-            .since
-            .extend(pages.iter().map(|&i| i as Page));
+        self.checkpoints.since.extend(pages.iter().copied());
         if !self.supports_manual_dirty_log() {
             self.dev.keyframe_dirty_pages.extend(pages.iter().copied());
             for &page in &pages {
@@ -839,9 +923,7 @@ impl Machine {
             pages.dedup();
         }
         self.dev.exclude_cov_counter_pages(&mut pages);
-        self.checkpoints
-            .since
-            .extend(pages.iter().map(|&i| i as Page));
+        self.checkpoints.since.extend(pages.iter().copied());
         self.dev.keyframe_dirty_pages.extend(pages.iter().copied());
         for &page in &pages {
             self.dev.ram.mark_page(page);
@@ -1209,8 +1291,8 @@ impl Machine {
         // any error while reading pages or vCPU state leaves `checkpoints.since`
         // intact for future checkpoints and rewinds.
         let mut written = self.checkpoints.since.clone();
-        written.extend(self.shared_page());
-        written.extend(self.swcount_page());
+        written.extend_u32(self.shared_page());
+        written.extend_u32(self.swcount_page());
 
         let t_copy = prof.then(std::time::Instant::now);
         let (pages, written, copied_pages) = if let Some(holder) = holder {
@@ -1229,7 +1311,7 @@ impl Machine {
                 .keys()
                 .filter_map(|physical| physical.checked_sub(RAM_BASE))
                 .map(|off| (off / PAGE_SIZE as u64) as Page)
-                .filter(|page| written.contains(page))
+                .filter(|&page| written.contains(page as usize))
                 .collect();
             let count = under_int3.len();
             let mut bytes = [0u8; PAGE_SIZE];
@@ -1239,9 +1321,7 @@ impl Machine {
                 pages.insert(page, &bytes);
             }
             if self.supports_manual_dirty_log() {
-                self.dev
-                    .keyframe_dirty_pages
-                    .extend(written.iter().map(|&p| p as usize));
+                self.dev.keyframe_dirty_pages.union_with(&written);
             }
             (pages, written, count)
         } else {
@@ -1252,12 +1332,13 @@ impl Machine {
             let anchor_line = self.checkpoints.tree.line(self.checkpoints.anchor);
             let no_int3s = self.int3s.replaced.is_empty();
             let filter_unchanged = self.supports_manual_dirty_log();
+            let written_count = written.len();
             let mut pages = KeptPages::with_capacity(if filter_unchanged {
-                written.len().min(4096)
+                written_count.min(4096)
             } else {
-                written.len()
+                written_count
             });
-            let mut actually_written = BTreeSet::new();
+            let mut actually_written = PageBitmap::default();
             let mut scratch = [0u8; PAGE_SIZE];
             let mut changed_ram_pages: Vec<usize> = Vec::new();
             // Pages that match their checkpoint ancestor (so we skip copying
@@ -1266,7 +1347,8 @@ impl Machine {
             // ancestor A's 0). Record `(page, is_nonzero)` so `keyframe_dirty_pages`
             // (and `ram.written` if non-zero) stay complete (#7997).
             let mut unchanged_kf_pages: Vec<(usize, bool)> = Vec::new();
-            for &page in &written {
+            let mut count = 0usize;
+            for page in written.iter_pages() {
                 let p = page as usize;
                 let off = p * PAGE_SIZE;
                 let cur: &[u8] = if no_int3s {
@@ -1307,7 +1389,8 @@ impl Machine {
                     }
                 }
                 pages.insert(page, cur);
-                actually_written.insert(page);
+                actually_written.insert(p);
+                count += 1;
                 if filter_unchanged {
                     changed_ram_pages.push(p);
                 }
@@ -1332,7 +1415,6 @@ impl Machine {
                     self.checkpoints.cold_streaks[p] = 1;
                 }
             }
-            let count = actually_written.len();
             (pages, actually_written, count)
         };
         if let Some(t) = t_copy {
@@ -1489,7 +1571,7 @@ impl Machine {
         self.can_release_checkpoint_inner(id, allow_anchor)?;
         if allow_anchor && self.checkpoints.anchor == Some(id) {
             if let Some(written) = self.checkpoints.tree.written.get(&id) {
-                self.checkpoints.since.extend(written.iter().copied());
+                self.checkpoints.since.union_with(written);
             }
             self.checkpoints.anchor = self.checkpoints.tree.parents.get(&id).copied().flatten();
         }
@@ -1559,9 +1641,9 @@ impl Machine {
             &self.checkpoints.since,
             id,
         );
-        back.extend(self.shared_page());
-        back.extend(self.swcount_page());
-        back.extend(page_of(target_shared));
+        back.extend_u32(self.shared_page());
+        back.extend_u32(self.swcount_page());
+        back.extend_u32(page_of(target_shared));
         let rewritten = back.len();
         let target_line = self.checkpoints.tree.line(Some(id));
 
@@ -1569,7 +1651,7 @@ impl Machine {
         // fetch any forked-holder checkpoint page BEFORE validating the shared
         // page, removing int3s, or writing a single byte of guest RAM.
         let mut planned: Vec<(Page, Source)> = Vec::with_capacity(rewritten);
-        for page in back {
+        for page in back.iter_pages() {
             let source = self.checkpoints.tree.source_along(&target_line, page);
             match source {
                 Source::Origin if !self.is_zero_origin_page(page) => {
@@ -1690,8 +1772,8 @@ impl Machine {
         // Snapshot current CPU/device/stop state BEFORE touching breakpoints or
         // applying target state, so any error during state capture, breakpoint
         // removal, or target apply leaves the live machine completely intact
-        // without copying guest RAM (#3020).
-        let (old_cpu, old_irqchips, old_devices) = self.state()?;
+        // without copying guest RAM or flushing discarded VirtIO-FS layers (#3020).
+        let (old_cpu, old_irqchips, old_devices) = self.state_without_flushing_fs()?;
         let old_stop = self.dev.stop;
         let old_tx_queue = self.dev.tx_queue.clone();
         let old_tx_pending = self.dev.tx_pending.clone();
@@ -1802,7 +1884,9 @@ impl Machine {
             // `apply_state` clears `monitor_dirty_pages` (#8002, #8018).
             let mut drained_dax: Vec<usize> =
                 self.dev.monitor_dirty_pages.iter().copied().collect();
-            let mut rb_err = self.apply_state(&old_cpu, &old_irqchips, &old_devices).err();
+            let mut rb_err = self
+                .apply_state_rollback(&old_cpu, &old_irqchips, &old_devices)
+                .err();
             drained_dax.extend(self.dev.monitor_dirty_pages.iter().copied());
             self.dev.stop = old_stop;
             self.dev.tx_queue = old_tx_queue;
@@ -1906,7 +1990,7 @@ impl Machine {
                     self.checkpoints.cold_streaks[p] = 1;
                 }
             } else if track_cold
-                && self.checkpoints.since.contains(&page)
+                && self.checkpoints.since.contains(p)
                 && Some(page) != target_shared_page
                 && Some(page) != current_shared_page
                 && Some(page) != current_swcount_page
@@ -2057,18 +2141,17 @@ impl Machine {
             anyhow::bail!("a machine that booted cannot be restored in place");
         }
         self.validate_state(&last.cpu, &last.irqchips, &last.devices)?;
+        let saved_shared_page = validated_shared_page(last.devices.shared, self.dev.ram.len())?;
         let _ = self.dirty_pages()?;
 
         let mut written = self.checkpoints.since.clone();
         for stretch in self.checkpoints.tree.written.values() {
-            written.extend(stretch);
+            written.union_with(stretch);
         }
-        self.dev.keyframe_dirty_pages.extend_pages(&mut written);
-        written.extend(self.shared_page());
-        written.extend(self.swcount_page());
-        written.extend(
-            page_of(last.devices.shared),
-        );
+        written.union_with(&self.dev.keyframe_dirty_pages);
+        written.extend_u32(self.shared_page());
+        written.extend_u32(self.swcount_page());
+        written.extend_u32(saved_shared_page);
 
         let ram_pages = self.dev.ram.len() / PAGE_SIZE;
         let new = crate::snapshot::final_pages(chain.iter().copied(), ram_pages)?;
@@ -2108,6 +2191,7 @@ impl Machine {
             anyhow::bail!("a machine that booted cannot be restored in place");
         }
         self.validate_state(&last.cpu, &last.irqchips, &last.devices)?;
+        let saved_shared_page = validated_shared_page(last.devices.shared, self.dev.ram.len())?;
         // Draining the hypervisor dirty log appends into `self.checkpoints.since`
         // and `self.dev.keyframe_dirty_pages`, so if staging fails or is
         // discarded, the next delta keyframe still captures every modified page (#1128).
@@ -2115,14 +2199,12 @@ impl Machine {
 
         let mut written = self.checkpoints.since.clone();
         for stretch in self.checkpoints.tree.written.values() {
-            written.extend(stretch);
+            written.union_with(stretch);
         }
-        self.dev.keyframe_dirty_pages.extend_pages(&mut written);
-        written.extend(self.shared_page());
-        written.extend(self.swcount_page());
-        written.extend(
-            page_of(last.devices.shared),
-        );
+        written.union_with(&self.dev.keyframe_dirty_pages);
+        written.extend_u32(self.shared_page());
+        written.extend_u32(self.swcount_page());
+        written.extend_u32(saved_shared_page);
 
         let ram_pages = self.dev.ram.len() / PAGE_SIZE;
         let new = crate::snapshot::final_pages(chain.iter().copied(), ram_pages)?;
@@ -2569,36 +2651,36 @@ impl Machine {
 fn to_rewrite(
     old: &[(Page, [u8; 32])],
     new: &[(Page, &[u8; 32])],
-    written: &BTreeSet<Page>,
+    written: &PageBitmap,
 ) -> Vec<(Page, Option<[u8; 32]>)> {
-    let mut pages: BTreeSet<Page> = written.clone();
+    let mut pages = written.clone();
     let (mut i, mut j) = (0, 0);
     while i < old.len() || j < new.len() {
         match (old.get(i), new.get(j)) {
             (Some((a, ha)), Some((b, hb))) if a == b => {
                 if ha != *hb {
-                    pages.insert(*a);
+                    pages.insert(*a as usize);
                 }
                 i += 1;
                 j += 1;
             }
             (Some((a, _)), Some((b, _))) if a < b => {
-                pages.insert(*a);
+                pages.insert(*a as usize);
                 i += 1;
             }
             (Some((a, _)), None) => {
-                pages.insert(*a);
+                pages.insert(*a as usize);
                 i += 1;
             }
             (_, Some((b, _))) => {
-                pages.insert(*b);
+                pages.insert(*b as usize);
                 j += 1;
             }
             (None, None) => unreachable!("the loop ends when both are done"),
         }
     }
     pages
-        .into_iter()
+        .iter_pages()
         .map(|page| {
             let hash = new
                 .binary_search_by_key(&page, |(p, _)| *p)
@@ -2634,8 +2716,10 @@ mod tests {
     use super::*;
     use crate::memory::Mapping;
 
-    fn pages(list: &[Page]) -> BTreeSet<Page> {
-        list.iter().copied().collect()
+    fn pages(list: &[Page]) -> PageBitmap {
+        let mut bm = PageBitmap::default();
+        bm.extend_u32(list.iter().copied());
+        bm
     }
 
     /// A holder reads a mapping's pages as they were when the holder was
@@ -2817,7 +2901,7 @@ mod tests {
         // writes back the exact same pages.
         let mut since = pages(&[3]);
         let before = tree.to_write_back(Some(b), &since, c);
-        since.extend(tree.written[&b].iter().copied());
+        since.union_with(&tree.written[&b]);
         let anchor = tree.parents[&b];
         tree.release(b);
         assert_eq!(tree.live_children.get(&a), Some(&1));
@@ -2866,10 +2950,36 @@ mod tests {
         assert_eq!(bm.to_vec(), vec![0, 63, 64, 65, 127, 128, 4096]);
         let mut set = BTreeSet::new();
         bm.extend_pages(&mut set);
-        assert_eq!(set, pages(&[0, 63, 64, 65, 127, 128, 4096]));
+        assert_eq!(
+            set,
+            [0, 63, 64, 65, 127, 128, 4096].into_iter().collect()
+        );
+        assert_eq!(bm.iter_pages().collect::<Vec<_>>(), vec![0, 63, 64, 65, 127, 128, 4096]);
+        assert!(bm.contains(64));
+        assert!(!bm.contains(66));
+        assert_eq!(bm.len(), 7);
+        assert!(!bm.is_empty());
         bm.clear();
+        assert!(bm.is_empty());
+        assert_eq!(bm, PageBitmap::default());
         assert!(bm.to_vec().is_empty());
         bm.insert(5);
         assert_eq!(bm.to_vec(), vec![5]);
+    }
+
+    #[test]
+    fn validated_shared_page_rejects_out_of_bounds_addresses() {
+        let ram_len = 16 * PAGE_SIZE;
+        assert_eq!(validated_shared_page(None, ram_len).unwrap(), None);
+        assert_eq!(
+            validated_shared_page(Some(RAM_BASE + 3 * PAGE_SIZE as u64), ram_len).unwrap(),
+            Some(3)
+        );
+        if let Some(below) = RAM_BASE.checked_sub(1) {
+            assert!(validated_shared_page(Some(below), ram_len).is_err());
+        }
+        assert!(validated_shared_page(Some(RAM_BASE + ram_len as u64), ram_len).is_err());
+        let huge = RAM_BASE.saturating_add(u64::from(u32::MAX).saturating_mul(PAGE_SIZE as u64));
+        assert!(validated_shared_page(Some(huge), ram_len).is_err());
     }
 }

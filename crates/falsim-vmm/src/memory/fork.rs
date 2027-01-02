@@ -60,24 +60,140 @@ impl std::fmt::Debug for ForkPages<'_> {
     }
 }
 
+fn ram_layout_key(len: usize, restored: &[(u32, &[u8; 32])]) -> blake3::Hash {
+    let mut hash = blake3::Hasher::new();
+    hash.update(&len.to_le_bytes());
+    for &(page, digest) in restored {
+        hash.update(&page.to_le_bytes());
+        hash.update(digest);
+    }
+    hash.finalize()
+}
+
+/// Guest RAM length and sorted non-zero `(page_index, blake3_hash)` entries for
+/// preloading into [`ForkImages`].
+pub type ForkRamLayout<'a> = (usize, Vec<(u32, &'a [u8; 32])>);
+
+type PendingForkImage<'a> = (blake3::Hash, usize, &'a [(u32, &'a [u8; 32])]);
+
 impl ForkImages {
+    /// Preloads multiple guest RAM layouts into this cache by fetching each
+    /// unique page hash once across all layouts via `pages.get_many`, then
+    /// building every distinct layout's sealed [`RamImage`] in parallel.
+    pub fn preload_many(
+        &self,
+        layouts: &[ForkRamLayout<'_>],
+        pages: &(dyn Pages + Sync),
+    ) -> Result<()> {
+        if layouts.is_empty() {
+            return Ok(());
+        }
+        let mut unique_index: HashMap<[u8; 32], usize> = HashMap::new();
+        let mut unique_hashes: Vec<[u8; 32]> = Vec::new();
+        let mut seen_keys = std::collections::HashSet::new();
+        let mut pending: Vec<PendingForkImage<'_>> = Vec::new();
+        for (len, restored) in layouts {
+            let key = ram_layout_key(*len, restored);
+            if !seen_keys.insert(key) {
+                continue;
+            }
+            let slot = self
+                .images
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fork image table poisoned"))?
+                .entry(key)
+                .or_default()
+                .clone();
+            if slot
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fork image poisoned"))?
+                .is_some()
+            {
+                continue;
+            }
+            for &(_, hash) in restored {
+                if !unique_index.contains_key(hash) {
+                    let pos = unique_hashes.len();
+                    unique_index.insert(*hash, pos);
+                    unique_hashes.push(*hash);
+                }
+            }
+            pending.push((key, *len, restored.as_slice()));
+        }
+        if pending.is_empty() {
+            return Ok(());
+        }
+        // Fetch and decompress every unique page across the entire cluster once.
+        let mut page_buf = vec![0u8; unique_hashes.len() * PAGE_SIZE];
+        {
+            let (chunks, _) = page_buf.as_chunks_mut::<PAGE_SIZE>();
+            let mut reqs: Vec<(&[u8; 32], &mut [u8])> = unique_hashes
+                .iter()
+                .zip(chunks.iter_mut())
+                .map(|(h, out)| (h, out.as_mut_slice()))
+                .collect();
+            pages.get_many(&mut reqs)?;
+        }
+        // Build every distinct layout's sealed backing image in parallel from
+        // the in-memory deduplicated page buffer, then commit into the cache.
+        let built: Vec<(blake3::Hash, Arc<RamImage>)> = if pending.len() == 1 {
+            let (key, len, restored) = pending[0];
+            let img = RamImage::build_from_dedup(len, restored, &unique_index, &page_buf)?;
+            vec![(key, Arc::new(img))]
+        } else {
+            std::thread::scope(|scope| -> Result<Vec<(blake3::Hash, Arc<RamImage>)>> {
+                let handles: Vec<_> = pending
+                    .iter()
+                    .map(|&(key, len, restored)| {
+                        let unique_index = &unique_index;
+                        let page_buf = &page_buf;
+                        scope.spawn(move || -> Result<(blake3::Hash, Arc<RamImage>)> {
+                            let img =
+                                RamImage::build_from_dedup(len, restored, unique_index, page_buf)?;
+                            Ok((key, Arc::new(img)))
+                        })
+                    })
+                    .collect();
+                let mut out = Vec::with_capacity(handles.len());
+                for handle in handles {
+                    out.push(
+                        handle
+                            .join()
+                            .map_err(|_| anyhow::anyhow!("fork image preload worker panicked"))??,
+                    );
+                }
+                Ok(out)
+            })?
+        };
+        for (key, image) in built {
+            let slot = self
+                .images
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fork image table poisoned"))?
+                .entry(key)
+                .or_default()
+                .clone();
+            let mut guard = slot
+                .lock()
+                .map_err(|_| anyhow::anyhow!("fork image poisoned"))?;
+            if guard.is_none() {
+                *guard = Some(image);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn image(
         &self,
         len: usize,
         restored: &[(u32, &[u8; 32])],
         pages: &(dyn Pages + Sync),
     ) -> Result<Arc<RamImage>> {
-        let mut hash = blake3::Hasher::new();
-        hash.update(&len.to_le_bytes());
-        for &(page, digest) in restored {
-            hash.update(&page.to_le_bytes());
-            hash.update(digest);
-        }
         let slot = self
             .images
             .lock()
             .map_err(|_| anyhow::anyhow!("fork image table poisoned"))?
-            .entry(hash.finalize())
+            .entry(ram_layout_key(len, restored))
             .or_default()
             .clone();
         let mut guard = slot
@@ -93,11 +209,7 @@ impl ForkImages {
 }
 
 impl RamImage {
-    fn build(
-        len: usize,
-        restored: &[(u32, &[u8; 32])],
-        pages: &(dyn Pages + Sync),
-    ) -> Result<Self> {
+    fn create_backing(len: usize) -> Result<File> {
         #[cfg(target_os = "linux")]
         let file = {
             use rustix::fs::{MemfdFlags, memfd_create};
@@ -109,6 +221,60 @@ impl RamImage {
         #[cfg(not(target_os = "linux"))]
         let file = tempfile::tempfile()?;
         file.set_len(len as u64)?;
+        Ok(file)
+    }
+
+    fn seal_and_map(file: File) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        {
+            use rustix::fs::{SealFlags, fcntl_add_seals};
+            fcntl_add_seals(
+                &file,
+                SealFlags::GROW | SealFlags::SHRINK | SealFlags::WRITE | SealFlags::SEAL,
+            )?;
+        }
+        // SAFETY: this anonymous file is private, complete and never written
+        // again. All writable mappings use MAP_PRIVATE.
+        let bytes = unsafe { memmap2::Mmap::map(&file)? };
+        Ok(Self { file, bytes })
+    }
+
+    fn build_from_dedup(
+        len: usize,
+        restored: &[(u32, &[u8; 32])],
+        unique_index: &HashMap<[u8; 32], usize>,
+        page_buf: &[u8],
+    ) -> Result<Self> {
+        let file = Self::create_backing(len)?;
+        let mut stage = Vec::with_capacity(256 * PAGE_SIZE);
+        for run in restored.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
+            let mut offset = 0usize;
+            while offset < run.len() {
+                let batch = &run[offset..(offset + 256).min(run.len())];
+                let start = batch[0].0 as usize * PAGE_SIZE;
+                let run_len = batch.len() * PAGE_SIZE;
+                ensure!(start + run_len <= len, "fork page outside RAM");
+                stage.clear();
+                for &(_, hash) in batch {
+                    let idx = *unique_index
+                        .get(hash)
+                        .context("missing deduplicated fork page")?;
+                    let off = idx * PAGE_SIZE;
+                    stage.extend_from_slice(&page_buf[off..off + PAGE_SIZE]);
+                }
+                file.write_all_at(&stage, start as u64)?;
+                offset += batch.len();
+            }
+        }
+        Self::seal_and_map(file)
+    }
+
+    fn build(
+        len: usize,
+        restored: &[(u32, &[u8; 32])],
+        pages: &(dyn Pages + Sync),
+    ) -> Result<Self> {
+        let file = Self::create_backing(len)?;
         // Sparse writes leave zero pages as holes. Write through the fd so
         // running out of backing space yields an error instead of SIGBUS.
         let threads = std::thread::available_parallelism()
@@ -155,18 +321,7 @@ impl RamImage {
             }
             Ok(())
         })?;
-        #[cfg(target_os = "linux")]
-        {
-            use rustix::fs::{SealFlags, fcntl_add_seals};
-            fcntl_add_seals(
-                &file,
-                SealFlags::GROW | SealFlags::SHRINK | SealFlags::WRITE | SealFlags::SEAL,
-            )?;
-        }
-        // SAFETY: this anonymous file is private, complete and never written
-        // again. All writable mappings use MAP_PRIVATE.
-        let bytes = unsafe { memmap2::Mmap::map(&file)? };
-        Ok(Self { file, bytes })
+        Self::seal_and_map(file)
     }
 }
 
@@ -281,6 +436,52 @@ mod tests {
         assert_eq!(moved.bytes[2 * PAGE_SIZE], 3);
         assert!(Mapping::for_machine(len / 2, Some(&moved)).is_err());
         assert!(cache.image(len, &[(8, &[3; 32])], &reads).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn preload_many_deduplicates_shared_pages_across_layouts() -> Result<()> {
+        struct CountingPages(AtomicUsize);
+        impl Pages for CountingPages {
+            fn put_all(&mut self, _: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+                unreachable!()
+            }
+            fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                out.fill(hash[0]);
+                Ok(())
+            }
+        }
+        let pages = CountingPages(AtomicUsize::new(0));
+        let cache = ForkImages::default();
+        let len = 8 * PAGE_SIZE;
+        let h_shared = [0x11; 32];
+        let h_a = [0x22; 32];
+        let h_b = [0x33; 32];
+        let layout_a = vec![(1, &h_shared), (2, &h_a)];
+        let layout_b = vec![(1, &h_shared), (5, &h_b)];
+        cache.preload_many(&[(len, layout_a.clone()), (len, layout_b.clone())], &pages)?;
+        // Three unique hashes fetched once across both layouts (4 page refs).
+        assert_eq!(pages.0.load(Ordering::SeqCst), 3);
+
+        // Subsequent `image()` lookups hit the preloaded cache with zero reads.
+        let img_a = cache.image(len, &layout_a, &pages)?;
+        let img_b = cache.image(len, &layout_b, &pages)?;
+        assert_eq!(pages.0.load(Ordering::SeqCst), 3);
+        assert_eq!(img_a.bytes[PAGE_SIZE], 0x11);
+        assert_eq!(img_a.bytes[2 * PAGE_SIZE], 0x22);
+        assert_eq!(img_a.bytes[5 * PAGE_SIZE], 0);
+        assert_eq!(img_b.bytes[PAGE_SIZE], 0x11);
+        assert_eq!(img_b.bytes[2 * PAGE_SIZE], 0);
+        assert_eq!(img_b.bytes[5 * PAGE_SIZE], 0x33);
+
+        // Out-of-bounds page fails closed without inserting partial entries.
+        let bad_cache = ForkImages::default();
+        assert!(
+            bad_cache
+                .preload_many(&[(len, vec![(8, &h_shared)])], &pages)
+                .is_err()
+        );
         Ok(())
     }
 }

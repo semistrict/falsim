@@ -34,6 +34,65 @@ const LINK: u32 = 0o120000;
 struct RequestStore(Mutex<Option<Device>>);
 
 const CACHED_OPEN_FILES: usize = 32;
+const PINNED_HOST_BLOCK_CACHE_BYTES: usize = 128 * 1024 * 1024;
+
+type CachedHostBlock = (Hash, Arc<[u8]>);
+
+#[derive(Debug, Default)]
+struct PinnedHostBlockCacheInner {
+    map: std::collections::HashMap<(u64, usize), CachedHostBlock>,
+    order: VecDeque<(u64, usize)>,
+    bytes: usize,
+}
+
+/// Bounded in-memory cache of host blocks read from pinned read-only regular
+/// file mounts (`PinnedMountFile`). Callers re-verify `content_stamp` on the
+/// pinned FD before serving a hit so in-place host edits still fail closed.
+#[derive(Debug, Default)]
+struct PinnedHostBlockCache {
+    inner: Mutex<PinnedHostBlockCacheInner>,
+}
+
+impl PinnedHostBlockCache {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn get(&self, id: u64, block_start: usize) -> Option<(Hash, Arc<[u8]>)> {
+        self.inner
+            .lock()
+            .ok()?
+            .map
+            .get(&(id, block_start))
+            .cloned()
+    }
+
+    fn insert(&self, id: u64, block_start: usize, hash: Hash, bytes: Arc<[u8]>) {
+        if bytes.len() > PINNED_HOST_BLOCK_CACHE_BYTES {
+            return;
+        }
+        let Ok(mut guard) = self.inner.lock() else {
+            return;
+        };
+        let key = (id, block_start);
+        let len = bytes.len();
+        if let Some((_, prev)) = guard.map.insert(key, (hash, bytes)) {
+            guard.bytes = guard.bytes.saturating_sub(prev.len());
+            guard.bytes += len;
+            return;
+        }
+        guard.order.push_back(key);
+        guard.bytes += len;
+        while guard.bytes > PINNED_HOST_BLOCK_CACHE_BYTES {
+            let Some(evict) = guard.order.pop_front() else {
+                break;
+            };
+            if let Some((_, removed)) = guard.map.remove(&evict) {
+                guard.bytes = guard.bytes.saturating_sub(removed.len());
+            }
+        }
+    }
+}
 
 #[derive(Debug)]
 struct CachedHostFile {
@@ -46,6 +105,7 @@ struct CachedHostFile {
 #[derive(Debug)]
 struct PinnedMountFile {
     binding_path: PathBuf,
+    actual_path: PathBuf,
     file: fs::File,
     fingerprint: Hash,
     /// `(dev, ino, len, mtime, mtime_nsec)` without `ctime`, because `unlink` /
@@ -256,6 +316,7 @@ static NEXT_FREEZE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 #[derive(Debug)]
 struct SharedInput {
     layer: Layer,
+    branch_head: Option<(i64, i64)>,
     dirty: bool,
     cursors: VecDeque<HostCursor>,
     // Cached resolved `(host_path, is_pinned)` per input inode id; cleared
@@ -267,9 +328,10 @@ struct SharedInput {
 }
 
 impl SharedInput {
-    fn new(layer: Layer) -> Self {
+    fn new(layer: Layer, branch_head: Option<(i64, i64)>) -> Self {
         Self {
             layer,
+            branch_head,
             dirty: false,
             cursors: VecDeque::new(),
             input_paths: BTreeMap::new(),
@@ -327,21 +389,28 @@ impl Observations {
             if guard.is_none() {
                 let id = config.branch.context("missing VirtioFS branch id")?;
                 let head = self.catalog.cursor(id)?;
-                let db = Layer::inputs_writer(&config.database, id, head)?;
-                *guard = Some(SharedInput::new(db));
+                let db = if config.ephemeral_inputs {
+                    Layer::inputs_writer_in_memory(&config.database, id, head)?
+                } else {
+                    Layer::inputs_writer(&config.database, id, head)?
+                };
+                *guard = Some(SharedInput::new(db, Some((id, head.epoch))));
             }
             let shared = guard.as_mut().context("missing source inputs")?;
             f(&self.catalog, parent, shared)
         } else {
             if self.local_input.is_none() {
-                let db = match config.branch {
+                let (db, branch_head) = match config.branch {
                     Some(id) => {
                         let head = self.catalog.cursor(id)?;
-                        Layer::inputs_writer(&config.database, id, head)?
+                        (
+                            Layer::inputs_writer(&config.database, id, head)?,
+                            Some((id, head.epoch)),
+                        )
                     }
-                    None => Layer::child(&config.database, config.inputs, true)?,
+                    None => (Layer::child(&config.database, config.inputs, true)?, None),
                 };
-                self.local_input = Some(SharedInput::new(db));
+                self.local_input = Some(SharedInput::new(db, branch_head));
             }
             let shared = self.local_input.as_mut().context("missing source inputs")?;
             f(&self.catalog, parent, shared)
@@ -389,6 +458,8 @@ pub struct SourceConfig {
     #[serde(skip)]
     block_cache: Arc<BlockCache>,
     #[serde(skip)]
+    pinned_block_cache: Arc<PinnedHostBlockCache>,
+    #[serde(skip)]
     pinned_files: Arc<BTreeMap<u64, PinnedMountFile>>,
     /// Serialized `(dev, ino, len, mtime, mtime_nsec)` content fingerprints for
     /// read-only regular-file mounts so deserialized workers (macOS HVF /
@@ -396,11 +467,29 @@ pub struct SourceConfig {
     /// host binary is swapped or overwritten mid-campaign.
     #[serde(default)]
     pinned_file_stamps: BTreeMap<u64, Hash>,
+    /// Full `(dev, ino, len, mtime, mtime_nsec, ctime, ctime_nsec)` fingerprints
+    /// for pinned read-only regular-file mounts so reopened and descriptor-less
+    /// workers also fail closed on timestamp-preserving in-place edits.
+    #[serde(default)]
+    pinned_file_full_stamps: BTreeMap<u64, Hash>,
+    /// Preserved `[mtime_s, mtime_ns, ctime_s, ctime_ns]` for pinned read-only
+    /// regular-file mounts so out-of-process workers can re-open pinned FDs
+    /// with identical guest-visible timestamps.
+    #[serde(default)]
+    pinned_file_times: BTreeMap<u64, [i64; 4]>,
     /// Initial `content_stamp` for writable regular-file mounts, checked only
     /// on reproducer export (`freeze_regular_mounts`) so pre-export host edits
     /// are caught without breaking lazy first-observation reads.
     #[serde(default)]
     rw_file_stamps: BTreeMap<u64, Hash>,
+    /// When true (exploration branches), keep same-process observed input
+    /// layers in memory until `flush()` / `inputs()` materializes and seals
+    /// them, avoiding per-branch working-file writes and WAL checkpoints on
+    /// passing rewinds. Interactive `ClusterSession`s keep this `false` so
+    /// `commit_inputs()` writes observed bytes to `sqlite.sources/input-*`
+    /// immediately.
+    #[serde(default)]
+    ephemeral_inputs: bool,
 }
 
 #[derive(Debug)]
@@ -436,6 +525,56 @@ fn content_stamp(meta: &fs::Metadata) -> Hash {
         key.update(&value.to_le_bytes());
     }
     *key.finalize().as_bytes()
+}
+
+/// Verifies an open [`PinnedMountFile`] before serving a guest read or
+/// first metadata observation.
+///
+/// Returns `Ok(true)` when the full stat fingerprint (including `ctime`) still
+/// matches (allowing fast cached block hits). Returns `Ok(false)` ONLY when
+/// `ctime` changed because the unmodified inode was confirmed unlinked
+/// (`nlink == 0`), missing at `actual_path` (`NotFound`), or replaced by a
+/// different `(dev, ino)` at `actual_path`. Any lookup error other than
+/// `NotFound` (such as `EACCES` or `EIO`), any `(dev, ino, len, mtime)` change,
+/// or any `ctime` change while `actual_path` still points to the same linked
+/// `(dev, ino)` fails closed.
+fn verify_pinned_file_for_read(pinned: &PinnedMountFile) -> Result<bool> {
+    let fd_meta = pinned.file.metadata()?;
+    ensure!(
+        content_stamp(&fd_meta) == pinned.content_fingerprint,
+        "mounted source file changed during run: {}",
+        pinned.binding_path.display()
+    );
+    if stamp(&fd_meta) == pinned.fingerprint {
+        return Ok(true);
+    }
+    if fd_meta.nlink() > 0 {
+        match fs::symlink_metadata(&pinned.actual_path) {
+            Ok(path_meta)
+                if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() =>
+            {
+                anyhow::bail!(
+                    "mounted source file changed during run: {}",
+                    pinned.binding_path.display()
+                );
+            }
+            Ok(_) => {
+                // Confirmed replacement at `actual_path` (different dev/ino).
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Confirmed unlink or rename away from `actual_path`.
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "verifying pinned source path {}",
+                        pinned.actual_path.display()
+                    )
+                });
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn stamp(meta: &fs::Metadata) -> Hash {
@@ -679,7 +818,7 @@ impl FileData {
         start: usize,
         data: &[u8],
         first_blob: u64,
-        batch: &mut Vec<(Hash, Vec<u8>)>,
+        batch: &mut Vec<(Hash, Arc<[u8]>)>,
     ) {
         let end = start + data.len();
         self.split(start);
@@ -702,9 +841,39 @@ impl FileData {
                 },
             );
             self.writes.push((at, hash));
-            batch.push((hash, bytes.to_vec()));
+            batch.push((hash, Arc::from(bytes)));
             at += n;
         }
+        self.len = self.len.max(end);
+        self.observed = true;
+    }
+
+    fn write_precomputed_chunk(
+        &mut self,
+        start: usize,
+        hash: Hash,
+        data: Arc<[u8]>,
+        first_blob: u64,
+        batch: &mut Vec<(Hash, Arc<[u8]>)>,
+    ) {
+        debug_assert!(data.len() <= BLOCK && data.len() <= EXTENT_PAGE - start % EXTENT_PAGE);
+        let end = start + data.len();
+        self.split(start);
+        self.split(end);
+        let mut suffix = self.extents.split_off(&end);
+        self.extents.split_off(&start);
+        self.extents.append(&mut suffix);
+        self.extents.insert(
+            start,
+            Extent {
+                blob: first_blob + batch.len() as u64,
+                size: data.len(),
+                skip: 0,
+                len: data.len(),
+            },
+        );
+        self.writes.push((start, hash));
+        batch.push((hash, data));
         self.len = self.len.max(end);
         self.observed = true;
     }
@@ -1275,6 +1444,8 @@ impl SourceConfig {
         let mut bindings = blake3::Hasher::new();
         let mut pinned_files = BTreeMap::new();
         let mut pinned_file_stamps = BTreeMap::new();
+        let mut pinned_file_full_stamps = BTreeMap::new();
+        let mut pinned_file_times = BTreeMap::new();
         let mut rw_file_stamps = BTreeMap::new();
         let digests = pinned_source_digests()?;
         for (index, mount) in mounts.iter().enumerate() {
@@ -1332,10 +1503,13 @@ impl SourceConfig {
                 let len = fd_meta.len();
                 let mode = fd_meta.mode();
                 pinned_file_stamps.insert(id, content_fingerprint);
+                pinned_file_full_stamps.insert(id, fingerprint);
+                pinned_file_times.insert(id, times.to_raw());
                 pinned_files.insert(
                     id,
                     PinnedMountFile {
                         binding_path: binding_canon,
+                        actual_path: actual_canon,
                         file,
                         fingerprint,
                         content_fingerprint,
@@ -1407,6 +1581,8 @@ impl SourceConfig {
         let mut config = Self::recorded(database, root);
         config.pinned_files = Arc::new(pinned_files);
         config.pinned_file_stamps = pinned_file_stamps;
+        config.pinned_file_full_stamps = pinned_file_full_stamps;
+        config.pinned_file_times = pinned_file_times;
         config.rw_file_stamps = rw_file_stamps;
         config.start_branch()?;
         Ok(config)
@@ -1575,10 +1751,20 @@ impl SourceConfig {
             owner: None,
             requests: RequestStore::default(),
             block_cache: Arc::new(BlockCache::new()),
+            pinned_block_cache: Arc::new(PinnedHostBlockCache::new()),
             pinned_files: Arc::new(BTreeMap::new()),
             pinned_file_stamps: BTreeMap::new(),
+            pinned_file_full_stamps: BTreeMap::new(),
+            pinned_file_times: BTreeMap::new(),
             rw_file_stamps: BTreeMap::new(),
+            ephemeral_inputs: false,
         }
+    }
+
+    /// Enables or disables in-memory ephemeral input observation layers for
+    /// same-process exploration branches.
+    pub fn set_ephemeral_inputs(&mut self, ephemeral: bool) {
+        self.ephemeral_inputs = ephemeral;
     }
 
     /// Preserves pinned read-only file descriptors and content stamps when
@@ -1586,7 +1772,95 @@ impl SourceConfig {
     /// hit via `config_from_recording`).
     pub fn copy_pinned_from(&mut self, other: &Self) {
         self.pinned_files = other.pinned_files.clone();
+        self.pinned_block_cache = other.pinned_block_cache.clone();
         self.pinned_file_stamps = other.pinned_file_stamps.clone();
+        self.pinned_file_full_stamps = other.pinned_file_full_stamps.clone();
+        self.pinned_file_times = other.pinned_file_times.clone();
+    }
+
+    fn verify_pinned_meta(&self, id: u64, meta: &fs::Metadata, path: &Path) -> Result<()> {
+        if let Some(&expected_content) = self.pinned_file_stamps.get(&id) {
+            ensure!(
+                content_stamp(meta) == expected_content
+                    && self
+                        .pinned_file_full_stamps
+                        .get(&id)
+                        .is_none_or(|&expected| stamp(meta) == expected),
+                "mounted source file changed during run: {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Persists any same-process in-memory observed input layer to its on-disk
+    /// working file (`input-<id>-<epoch>`) and clears the in-memory writer so
+    /// an out-of-process child worker promoted from this local node sees all
+    /// prior observations and writes incrementally to the same working file.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn materialize_for_worker_handoff(&self) -> Result<()> {
+        self.flush_inputs()
+    }
+
+    /// Re-opens every read-only regular-file mount pinned by
+    /// `pinned_file_stamps` after deserializing a `SourceConfig` in an
+    /// out-of-process worker, verifying each file's `source_paths` binding and
+    /// full stat fingerprint fail-closed before publishing the complete map.
+    pub fn reopen_pinned_files(&mut self) -> Result<()> {
+        if self.pinned_file_stamps.is_empty()
+            || self
+                .pinned_file_stamps
+                .keys()
+                .all(|id| self.pinned_files.contains_key(id))
+        {
+            return Ok(());
+        }
+        let catalog = Objects::open(&self.database, false)?;
+        let digests = pinned_source_digests()?;
+        let mut pinned_files = BTreeMap::new();
+        for (&id, &expected_content_stamp) in &self.pinned_file_stamps {
+            let path_bytes = catalog.path(&self.root, id)?.with_context(|| {
+                format!("missing source_paths binding for pinned mount inode {id}")
+            })?;
+            let path = PathBuf::from(std::ffi::OsString::from_vec(path_bytes));
+            let file = open_file(&path)
+                .with_context(|| format!("re-opening pinned mounted source {}", path.display()))?;
+            let fd_meta = file.metadata()?;
+            ensure!(
+                fd_meta.is_file(),
+                "expected regular source file at {}",
+                path.display()
+            );
+            self.verify_pinned_meta(id, &fd_meta, &path)?;
+            let actual_full_stamp = stamp(&fd_meta);
+            let times = self
+                .pinned_file_times
+                .get(&id)
+                .copied()
+                .map(Times::from_raw)
+                .unwrap_or_else(|| {
+                    if digests.contains_key(path.as_os_str().as_bytes()) {
+                        Times::default()
+                    } else {
+                        Times::host(&fd_meta)
+                    }
+                });
+            pinned_files.insert(
+                id,
+                PinnedMountFile {
+                    binding_path: path.clone(),
+                    actual_path: path,
+                    file,
+                    fingerprint: actual_full_stamp,
+                    content_fingerprint: expected_content_stamp,
+                    len: fd_meta.len(),
+                    mode: fd_meta.mode(),
+                    times,
+                },
+            );
+        }
+        self.pinned_files = Arc::new(pinned_files);
+        Ok(())
     }
 
     pub fn with_inputs(mut self, inputs: Hash) -> Self {
@@ -1626,9 +1900,19 @@ impl SourceConfig {
                 .input
                 .lock()
                 .map_err(|_| anyhow::anyhow!("VirtioFS input lock poisoned"))?;
-            if let Some(shared) = input_guard.take() {
-                shared.layer.commit()?;
-                drop(shared);
+            if let Some(shared) = input_guard.as_mut() {
+                if shared.layer.is_in_memory() {
+                    if shared.dirty {
+                        let (id, epoch) = shared
+                            .branch_head
+                            .context("missing VirtioFS branch head")?;
+                        shared.layer.materialize_to_working(id, epoch)?;
+                        shared.dirty = false;
+                    }
+                } else {
+                    shared.layer.commit()?;
+                }
+                let _ = input_guard.take();
             }
         }
         Ok(())
@@ -1642,6 +1926,7 @@ impl SourceConfig {
                 .map_err(|_| anyhow::anyhow!("VirtioFS input lock poisoned"))?;
             if let Some(shared) = input_guard.as_mut()
                 && shared.dirty
+                && !shared.layer.is_in_memory()
             {
                 shared.layer.commit_and_begin()?;
                 shared.dirty = false;
@@ -2322,11 +2607,7 @@ impl SourceConfig {
                 } else if origin.relative.is_empty()
                     && let Some(pinned) = self.pinned_files.get(&origin.input)
                 {
-                    ensure!(
-                        content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
-                        "mounted source file changed during run: {}",
-                        pinned.binding_path.display()
-                    );
+                    let _ = verify_pinned_file_for_read(pinned)?;
                     (pinned.times, pinned.len)
                 } else {
                     let path = self.input_path(catalog, &input)?;
@@ -2336,18 +2617,16 @@ impl SourceConfig {
                         "expected regular file at {}",
                         path.display()
                     );
-                    if origin.relative.is_empty()
-                        && let Some(&expected_stamp) = self.pinned_file_stamps.get(&origin.input)
-                    {
-                        ensure!(
-                            content_stamp(&meta) == expected_stamp,
-                            "mounted source file changed during run: {}",
-                            path.display()
-                        );
+                    if origin.relative.is_empty() {
+                        self.verify_pinned_meta(origin.input, &meta, &path)?;
                     }
                     let pinned =
                         pinned_mount_digest(catalog, &self.root, input.mount)?.is_some();
-                    let times = if pinned {
+                    let times = if origin.relative.is_empty()
+                        && let Some(&raw) = self.pinned_file_times.get(&origin.input)
+                    {
+                        Times::from_raw(raw)
+                    } else if pinned {
                         Times::default()
                     } else {
                         Times::host(&meta)
@@ -2416,6 +2695,7 @@ impl SourceConfig {
 
             self.branch
                 .context("uncaptured VirtioFS input during replay")?;
+            let mut precomputed: Vec<(usize, Hash, Arc<[u8]>)> = Vec::new();
             let fingerprint = if let Some(parent) = parent_layer {
                 let original = read_inode(parent, id)?;
                 let Data::File(mut file) = original.data else {
@@ -2435,24 +2715,77 @@ impl SourceConfig {
                     .and_then(|o| o.captured)
                     .context("missing recorded stat")?
             } else if let Some(pinned) = self.pinned_files.get(&id) {
+                let full_stamp_intact = verify_pinned_file_for_read(pinned)?;
                 for span in &gaps {
-                    let bytes = &mut out[span.start - offset..span.end - offset];
-                    pinned
-                        .file
-                        .read_exact_at(bytes, span.start as u64)
-                        .with_context(|| {
-                            format!(
-                                "reading mounted source {} at {}",
-                                pinned.binding_path.display(),
-                                span.start
-                            )
-                        })?;
+                    let mut at = span.start;
+                    while at < span.end {
+                        let block_start = (at / BLOCK) * BLOCK;
+                        let block_end = (block_start + BLOCK).min(pinned.len as usize);
+                        let chunk_end = span.end.min(block_end);
+                        let (block_hash, block_bytes) =
+                            if let Some(hit) = self.pinned_block_cache.get(id, block_start) {
+                                if !full_stamp_intact {
+                                    // `ctime` changed (for example due to an
+                                    // unmodified unlink or rename). Re-read the
+                                    // block from the open FD and verify its
+                                    // digest matches the cached block fail-closed.
+                                    let block_len = block_end - block_start;
+                                    let mut fresh = vec![0u8; block_len];
+                                    pinned
+                                        .file
+                                        .read_exact_at(&mut fresh, block_start as u64)
+                                        .with_context(|| {
+                                            format!(
+                                                "re-verifying mounted source {} at {}",
+                                                pinned.binding_path.display(),
+                                                block_start
+                                            )
+                                        })?;
+                                    ensure!(
+                                        *blake3::hash(&fresh).as_bytes() == hit.0,
+                                        "mounted source file changed during run: {}",
+                                        pinned.binding_path.display()
+                                    );
+                                }
+                                hit
+                            } else {
+                                let block_len = block_end - block_start;
+                                let mut raw = vec![0u8; block_len];
+                                pinned
+                                    .file
+                                    .read_exact_at(&mut raw, block_start as u64)
+                                    .with_context(|| {
+                                        format!(
+                                            "reading mounted source {} at {}",
+                                            pinned.binding_path.display(),
+                                            block_start
+                                        )
+                                    })?;
+                                let _ = verify_pinned_file_for_read(pinned)?;
+                                let h = *blake3::hash(&raw).as_bytes();
+                                let arc: Arc<[u8]> = Arc::from(raw);
+                                self.pinned_block_cache.insert(
+                                    id,
+                                    block_start,
+                                    h,
+                                    arc.clone(),
+                                );
+                                (h, arc)
+                            };
+                        let rel_start = at - block_start;
+                        let rel_end = chunk_end - block_start;
+                        out[at - offset..chunk_end - offset]
+                            .copy_from_slice(&block_bytes[rel_start..rel_end]);
+                        if rel_start == 0 && rel_end == block_bytes.len() {
+                            precomputed.push((at, block_hash, block_bytes));
+                        } else {
+                            let slice = &block_bytes[rel_start..rel_end];
+                            let h = *blake3::hash(slice).as_bytes();
+                            precomputed.push((at, h, Arc::from(slice)));
+                        }
+                        at = chunk_end;
+                    }
                 }
-                ensure!(
-                    content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
-                    "mounted source file changed during run: {}",
-                    pinned.binding_path.display()
-                );
                 pinned.fingerprint
             } else {
                 let (path, pinned) = if let Some(cached) = shared.input_paths.get(&id) {
@@ -2475,7 +2808,7 @@ impl SourceConfig {
                     if entry.path != path {
                         return false;
                     }
-                    if entry.pinned && pinned {
+                    if entry.pinned && pinned && !self.pinned_file_stamps.contains_key(&id) {
                         return true;
                     }
                     let Ok(path_meta) = fs::symlink_metadata(&path) else {
@@ -2491,6 +2824,10 @@ impl SourceConfig {
                 });
                 let (host, fingerprint, was_cached_pinned) = if let Some(entry) = cached.take() {
                     let is_pinned = entry.pinned && pinned;
+                    if self.pinned_file_stamps.contains_key(&id) {
+                        let fd_meta = entry.file.metadata()?;
+                        self.verify_pinned_meta(id, &fd_meta, &path)?;
+                    }
                     (entry.file, entry.fingerprint, is_pinned)
                 } else {
                     let host = open_file(&path)
@@ -2501,13 +2838,7 @@ impl SourceConfig {
                         "expected regular source file at {}",
                         path.display()
                     );
-                    if let Some(&expected_stamp) = self.pinned_file_stamps.get(&id) {
-                        ensure!(
-                            content_stamp(&meta) == expected_stamp,
-                            "mounted source file changed during run: {}",
-                            path.display()
-                        );
-                    }
+                    self.verify_pinned_meta(id, &meta, &path)?;
                     let fingerprint = stamp(&meta);
                     (host, fingerprint, false)
                 };
@@ -2522,12 +2853,8 @@ impl SourceConfig {
                             )
                         })?;
                 }
-                if let Some(&expected_stamp) = self.pinned_file_stamps.get(&id) {
-                    ensure!(
-                        content_stamp(&host.metadata()?) == expected_stamp,
-                        "mounted source file changed during run: {}",
-                        path.display()
-                    );
+                if self.pinned_file_stamps.contains_key(&id) {
+                    self.verify_pinned_meta(id, &host.metadata()?, &path)?;
                 } else if !was_cached_pinned {
                     ensure!(
                         stamp(&host.metadata()?) == fingerprint,
@@ -2551,9 +2878,15 @@ impl SourceConfig {
                 unreachable!()
             };
             let mut batch = Vec::new();
-            for span in gaps {
-                let bytes = &out[span.start - offset..span.end - offset];
-                saved.write(span.start, bytes, root.next_blob, &mut batch);
+            if !precomputed.is_empty() {
+                for (start, hash, data) in precomputed {
+                    saved.write_precomputed_chunk(start, hash, data, root.next_blob, &mut batch);
+                }
+            } else {
+                for span in gaps {
+                    let bytes = &out[span.start - offset..span.end - offset];
+                    saved.write(span.start, bytes, root.next_blob, &mut batch);
+                }
             }
             let origin = input.origin.as_mut().context("missing input origin")?;
             // A snapshot that spans multiple host revisions is valid for replay,
@@ -2671,15 +3004,31 @@ fn opened(id: u64) -> [u8; 16] {
 }
 
 impl SourceConfig {
-    pub(crate) fn reset(&self) {
+    /// Drops only the per-VM cached guest and unowned worker input handles,
+    /// keeping the shared branch's `owner.input` intact across fast restarts
+    /// that reuse a template VM on the same branch.
+    pub(crate) fn reset_device(&self) {
         if let Ok(mut guard) = self.requests.0.lock() {
             *guard = None;
         }
+    }
+
+    /// Discards both per-VM device handles and any unmaterialized in-memory
+    /// branch observations (`owner.input`). Called on branch rewinds and
+    /// restores after `Objects::restore_heads` commits so abandoned branch
+    /// reads never leak into subsequent branches (including crashed nodes).
+    pub fn discard_ephemeral_inputs(&self) {
+        self.reset_device();
         if let Some(owner) = &self.owner
             && let Ok(mut input_guard) = owner.input.lock()
         {
             *input_guard = None;
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reset(&self) {
+        self.discard_ephemeral_inputs();
     }
 
     pub(crate) fn flush(&self, current: &Hash) -> Result<()> {
@@ -2700,9 +3049,19 @@ impl SourceConfig {
                 .input
                 .lock()
                 .map_err(|_| anyhow::anyhow!("VirtioFS input lock poisoned"))?;
-            if let Some(shared) = input_guard.take() {
-                shared.layer.commit()?;
-                drop(shared);
+            if let Some(shared) = input_guard.as_mut() {
+                if shared.layer.is_in_memory() {
+                    if shared.dirty {
+                        let (id, epoch) = shared
+                            .branch_head
+                            .context("missing VirtioFS branch head")?;
+                        shared.layer.materialize_to_working(id, epoch)?;
+                        shared.dirty = false;
+                    }
+                } else {
+                    shared.layer.commit()?;
+                }
+                let _ = input_guard.take();
             }
         }
         if let Some(device) = guard.as_mut()
@@ -2780,7 +3139,11 @@ impl SourceConfig {
             }),
         };
         if device.guest.as_ref().is_none_or(|g| g.key != *current) {
-            let layer = Layer::child(&self.database, *current, self.branch.is_none())?;
+            let layer = if self.ephemeral_inputs || self.branch.is_none() {
+                Layer::child_in_memory(&self.database, *current)?
+            } else {
+                Layer::child(&self.database, *current, false)?
+            };
             layer.sql.execute_batch("BEGIN")?;
             device.guest = Some(layer);
             device.observed_files.clear();
@@ -3298,8 +3661,8 @@ mod tests {
         batch.clear();
         child.write(BLOCK - 1, b"ab", 4, &mut batch);
         assert_eq!(batch.len(), 2);
-        assert_eq!(batch[0].1, b"a");
-        assert_eq!(batch[1].1, b"b");
+        assert_eq!(batch[0].1.as_ref(), b"a");
+        assert_eq!(batch[1].1.as_ref(), b"b");
         assert_eq!(child.extents[&0].blob, parent.extents[&0].blob);
         assert_eq!(
             child.extents[&(BLOCK + 1)].blob,
@@ -4062,6 +4425,558 @@ mod tests {
         fs::write(&layer_file, bytes)?;
         assert!(SourceConfig::visit_layers(&db, &[sealed_inputs], |_| {}).is_err());
 
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn in_memory_ephemeral_branch_avoids_disk_files_captures_bytes_at_read_and_caches_pinned_blocks()
+    -> Result<()> {
+        // Include a space in the directory path to exercise URI escaping in `VACUUM INTO`.
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim source mem-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+
+        let ro_bin = dir.join("ro.bin");
+        let rw_file = dir.join("rw.dat");
+        let mut ro_bytes = vec![b'A'; EXTENT_PAGE * 2];
+        ro_bytes[EXTENT_PAGE..].fill(b'B');
+        fs::write(&ro_bin, &ro_bytes)?;
+        fs::write(&rw_file, b"ORIGINAL_BYTES")?;
+
+        let db = init_source_db(&dir)?;
+        let sources_dir = db.with_extension("sqlite.sources");
+        let mut cfg = SourceConfig::prepare(
+            db.clone(),
+            &[(ro_bin.clone(), true), (rw_file.clone(), false)],
+            0,
+            0,
+        )?;
+        cfg.set_ephemeral_inputs(true);
+        let branch_id = cfg.branch.unwrap();
+        let boot_root = cfg.root;
+
+        let count_ephemeral = || -> Result<usize> {
+            let mut n = 0usize;
+            for entry in fs::read_dir(&sources_dir)? {
+                let name = entry?.file_name();
+                let s = name.to_string_lossy();
+                if s.starts_with("input-") || s.starts_with("delta-") {
+                    n += 1;
+                }
+            }
+            Ok(n)
+        };
+        assert_eq!(count_ephemeral()?, 0);
+
+        // Read both mounts and write to the rw mount on an ephemeral branch:
+        // ZERO `input-*` or `delta-*` files may appear on disk.
+        let mut live = boot_root;
+        assert_eq!(io(&cfg, &mut live, 0, EXTENT_PAGE as u32, None)?, &ro_bytes[..EXTENT_PAGE]);
+        assert_eq!(io(&cfg, &mut live, EXTENT_PAGE as u64, 16, None)?, &ro_bytes[EXTENT_PAGE..EXTENT_PAGE + 16]);
+        let mut rw_read = vec![0; 80];
+        rw_read[4] = 15;
+        rw_read[16] = 4;
+        rw_read[56..60].copy_from_slice(&14u32.to_le_bytes());
+        assert_eq!(
+            &cfg.request(&mut live, &rw_read, Timestamp::default())?.unwrap()[16..],
+            b"ORIGINAL_BYTES"
+        );
+        cfg.commit_inputs()?;
+        assert_eq!(
+            count_ephemeral()?,
+            0,
+            "ephemeral reads and commit_inputs must stay in memory"
+        );
+
+        // Rewind back to boot_root via `Objects::restore_heads`: no working
+        // files existed and root is unchanged, so epoch stays unchanged and no
+        // temp files are created.
+        let epoch_before = Objects::open(&db, false)?.cursor(branch_id)?.epoch;
+        Objects::restore_heads(&db, &[(branch_id, boot_root)], || {
+            cfg.discard_ephemeral_inputs();
+            Ok(())
+        })?;
+        assert_eq!(
+            Objects::open(&db, false)?.cursor(branch_id)?.epoch,
+            epoch_before,
+            "clean in-memory rewind must skip SQLite source_heads writes"
+        );
+        assert_eq!(count_ephemeral()?, 0);
+
+        // Branch 2 hits the pinned host block cache for `ro_bin` and reads
+        // `rw_file`, then `rw_file` is mutated on the host BEFORE `inputs()`
+        // materializes and seals the layer. Because bytes are captured into
+        // memory at FUSE read time, replay MUST observe the read-time bytes!
+        let mut live2 = boot_root;
+        assert_eq!(io(&cfg, &mut live2, 0, EXTENT_PAGE as u32, None)?, &ro_bytes[..EXTENT_PAGE]);
+        assert_eq!(
+            &cfg.request(&mut live2, &rw_read, Timestamp::default())?.unwrap()[16..],
+            b"ORIGINAL_BYTES"
+        );
+        fs::write(&rw_file, b"MUTATED__LATER")?;
+        let sealed = cfg.inputs()?;
+        assert_eq!(count_ephemeral()?, 0, "inputs() must clean up working file after seal");
+
+        let replay = SourceConfig::recorded(db.clone(), boot_root).with_inputs(sealed);
+        let mut rroot = boot_root;
+        assert_eq!(io(&replay, &mut rroot, 0, EXTENT_PAGE as u32, None)?, &ro_bytes[..EXTENT_PAGE]);
+        assert_eq!(
+            &replay.request(&mut rroot, &rw_read, Timestamp::default())?.unwrap()[16..],
+            b"ORIGINAL_BYTES",
+            "captured read-time bytes must survive host edits before seal"
+        );
+        assert_eq!(count_ephemeral()?, 0, "replay must create zero ephemeral files");
+
+        // Deserialized worker config (as used by `_explore-worker`) can
+        // re-open pinned FDs via `reopen_pinned_files`, hitting the pinned
+        // block cache on repeated reads and failing closed on host edits.
+        let wire = bincode::serialize(&cfg)?;
+        let mut reopened_worker: SourceConfig = bincode::deserialize(&wire)?;
+        assert!(reopened_worker.pinned_files.is_empty());
+        reopened_worker.reopen_pinned_files()?;
+        assert_eq!(reopened_worker.pinned_files.len(), 1);
+
+        // In-place edit on the pinned read-only binary MUST fail closed even on
+        // a block already present in `pinned_block_cache`, and must fail closed
+        // on `reopen_pinned_files()` for any subsequent worker!
+        let mut rw = fs::OpenOptions::new().write(true).open(&ro_bin)?;
+        rw.write_all(b"TAMPERED")?;
+        rw.flush()?;
+        drop(rw);
+        let mut tampered_worker: SourceConfig = bincode::deserialize(&wire)?;
+        let reopen_err = tampered_worker
+            .reopen_pinned_files()
+            .expect_err("reopen_pinned_files must fail closed after host edit");
+        assert!(
+            format!("{reopen_err:#}").contains("changed during run"),
+            "unexpected reopen error: {reopen_err:#}"
+        );
+        let mut live3 = boot_root;
+        cfg.discard_ephemeral_inputs();
+        Objects::restore_heads(&db, &[(branch_id, boot_root)], || Ok(()))?;
+        let err = io(&cfg, &mut live3, 0, 16, None)
+            .expect_err("pinned block cache hit must still fail closed on in-place edit");
+        assert!(
+            format!("{err:#}").contains("changed during run"),
+            "unexpected error: {err:#}"
+        );
+
+        drop((cfg, replay, reopened_worker, tampered_worker));
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn fast_restart_preserves_ephemeral_observations_and_branch_rewind_discards_them() -> Result<()>
+    {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-ephem-restart-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let f1 = dir.join("f1");
+        fs::write(&f1, b"BEFORE_CRASH")?;
+
+        let db = init_source_db(&dir)?;
+        let mut boot1 = SourceConfig::prepare(db.clone(), &[(f1.clone(), false)], 0, 0)?;
+        boot1.set_ephemeral_inputs(true);
+        let boot2 = boot1.clone();
+        let boot_root = boot1.root;
+        let mut live1 = boot_root;
+
+        // Pre-crash read on an ephemeral branch stays in memory (`owner.input`).
+        assert_eq!(io(&boot1, &mut live1, 0, 12, None)?, b"BEFORE_CRASH");
+        boot1.commit_inputs()?;
+
+        // Reusing a fast-restart template (`reset_device`) on the same branch
+        // MUST preserve `owner.input`, even if the host file changes before seal.
+        boot2.reset_device();
+        fs::write(&f1, b"AFTER__CRASH")?;
+        let sealed = boot1.inputs()?;
+        assert_ne!(sealed, boot_root, "fast-restart reset_device must keep pre-crash reads");
+        let replay = SourceConfig::recorded(db.clone(), boot_root).with_inputs(sealed);
+        let mut rroot = boot_root;
+        assert_eq!(io(&replay, &mut rroot, 0, 12, None)?, b"BEFORE_CRASH");
+
+        // Now start a fresh branch at `boot_root`, read `AFTER__CRASH`, and
+        // rewind via `discard_ephemeral_inputs` (simulating a rewind to a
+        // crashed node with `machine_cp == None`): abandoned observations must
+        // be discarded so `inputs()` returns `boot_root`.
+        let mut b2 = SourceConfig::prepare(db.clone(), &[(f1.clone(), false)], 0, 0)?;
+        b2.set_ephemeral_inputs(true);
+        let b2_root = b2.root;
+        let mut live2 = b2_root;
+        assert_eq!(io(&b2, &mut live2, 0, 12, None)?, b"AFTER__CRASH");
+        b2.discard_ephemeral_inputs();
+        assert_eq!(
+            b2.inputs()?,
+            b2_root,
+            "branch rewind discard_ephemeral_inputs must drop abandoned reads"
+        );
+
+        drop((boot1, boot2, replay, b2));
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_cache_rejects_mtime_preserving_edit_and_allows_unmodified_rename_unlink() -> Result<()>
+    {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-pinned-mtime-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let edited = dir.join("edited-bin");
+        let moved = dir.join("moved-bin");
+        let moved_dst = dir.join("moved-bin.old");
+        let mut data = vec![b'A'; BLOCK];
+        data[100] = b'B';
+        fs::write(&edited, &data)?;
+        fs::write(&moved, &data)?;
+        let orig_mtime = fs::metadata(&edited)?.modified()?;
+
+        let db = init_source_db(&dir)?;
+        let mut cfg = SourceConfig::prepare(
+            db.clone(),
+            &[(edited.clone(), true), (moved.clone(), true)],
+            0,
+            0,
+        )?;
+        cfg.set_ephemeral_inputs(true);
+        let wire = bincode::serialize(&cfg)?;
+        let mut live = cfg.root;
+
+        // Warm the 64 KiB pinned block cache on both files via short reads of byte 0.
+        assert_eq!(io(&cfg, &mut live, 0, 1, None)?, b"A");
+        let mut read_moved = vec![0u8; 80];
+        read_moved[4] = 15;
+        read_moved[16] = 4;
+        read_moved[56..60].copy_from_slice(&1u32.to_le_bytes());
+        assert_eq!(
+            &cfg.request(&mut live, &read_moved, Timestamp::default())?
+                .unwrap()[16..],
+            b"A"
+        );
+
+        // Overwrite previously unread byte 100 in place AND restore exact mtime.
+        // Both warm cache hit and a freshly deserialized worker must fail closed.
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&edited)?;
+            f.write_all_at(b"Z", 100)?;
+            f.flush()?;
+            f.set_modified(orig_mtime)?;
+        }
+        let warm_err = io(&cfg, &mut live, 100, 1, None)
+            .expect_err("warm pinned block cache must fail closed on mtime-preserving edit");
+        assert!(
+            format!("{warm_err:#}").contains("changed during run"),
+            "unexpected warm error: {warm_err:#}"
+        );
+        let mut worker: SourceConfig = bincode::deserialize(&wire)?;
+        let reopen_err = worker
+            .reopen_pinned_files()
+            .expect_err("reopen_pinned_files must fail closed on mtime-preserving edit");
+        assert!(
+            format!("{reopen_err:#}").contains("changed during run"),
+            "unexpected reopen error: {reopen_err:#}"
+        );
+        let desc_less: SourceConfig = bincode::deserialize(&wire)?;
+        let mut wlive = desc_less.root;
+        let desc_less_err = io(&desc_less, &mut wlive, 100, 1, None)
+            .expect_err("descriptor-less worker must fail closed on mtime-preserving edit");
+        assert!(
+            format!("{desc_less_err:#}").contains("changed during run"),
+            "unexpected descriptor-less error: {desc_less_err:#}"
+        );
+
+        // Unmodified rename and unlink of a pinned inode must continue working
+        // through the open FD (even on cached blocks).
+        fs::rename(&moved, &moved_dst)?;
+        read_moved[48..56].copy_from_slice(&100u64.to_le_bytes());
+        assert_eq!(
+            &cfg.request(&mut live, &read_moved, Timestamp::default())?
+                .unwrap()[16..],
+            b"B"
+        );
+        fs::remove_file(&moved_dst)?;
+        read_moved[48..56].copy_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            &cfg.request(&mut live, &read_moved, Timestamp::default())?
+                .unwrap()[16..],
+            b"A"
+        );
+
+        drop((cfg, worker, desc_less));
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn double_hop_worker_honors_saved_times_reopen_rejects_incomplete_and_interactive_uses_disk()
+    -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-review-fixes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let f1 = dir.join("f1");
+        let f2 = dir.join("f2");
+        fs::write(&f1, b"ONE")?;
+        fs::write(&f2, b"TWO")?;
+
+        let db = init_source_db(&dir)?;
+        let custom_times = [1_700_000_000i64, 123_456_789, 1_700_000_111, 222_333_444];
+        let cfg = SourceConfig::prepare_with_bindings(
+            db.clone(),
+            &[
+                SourceBinding {
+                    actual_path: f1.clone(),
+                    binding_path: None,
+                    read_only: true,
+                    follow_external_symlinks: false,
+                    times_override: Some(custom_times),
+                },
+                SourceBinding {
+                    actual_path: f2.clone(),
+                    binding_path: None,
+                    read_only: true,
+                    follow_external_symlinks: false,
+                    times_override: None,
+                },
+            ],
+            0,
+            0,
+        )?;
+
+        // 1. Default (`ephemeral_inputs == false`) must keep `device.guest`
+        // file-backed so interactive sessions do not grow unbounded in RAM.
+        // Read `f2` (inode 4) so `f1` (inode 3) remains unobserved for hop2.
+        let mut live = cfg.root;
+        let mut read_f2 = vec![0u8; 80];
+        read_f2[4] = 15;
+        read_f2[16] = 4;
+        read_f2[56..60].copy_from_slice(&3u32.to_le_bytes());
+        assert_eq!(
+            &cfg.request(&mut live, &read_f2, Timestamp::default())?
+                .unwrap()[16..],
+            b"TWO"
+        );
+        {
+            let guard = cfg.requests.0.lock().unwrap();
+            let guest = guard.as_ref().unwrap().guest.as_ref().unwrap();
+            assert!(
+                !guest.is_in_memory(),
+                "interactive guest layer must be file-backed when ephemeral_inputs is false"
+            );
+        }
+
+        // 2. Simulate two IPC hops (explorer -> HVF NodeWorker) where the final
+        // worker has `pinned_files` empty: first GETATTR on unobserved `f1`
+        // must honor `times_override`.
+        cfg.discard_ephemeral_inputs();
+        let hop1: SourceConfig = bincode::deserialize(&bincode::serialize(&cfg)?)?;
+        let hop2: SourceConfig = bincode::deserialize(&bincode::serialize(&hop1)?)?;
+        assert!(hop2.pinned_files.is_empty());
+        let mut getattr = vec![0u8; 40];
+        getattr[4] = 3; // FUSE_GETATTR
+        getattr[16] = 3; // inode 3 (`f1`)
+        let mut hroot = hop2.root;
+        let reply = hop2
+            .request(&mut hroot, &getattr, Timestamp::default())?
+            .unwrap();
+        // FUSE attr layout in reply (16-byte header + 16-byte attr_out = 32):
+        // ino(8), size(8), blocks(8), atime(8), mtime(8@64), ctime(8@72),
+        // atimensec(4@80), mtimensec(4@84), ctimensec(4@88).
+        let mtime_s = i64::from_le_bytes(reply[64..72].try_into().unwrap());
+        let ctime_s = i64::from_le_bytes(reply[72..80].try_into().unwrap());
+        let mtime_ns = u32::from_le_bytes(reply[84..88].try_into().unwrap());
+        let ctime_ns = u32::from_le_bytes(reply[88..92].try_into().unwrap());
+        assert_eq!(
+            [mtime_s, i64::from(mtime_ns), ctime_s, i64::from(ctime_ns)],
+            custom_times,
+            "second-hop descriptor-less worker must honor pinned_file_times"
+        );
+
+        // 3. Removing one `source_paths` binding must make `reopen_pinned_files`
+        // fail closed naming the missing inode and leave `pinned_files` unchanged.
+        let wire = bincode::serialize(&cfg)?;
+        drop((hop1, hop2));
+        cfg.discard_ephemeral_inputs();
+        let conn = rusqlite::Connection::open(&db)?;
+        conn.execute("DELETE FROM source_paths WHERE inode = 4", [])?;
+        drop(conn);
+        let mut incomplete: SourceConfig = bincode::deserialize(&wire)?;
+        let err = incomplete
+            .reopen_pinned_files()
+            .expect_err("reopen_pinned_files must fail closed when a source_paths row is missing");
+        assert!(
+            format!("{err:#}").contains("inode 4"),
+            "unexpected incomplete binding error: {err:#}"
+        );
+        assert!(
+            incomplete.pinned_files.is_empty(),
+            "failed reopen_pinned_files must leave pinned_files empty"
+        );
+
+        drop((cfg, incomplete));
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn worker_handoff_materializes_ephemeral_inputs_and_pinned_verify_is_strict() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-r2-fixes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub)?;
+        let fa = dir.join("a");
+        let fb = dir.join("b");
+        let fc = dir.join("c");
+        fs::write(&fa, b"FILE_A_BYTES")?;
+        fs::write(&fb, b"FILE_B_BYTES")?;
+        fs::write(&fc, b"FILE_C_BYTES")?;
+
+        // 1. Finding #2: local ephemeral read A -> materialize_for_worker_handoff
+        // -> child worker reads B and commits -> sealed inputs contain A and B.
+        let db = init_source_db(&dir)?;
+        let mut parent = SourceConfig::prepare(
+            db.clone(),
+            &[(fa.clone(), false), (fb.clone(), false)],
+            0,
+            0,
+        )?;
+        parent.set_ephemeral_inputs(true);
+        let mut proot = parent.root;
+        assert_eq!(io(&parent, &mut proot, 0, 12, None)?, b"FILE_A_BYTES");
+        parent.materialize_for_worker_handoff()?;
+        let child: SourceConfig = bincode::deserialize(&bincode::serialize(&parent)?)?;
+        let mut croot = child.root;
+        let mut read_b = vec![0u8; 80];
+        read_b[4] = 15;
+        read_b[16] = 4;
+        read_b[56..60].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            &child.request(&mut croot, &read_b, Timestamp::default())?.unwrap()[16..],
+            b"FILE_B_BYTES"
+        );
+        child.commit_inputs()?;
+        fs::write(&fa, b"MUTATED_A___")?;
+        fs::write(&fb, b"MUTATED_B___")?;
+        let sealed = parent.inputs()?;
+        let replay = SourceConfig::recorded(db.clone(), parent.root).with_inputs(sealed);
+        let mut rroot = parent.root;
+        assert_eq!(io(&replay, &mut rroot, 0, 12, None)?, b"FILE_A_BYTES");
+        assert_eq!(
+            &replay.request(&mut rroot, &read_b, Timestamp::default())?.unwrap()[16..],
+            b"FILE_B_BYTES"
+        );
+
+        // Failed promotion after materialize_for_worker_handoff keeps parent's
+        // prior observation A and allows subsequent parent read C to accumulate.
+        fs::write(&fa, b"FILE_A_BYTES")?;
+        let mut p2 = SourceConfig::prepare(
+            db.clone(),
+            &[(fa.clone(), false), (fc.clone(), false)],
+            0,
+            0,
+        )?;
+        p2.set_ephemeral_inputs(true);
+        let mut p2root = p2.root;
+        assert_eq!(io(&p2, &mut p2root, 0, 12, None)?, b"FILE_A_BYTES");
+        p2.materialize_for_worker_handoff()?;
+        // Simulate worker spawn failure: parent continues reading C.
+        let mut read_c = vec![0u8; 80];
+        read_c[4] = 15;
+        read_c[16] = 4;
+        read_c[56..60].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            &p2.request(&mut p2root, &read_c, Timestamp::default())?.unwrap()[16..],
+            b"FILE_C_BYTES"
+        );
+        let sealed2 = p2.inputs()?;
+        let replay2 = SourceConfig::recorded(db.clone(), p2.root).with_inputs(sealed2);
+        let mut r2root = p2.root;
+        assert_eq!(io(&replay2, &mut r2root, 0, 12, None)?, b"FILE_A_BYTES");
+        assert_eq!(
+            &replay2.request(&mut r2root, &read_c, Timestamp::default())?.unwrap()[16..],
+            b"FILE_C_BYTES"
+        );
+
+        let edit_preserving_mtime_until_ctime_changes =
+            |path: &Path, offset: u64, bytes: &[u8], orig_mtime: std::time::SystemTime| -> Result<()> {
+                let before = stamp(&fs::metadata(path)?);
+                for _ in 0..50 {
+                    {
+                        let mut f = fs::OpenOptions::new().write(true).open(path)?;
+                        f.write_all_at(bytes, offset)?;
+                        f.flush()?;
+                        f.set_modified(orig_mtime)?;
+                    }
+                    if stamp(&fs::metadata(path)?) != before {
+                        return Ok(());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                anyhow::bail!("ctime did not advance after editing {}", path.display())
+            };
+
+        // 2. Finding #3: local first GETATTR fails closed on an mtime-preserving
+        // edit, matching the descriptor-less worker.
+        let getattr_bin = sub.join("getattr-bin");
+        fs::write(&getattr_bin, vec![b'G'; BLOCK])?;
+        let orig_mtime = fs::metadata(&getattr_bin)?.modified()?;
+        let gcfg = SourceConfig::prepare(db.clone(), &[(getattr_bin.clone(), true)], 0, 0)?;
+        edit_preserving_mtime_until_ctime_changes(&getattr_bin, 10, b"X", orig_mtime)?;
+        let mut getattr = vec![0u8; 40];
+        getattr[4] = 3; // FUSE_GETATTR
+        getattr[16] = 3;
+        let mut groot = gcfg.root;
+        let local_err = gcfg
+            .request(&mut groot, &getattr, Timestamp::default())
+            .expect_err("local first GETATTR must fail closed on mtime-preserving edit");
+        assert!(format!("{local_err:#}").contains("changed during run"));
+
+        // 3. Finding #4: EACCES on parent directory probe during ctime-drift
+        // verification must propagate as an error (not be treated as a rename).
+        let probe_bin = sub.join("probe-bin");
+        fs::write(&probe_bin, vec![b'P'; BLOCK * 2])?;
+        let probe_mtime = fs::metadata(&probe_bin)?.modified()?;
+        let mut pcfg = SourceConfig::prepare(db.clone(), &[(probe_bin.clone(), true)], 0, 0)?;
+        pcfg.set_ephemeral_inputs(true);
+        let mut proberoot = pcfg.root;
+        assert_eq!(io(&pcfg, &mut proberoot, 0, 4, None)?, b"PPPP");
+        edit_preserving_mtime_until_ctime_changes(&probe_bin, BLOCK as u64, b"Q", probe_mtime)?;
+        // Make parent dir unsearchable (`0o000`) when not running as root.
+        // SAFETY: `geteuid` has no preconditions and never fails.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o000))?;
+            let probe_res = io(&pcfg, &mut proberoot, BLOCK as u64, 4, None);
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755))?;
+            let probe_err = probe_res.expect_err(
+                "EACCES on pinned path verification must fail closed, not assume rename",
+            );
+            assert!(
+                probe_err.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|io_err| io_err.kind() == std::io::ErrorKind::PermissionDenied)
+                }),
+                "expected PermissionDenied error chain, got: {probe_err:#}"
+            );
+        }
+
+        drop((parent, child, replay, p2, replay2, gcfg, pcfg));
+        Objects::sweep(&db, &Default::default())?;
         fs::remove_dir_all(dir)?;
         Ok(())
     }

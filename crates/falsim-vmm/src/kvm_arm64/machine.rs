@@ -143,7 +143,7 @@ pub(crate) fn apply_kvm_dax_mappings(
     dirty_log: DirtyLog,
     initially_set: bool,
     monitor_dirty_pages: &mut std::collections::BTreeSet<usize>,
-    checkpoints_since: &mut std::collections::BTreeSet<u32>,
+    checkpoints_since: &mut checkpoint::PageBitmap,
     cov: crate::coverage::CoverageInfo,
     ram_host_addr: u64,
     ram_len: usize,
@@ -190,7 +190,7 @@ pub(crate) fn apply_kvm_dax_mappings(
                 max_guest_pages,
             )? {
                 monitor_dirty_pages.insert(p);
-                checkpoints_since.insert(p as u32);
+                checkpoints_since.insert(p);
             }
         }
     }
@@ -474,7 +474,7 @@ impl Machine {
         if let Some(cov) = dax_cov {
             let empty = std::collections::BTreeMap::new();
             let mut scratch_dirty = std::collections::BTreeSet::new();
-            let mut scratch_since = std::collections::BTreeSet::new();
+            let mut scratch_since = checkpoint::PageBitmap::default();
             apply_kvm_dax_mappings(
                 &vm,
                 &mut dax_slots,
@@ -962,7 +962,7 @@ impl Machine {
 
         self.dev.ram.advise_no_huge_pages();
         for p in touched {
-            self.checkpoints.since.insert(p as u32);
+            self.checkpoints.since.insert(p);
             self.dev.keyframe_dirty_pages.insert(p);
         }
         self.checkpoints.dirty_log_synced = false;
@@ -1056,7 +1056,7 @@ impl Machine {
         self.dev.exclude_cov_counter_pages(&mut retained);
         for p in retained {
             self.checkpoints.pending.insert(p);
-            self.checkpoints.since.insert(p as u32);
+            self.checkpoints.since.insert(p);
             self.dev.keyframe_dirty_pages.insert(p);
             self.dev.ram.mark_page(p);
         }
@@ -1934,7 +1934,7 @@ impl Machine {
             let last_page = ((off as usize) + 4 + frame.len().saturating_sub(1)) / PAGE_SIZE;
             for p in first_page..=last_page {
                 self.dev.monitor_dirty_pages.insert(p);
-                self.checkpoints.since.insert(p as u32);
+                self.checkpoints.since.insert(p);
             }
         }
 
@@ -1960,7 +1960,7 @@ impl Machine {
             if self.dirty_log == DirtyLog::On {
                 for &page in &outcome.dirty_pages {
                     self.dev.monitor_dirty_pages.insert(page);
-                    self.checkpoints.since.insert(page as u32);
+                    self.checkpoints.since.insert(page);
                 }
             }
             if self.dev.fast_virtio {
@@ -2089,7 +2089,7 @@ impl Machine {
         {
             let page = (off as usize) / PAGE_SIZE;
             self.dev.monitor_dirty_pages.insert(page);
-            self.checkpoints.since.insert(page as u32);
+            self.checkpoints.since.insert(page);
         }
         let _ = self.inject(pv::PENDING_HID)?;
         self.dev.idle = false;
@@ -2684,7 +2684,7 @@ impl Machine {
             if self.dirty_log == DirtyLog::On {
                 for &page in &outcome.dirty_pages {
                     self.dev.monitor_dirty_pages.insert(page);
-                    self.checkpoints.since.insert(page as u32);
+                    self.checkpoints.since.insert(page);
                 }
             }
             if self.dev.fast_virtio {
@@ -2756,7 +2756,7 @@ impl Machine {
         {
             let page = (off as usize) / PAGE_SIZE;
             self.dev.monitor_dirty_pages.insert(page);
-            self.checkpoints.since.insert(page as u32);
+            self.checkpoints.since.insert(page);
         }
     }
 
