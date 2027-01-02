@@ -213,14 +213,16 @@ impl VirtioFs {
 
     pub(crate) fn restore_from_with_reset(&mut self, saved: &Self, reset_sources: bool) {
         // A saved device can select a root, but never a database path.
-        // Drop cached SQLite layers on normal restores/rewinds so a rewound or
-        // fast-restarted VM re-reads the latest shared input branch state
-        // instead of reusing stale next_inode / next_blob counters.
+        // Drop only the per-VM cached guest/worker layer on normal restores and
+        // rewinds; branch-level ephemeral `owner.input` observations are
+        // discarded explicitly on branch rewind (`Cluster::rewind`) so fast
+        // restarts reusing a template VM on the same branch preserve pre-crash
+        // input observations.
         let sources = self.sources.take();
         if reset_sources
             && let Some(fs) = &sources
         {
-            fs.reset();
+            fs.reset_device();
         }
         *self = saved.clone();
         self.sources = sources;

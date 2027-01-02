@@ -143,7 +143,7 @@ pub(crate) fn apply_kvm_dax_mappings(
     dirty_log: DirtyLog,
     initially_set: bool,
     monitor_dirty_pages: &mut std::collections::BTreeSet<usize>,
-    checkpoints_since: &mut crate::checkpoint::PageBitmap,
+    checkpoints_since: &mut checkpoint::PageBitmap,
     cov: crate::coverage::CoverageInfo,
     ram_host_addr: u64,
     ram_len: usize,
@@ -474,7 +474,7 @@ impl Machine {
         if let Some(cov) = dax_cov {
             let empty = std::collections::BTreeMap::new();
             let mut scratch_dirty = std::collections::BTreeSet::new();
-            let mut scratch_since = crate::checkpoint::PageBitmap::default();
+            let mut scratch_since = checkpoint::PageBitmap::default();
             apply_kvm_dax_mappings(
                 &vm,
                 &mut dax_slots,

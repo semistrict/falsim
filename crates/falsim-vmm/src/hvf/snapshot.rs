@@ -923,20 +923,6 @@ impl Machine {
         } else {
             std::collections::BTreeMap::new()
         };
-        if prev_dax != next_dax
-            && let Some(cov) = self.dev.cov_region
-        {
-            crate::hvf::machine::apply_hvf_dax_mappings(
-                &self.vm,
-                &mut self.dirty,
-                cov,
-                self.dev.ram.host_addr(),
-                self.dev.ram.len(),
-                &prev_dax,
-                &next_dax,
-            )?;
-            self.checkpoints.dirty_log_synced = false;
-        }
         if let Some(vnet) = self.virtio_net.as_mut() {
             if let Some(snap) = d.virtio.net.as_ref() {
                 vnet.restore(snap);
@@ -1126,6 +1112,24 @@ impl Machine {
         self.work_base = d.branches;
         self.dev.swcount_buf = swcount_buf;
         self.dev.swcount_target_written = swcount_target;
+        // Apply HVF stage-2 DAX mappings as the final fallible step immediately
+        // before committing `self.virtio_fs` so any earlier SPI/device error
+        // leaves both stage-2 mappings and `self.virtio_fs` in sync at
+        // `prev_dax` for rollback.
+        if prev_dax != next_dax
+            && let Some(cov) = self.dev.cov_region
+        {
+            crate::hvf::machine::apply_hvf_dax_mappings(
+                &self.vm,
+                &mut self.dirty,
+                cov,
+                self.dev.ram.host_addr(),
+                self.dev.ram.len(),
+                &prev_dax,
+                &next_dax,
+            )?;
+            self.checkpoints.dirty_log_synced = false;
+        }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
                 vfs.restore_from_with_reset(saved, reset_fs_sources);

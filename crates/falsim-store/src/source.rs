@@ -109,15 +109,7 @@ fn connect(path: &Path, write: bool) -> Result<Connection> {
     .with_context(|| format!("opening VirtioFS database {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(30))?;
     conn.set_prepared_statement_cache_capacity(128);
-    if write {
-        // `falsim.sqlite` runs in WAL mode; `synchronous=NORMAL` is crash-safe
-        // without forcing a per-commit WAL fsync on every checkpoint head update.
-        conn.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL",
-        )?;
-    } else {
-        conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON")?;
-    }
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON")?;
     Ok(conn)
 }
 
@@ -625,29 +617,18 @@ impl Layer {
     /// Persists an in-memory input writer to its on-disk working path
     /// (`input-<id>-<epoch>`) via an atomic temp file rename without journal
     /// fsyncs. File-backed layers simply commit their open transaction.
-    pub fn materialize_to_working(&self, id: i64, epoch: i64, reopen_tx: bool) -> Result<()> {
+    pub fn materialize_to_working(&self, id: i64, epoch: i64) -> Result<()> {
         if !self.in_memory {
-            return if reopen_tx {
-                self.commit_and_begin()
-            } else {
-                self.commit()
-            };
+            return self.commit();
         }
         if !self.sql.is_autocommit() {
             self.sql.execute_batch("COMMIT")?;
         }
         let tmp = self.copy_main_to_temp()?;
         let dest = working(&self.db, id, epoch);
-        if let Err(err) = tmp.persist(&dest) {
-            if reopen_tx {
-                let _ = self.sql.execute_batch("BEGIN");
-            }
-            return Err(err.error)
-                .with_context(|| format!("publishing VirtioFS working layer {}", dest.display()));
-        }
-        if reopen_tx {
-            self.sql.execute_batch("BEGIN")?;
-        }
+        tmp.persist(&dest)
+            .map_err(|err| err.error)
+            .with_context(|| format!("publishing VirtioFS working layer {}", dest.display()))?;
         Ok(())
     }
 

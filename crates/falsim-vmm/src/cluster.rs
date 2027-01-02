@@ -7984,6 +7984,14 @@ impl Cluster {
         }
     }
 
+    /// True when [`Cluster::restore`] instantiates machines in-process and can
+    /// map preloaded [`crate::memory::ForkImages`] directly. On macOS, multi-node
+    /// and networked clusters restore inside out-of-process HVF workers that read
+    /// pages directly from the store path instead.
+    pub fn restore_uses_local_fork_images(config: &ClusterConfig) -> bool {
+        !(cfg!(target_os = "macos") && Self::use_workers(config))
+    }
+
     /// Whether this cluster has been poisoned fail-closed after an
     /// unrecoverable mid-commit error left sibling VMs desynchronized.
     pub fn is_poisoned(&self) -> bool {
@@ -9987,6 +9995,12 @@ impl Cluster {
             node.active_schedule = node_schedules[idx]
                 .clone()
                 .unwrap_or_else(|| ncp.active_schedule.clone());
+            // Discard any abandoned branch's in-memory VirtioFS observations for
+            // every node (including crashed nodes with `machine_cp == None`) once
+            // all fallible VM rewinds have succeeded.
+            if let Some(fs) = &node.cfg.config.sources {
+                fs.discard_ephemeral_inputs();
+            }
         }
 
         self.switch = NetSwitch::restore(cp_switch_config, cp_switch);
@@ -11539,6 +11553,11 @@ impl Cluster {
         // reset their checkpoint trees (#1163). Monotonic `next_checkpoint_id`
         // ensures old `ClusterCheckpointId`s never alias newly created ones.
         self.checkpoints.clear();
+        for node in &self.nodes {
+            if let Some(fs) = &node.cfg.config.sources {
+                fs.discard_ephemeral_inputs();
+            }
+        }
         Ok(stats)
     }
 

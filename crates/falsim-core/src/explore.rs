@@ -4608,17 +4608,20 @@ fn load_warm_root_with_mode(
     }
 
     let store_failed = AtomicBool::new(false);
+    let use_fork_images = Cluster::restore_uses_local_fork_images(&config);
     let fork_images = falsim_vmm::memory::ForkImages::default();
     let pages = TrackingReadPages {
         store: &store,
         store_failed: &store_failed,
-        fork_images: Some(&fork_images),
+        fork_images: use_fork_images.then_some(&fork_images),
     };
-    // Deduplicate shared pages across all live nodes in the warm-root keyframe
-    // so shared kernel/binary pages are decompressed once across the cluster
-    // and each node restores `MAP_PRIVATE` from a sealed backing image without
-    // allocating a duplicate `cache_restored_origin_pages` copy.
-    {
+    // When `Cluster::restore` runs in-process (all Linux clusters and single-node
+    // unnetworked macOS clusters), deduplicate shared pages across all live nodes
+    // so shared kernel/binary pages are decompressed once across the cluster and
+    // each node restores `MAP_PRIVATE` from a sealed backing image without
+    // allocating a duplicate `cache_restored_origin_pages` copy. Skip preloading
+    // for out-of-process macOS HVF workers that read directly from `store_path`.
+    if use_fork_images {
         let mut layouts = Vec::with_capacity(kf.nodes.len());
         for (node_cfg, nk) in config.nodes.iter().zip(&kf.nodes) {
             if let Some(node_kf) = nk.keyframe.as_ref() {

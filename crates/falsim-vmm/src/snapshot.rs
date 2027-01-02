@@ -1030,27 +1030,6 @@ impl Machine {
         } else {
             std::collections::BTreeMap::new()
         };
-        if prev_dax != next_dax
-            && let Some(cov) = self.dev.cov_region
-        {
-            crate::apply_kvm_dax_mappings(
-                &self.vm,
-                &mut self.dax_slots,
-                self.dirty_log,
-                self.manual_dirty_log.initially_set,
-                &mut self.dev.monitor_dirty_pages,
-                &mut self.checkpoints.since,
-                cov,
-                self.dev.ram.host_addr(),
-                self.dev.ram.len(),
-                &prev_dax,
-                &next_dax,
-            )?;
-            if let Some(shadow) = &self.shadow {
-                shadow.slots_changed()?;
-            }
-            self.checkpoints.dirty_log_synced = false;
-        }
         let fast_virtio = self.dev.fast_virtio;
         if self.virtio_fs.is_some() {
             let fs_irq = d.virtio.fs.as_ref().is_some_and(|s| s.irq_pending());
@@ -1191,6 +1170,46 @@ impl Machine {
         self.crossing = None;
         self.exception_trap = None;
         self.reset_preemption()?;
+        // Apply KVM DAX memslots as the final fallible step immediately before
+        // the infallible VirtIO-FS commit so any earlier KVM ioctl error leaves
+        // both the hypervisor DAX slots and `self.virtio_fs` in sync at
+        // `prev_dax` for rollback.
+        if prev_dax != next_dax
+            && let Some(cov) = self.dev.cov_region
+        {
+            crate::apply_kvm_dax_mappings(
+                &self.vm,
+                &mut self.dax_slots,
+                self.dirty_log,
+                self.manual_dirty_log.initially_set,
+                &mut self.dev.monitor_dirty_pages,
+                &mut self.checkpoints.since,
+                cov,
+                self.dev.ram.host_addr(),
+                self.dev.ram.len(),
+                &prev_dax,
+                &next_dax,
+            )?;
+            if let Some(shadow) = &self.shadow
+                && let Err(e) = shadow.slots_changed()
+            {
+                let _ = crate::apply_kvm_dax_mappings(
+                    &self.vm,
+                    &mut self.dax_slots,
+                    self.dirty_log,
+                    self.manual_dirty_log.initially_set,
+                    &mut self.dev.monitor_dirty_pages,
+                    &mut self.checkpoints.since,
+                    cov,
+                    self.dev.ram.host_addr(),
+                    self.dev.ram.len(),
+                    &next_dax,
+                    &prev_dax,
+                );
+                return Err(e);
+            }
+            self.checkpoints.dirty_log_synced = false;
+        }
         // Commit VirtIO-FS state last (infallible) so any earlier KVM ioctl
         // error leaves live in-memory VirtIO-FS layers untouched for rollback.
         if let Some(vfs) = self.virtio_fs.as_mut() {

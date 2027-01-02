@@ -1272,24 +1272,6 @@ impl Machine {
         } else {
             std::collections::BTreeMap::new()
         };
-        if prev_dax != next_dax
-            && let Some(cov) = self.dev.cov_region
-        {
-            crate::kvm_arm64::machine::apply_kvm_dax_mappings(
-                &self.vm,
-                &mut self.dax_slots,
-                self.dirty_log,
-                self.manual_dirty_log.initially_set,
-                &mut self.dev.monitor_dirty_pages,
-                &mut self.checkpoints.since,
-                cov,
-                self.dev.ram.host_addr(),
-                self.dev.ram.len(),
-                &prev_dax,
-                &next_dax,
-            )?;
-            self.checkpoints.dirty_log_synced = false;
-        }
         if let Some(vnet) = self.virtio_net.as_mut() {
             if let Some(snap) = d.virtio.net.as_ref() {
                 vnet.restore(snap);
@@ -1486,6 +1468,27 @@ impl Machine {
                     !restored_gic || d.virtio.rng.is_none(),
                 )?;
             }
+        }
+        // Apply KVM DAX memslots as the final fallible step immediately before
+        // committing `self.virtio_fs` so any earlier IRQ/device error leaves
+        // both KVM slots and `self.virtio_fs` in sync at `prev_dax` for rollback.
+        if prev_dax != next_dax
+            && let Some(cov) = self.dev.cov_region
+        {
+            crate::kvm_arm64::machine::apply_kvm_dax_mappings(
+                &self.vm,
+                &mut self.dax_slots,
+                self.dirty_log,
+                self.manual_dirty_log.initially_set,
+                &mut self.dev.monitor_dirty_pages,
+                &mut self.checkpoints.since,
+                cov,
+                self.dev.ram.host_addr(),
+                self.dev.ram.len(),
+                &prev_dax,
+                &next_dax,
+            )?;
+            self.checkpoints.dirty_log_synced = false;
         }
         if let Some(vfs) = self.virtio_fs.as_mut() {
             if let Some(saved) = d.virtio.fs.as_ref() {
