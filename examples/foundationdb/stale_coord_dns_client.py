@@ -12,7 +12,7 @@ import subprocess
 import threading
 from pathlib import Path
 
-from falsim.guest import sim
+from guest_control import sim
 
 LIVE_CLUSTER = "falsim:test1234@10.0.0.1:4500,10.0.0.2:4500,10.0.0.3:4500"
 LIVE_FILE = "/tmp/fdb-live.cluster"

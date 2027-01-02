@@ -62,7 +62,7 @@ use crate::run::{CompareMachine, Keyframes};
     reason = "generated protobuf and tonic gRPC service stubs"
 )]
 #[path = "cluster_proto.rs"]
-pub(crate) mod proto;
+pub mod proto;
 
 use proto::cluster_service_server::{ClusterService, ClusterServiceServer};
 use proto::*;

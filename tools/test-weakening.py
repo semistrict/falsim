@@ -88,8 +88,8 @@ LANGUAGES: dict[str, Language] = {
 
 TEST_FILE_RE = re.compile(
     r"(?:^crates/.+/tests/.+\.rs$|^crates/.+/src/.+_tests?\.rs$|"
-    r"^sdk/python/tests/test_.+\.py$|^tools/test_.+\.py$|"
-    r"\.(?:test|spec)\.[cm]?[jt]sx?$|^sdk/go/.+_test\.go$)"
+    r"^tools/test_.+\.py$|"
+    r"\.(?:test|spec)\.[cm]?[jt]sx?$)"
 )
 
 

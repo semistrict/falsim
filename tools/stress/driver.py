@@ -8,7 +8,7 @@ import random
 import sys
 import time
 
-from falsim.guest import sim
+from control import sim
 
 if not __debug__:
     raise RuntimeError("stress workloads require Python assertions")

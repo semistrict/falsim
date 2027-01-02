@@ -202,11 +202,11 @@ verify that the tag resolves to the expected full SHA before using the assets.
 ## Decoupled npm/Rust versions and automatic binary reuse
 
 The npm package (`npm/falsim`, `ui`, `sdk/ts/*`) and the Rust crates
-(`VERSION`, `Cargo.toml`, `crates/*`, `sdk/python`) have independent versions:
+(`VERSION`, `Cargo.toml`, `crates/*`) have independent versions:
 
 ```sh
 ./tools/set-version --npm 0.3.1   # bump only npm/UI/TS manifests
-./tools/set-version --rust 0.4.0  # bump only VERSION, Cargo, and Python SDK
+./tools/set-version --rust 0.4.0  # bump only VERSION and Cargo manifests
 ./tools/set-version 0.4.0         # bump both in lockstep
 ```
 

@@ -34,8 +34,8 @@ retry after shutdown, a fallback that should never trigger.
 
 `test_begin(name)` and `test_end(name, result)` mark a test's boundaries
 and result. A test that passed in schedule 0 and fails, or never
-finishes, in another run violates the `sdk` property. The pytest plugin, the Rust
-test attribute and the JUnit 5 extension make these calls for you.
+finishes, in another run violates the `sdk` property. The Rust test attribute
+makes these calls for you.
 
 `point()` is a schedule point. Falsim switches threads only where the
 guest makes an exit, such as a system call it reports, so two threads that
@@ -44,9 +44,8 @@ never interleave there. A point is an exit in the middle: `falsim check`
 can switch to another thread at it, or hold this one up, as at any other
 step. It writes nothing to the run's trace and fails no run, so put one at
 each place a switch matters and judge the runs with `always` or the job's
-own result. It is a write of nothing to `/dev/falsim`, which C, C++, Rust,
-Go and Python make; Java's streams and the shell skip a write of nothing,
-so their libraries have no `point`.
+own result. It is a write of nothing to `/dev/falsim`, which C, C++, Rust
+and TypeScript make.
 
 An id has no spaces. A message, where a call takes one, is shown when the
 call fails. Each library writes a pass or a hit once, and a failure or a
@@ -80,8 +79,6 @@ the site's name, and an active site fires on a quarter of its calls, or on
 | -------- | --------------------------- | ------------------------------------------------------- |
 | C, C++   | `FALSIM_PROBE("id")`        | `FALSIM_BUGGIFY("id")`, `FALSIM_BUGGIFY_WITH_PROB("id", p)` |
 | Rust     | `falsim_sdk::probe!("id")`  | `falsim_sdk::buggify!("id")`, `buggify!("id", p)`       |
-| Go       | `falsim.Probe("id")`        | `falsim.Buggify("id")`, `falsim.BuggifyWithProb("id", p)` |
-| Python   | `falsim.guest.probe("id")`  | `falsim.guest.buggify("id", p=None)`                    |
 | TypeScript | `probe("id")` (`falsim/guest`) | `buggify("id")`, `buggify("id", p)` (`falsim/guest`) |
 
 C and Rust also keep each site's kind and name in the binary's
@@ -125,12 +122,7 @@ the `__ksym` kfuncs:
   fault injection at rare kernel-internal windows.
 
 All `/dev/falsim-cov` kfuncs use lockless hardware atomics matching the C,
-Rust, Go, and `libvoidstar` userspace SDKs. Overlapping pure-Python
-`falsim.guest` (`sdk/python/falsim/cov.py`) probe/event writers and BPF
-probe/event kfuncs are unsupported even for disjoint names because Python uses
-non-atomic read-modify-write on shared `NAMES_USED`/`EVENTS_USED` counters that
-a kernel hook on a fault or allocation can interrupt; disjoint semantic state
-slots remain safe alongside Python.
+Rust, and `libvoidstar` userspace SDKs.
 
 For most workloads, you do not need C eBPF source, `clang`, `libbpf`, or a
 guest loader: declare hooks directly with the typed `falsim/ebpf` DSL
@@ -169,20 +161,6 @@ has a counter of its own: edge `i` of a module counts at index `i` of the
 module's run, and the binary's pc-table names it. The counter space holds
 about four million edges.
 
-For Go services (both `CGO_ENABLED=0` and `CGO_ENABLED=1`), build with
-`go build -cover -covermode=atomic -coverpkg=./...` (so every package in
-the module is instrumented alongside `main`) and add a single blank import
-to `main`:
-
-```go
-import _ "github.com/semistrict/falsim/sdk/go/autocov"
-```
-
-`autocov` calls `falsim.StartCoverage(25 * time.Millisecond)` at startup,
-reading Go's live basic-block counters via `runtime/coverage.WriteCounters`
-and writing them straight into `/dev/falsim-cov` with no VM exits. Outside
-Falsim or without `-cover -covermode=atomic`, it is a no-op.
-
 ### Universal Antithesis SDK runtime (`libvoidstar.so` & JSONL)
 
 Falsim runs unmodified binaries instrumented with **any** official Antithesis
@@ -202,10 +180,10 @@ Fallback API:
   edge hits in guest memory while preserving Falsim's hit-count buckets and
   revoking immediately when the monitor bumps `HDR_LEASE_GENERATION` on branch
   reset or post-fork counter clearing. Pass `--edge-pause-ppm <0..1000000>`
-  (or `edge_pause_ppm=...` in Python, or `FALSIM_EDGE_PAUSE_PPM` in guest env)
+  (or `edgePausePpm` in TypeScript, or `FALSIM_EDGE_PAUSE_PPM` in guest env)
   to inject deterministic, seed-keyed `sched_yield` pauses at sampled coverage
   edges (`ExploreReport.edge_pauses`), and `--edge-pause-mode adaptive` (or
-  `edge_pause_mode="adaptive"`) to decay pause probability on hot loops while
+  `edgePauseMode: "adaptive"`) to decay pause probability on hot loops while
   letting guided exploration mutate `SetEdgePause` across child forks. Because
   it uses direct Linux syscalls
   and links with `-nostdlib`, the same `.so` loads inside glibc, musl,
@@ -223,9 +201,9 @@ Fallback API:
     `ExploreReport.verdict = "failed"`, and a non-zero CLI exit code when a
     `Sometimes` / `Reachable` property was never true or a `must_hit` `Always`
     property was never reached). Pass `--report-html <path>` (or
-    `report_html=...` in Python) to write a self-contained offline HTML
+    `reportHtml` in TypeScript) to write a self-contained offline HTML
     campaign property scorecard, and `--minimize-max-trials <N>` /
-    `--minimize-budget <secs>` (or `minimize_max_trials` / `minimize_budget_ms`)
+    `--minimize-budget <secs>` (or `minimizeMaxTrials` / `minimizeBudgetMs`)
     to bound inline `--minimize` after `--time-budget`.
   - `antithesis_guidance` (`numeric` and `boolean`, `hit: true`) feeds directly
     into `falsim explore`'s guided hill-climbing frontier so rich
@@ -246,20 +224,12 @@ Fallback API:
   adding `-mno-outline-atomics` when using `-nostdlib` on `aarch64`) if you
   need the shared object outside a Falsim guest.
 
-For Go repositories that prefer compile-time substitution without CGO or
-`libvoidstar.so`, Falsim also provides a zero-dependency drop-in module at
-[`go/antithesis-sdk-go`](go/antithesis-sdk-go):
-
-```go
-replace github.com/antithesishq/antithesis-sdk-go => /path/to/falsim/sdk/go/antithesis-sdk-go
-```
-
 ## Exploration replay results
 
-Use `--record-failure` in the CLI, `record_failure=True` in Python or
-`recordFailure: true` in TypeScript to record the first failure group.
-To record more groups, set `--record-max-groups`, `record_max_groups` or
-`recordMaxGroups`. Zero selects all groups up to the limit of 16.
+Use `--record-failure` in the CLI or `recordFailure: true` in TypeScript to
+record the first failure group.
+To record more groups, set `--record-max-groups` or `recordMaxGroups`.
+Zero selects all groups up to the limit of 16.
 Falsim uses the minimized first failure when available. It replays each
 recorded representative once from boot, including on Hotbed. Passing branches
 and duplicates within a shard add no verification work. The `record_ms`
@@ -288,8 +258,8 @@ Both single-node commands (`falsim run` / `falsim check`) and cluster nodes can
 boot stock Linux OCI/Docker images directly with no Docker daemon required, use
 locally built Docker images by name, or build Dockerfiles/Containerfiles via
 `docker build --platform linux/<guest_arch>`. Set `"image"` or `"build"` (and
-optional `"entrypoint"`) on any node in a JSON cluster spec, pass `image=` or
-`build=` to `Cluster.add_node(...)` in Python, or point `falsim run`
+optional `"entrypoint"`) on any node in a JSON cluster spec, pass `image` or
+`build` to `Cluster.addNode(...)` in TypeScript, or point `falsim run`
 and `falsim explore` straight at a `docker-compose.yml` /
 `compose.yaml` file (including `services.<name>.build` shorthand strings and
 `{ context, dockerfile, target, args }` objects):
@@ -318,7 +288,7 @@ Supported image and build sources:
   `FALSIM_OCI_OFFLINE=1` to fail closed on cache misses.
 - Dockerfile/Containerfile builds (`--dockerfile`, `--context`, `--target`,
   `--build-arg` on `falsim run`/`check`, Compose `services.<name>.build`, JSON
-  cluster node `"build"`, and Python `Cluster.add_node(..., build=...)`), built
+  cluster node `"build"`, and TypeScript `Cluster.addNode(..., { build })`), built
   with `docker build --platform linux/<guest_arch>` and cached by image ID.
 - Local OCI or `docker save` tarballs (`oci-archive:./img.tar`,
   `docker-archive:./saved.tar`) and unpacked OCI image layouts
@@ -399,11 +369,7 @@ license. Install it from this repository, or copy the file into your own.
 | -------- | -------------------------------------------------------------------------------- | ------------------------------------------------------------------ |
 | C, C++   | copy [`c/falsim.h`](c/falsim.h)                                                  | `FALSIM_ALWAYS(cond, "id", "fmt", ...)`                            |
 | Rust     | `falsim-sdk = { git = "https://github.com/semistrict/falsim" }`                  | `falsim_sdk::always!(cond, "id", "fmt", ...)`                      |
-| Go       | `go get github.com/semistrict/falsim/sdk/go`                                     | `falsim.Always(cond, "id", "fmt", ...)`, `falsim.Track(t)`         |
-| Python   | `pip install "git+https://github.com/semistrict/falsim#subdirectory=sdk/python"` | `falsim_sdk.always(cond, "id")`; the pytest plugin loads by itself |
 | TypeScript | `npm install falsim` (in-guest: `falsim/guest`, host: `falsim`)                | `always(cond, "id")`, `probe("id")`, `defineWorkload(...)`         |
-| Java     | copy [`java/dev/falsim/sdk`](java/dev/falsim/sdk)                            | `Falsim.always(cond, "id")`, `@ExtendWith(FalsimExtension.class)`  |
-| Shell    | copy [`sh/falsim.sh`](sh/falsim.sh)                                              | `falsim_always id "message" test "$x" -eq 3`                       |
 
 ## The lines
 
@@ -672,8 +638,7 @@ Match on the returned value, perform the action and check each acknowledged
 commit against the driver's model. A permanent loss test should leave the
 lost node unavailable throughout verification. Use `explore_alternatives_async`
 in Tokio. Both functions accept 1 to 256 serializable, cloneable values.
-The HTTP request must fit the usual guest control limit. Python has
-`await sim.explore_alternatives(values)`, TypeScript has
+The HTTP request must fit the usual guest control limit. TypeScript has
 `await sim.exploreAlternatives(values)`, and Rust's `SimClient` accepts JSON
 values. They use `POST /sim/explore-alternatives` with a `choices` array
 and receive a zero-based `index`. Ordinary runs and setup reject this
@@ -816,11 +781,10 @@ extra branches. The three choices above cost at least three branches.
   context, boots, decision and failure identity. Replay checks the exact
   recorded evidence. Context values do not create coverage features.
 
-The Rust test API has synchronous and `_async` variants. In Python use
-`sim.arm_response`, `sim.poll_response`, `sim.resolve_response` and
-`sim.response_point`. TypeScript has `armResponse`, `pollResponse`,
-`resolveResponse` and `responsePoint`. Rust's standalone `SimClient` uses
-the Python spellings. These clients use an integer arm ID and return a
+The Rust test API has synchronous and `_async` variants. TypeScript has
+`armResponse`, `pollResponse`, `resolveResponse` and `responsePoint`.
+Rust's standalone `SimClient` uses `arm_response`, `poll_response`,
+`resolve_response` and `response_point`. These clients use an integer arm ID and return a
 poll object with nullable `hit` and `decision`. All clients use
 `POST http://falsim/sim/intervention` in guided branches after setup.
 
@@ -947,10 +911,8 @@ failure. Keep incidental timing or counters out of the returned value.
 the full log. Machine replay of a recorded parent follows the recorded
 control reply. Use the reproducer to recheck both sides.
 
-Python exposes `await sim.audit_map(label, variants, callback)` and
-`await sim.audit(name, callback)`. TypeScript exposes `sim.auditMap` and
-`sim.audit` with `timeoutMs`. The standalone Rust `SimClient` accepts
-JSON through `audit_map` and `audit`. These clients send a guided driver
+TypeScript exposes `sim.auditMap` and `sim.audit` with `timeoutMs`.
+The standalone Rust `SimClient` accepts JSON through `audit_map` and `audit`. These clients send a guided driver
 `POST /sim/audit` with `observation` and `variants` containing `name`,
 `operations` and `timeout_ms`. Children receive `index` and `operations`,
 then park at `POST /sim/audit-return` with either `{evidence, value}`
@@ -1114,7 +1076,7 @@ event that broke the invariant. These calls execute in the simulated
 kernel. The host test can await the recording and inspect its verdict.
 
 The [Rust eBPF types](../crates/falsim-trace/src/ebpf.rs) describe the
-same hooks as the TypeScript and Python builders. Add a program to
+same hooks as the TypeScript builder. Add a program to
 `spec.ebpf` for every node, or to one node's `ebpf` list before passing the
 spec to `Suite::new`. For example, this hook records a probe on each entry
 to the guest kernel's `ext4_sync_file` function.
@@ -1183,14 +1145,10 @@ Child writes, fault settings and reports are discarded.
 const results = await Promise.all(inputs.map(input => sim.fork(() => runTest(input))));
 ```
 
-```python
-results = await asyncio.gather(*(sim.fork(lambda x=x: run_test(x)) for x in inputs))
-```
-
 The SDK batches calls submitted together on one client. Up to 256 siblings
 share a snapshot and run within the configured worker limit. Results arrive
 in submission order. Each value or exception must fit in 48,000 serialized
-bytes. TypeScript uses Node's V8 serializer and Python uses pickle. Use
+bytes (TypeScript uses Node's V8 serializer). Use
 trusted guests and the built-in `http://falsim` endpoint. The switch stays
 reachable even when the caller partitions itself.
 
@@ -1207,7 +1165,7 @@ exploration warmup.
 
 A guest can check properties that span time, such as "an acknowledged write
 is readable within 300 ms of losing its writer". Three operations are shared
-by the Rust, Python and TypeScript guest SDKs:
+by the Rust and TypeScript guest SDKs:
 
 | Operation     | Purpose                                                                                                    |
 | ------------- | ---------------------------------------------------------------------------------------------------------- |
@@ -1243,18 +1201,15 @@ include other inputs or force a new baseline. Set `FALSIM_NO_SNAPSHOT_CACHE=1`
 to bypass reuse.
 
 For direct use, `Cluster` defaults to the running script. Set `entryPoint`
-(Python `entry_point`) when a launcher runs several workload files.
+when a launcher runs several workload files.
 Pass a content key to `start({ snapshotCacheKey })` and check `cache_hit`.
 On a miss, run setup and call `snapshot("ready", { cacheKey: snapshotCacheKey })`.
 Pass `clearSnapshotCache: true` alongside the key to drop just its cache
-reference before starting. In Python the corresponding arguments are
-`snapshot_cache_key`, `cache_key`, and `clear_snapshot_cache`.
+reference before starting.
 
 `SnapshotHandle.fork()` uses an immutable snapshot ID.
 `await snapshot.persist()` returns a reference for `Cluster.fromSnapshot(ref)`.
-In Python, `await cluster.persist_snapshot("ready")` returns an ID for
-`await Cluster.from_snapshot(tree_snapshot_id=id)` in the same entry point.
-Use `snapshot.save(path)` or `cluster.save_snapshot(path)` to export a copy.
+Use `snapshot.save(path)` to export a copy.
 
 Declare single-node, multi-node, or Docker Compose workloads and run them
 directly via the CLI or Vitest:

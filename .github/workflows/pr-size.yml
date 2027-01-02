@@ -52,8 +52,6 @@ jobs:
               ":(glob,exclude)crates/**/tests/**",
               ":(glob,exclude)crates/**/src/**/*_tests.rs",
               ":(glob,exclude)crates/**/src/**/*_test.rs",
-              ":(glob,exclude)sdk/python/tests/**",
-              ":(glob,exclude)sdk/go/**/*_test.go",
               ":(glob,exclude)tools/test_*.py",
               ":(glob,exclude)**/*.test.*",
               ":(glob,exclude)**/*.spec.*",

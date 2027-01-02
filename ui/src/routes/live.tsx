@@ -45,7 +45,7 @@ import { ProcessTable } from "@/components/ProcessTable";
 import { formatMs, formatNs, joinGuestPath, notifyStatusChanged, shortHash } from "@/lib/utils";
 import {
   exportJournalAsDelayedFaults,
-  exportJournalAsPythonSdk,
+  exportJournalAsTypeScriptSdk,
   type SessionJournalEntry,
 } from "@/lib/handoff";
 import type { DiskFaultConfig, LiveSessionStatus, WorkspaceSpecEntry } from "@/lib/types";
@@ -211,7 +211,7 @@ function LiveClusterPage() {
               atNs: st.cluster_ns,
               actor: "agent/sdk",
               summary: `External SDK/CLI update: ${deltas.join(" | ")}`,
-              sdkLine: deltaMs > 0 ? `await c.advance(ms=${deltaMs})` : undefined,
+              sdkLine: deltaMs > 0 ? `await c.advance({ ms: ${deltaMs} })` : undefined,
             });
           }
         } else if (opts?.detectExternal && prev && !prev.active && st.active) {
@@ -465,8 +465,8 @@ function LiveClusterPage() {
         summary: until != null ? `Advance until ${until}ms` : `Advance +${ms ?? Number(advanceMs)}ms`,
         sdkLine:
           until != null
-            ? `await c.advance(until_ms=${until})`
-            : `await c.advance(ms=${ms ?? Number(advanceMs)})`,
+            ? `await c.advance({ untilMs: ${until} })`
+            : `await c.advance({ ms: ${ms ?? Number(advanceMs)} })`,
       });
       await Promise.all([refreshActiveInspector(), refreshNetEvents()]);
     } catch (err) {
@@ -501,11 +501,11 @@ function LiveClusterPage() {
         sdkLine = `await c.node(${JSON.stringify(payload.node)}).resume()`;
         delayedFault = [atMs, { kind: "resume", node: payload.node }];
       } else if (payload.action === "stepClock" && payload.node) {
-        sdkLine = `await c.node(${JSON.stringify(payload.node)}).step_clock(${payload.deltaMs ?? 100})`;
+        sdkLine = `await c.node(${JSON.stringify(payload.node)}).stepClock({ ms: ${payload.deltaMs ?? 100} })`;
       } else if (payload.action === "setNemesis") {
-        sdkLine = `await c.set_nemesis(${payload.enabled ? "True" : "False"})`;
+        sdkLine = `await c.setNemesis(${payload.enabled ? "true" : "false"})`;
       } else if (payload.action === "setBuggify") {
-        sdkLine = `await c.set_buggify(${payload.enabled ? "True" : "False"})`;
+        sdkLine = `await c.setBuggify(${payload.enabled ? "true" : "false"})`;
       }
       appendJournal({
         atNs: res.status.cluster_ns,
@@ -670,7 +670,7 @@ function LiveClusterPage() {
               <code className="text-sky-300">{status.grpcAddress}</code>
               <button
                 type="button"
-                title="Copy FALSIM_GRPC_TARGET env var for Python SDK / agent co-driving"
+                title="Copy FALSIM_GRPC_TARGET env var for TypeScript SDK / agent co-driving"
                 onClick={() => {
                   void navigator.clipboard?.writeText(`FALSIM_GRPC_TARGET=${status.grpcAddress}`);
                   setCopiedAttach(true);
@@ -1610,7 +1610,7 @@ function LiveClusterPage() {
                         disabled={journal.length === 0}
                         onClick={() => {
                           void navigator.clipboard?.writeText(
-                            exportJournalAsPythonSdk(journal, selectedSpecPath),
+                            exportJournalAsTypeScriptSdk(journal, selectedSpecPath),
                           );
                           setCopiedJournalKind("sdk");
                           setTimeout(() => setCopiedJournalKind(null), 1600);
@@ -1621,7 +1621,7 @@ function LiveClusterPage() {
                         ) : (
                           <FileCode2 className="h-3 w-3" />
                         )}
-                        {copiedJournalKind === "sdk" ? "Copied Python SDK" : "Copy Python SDK"}
+                        {copiedJournalKind === "sdk" ? "Copied TypeScript SDK" : "Copy TypeScript SDK"}
                       </Button>
                       <Button
                         size="xs"

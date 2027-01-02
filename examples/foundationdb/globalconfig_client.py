@@ -9,7 +9,7 @@ import asyncio
 import subprocess
 from pathlib import Path
 
-from falsim.guest import sim, signal
+from guest_control import sim, signal
 
 CLUSTER_FILE = "/tmp/fdb.cluster"
 Path(CLUSTER_FILE).write_text(

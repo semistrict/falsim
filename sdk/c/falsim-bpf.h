@@ -32,14 +32,8 @@
  *     write locklessly to the /dev/falsim-cov control region using hardware
  *     atomics with zero VM exits. They are concurrency-safe with other kernel
  *     eBPF programs in any context (syscall, page fault, softirq, hardirq, KVM
- *     ioctl) and with userspace SDKs that use lockless atomics (C, Rust, Go,
- *     and libvoidstar). Overlapping pure-Python `falsim.guest`
- *     (`sdk/python/falsim/cov.py`) probe/event writers and BPF probe/event
- *     kfuncs are unsupported even for disjoint names, because Python uses
- *     non-atomic read-modify-write on shared `NAMES_USED`/`EVENTS_USED` header
- *     counters that any kernel hook on a fault or allocation can interrupt.
- *     Disjoint semantic state slots (`bpf_falsim_state_set`/`clear`) remain
- *     safe alongside Python.
+ *     ioctl) and with userspace SDKs that use lockless atomics (C, Rust,
+ *     and libvoidstar).
  *   - `bpf_falsim_fail` and `bpf_falsim_fail_buf` emit a synchronous
  *     `falsim-sdk 1 always fail <id> <msg>` mark (one VM exit) using a
  *     dedicated kernel mark buffer so ordinary trace emission never blocks or

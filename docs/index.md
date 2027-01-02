@@ -38,4 +38,5 @@ Falsim runs real Linux services in a deterministic cluster. Vary the timing of r
 - [Nix builds](nix-builds.md) · Explore machine settings and exporting files.
 - [Stress tests](stress.md) · Explore workloads, profiling and the nightly runs.
 - [Releases](releases.md) · Check the archive formats and verification steps.
+- [Probe ordering](internals/probe-ordering.md) · Learn how Falsim schedules guests to reverse the order of named probes.
 - [Surface parity](internals/surface-parity.md) · Learn how to keep interfaces consistent when contributing.

@@ -716,12 +716,21 @@ dependencies = [
  "falsim-init",
  "falsim-trace",
  "falsim-vmm",
+ "flate2",
  "libc",
+ "prost",
  "roxmltree",
+ "rusqlite",
  "rustix",
  "serde",
  "serde_json",
+ "sha2",
+ "tar",
  "tempfile",
+ "tokio",
+ "tokio-stream",
+ "tonic",
+ "tonic-prost",
 ]
 
 [[package]]

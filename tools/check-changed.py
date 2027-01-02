@@ -57,16 +57,6 @@ PROSE_CHECKED_SUFFIXES = {
     ".tsx",
 }
 
-# Fast zero-KVM Python SDK unit test modules run locally when python_sdk changes.
-FAST_PYTHON_SDK_TESTS = [
-    "sdk/python/tests/test_surface_parity.py",
-    "sdk/python/tests/test_cluster_paths.py",
-    "sdk/python/tests/test_disk_and_trigger_faults.py",
-    "sdk/python/tests/test_hotbed_backend.py",
-    "sdk/python/tests/test_cov.py",
-    "sdk/python/tests/test_guest.py",
-]
-
 
 @dataclass(frozen=True)
 class Step:
@@ -241,34 +231,6 @@ def collect_changed_files(base: str, root: Path = ROOT) -> list[str]:
     return sorted(files)
 
 
-def _python_pytest_command(test_files: Sequence[str]) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...]]:
-    uv = shutil.which("uv")
-    if uv:
-        return (
-            (
-                uv,
-                "run",
-                "--quiet",
-                "--with",
-                "grpclib",
-                "--with",
-                "protobuf",
-                "--with",
-                "pytest",
-                "python3",
-                "-m",
-                "pytest",
-                "-v",
-                *test_files,
-            ),
-            (("PYTHONPATH", "sdk/python"),),
-        )
-    return (
-        (sys.executable, "-m", "pytest", "-v", *test_files),
-        (("PYTHONPATH", "sdk/python"),),
-    )
-
-
 def plan_steps(
     changed_files: Sequence[str],
     base: str,
@@ -393,14 +355,7 @@ def plan_steps(
                 )
             )
 
-    # 4. Python SDK fast zero-KVM unit tests.
-    if matched_filters.get("python_sdk"):
-        existing_py_tests = [t for t in FAST_PYTHON_SDK_TESTS if (root / t).is_file()]
-        if existing_py_tests:
-            cmd, env_extra = _python_pytest_command(existing_py_tests)
-            steps.append(Step("python-sdk (unit)", cmd, env_extra=env_extra))
-
-    # 5. Web UI + npm launcher checks.
+    # 4. Web UI + npm launcher checks.
     skipped_notes: list[str] = []
     if matched_filters.get("web_ui"):
         ui_dir = root / "ui"
@@ -427,10 +382,8 @@ def plan_steps(
             "lint-and-test-arm64", "build-musl-arm64", "vm-tests-core",
             "vm-tests-cluster", "nested-kvm", "nested-kvm-stock-linux",
         ])
-    if matched_filters.get("rust") or matched_filters.get("python_sdk") or matched_filters.get("go_sdk"):
+    if matched_filters.get("rust") or matched_filters.get("stress"):
         ci_also.extend(["vm-tests-sdk", "build-guest-arm64", "vm-tests-arm64"])
-    if matched_filters.get("python_sdk"):
-        ci_also.append("python-sdk-arm64")
     if matched_filters.get("web_ui"):
         ci_also.append("web-ui-arm64")
     return steps, ci_also, skipped_notes

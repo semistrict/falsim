@@ -1,6 +1,5 @@
 """Check cooperative Java thread dumps and fork isolation through all host interfaces."""
 
-import asyncio
 import json
 import os
 from pathlib import Path
@@ -9,8 +8,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-
-from falsim import Cluster
 
 HERE = Path(__file__).resolve().parent
 CLI = os.environ.get("FALSIM_BIN", "falsim")
@@ -64,7 +61,7 @@ def check(directory, report):
     assert any("Ledger.parkedCredit(" in frame for frame in stack), stack
 
 
-async def verify(case, run):
+def verify(case, run):
     timeline = case / "timeline.jsonl"
     subprocess.run([CLI, "trace", run, "-o", timeline], check=True)
     events = (json.loads(row).get("event") for row in timeline.read_bytes().splitlines())
@@ -117,11 +114,6 @@ async def verify(case, run):
         rejected = case / "rejected"
         err = subprocess.run([*cmd, "-o", rejected, *extra], capture_output=True)
         assert err.returncode and reason in err.stderr and not rejected.exists(), err
-    async with Cluster(dedicated=True) as sim:
-        dest = case / "python"
-        check(dest, await sim.diagnose(dest, step=int(step), pid=int(pid), cluster=run,
-                                       argv=argv, artifacts=[DUMP]))
-        assert (await sim.replay(run, machine="every"))["identical"]
     dest = case / "typescript"
     check(dest, json.loads(subprocess.check_output(
         ["node", HERE / "verify.mjs", run, step, pid, dest, DUMP, *argv])))
@@ -132,4 +124,4 @@ async def verify(case, run):
 
 with tempfile.TemporaryDirectory(dir=".") as scratch:
     case = Path(scratch).resolve()
-    asyncio.run(verify(case, sys.argv[1] if len(sys.argv) > 1 else record(case)))
+    verify(case, sys.argv[1] if len(sys.argv) > 1 else record(case))

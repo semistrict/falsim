@@ -1,6 +1,6 @@
 /**
  * Linux evdev constants and helpers for deterministic paravirtual HID input.
- * Exact parity with `sdk/python/falsim/hid.py`.
+ * Linux evdev HID event helpers for paravirtual keyboard and pointer input.
  */
 
 export const EV_SYN = 0;

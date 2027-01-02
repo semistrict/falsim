@@ -6,35 +6,30 @@ const NET_CASES_TO_REPORT = 8;
 const NET_LINES_TO_REPORT = 150;
 
 const RUST_TEST_FILE = /^crates\/.+\/tests\/.*\.rs$|^crates\/.+\/src\/.*_tests?\.rs$/;
-const PYTHON_TEST_FILE = /^(?:sdk\/python\/tests\/test_.*\.py|tools\/test_.*\.py)$/;
+const PYTHON_TEST_FILE = /^tools\/test_.*\.py$/;
 const JS_TS_TEST_FILE = /\.(?:test|spec|story)\.[cm]?[jt]sx?$/;
-const GO_TEST_FILE = /^sdk\/go\/.*_test\.go$/;
 
 const RUST_TEST_CASE = /^\s*#\[\s*(?:[\w:]+::)?test(?:\s*\(|\s*\])/;
 const PYTHON_TEST_CASE = /^\s*(?:async\s+)?def\s+test_\w+\s*\(/;
 const JS_TS_TEST_CASE = /^\s*(?:it|test)(?:\.\w+)*\s*[(<]/;
-const GO_TEST_CASE = /^\s*func\s+Test\w+\s*\(/;
 
 function isTestFile(filePath) {
   return (
     RUST_TEST_FILE.test(filePath) ||
     PYTHON_TEST_FILE.test(filePath) ||
-    JS_TS_TEST_FILE.test(filePath) ||
-    GO_TEST_FILE.test(filePath)
+    JS_TS_TEST_FILE.test(filePath)
   );
 }
 
 function kindOf(filePath) {
   if (filePath.endsWith(".rs")) return "rust";
   if (filePath.endsWith(".py")) return "python";
-  if (filePath.endsWith(".go")) return "go";
   return "ts";
 }
 
 function isTestCaseLine(filePath, line) {
   if (filePath.endsWith(".rs")) return RUST_TEST_CASE.test(line);
   if (filePath.endsWith(".py")) return PYTHON_TEST_CASE.test(line);
-  if (filePath.endsWith(".go")) return GO_TEST_CASE.test(line);
   return JS_TS_TEST_CASE.test(line);
 }
 

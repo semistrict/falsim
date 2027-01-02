@@ -29,7 +29,7 @@ Falsim runs Linux workloads and multi-node distributed clusters inside determini
 - **Sub-10ms branching exploration**: in-RAM dirty-page checkpointing and parallel coverage-guided exploration (`falsim explore`) with automatic failure deduplication and delta-debugging reproducer minimization.
 - **Antithesis SDK compatibility**: built-in universal zero-dependency `/usr/lib/libvoidstar.so` shim, JSONL assertion/property catalog, guidance hill-climbing, v2 coverage leases, and deterministic edge pausing.
 - [Rust tests](sdk/README.md#rust-tests-with-cargo-and-nextest) run inside a simulated cluster with `#[falsim_test::test]`. Select cases with `cargo test` or `cargo nextest run`. Use [guided exploration](sdk/README.md#guided-exploration-of-one-rust-test) to search a case locally or on Hotbed.
-- **gRPC control plane and async Python SDK**: drive live clusters programmatically via `falsim serve` and `from falsim import Cluster` (plus SDKs for C, Rust, Go, Python, Java, and shell).
+- **gRPC control plane and TypeScript/Rust SDKs**: drive live clusters programmatically via `falsim serve`, TypeScript (`import { Cluster } from "falsim"`), and Rust (`falsim_test`), with guest libraries for TypeScript, Rust, and C.
 - **Time-travel debugging**: exact replay, [retroactive tracing](docs/tracing.md), `falsim gdb` with reverse debugging, memory blame (`falsim blame`), process/file inspection (`ps`, `cat`, `files`, `shell`), and `.fls` run sharing.
 
 ## Install
@@ -126,7 +126,7 @@ $ falsim explore cluster.json --jobs 4 --time-budget 60
 # With no guest source, check runs a test script on the host for each trial
 $ falsim check --schedules 4 --nemesis -- python3 test.py
 
-# Start the gRPC cluster server (used by the Python SDK)
+# Start the gRPC cluster server (used by the TypeScript SDK and Rust tests)
 $ falsim serve
 ```
 
@@ -153,7 +153,7 @@ $ python3 tools/check-prose.py
 - `crates/falsim-init/`: guest PID 1 initramfs binary (standalone workspace).
 - `guest/linux/`: GPL-2.0-only Linux guest platform patches and configs.
 - `proto/`: gRPC protobuf schema (`falsim.cluster.v1`).
-- `sdk/`: guest and host SDKs (Python, C, Rust, Go, Java, shell) and `libvoidstar.so`.
+- `sdk/`: TypeScript, Rust, and C SDKs plus `libvoidstar.so`.
 - `nix/`: Nix derivations for the guest kernel, initrd, CLI, and checks.
 - `docs/`: tutorials, time reference, and design notes.
 - `ui/`: the local web UI (TypeScript, TanStack Start).

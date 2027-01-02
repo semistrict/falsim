@@ -32,6 +32,14 @@ FULL_CARGO_ARGS = [
     "--test",
     "explore",
     "--test",
+    "antithesis_e2e",
+    "--test",
+    "oci_compose_e2e",
+    "--test",
+    "explore_faults_e2e",
+    "--test",
+    "cluster_grpc_e2e",
+    "--test",
     "standalone_virtio",
     "--test",
     "coverage",
@@ -61,6 +69,14 @@ SDK_ONLY_CARGO_ARGS = [
     "rust_suite",
     "--test",
     "explore",
+    "--test",
+    "antithesis_e2e",
+    "--test",
+    "oci_compose_e2e",
+    "--test",
+    "explore_faults_e2e",
+    "--test",
+    "cluster_grpc_e2e",
 ]
 
 FALSIM_BIN_CARGO_ARGS = [
@@ -99,6 +115,10 @@ ETCD_EXAMPLE_TARGETS = {
 # Maps logical binary name -> (profile.test, target.kind[0], target.name)
 FULL_TARGETS = {
     "explore": (True, "test", "explore"),
+    "antithesis_e2e": (True, "test", "antithesis_e2e"),
+    "oci_compose_e2e": (True, "test", "oci_compose_e2e"),
+    "explore_faults_e2e": (True, "test", "explore_faults_e2e"),
+    "cluster_grpc_e2e": (True, "test", "cluster_grpc_e2e"),
     "rust_suite": (True, "test", "rust_suite"),
     "standalone_virtio": (True, "test", "standalone_virtio"),
     "coverage": (True, "test", "coverage"),
@@ -113,6 +133,10 @@ FULL_TARGETS = {
 
 SDK_ONLY_TARGETS = {
     "explore": (True, "test", "explore"),
+    "antithesis_e2e": (True, "test", "antithesis_e2e"),
+    "oci_compose_e2e": (True, "test", "oci_compose_e2e"),
+    "explore_faults_e2e": (True, "test", "explore_faults_e2e"),
+    "cluster_grpc_e2e": (True, "test", "cluster_grpc_e2e"),
     "rust_suite": (True, "test", "rust_suite"),
 }
 
@@ -132,6 +156,10 @@ FULL_BUNDLES = {
     "vm-bins-sdk.tar": [
         ("falsim", "target/debug/falsim"),
         ("explore", ".ci-bins/explore"),
+        ("antithesis_e2e", ".ci-bins/antithesis_e2e"),
+        ("oci_compose_e2e", ".ci-bins/oci_compose_e2e"),
+        ("explore_faults_e2e", ".ci-bins/explore_faults_e2e"),
+        ("cluster_grpc_e2e", ".ci-bins/cluster_grpc_e2e"),
         ("rust_suite", ".ci-bins/rust_suite"),
         ("etcd_example", ".ci-bins/etcd_example"),
     ],
