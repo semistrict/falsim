@@ -412,8 +412,8 @@ pub const SHARED_VIRTIO_ISR: u64 = SHARED_VIRTIO_ISR_MASK + 4;
 pub const VIRTIO_MAX_SLOTS: usize = 16;
 
 /// Canonical VirtIO-MMIO slot numbers shared across x86_64 and ARM64.
+/// Slots follow physical addresses. Slot 1 is vacant.
 pub const VIRTIO_SLOT_FS: u32 = 0;
-pub const VIRTIO_SLOT_VSOCK: u32 = 1;
 pub const VIRTIO_SLOT_NET: u32 = 2;
 pub const VIRTIO_SLOT_GPU: u32 = 3;
 pub const VIRTIO_SLOT_INPUT_PTR: u32 = 4;

@@ -305,10 +305,7 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
         _ => format!("{NO_BOUNCE_BUFFER} {}", spec.cmdline),
     };
     if spec.virtio_devices {
-        let mut virtio_devs = vec![format!(
-            "virtio_mmio.device=4K@{:#x}:{}",
-            VIRTIO_VSOCK_MMIO_BASE, VIRTIO_VSOCK_IRQ
-        )];
+        let mut virtio_devs = vec![String::from("noapic")];
         if spec.coverage {
             virtio_devs.push(format!(
                 "virtio_mmio.device=4K@{:#x}:{}",
@@ -357,7 +354,7 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec) -> Result<
                 VIRTIO_RNG_MMIO_BASE, VIRTIO_RNG_IRQ
             ));
         }
-        cmdline = format!("noapic {} {cmdline}", virtio_devs.join(" "));
+        cmdline = format!("{} {cmdline}", virtio_devs.join(" "));
     }
     if cmdline.len() >= CMDLINE_MAX {
         bail!("kernel command line is longer than {CMDLINE_MAX} bytes");
@@ -700,18 +697,18 @@ mod tests {
         load(&mut low, &spec(&kernel, &[])).unwrap();
         assert_eq!(cmdline_of(&low), "console=ttyS0");
 
-        // VirtIO profile (`virtio_devices: true`): prepends `noapic` and virtio_mmio entries.
+        // VirtIO profile (`virtio_devices: true`): no extra devices requested.
         let mut vspec = spec(&kernel, &[]);
         vspec.virtio_devices = true;
         load(&mut high, &vspec).unwrap();
         assert_eq!(
             cmdline_of(&high),
-            "noapic virtio_mmio.device=4K@0xd0001000:6 swiotlb=noforce console=ttyS0"
+            "noapic swiotlb=noforce console=ttyS0"
         );
         load(&mut low, &vspec).unwrap();
         assert_eq!(
             cmdline_of(&low),
-            "noapic virtio_mmio.device=4K@0xd0001000:6 console=ttyS0"
+            "noapic console=ttyS0"
         );
     }
 }

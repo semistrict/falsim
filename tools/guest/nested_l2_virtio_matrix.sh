@@ -28,7 +28,7 @@ export FALSIM_KERNEL=/opt/nested/Image
 export FALSIM_INITRD=/opt/nested/initrd
 
 # 2. Verify L2 standalone falsim run (virtio_devices=true -> nested KVM vGICv3
-#    + virtio-console + virtio-rng + virtio-vsock), replay, cat, files, and shell.
+#    + virtio-console + virtio-rng), replay, cat, files, and shell.
 echo "=== [L2] standalone virtio-console + virtio-rng + vGICv3 ==="
 /opt/nested/falsim run \
     --root /opt/nested/busybox.erofs \

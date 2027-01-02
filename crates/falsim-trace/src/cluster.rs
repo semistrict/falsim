@@ -579,7 +579,7 @@ pub struct ClusterNodeManifest {
     #[serde(default)]
     pub coverage: bool,
     /// Whether the node exposes standard VirtIO-MMIO devices (`virtio-fs`,
-    /// `virtio-vsock`, `virtio-net`, `virtio-gpu`, `virtio-input`) and uses
+    /// `virtio-net`, `virtio-gpu`, `virtio-input`) and uses
     /// 2 MiB DAX coverage alignment. False for legacy pre-VirtIO recordings.
     #[serde(default, skip_serializing_if = "is_false")]
     pub virtio_devices: bool,

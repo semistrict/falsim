@@ -215,8 +215,8 @@ npx falsim run examples/umami-playwright/index.ts --cache
 
 The first checkpoint also records each VM's scheduling and device inputs.
 During partial reuse the scheduler runs normally. A cached VM supplies
-its recorded outputs only while its time limits, idle advances, incoming
-frames and vsock replies match. The switch handles every transmission.
+its recorded outputs only while its time limits, idle advances and incoming
+frames match. The switch handles every transmission.
 A changed packet, including a broadcast, can cause another VM to run
 from boot. The driver disables Chromium background discovery and waits
 until Chromium is ready before polling the application.

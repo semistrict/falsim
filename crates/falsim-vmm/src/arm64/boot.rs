@@ -156,7 +156,6 @@ pub(crate) fn load_into<W: WriteTarget>(ram: &mut W, spec: &BootSpec<'_>) -> Res
         gic: spec.gic,
         arch_timer: spec.nested_kvm,
         virtio_fs: spec.virtio_devices && spec.coverage && spec.gic.is_some(),
-        virtio_vsock: spec.virtio_devices && spec.gic.is_some(),
         virtio_net: spec.virtio_devices && spec.net,
         virtio_fb: spec.virtio_devices && spec.fb.is_some(),
         virtio_blk: spec.virtio_devices && spec.virtio_devices_v2 && spec.disk && spec.gic.is_some(),

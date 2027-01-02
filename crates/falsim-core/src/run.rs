@@ -93,6 +93,9 @@ pub trait SpecExt {
     fn config(&self) -> Result<Config>;
 }
 
+/// Separate recordings and cached boots across changes to the guest device map.
+pub(crate) const VIRTIO_LAYOUT_ID: &[u8] = b"virtio-layout=3";
+
 pub(crate) fn spec_id(
     spec: &Spec,
     files: &mut std::collections::HashMap<PathBuf, String>,
@@ -118,7 +121,10 @@ pub(crate) fn spec_id(
     };
     inputs.kernel = PathBuf::from(content(&spec.kernel));
     inputs.initrd = PathBuf::from(content(&spec.initrd));
-    let bytes = serde_json::to_vec(&inputs).expect("a spec always serializes");
+    let mut bytes = serde_json::to_vec(&inputs).expect("a spec always serializes");
+    if spec.virtio_devices {
+        bytes.extend_from_slice(VIRTIO_LAYOUT_ID);
+    }
     let hash = blake3::hash(&bytes).to_hex();
     RunId::of_hash(&hash).expect("a BLAKE3 hash in hex is longer than a run id")
 }

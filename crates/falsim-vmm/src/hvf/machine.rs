@@ -92,7 +92,6 @@ pub struct Machine {
     pub(crate) checkpoints: checkpoint::Checkpoints,
     pub(crate) interrupt: Arc<interrupt::Shared>,
     pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
-    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsock>,
     pub(crate) virtio_net: Option<crate::virtio_net::VirtioNet>,
     pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpu>,
     pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInput>,
@@ -236,8 +235,6 @@ impl Machine {
                 crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size))
                     .with_sources(config)
             });
-        let virtio_vsock = (config.virtio_devices && vm.gic_enabled())
-            .then(crate::virtio_vsock::VirtioVsock::default);
         let virtio_net = (config.virtio_devices && vm.gic_enabled())
             .then_some(())
             .and(config.net)
@@ -372,7 +369,6 @@ impl Machine {
             checkpoints: checkpoint::Checkpoints::default(),
             interrupt,
             virtio_fs,
-            virtio_vsock,
             virtio_net,
             virtio_gpu,
             virtio_input_ptr,
@@ -740,18 +736,6 @@ impl Machine {
         out
     }
 
-    pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
-        self.virtio_vsock
-            .as_mut()
-            .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_http_requests)
-    }
-
-    pub fn take_vsock_closed_conns(&mut self) -> Vec<u64> {
-        self.virtio_vsock
-            .as_mut()
-            .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_closed_conns)
-    }
-
     fn deliver_virtio_irq(
         &mut self,
         slot: u32,
@@ -831,28 +815,6 @@ impl Machine {
                     self.deliver_virtio_irq(pv::VIRTIO_SLOT_FS, VIRTIO_FS_SPI_INTID, status, false, false)?;
                 } else if let Some(level) = outcome.irq_level {
                     self.deliver_virtio_irq(pv::VIRTIO_SLOT_FS, VIRTIO_FS_SPI_INTID, 0, level, false)?;
-                }
-                Ok(None)
-            }
-            pv::VIRTIO_SLOT_VSOCK => {
-                if let Some(vsock) = self.virtio_vsock.as_mut() {
-                    let now_ns = self.dev.clock.now;
-                    let outcome = vsock.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
-                    let status = if self.dev.fast_virtio {
-                        vsock.take_interrupt_status()
-                    } else {
-                        0
-                    };
-                    if self.dev.dirty_log_enabled {
-                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                    }
-                    self.deliver_virtio_irq(
-                        pv::VIRTIO_SLOT_VSOCK,
-                        VIRTIO_VSOCK_SPI_INTID,
-                        status,
-                        outcome.irq_level,
-                        false,
-                    )?;
                 }
                 Ok(None)
             }
@@ -1077,42 +1039,6 @@ impl Machine {
         let slot = (raw >> 16) & 0xff;
         let qidx = u64::from(raw & 0xffff);
         self.write_virtio_slot(slot, crate::virtio_mmio::REG_QUEUE_NOTIFY, qidx, sync, obs)
-    }
-
-    pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
-        let Some(vsock) = self.virtio_vsock.as_mut() else {
-            return Ok(());
-        };
-        let outcome = vsock.push_http_response(conn_id, resp_bytes, RAM_BASE, &mut self.dev.ram)?;
-        let status = if self.dev.fast_virtio {
-            vsock.take_interrupt_status()
-        } else {
-            0
-        };
-        if self.dev.dirty_log_enabled {
-            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-        }
-        if self.dev.fast_virtio {
-            self.deliver_virtio_irq(
-                pv::VIRTIO_SLOT_VSOCK,
-                VIRTIO_VSOCK_SPI_INTID,
-                status,
-                false,
-                outcome.woke,
-            )?;
-        } else if outcome.irq_level {
-            self.deliver_virtio_irq(
-                pv::VIRTIO_SLOT_VSOCK,
-                VIRTIO_VSOCK_SPI_INTID,
-                0,
-                true,
-                false,
-            )?;
-        }
-        if outcome.woke {
-            self.dev.idle = false;
-        }
-        Ok(())
     }
 
     /// Enables or clears a deterministic `virtio-blk` stall (`FaultKind::StallDisk`).
@@ -1844,30 +1770,6 @@ impl Machine {
                     }
                     return Ok(ExitAction::Continue);
                 }
-                if (VIRTIO_VSOCK_MMIO_BASE..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-                    .contains(&ipa)
-                    && self.virtio_vsock.is_some()
-                {
-                    if !isv {
-                        bail!(
-                            "VirtIO-VSOCK MMIO access at {ipa:#x} without valid syndrome (ESR={:#x})",
-                            ex.syndrome
-                        );
-                    }
-                    let offset = (ipa - VIRTIO_VSOCK_MMIO_BASE) as u16;
-                    let size = 1usize << ((ex.syndrome >> 22) & 3);
-                    self.advance_pc()?;
-                    if is_write {
-                        let val = if srt < 31 { self.vcpu.get_reg(srt)? } else { 0 };
-                        self.write_virtio_slot(pv::VIRTIO_SLOT_VSOCK, offset, val, false, obs)?;
-                    } else if srt < 31
-                        && let Some(vsock) = self.virtio_vsock.as_ref()
-                    {
-                        let val = vsock.read(offset, size);
-                        self.vcpu.set_reg(srt, val)?;
-                    }
-                    return Ok(ExitAction::Continue);
-                }
                 if let Some((slot, base, is_hit)) = if (VIRTIO_NET_MMIO_BASE
                     ..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
                     .contains(&ipa)
@@ -2379,7 +2281,6 @@ impl Machine {
         if has_virtio && self.vm.gic_enabled() {
             let spis = [
                 (VIRTIO_FS_SPI_INTID, self.virtio_fs.as_ref().is_some_and(|d| d.irq_pending())),
-                (VIRTIO_VSOCK_SPI_INTID, self.virtio_vsock.as_ref().is_some_and(|d| d.irq_pending())),
                 (VIRTIO_NET_SPI_INTID, self.virtio_net.as_ref().is_some_and(|d| d.irq_pending())),
                 (VIRTIO_GPU_SPI_INTID, self.virtio_gpu.as_ref().is_some_and(|d| d.irq_pending())),
                 (VIRTIO_INPUT_PTR_SPI_INTID, self.virtio_input_ptr.as_ref().is_some_and(|d| d.irq_pending())),
@@ -3005,102 +2906,6 @@ mod tests {
         );
         assert_eq!(cnthctl_in_el2, 0x6000);
         assert_eq!(x10, 0);
-    }
-
-    #[test]
-    fn hvf_deliver_vsock_response_wakes_idle_machine() {
-        if crate::hvf::kvm::open().is_err() {
-            eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
-            return;
-        }
-        let mut cfg = test_config();
-        cfg.coverage = true;
-        cfg.virtio_devices = true;
-        let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
-        let vsock = m.virtio_vsock.as_mut().expect("GICv3 machine has virtio-vsock");
-
-        // Configure RX (0) and TX (1) queues in guest RAM and open a connection.
-        let desc = RAM_BASE + 0x10_0000;
-        let avail = RAM_BASE + 0x11_0000;
-        let used = RAM_BASE + 0x12_0000;
-        let tx_desc = RAM_BASE + 0x13_0000;
-        let tx_avail = RAM_BASE + 0x14_0000;
-        let tx_used = RAM_BASE + 0x15_0000;
-        let rx_buf = RAM_BASE + 0x16_0000;
-        let tx_buf = RAM_BASE + 0x17_0000;
-
-        for (qsel, d, a, u) in [(0u64, desc, avail, used), (1u64, tx_desc, tx_avail, tx_used)] {
-            vsock.write(0x030, qsel, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-            vsock.write(0x038, 8, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-            vsock.write(0x080, d & 0xffff_ffff, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-            vsock.write(0x084, d >> 32, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-            vsock.write(0x090, a & 0xffff_ffff, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-            vsock.write(0x094, a >> 32, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-            vsock.write(0x0a0, u & 0xffff_ffff, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-            vsock.write(0x0a4, u >> 32, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-            vsock.write(0x044, 1, 0, RAM_BASE, &mut m.dev.ram).unwrap();
-        }
-        // Post 4 RX descriptors so RESPONSE + RW + SHUTDOWN fit.
-        for i in 0u64..4 {
-            let mut d = [0u8; 16];
-            d[0..8].copy_from_slice(&(rx_buf + i * 4096).to_le_bytes());
-            d[8..12].copy_from_slice(&4096u32.to_le_bytes());
-            d[12..14].copy_from_slice(&2u16.to_le_bytes()); // WRITE
-            m.dev.ram.write((desc - RAM_BASE) + i * 16, &d).unwrap();
-            m.dev.ram.write((avail - RAM_BASE) + 4 + i * 2, &(i as u16).to_le_bytes()).unwrap();
-        }
-        m.dev.ram.write((avail - RAM_BASE) + 2, &4u16.to_le_bytes()).unwrap();
-
-        // Send VSOCK_OP_REQUEST + HTTP GET on TX queue.
-        let mut req_pkt = [0u8; 44];
-        req_pkt[0..8].copy_from_slice(&3u64.to_le_bytes()); // src_cid
-        req_pkt[8..16].copy_from_slice(&2u64.to_le_bytes()); // dst_cid
-        req_pkt[16..20].copy_from_slice(&1234u32.to_le_bytes()); // src_port
-        req_pkt[20..24].copy_from_slice(&80u32.to_le_bytes()); // dst_port
-        req_pkt[28..30].copy_from_slice(&1u16.to_le_bytes()); // STREAM
-        req_pkt[30..32].copy_from_slice(&1u16.to_le_bytes()); // OP_REQUEST
-        req_pkt[36..40].copy_from_slice(&65536u32.to_le_bytes()); // buf_alloc
-        m.dev.ram.write(tx_buf - RAM_BASE, &req_pkt).unwrap();
-        let mut d0 = [0u8; 16];
-        d0[0..8].copy_from_slice(&tx_buf.to_le_bytes());
-        d0[8..12].copy_from_slice(&44u32.to_le_bytes());
-        m.dev.ram.write(tx_desc - RAM_BASE, &d0).unwrap();
-        m.dev.ram.write((tx_avail - RAM_BASE) + 4, &0u16.to_le_bytes()).unwrap();
-        m.dev.ram.write((tx_avail - RAM_BASE) + 2, &1u16.to_le_bytes()).unwrap();
-        vsock.write(0x050, 1, 100, RAM_BASE, &mut m.dev.ram).unwrap();
-
-        let http = b"GET /barrier/go HTTP/1.1\r\nHost: falsim\r\n\r\n";
-        let mut rw_pkt = vec![0u8; 44 + http.len()];
-        rw_pkt[0..8].copy_from_slice(&3u64.to_le_bytes());
-        rw_pkt[8..16].copy_from_slice(&2u64.to_le_bytes());
-        rw_pkt[16..20].copy_from_slice(&1234u32.to_le_bytes());
-        rw_pkt[20..24].copy_from_slice(&80u32.to_le_bytes());
-        rw_pkt[24..28].copy_from_slice(&(http.len() as u32).to_le_bytes());
-        rw_pkt[28..30].copy_from_slice(&1u16.to_le_bytes());
-        rw_pkt[30..32].copy_from_slice(&5u16.to_le_bytes()); // OP_RW
-        rw_pkt[36..40].copy_from_slice(&65536u32.to_le_bytes());
-        rw_pkt[44..].copy_from_slice(http);
-        m.dev.ram.write(tx_buf - RAM_BASE + 0x1000, &rw_pkt).unwrap();
-        let mut d1 = [0u8; 16];
-        d1[0..8].copy_from_slice(&(tx_buf + 0x1000).to_le_bytes());
-        d1[8..12].copy_from_slice(&(rw_pkt.len() as u32).to_le_bytes());
-        m.dev.ram.write(tx_desc - RAM_BASE + 16, &d1).unwrap();
-        m.dev.ram.write((tx_avail - RAM_BASE) + 6, &1u16.to_le_bytes()).unwrap();
-        m.dev.ram.write((tx_avail - RAM_BASE) + 2, &2u16.to_le_bytes()).unwrap();
-        vsock.write(0x050, 1, 200, RAM_BASE, &mut m.dev.ram).unwrap();
-
-        let reqs = m.take_vsock_requests();
-        assert_eq!(reqs.len(), 1);
-        let conn_id = reqs[0].1;
-
-        // Guest goes idle waiting for the barrier reply with no armed timer.
-        m.dev.idle = true;
-        m.deliver_vsock_response(conn_id, b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_vec())
-            .unwrap();
-        assert!(
-            !m.is_idle(),
-            "deliver_vsock_response must clear dev.idle to wake a barrier-waiting node"
-        );
     }
 
     #[test]

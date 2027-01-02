@@ -5,6 +5,7 @@ set -eu
 # and that legacy /dev/falsim-console is backed by /dev/hvc0.
 test -c /dev/hvc0
 test -c /dev/hwrng
+test ! -e /dev/vsock
 test -c /dev/falsim-console
 test -c /dev/sysgenid
 test -c /dev/userfaultfd

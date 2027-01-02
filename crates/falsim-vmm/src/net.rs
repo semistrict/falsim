@@ -537,9 +537,6 @@ pub struct InFlightFrame {
 }
 
 /// Action the switch instructs the cluster coordinator to perform on a VM.
-/// Result of dispatching a `virtio-vsock` HTTP request on [`NetSwitch`].
-pub type VsockHttpOutcome = (Vec<crate::control::ControlSignal>, Vec<(usize, u64, Vec<u8>)>);
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FaultAction {
     Pause(usize),
@@ -557,8 +554,6 @@ pub enum FaultAction {
     /// Dynamic synchronous probe points were updated: every node's coverage
     /// region takes the switch's normalized `point_probes`.
     ProbePoints,
-    /// Deliver an HTTP response over `virtio-vsock` to `(node, conn_id)`.
-    VsockResponse(usize, u64, Vec<u8>),
 }
 
 impl FaultAction {
@@ -575,8 +570,7 @@ impl FaultAction {
             | FaultAction::HidEvents(n, _) => Some(n),
             FaultAction::Buggify
             | FaultAction::EdgePause
-            | FaultAction::ProbePoints
-            | FaultAction::VsockResponse(_, _, _) => None,
+            | FaultAction::ProbePoints => None,
         }
     }
 }
@@ -1715,14 +1709,6 @@ impl NetSwitch {
         }
     }
 
-    /// Removes pending vsock barrier waiters for connections closed via
-    /// `VSOCK_OP_RST` or device reset on `src`.
-    pub fn on_vsock_closed(&mut self, src: usize, closed_conns: &[u64]) {
-        if src < self.config.node_count && !closed_conns.is_empty() {
-            self.control.prune_vsock_conns(src, closed_conns);
-        }
-    }
-
     /// Schedules dynamic faults triggered by newly published probe events
     /// observed in a committed slice ending at `slice_ns`.
     pub fn schedule_probe_faults(
@@ -1792,22 +1778,6 @@ impl NetSwitch {
                 self.schedule_dynamic_fault(at, kind);
             }
         }
-    }
-
-    /// Dispatches one HTTP request received over `virtio-vsock` from `src`.
-    pub fn on_vsock_http(
-        &mut self,
-        now_ns: u64,
-        src: usize,
-        conn_id: u64,
-        req_bytes: &[u8],
-    ) -> VsockHttpOutcome {
-        if src >= self.config.node_count {
-            return (Vec::new(), Vec::new());
-        }
-        let ctrl_out = self.control.on_vsock_http(now_ns, src, conn_id, req_bytes);
-        self.schedule_signals(&ctrl_out.signals);
-        (ctrl_out.signals, ctrl_out.vsock_responses)
     }
 
     /// Routes one frame transmitted by `src` at cluster time `now_ns`, returning
@@ -3141,9 +3111,6 @@ impl NetSwitch {
                     .control
                     .release_barrier(at_ns, name, *node, *status, ctype, body);
                 self.enqueue_control_frames(out.frames);
-                for (target, conn_id, resp) in out.vsock_responses {
-                    actions.push(FaultAction::VsockResponse(target, conn_id, resp));
-                }
             }
             FaultKind::ApplyBranch { .. } => {
                 // Handled inline by `Cluster` before invoking `NetSwitch::apply_fault`.
@@ -4983,8 +4950,18 @@ mod tests {
 
         // At incarnation 0, GET /meta omits `"incarnation"` to preserve legacy wire bytes.
         let req = b"GET /meta HTTP/1.1\r\nHost: falsim\r\n\r\n";
-        let (_, resp0) = sw.on_vsock_http(100, 0, 1, req);
-        let body0 = String::from_utf8_lossy(&resp0[0].2);
+        let meta = |sw: &mut NetSwitch, now| {
+            crate::control::tests::http_roundtrip(
+                &mut sw.control,
+                [10, 0, 0, 254],
+                [2, 0, 0, 0, 0, 1],
+                [10, 0, 0, 1],
+                45000,
+                now,
+                req,
+            )
+        };
+        let body0 = meta(&mut sw, 100);
         assert!(
             !body0.contains("\"incarnation\""),
             "incarnation 0 must be omitted from /meta: {body0}"
@@ -5015,8 +4992,7 @@ mod tests {
                 incarnation: 1
             })
         ));
-        let (_, resp1) = sw.on_vsock_http(301, 0, 2, req);
-        let body1 = String::from_utf8_lossy(&resp1[0].2);
+        let body1 = meta(&mut sw, 301);
         assert!(
             body1.contains("\"incarnation\":1"),
             "replaced node must report incarnation:1 in /meta: {body1}"

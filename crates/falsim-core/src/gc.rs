@@ -1350,13 +1350,12 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         let standalone_v3 = falsim_vmm::virtio_mmio::VirtioDevicesSnapshot {
-            vsock: Some(falsim_vmm::virtio_vsock::VirtioVsock::default().snapshot()),
             console: Some(falsim_vmm::virtio_console::VirtioConsole::new().snapshot()),
             rng: Some(falsim_vmm::virtio_rng::VirtioRng::new([7u8; 32]).snapshot()),
             ..Default::default()
         };
 
-        // 1. virtio_devices=true run with valid v3 standalone keyframe passes both validator and GC.
+        // 1. virtio_devices=true run with valid standalone keyframe passes both validator and GC.
         fs::write(
             dir.join(crate::run::MANIFEST),
             serde_json::json!({ "id": "r", "spec": { "image": null, "virtio_devices": true } })
@@ -1389,7 +1388,7 @@ mod tests {
         crate::keyframes::save(&dir, &extra_blk).unwrap();
         assert!(collect(&home, Act::DryRun).is_err());
 
-        // 4. Legacy virtio_devices=false run with v3 keyframe fails both validator and GC.
+        // 4. Legacy virtio_devices=false run with a VirtIO keyframe fails both validator and GC.
         fs::write(
             dir.join(crate::run::MANIFEST),
             serde_json::json!({ "id": "r", "spec": { "image": null } }).to_string(),
@@ -1598,7 +1597,6 @@ mod tests {
                 reset_io_next: false,
                 disk: None,
                 pending_rx: Vec::new(),
-                pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
             }],
             switch_config: None,
@@ -1679,7 +1677,6 @@ mod tests {
                     transient_io_error_ppm: None,
                 }),
                 pending_rx: Vec::new(),
-                pending_vsock_responses: Vec::new(),
                 coverage_carry: None,
             }],
             switch_config: None,
@@ -1922,7 +1919,6 @@ mod tests {
                     reset_io_next: false,
                     disk: None,
                     pending_rx: Vec::new(),
-                    pending_vsock_responses: Vec::new(),
                     coverage_carry: None,
                 }],
                 switch_config: None,

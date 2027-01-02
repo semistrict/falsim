@@ -23,7 +23,6 @@ pub(super) enum Input<'a> {
     Slice(u64, u64, u64, bool, bool),
     Idle(u64),
     Ethernet(&'a [u8]),
-    Vsock(u64, &'a [u8]),
     Keyframe,
 }
 
@@ -232,7 +231,6 @@ mod tests {
         log.record(Input::Slice(2, 3, 5, true, true), 17u64);
         log.record(Input::Idle(6), ());
         log.record(Input::Ethernet(&broadcast), false);
-        log.record(Input::Vsock(7, b"response"), ());
         log.record(Input::Keyframe, ());
         let Journal::Record { bytes, .. } = log else {
             unreachable!()
@@ -269,9 +267,6 @@ mod tests {
                 .is_err()
         );
         assert!(!log.replay::<bool>(Input::Ethernet(&broadcast))?);
-        assert!(log.replay::<()>(Input::Vsock(8, b"response")).is_err());
-        assert!(log.replay::<()>(Input::Vsock(7, b"changed")).is_err());
-        log.replay::<()>(Input::Vsock(7, b"response"))?;
         log.replay::<()>(Input::Keyframe)?;
         assert!(log.replay::<()>(Input::Keyframe).is_err());
         Ok(())
