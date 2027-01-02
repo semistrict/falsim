@@ -132,13 +132,16 @@ guest loader: declare hooks directly with the typed `falsim/ebpf` DSL
 `counter`, `eq`, `gt`, `and`) on `defineWorkload`, `Cluster`,
 `ClusterSpecFile`, or Compose `x-falsim.ebpf`.
 Userspace `uprobe` hooks attach to unmodified binaries in the guest rootfs by
-resolving `.symtab`/`.dynsym`, Go `.gopclntab` (for stripped Go binaries), or
+resolving `.symtab`/`.dynsym`, Go `.gopclntab` (for stripped Go binaries),
+wildcard globs (`*`, `?`, e.g. `sqlite3Pager*` or `*/wal.(*WAL).*`), or
 explicit `0x` file offsets inside `falsim-init`, and default their probe name to
-the full trapped function name when `ops` is omitted or `probe()` omits a name
-(for symbols longer than 256 UTF-8 bytes, pass an explicit shorter name via
-`probe("short_name")` / `EbpfStmt::Probe`). On ARM64, userspace uprobes require
-exit-time clocking (`--clock exits`) because software branch counting rewrites
-instructions into an anonymous shadow cache.
+the full trapped (or glob-resolved) function name when `ops` is omitted or
+`probe()` omits a name (for symbols longer than 256 UTF-8 bytes, pass an
+explicit shorter name via `probe("short_name")` / `EbpfStmt::Probe`). Glob
+patterns deduplicate matches deterministically by file offset, fail closed on
+zero matches, and cap expansion at 128 symbols per hook. On ARM64, userspace
+uprobes require exit-time clocking (`--clock exits`) because software branch
+counting rewrites instructions into an anonymous shadow cache.
 Falsim compiles the probes in pure Rust on the host and attaches them inside
 `falsim-init` before the guest process starts, so every exploration snapshot
 rewind restores the active JIT-compiled trampolines with zero reload cost and

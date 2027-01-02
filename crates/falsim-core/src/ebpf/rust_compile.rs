@@ -1943,6 +1943,14 @@ mod tests {
             ))
             .is_ok()
         );
+        assert!(
+            validate_compiled_aya_elf(&make_elf("uprobe/usr/lib/libsqlite3.so.0:sqlite3_close*"))
+                .is_ok()
+        );
+        assert!(
+            validate_compiled_aya_elf(&make_elf("uprobe/usr/local/bin/etcd:*.(*EtcdServer).*"))
+                .is_ok()
+        );
 
         // Bare, sleepable, multi, relative, and missing-symbol forms must be rejected.
         for bad in [

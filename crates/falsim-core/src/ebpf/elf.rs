@@ -38,8 +38,10 @@ const STT_SECTION: u8 = 3;
 const R_BPF_64_64: u32 = 1;
 const R_BPF_64_32: u32 = 10;
 const R_FALSIM_FEXIT_RETVAL: u32 = 240;
+const R_FALSIM_UPROBE_SYM: u32 = 241;
 
 const FEXIT_RETVAL_SYM: &str = "__falsim_fexit_retval";
+const UPROBE_SYM_RELOC_SYM: &str = "__falsim_uprobe_sym";
 
 struct StrTable {
     bytes: Vec<u8>,
@@ -242,6 +244,11 @@ pub fn emit_elf64(obj: &CompiledObject) -> Vec<u8> {
                 CompiledReloc::FexitRetval { .. } => {
                     undef_syms.entry(FEXIT_RETVAL_SYM.to_string()).or_insert(0);
                 }
+                CompiledReloc::UprobeSym { .. } => {
+                    undef_syms
+                        .entry(UPROBE_SYM_RELOC_SYM.to_string())
+                        .or_insert(0);
+                }
                 CompiledReloc::Rodata { .. } | CompiledReloc::Data { .. } => {}
             }
         }
@@ -288,6 +295,11 @@ pub fn emit_elf64(obj: &CompiledObject) -> Vec<u8> {
                 CompiledReloc::FexitRetval { insn_idx } => {
                     (*insn_idx, undef_syms[FEXIT_RETVAL_SYM], R_FALSIM_FEXIT_RETVAL)
                 }
+                CompiledReloc::UprobeSym { insn_idx } => (
+                    *insn_idx,
+                    undef_syms[UPROBE_SYM_RELOC_SYM],
+                    R_FALSIM_UPROBE_SYM,
+                ),
             };
             let r_offset = (insn_idx * 8) as u64;
             let r_info = ((sym_idx as u64) << 32) | (rtype as u64);

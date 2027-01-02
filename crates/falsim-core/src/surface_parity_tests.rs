@@ -139,6 +139,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
                     }],
                 },
                 EbpfHook::uprobe("/usr/local/bin/app", "app.Handle"),
+                EbpfHook::uprobe("/usr/lib/libsqlite3.so.0", "sqlite3Pager*"),
             ],
         })],
         nodes: vec![
@@ -385,6 +386,10 @@ x-falsim:
             kind: uprobe
             path: /usr/local/bin/app
             symbol: app.Handle
+        - attach:
+            kind: uprobe
+            path: /usr/lib/libsqlite3.so.0
+            symbol: sqlite3Pager*
 services:
   n1:
     command: ["/bin/app", "--serve"]

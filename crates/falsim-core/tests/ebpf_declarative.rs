@@ -949,3 +949,150 @@ fn uprobe_default_probe_names_set_probe_points_and_replay_determinism() {
         "SetProbePoints uprobe + uretprobe run must replay bit-for-bit under CompareMachine::Every: {replayed:?}"
     );
 }
+
+#[test]
+fn uprobe_symbol_globs_expand_per_symbol_fail_closed_and_replay() {
+    let Some((guest, cpu)) = require_kvm_and_guest() else {
+        return;
+    };
+
+    let dir = TempDir::new("uprobe-glob");
+    let root = dir.0.join("root");
+    fs::create_dir_all(&root).expect("create root");
+    if !build_declarative_guest(&root) {
+        return;
+    }
+    let home = Home::at(dir.0.join("home")).expect("open home");
+
+    let run_opts = |keyframes: Keyframes| ClusterRunOptions {
+        seed: 37,
+        epoch: Some(1_700_000_000),
+        cpu,
+        clock: ClockSource::Exits,
+        keyframes,
+        ..ClusterRunOptions::default()
+    };
+
+    // 1. Glob `uprobe_stage_*` with default probe naming expands to BOTH
+    //    `uprobe_stage_one` (4 hits) and `uprobe_stage_two` (1 hit), each
+    //    recording its own resolved symbol name, while an explicit custom name
+    //    on a second glob records one grouped counter (5 hits).
+    let ebpf = vec![EbpfSpec::Program(EbpfProgram {
+        name: Some("decl-uprobe-glob".into()),
+        track_procs: Vec::new(),
+        hooks: vec![
+            EbpfHook::uprobe("/cladefsd", "uprobe_stage_*"),
+            EbpfHook {
+                attach: EbpfAttach::Uprobe {
+                    path: "/cladefsd".into(),
+                    symbol: "uprobe_stage_*".into(),
+                },
+                filter: None,
+                ops: vec![EbpfStmt::Probe {
+                    name: "uprobe_stage_grouped".into(),
+                }],
+            },
+        ],
+    })];
+
+    let spec = make_spec("decl-uprobe-glob-run", &root, "uprobe", ebpf);
+    let src = serde_json::to_string(&spec).expect("serialize spec");
+    let mut prep = prepare_cluster(
+        &home,
+        &guest,
+        &spec,
+        Path::new("."),
+        &src,
+        &run_opts(Keyframes::Take),
+    )
+    .expect("prepare glob cluster");
+    prep.cluster_config.parallel = false;
+
+    // Arm SetProbePoints specifically on the individual symbol resolved from the glob.
+    let stage_one_hash = coverage::name_hash(b"uprobe_stage_one");
+    prep.cluster_config
+        .network
+        .faults
+        .push(falsim_vmm::net::ScheduledFault {
+            at_ns: 0,
+            at_step: None,
+            kind: falsim_vmm::net::FaultKind::SetProbePoints {
+                hashes: vec![stage_one_hash],
+            },
+        });
+    prep.manifest.network_json =
+        serde_json::to_value(&prep.cluster_config.network).expect("encode network_json");
+
+    let mut c = Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot glob");
+    run_to_end_ok(&mut c);
+    let probes = node_coverage(&c).probes();
+    assert_eq!(probes.get("decl_guest_uprobe_done"), Some(&1));
+    assert_eq!(
+        probes.get("uprobe_stage_one"),
+        Some(&4),
+        "glob default probe must record resolved name uprobe_stage_one: {probes:?}"
+    );
+    assert_eq!(
+        probes.get("uprobe_stage_two"),
+        Some(&1),
+        "glob default probe must record resolved name uprobe_stage_two: {probes:?}"
+    );
+    assert_eq!(
+        probes.get("uprobe_stage_grouped"),
+        Some(&5),
+        "explicit probe name on glob must aggregate all 5 hits: {probes:?}"
+    );
+    assert!(
+        !probes.contains_key("uprobe_stage_*"),
+        "raw glob pattern must not be recorded as probe name: {probes:?}"
+    );
+
+    // Record and replay bit-for-bit under CompareMachine::Every.
+    let cluster_run = ClusterRun::record(&home, &prep, Keyframes::Take, false, None)
+        .expect("record glob cluster run");
+    let replayed = cluster_run
+        .replay(&home, CompareMachine::Every)
+        .expect("replay glob cluster run");
+    assert!(
+        replayed.identical,
+        "glob uprobe run must replay bit-for-bit under CompareMachine::Every: {replayed:?}"
+    );
+
+    // 2. Zero-match glob must fail closed in falsim-init.
+    let empty_glob = vec![EbpfSpec::uprobes("/cladefsd", ["uprobe_nonexistent_*"])];
+    let bad_spec = make_spec("decl-uprobe-glob-empty", &root, "uprobe", empty_glob);
+    let bad_src = serde_json::to_string(&bad_spec).expect("serialize bad spec");
+    let mut bad_prep = prepare_cluster(
+        &home,
+        &guest,
+        &bad_spec,
+        Path::new("."),
+        &bad_src,
+        &run_opts(Keyframes::Skip),
+    )
+    .expect("prepare empty glob cluster");
+    bad_prep.cluster_config.parallel = false;
+    let mut bad_c = Cluster::boot(bad_prep.cluster_config, DirtyLog::On).expect("boot bad glob");
+    struct CaptureStderr {
+        stderr: String,
+    }
+    impl ClusterObserver for CaptureStderr {
+        fn node_record(&mut self, node: usize, step: u64, record: &[u8]) {
+            if node == 0
+                && let Ok(ev) = falsim_trace::Event::decode(step, record)
+                && let falsim_trace::EventKind::Output { fd: 2, bytes } = &ev.kind
+            {
+                self.stderr.push_str(&String::from_utf8_lossy(bytes));
+            }
+        }
+    }
+    let mut sink = CaptureStderr {
+        stderr: String::new(),
+    };
+    let bad_out = bad_c.run(&mut sink, None, None).expect("run bad glob");
+    assert!(
+        sink.stderr.contains("matched 0 symbols"),
+        "zero-match uprobe glob must fail closed with clear diagnostic; stop={bad_out:?}\nstderr:\n{}",
+        sink.stderr
+    );
+}
