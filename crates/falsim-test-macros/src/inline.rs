@@ -371,10 +371,12 @@ fn check_items_hooks(
                             validate_hook_attr_args(attr, &attr_name, "tracepoint")?;
                             *found_hook = true;
                         }
+                        "uprobe" | "uretprobe" => {
+                            validate_uprobe_attr_args(attr, &attr_name)?;
+                            *found_hook = true;
+                        }
                         "kprobe"
                         | "kretprobe"
-                        | "uprobe"
-                        | "uretprobe"
                         | "tracepoint"
                         | "xdp"
                         | "classifier"
@@ -396,7 +398,7 @@ fn check_items_hooks(
                             if allow_reject =>
                         {
                             return Err(Error::other(format!(
-                                "unsupported inline eBPF hook #[{attr_name}]: falsim-init supports #[fentry], #[fexit], and #[raw_tracepoint]"
+                                "unsupported inline eBPF hook #[{attr_name}]: falsim-init supports #[fentry], #[fexit], #[raw_tracepoint], #[uprobe], and #[uretprobe]"
                             )));
                         }
                         other if !is_standard_fn_attr(other) => {
@@ -467,6 +469,94 @@ fn validate_hook_attr_args(attr: &syn::Attribute, kind: &str, key: &str) -> io::
     }
 }
 
+fn validate_uprobe_attr_args(attr: &syn::Attribute, kind: &str) -> io::Result<()> {
+    let Meta::List(list) = &attr.meta else {
+        return Err(Error::other(format!(
+            "#[{kind}] requires path = \"/<binary>\", function = \"<symbol>\""
+        )));
+    };
+    let mut path: Option<String> = None;
+    let mut function: Option<String> = None;
+    let parsed = list.parse_nested_meta(|meta| {
+        if meta.path.is_ident("sleepable") {
+            return Err(meta.error(format!(
+                "#[{kind}(sleepable)] is unsupported by falsim-init; omit sleepable"
+            )));
+        }
+        if meta.path.is_ident("multi") {
+            return Err(meta.error(format!(
+                "#[{kind}(multi)] is unsupported by falsim-init; omit multi"
+            )));
+        }
+        if meta.path.is_ident("offset") {
+            return Err(meta.error(format!(
+                "#[{kind}(offset = ...)] is unsupported by falsim-init; pass function = \"0x<offset>\" or a symbol name"
+            )));
+        }
+        if meta.path.is_ident("path") || meta.path.is_ident("function") {
+            let is_path = meta.path.is_ident("path");
+            let value = meta.value()?;
+            let expr: Expr = value.parse()?;
+            if let Expr::Lit(syn::ExprLit {
+                lit: Lit::Str(s), ..
+            }) = expr
+            {
+                if is_path {
+                    path = Some(s.value());
+                } else {
+                    function = Some(s.value());
+                }
+            }
+            return Ok(());
+        }
+        if meta.input.peek(Token![=]) {
+            let _ = meta.value()?.parse::<Expr>()?;
+        }
+        Ok(())
+    });
+    if let Err(err) = parsed {
+        return Err(Error::other(err.to_string()));
+    }
+    match path.as_deref() {
+        Some(p)
+            if p.starts_with('/')
+                && p.len() >= 2
+                && !p.contains(':')
+                && !p.bytes().any(|b| b < 0x20 || b == 0x7f) => {}
+        Some(p) => {
+            return Err(Error::other(format!(
+                "invalid #[{kind}] path {p:?}: must be an absolute path without ':' or control characters"
+            )));
+        }
+        None => {
+            return Err(Error::other(format!(
+                "#[{kind}] must specify path = \"/<binary>\""
+            )));
+        }
+    }
+    match function.as_deref() {
+        Some(f) if !f.is_empty() && !f.bytes().any(|b| b < 0x20 || b == 0x7f) => Ok(()),
+        Some(f) => Err(Error::other(format!(
+            "invalid #[{kind}] function {f:?}: must be non-empty without control characters"
+        ))),
+        None => Err(Error::other(format!(
+            "#[{kind}] must specify function = \"<symbol>\""
+        ))),
+    }
+}
+
+fn valid_uprobe_section_rest(rest: &str) -> bool {
+    let Some((path, target)) = rest.split_once(':') else {
+        return false;
+    };
+    let trimmed = path.trim_start_matches('/');
+    !trimmed.is_empty()
+        && !path.starts_with('.')
+        && !target.is_empty()
+        && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
+        && !target.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 // The guest skips unknown sections. Inspect the actual linked programs so
 // aliases and macros that emit several hooks get the same checks.
 fn check_hooks<'a>(sections: impl Iterator<Item = io::Result<&'a str>>) -> io::Result<()> {
@@ -482,9 +572,12 @@ fn check_hooks<'a>(sections: impl Iterator<Item = io::Result<&'a str>>) -> io::R
             {
                 found = true
             }
+            Some(("uprobe" | "uretprobe", rest)) if valid_uprobe_section_rest(rest) => {
+                found = true
+            }
             _ => {
                 return Err(Error::other(format!(
-                    "unsupported inline eBPF program section {section:?}: specify a target for each fentry, fexit or raw tracepoint hook and omit sleepable"
+                    "unsupported inline eBPF program section {section:?}: specify a target for each fentry, fexit, raw tracepoint, uprobe or uretprobe hook and omit sleepable"
                 )));
             }
         }

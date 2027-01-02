@@ -93,6 +93,12 @@ impl EbpfProgram {
     }
 }
 
+fn default_hook_ops() -> Vec<EbpfStmt> {
+    vec![EbpfStmt::Probe {
+        name: String::new(),
+    }]
+}
+
 /// One kernel or userspace attach point and its declarative handler body.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EbpfHook {
@@ -101,9 +107,12 @@ pub struct EbpfHook {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub filter: Option<EbpfCond>,
     /// Statements executed when `filter` is absent or evaluates to true.
-    /// When empty, defaults to recording a named probe whose name is the
-    /// attached function or tracepoint name (`attach.default_probe_name()`).
-    #[serde(default)]
+    /// When `ops` is omitted during deserialization, defaults to recording a
+    /// named probe whose name is the attached function or tracepoint name
+    /// (`attach.default_probe_name()`). An explicit empty `ops: []` stays
+    /// inert. Symbols longer than 256 UTF-8 bytes require an explicit shorter
+    /// probe name override.
+    #[serde(default = "default_hook_ops")]
     pub ops: Vec<EbpfStmt>,
 }
 

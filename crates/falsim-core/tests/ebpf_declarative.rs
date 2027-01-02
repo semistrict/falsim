@@ -832,31 +832,55 @@ fn uprobe_default_probe_names_set_probe_points_and_replay_determinism() {
         ..ClusterRunOptions::default()
     };
 
-    // Attach uprobes to two real functions plus one absent symbol (must skip cleanly).
-    // Default probe names equal the trapped function names.
-    let ebpf = vec![EbpfSpec::uprobes(
-        "/cladefsd",
-        ["uprobe_stage_one", "uprobe_stage_two", "uprobe_missing_sym"],
-    )];
+    // Attach entry uprobes to two real functions (4 hits vs 1 hit), a uretprobe
+    // on `uprobe_stage_two` with an explicit name, and an absent symbol (must
+    // skip cleanly). Default probe names equal the trapped function names.
+    let ebpf = vec![EbpfSpec::Program(EbpfProgram {
+        name: Some("decl-uprobe-test".into()),
+        track_procs: Vec::new(),
+        hooks: vec![
+            EbpfHook::uprobe("/cladefsd", "uprobe_stage_one"),
+            EbpfHook::uprobe("/cladefsd", "uprobe_stage_two"),
+            EbpfHook {
+                attach: EbpfAttach::Uretprobe {
+                    path: "/cladefsd".into(),
+                    symbol: "uprobe_stage_two".into(),
+                },
+                filter: None,
+                ops: vec![EbpfStmt::Probe {
+                    name: "uprobe_stage_two_ret".into(),
+                }],
+            },
+            EbpfHook::uprobe("/cladefsd", "uprobe_missing_sym"),
+        ],
+    })];
 
-    // 1. Unarmed run: verify both uprobes fire 4 times each with default names.
-    let spec_unarmed = make_spec("decl-uprobe-unarmed", &root, "uprobe", ebpf.clone());
-    let src_unarmed = serde_json::to_string(&spec_unarmed).expect("serialize unarmed spec");
-    let mut prep_unarmed = prepare_cluster(
-        &home,
-        &guest,
-        &spec_unarmed,
-        Path::new("."),
-        &src_unarmed,
-        &run_opts(Keyframes::Skip),
-    )
-    .expect("prepare unarmed uprobe cluster");
-    prep_unarmed.cluster_config.parallel = false;
-    let mut c_unarmed =
-        Cluster::boot(prep_unarmed.cluster_config, DirtyLog::On).expect("boot unarmed uprobe");
-    run_to_end_ok(&mut c_unarmed);
-    let unarmed_steps = c_unarmed.node_steps(0);
-    let unarmed_probes = node_coverage(&c_unarmed).probes();
+    let run_with_armed_hashes = |name: &str, hashes: Vec<u64>, kf: Keyframes| {
+        let spec = make_spec(name, &root, "uprobe", ebpf.clone());
+        let src = serde_json::to_string(&spec).expect("serialize spec");
+        let mut prep = prepare_cluster(&home, &guest, &spec, Path::new("."), &src, &run_opts(kf))
+            .expect("prepare uprobe cluster");
+        prep.cluster_config.parallel = false;
+        if !hashes.is_empty() {
+            prep.cluster_config
+                .network
+                .faults
+                .push(falsim_vmm::net::ScheduledFault {
+                    at_ns: 0,
+                    at_step: None,
+                    kind: falsim_vmm::net::FaultKind::SetProbePoints { hashes },
+                });
+            prep.manifest.network_json =
+                serde_json::to_value(&prep.cluster_config.network).expect("encode network_json");
+        }
+        let mut c = Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot uprobe");
+        run_to_end_ok(&mut c);
+        (prep, c.node_steps(0), node_coverage(&c).probes())
+    };
+
+    // 1. Unarmed run: verify entry uprobe counts (4 and 1), return probe (1), and missing skip.
+    let (_prep0, unarmed_steps, unarmed_probes) =
+        run_with_armed_hashes("decl-uprobe-unarmed", Vec::new(), Keyframes::Skip);
     assert_eq!(unarmed_probes.get("decl_guest_uprobe_done"), Some(&1));
     assert_eq!(
         unarmed_probes.get("uprobe_stage_one"),
@@ -865,50 +889,54 @@ fn uprobe_default_probe_names_set_probe_points_and_replay_determinism() {
     );
     assert_eq!(
         unarmed_probes.get("uprobe_stage_two"),
-        Some(&4),
-        "uprobe_stage_two must fire 4 times with default probe name: {unarmed_probes:?}"
+        Some(&1),
+        "uprobe_stage_two must fire once with default probe name: {unarmed_probes:?}"
+    );
+    assert_eq!(
+        unarmed_probes.get("uprobe_stage_two_ret"),
+        Some(&1),
+        "uretprobe on uprobe_stage_two must fire once: {unarmed_probes:?}"
     );
     assert!(!unarmed_probes.contains_key("uprobe_missing_sym"));
 
-    // 2. Armed SetProbePoints run: arm `uprobe_stage_one`'s FNV-1a hash from boot
-    //    so `falsim_cov_record_probe` takes synchronous `falsim_yield()` exits on
-    //    each hit, verify >= 4 extra VM steps, and verify CompareMachine::Every replay.
+    // 2. Unmatched-hash control: arming a non-matching probe hash must inject 0 extra exits.
+    let unmatched_hash = coverage::name_hash(b"uprobe_unmatched_control_probe");
+    let (_prep_unmatched, unmatched_steps, unmatched_probes) = run_with_armed_hashes(
+        "decl-uprobe-unmatched",
+        vec![unmatched_hash],
+        Keyframes::Skip,
+    );
+    assert_eq!(unmatched_probes.get("uprobe_stage_one"), Some(&4));
+    assert_eq!(
+        unmatched_steps, unarmed_steps,
+        "unmatched SetProbePoints hash must add zero exits: unmatched={unmatched_steps} unarmed={unarmed_steps}"
+    );
+
+    // 3. Selective arming of 1-hit `uprobe_stage_two`: adds 1..3 steps (strictly < 4).
+    let stage_two_hash = coverage::name_hash(b"uprobe_stage_two");
+    let (_prep_s2, stage_two_steps, _) = run_with_armed_hashes(
+        "decl-uprobe-armed-s2",
+        vec![stage_two_hash],
+        Keyframes::Skip,
+    );
+    assert!(
+        stage_two_steps > unarmed_steps && stage_two_steps < unarmed_steps + 4,
+        "arming 1-hit uprobe_stage_two must yield selectively: s2={stage_two_steps} unarmed={unarmed_steps}"
+    );
+
+    // 4. Selective arming of 4-hit `uprobe_stage_one` + CompareMachine::Every replay.
     let stage_one_hash = coverage::name_hash(b"uprobe_stage_one");
-    let spec_armed = make_spec("decl-uprobe-armed", &root, "uprobe", ebpf);
-    let src_armed = serde_json::to_string(&spec_armed).expect("serialize armed spec");
-    let mut prep_armed = prepare_cluster(
-        &home,
-        &guest,
-        &spec_armed,
-        Path::new("."),
-        &src_armed,
-        &run_opts(Keyframes::Take),
-    )
-    .expect("prepare armed uprobe cluster");
-    prep_armed.cluster_config.parallel = false;
-    prep_armed
-        .cluster_config
-        .network
-        .faults
-        .push(falsim_vmm::net::ScheduledFault {
-            at_ns: 0,
-            at_step: None,
-            kind: falsim_vmm::net::FaultKind::SetProbePoints {
-                hashes: vec![stage_one_hash],
-            },
-        });
-    prep_armed.manifest.network_json =
-        serde_json::to_value(&prep_armed.cluster_config.network).expect("encode network_json");
-    let mut c_armed =
-        Cluster::boot(prep_armed.cluster_config.clone(), DirtyLog::On).expect("boot armed uprobe");
-    run_to_end_ok(&mut c_armed);
-    let armed_steps = c_armed.node_steps(0);
-    let armed_probes = node_coverage(&c_armed).probes();
+    let (prep_armed, armed_steps, armed_probes) = run_with_armed_hashes(
+        "decl-uprobe-armed",
+        vec![stage_one_hash],
+        Keyframes::Take,
+    );
     assert_eq!(armed_probes.get("uprobe_stage_one"), Some(&4));
-    assert_eq!(armed_probes.get("uprobe_stage_two"), Some(&4));
+    assert_eq!(armed_probes.get("uprobe_stage_two"), Some(&1));
+    assert_eq!(armed_probes.get("uprobe_stage_two_ret"), Some(&1));
     assert!(
         armed_steps >= unarmed_steps + 4,
-        "SetProbePoints on uprobe_stage_one must inject >= 4 synchronous schedule exits: armed={armed_steps} unarmed={unarmed_steps}"
+        "SetProbePoints on 4-hit uprobe_stage_one must inject >= 4 exits: armed={armed_steps} unarmed={unarmed_steps}"
     );
 
     let cluster_run = ClusterRun::record(&home, &prep_armed, Keyframes::Take, false, None)
@@ -918,6 +946,6 @@ fn uprobe_default_probe_names_set_probe_points_and_replay_determinism() {
         .expect("replay armed uprobe cluster run");
     assert!(
         replayed.identical,
-        "SetProbePoints uprobe run must replay bit-for-bit under CompareMachine::Every: {replayed:?}"
+        "SetProbePoints uprobe + uretprobe run must replay bit-for-bit under CompareMachine::Every: {replayed:?}"
     );
 }

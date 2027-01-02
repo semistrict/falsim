@@ -134,7 +134,11 @@ guest loader: declare hooks directly with the typed `falsim/ebpf` DSL
 Userspace `uprobe` hooks attach to unmodified binaries in the guest rootfs by
 resolving `.symtab`/`.dynsym`, Go `.gopclntab` (for stripped Go binaries), or
 explicit `0x` file offsets inside `falsim-init`, and default their probe name to
-the full trapped function name when `ops` or `probe()` omits a name.
+the full trapped function name when `ops` is omitted or `probe()` omits a name
+(for symbols longer than 256 UTF-8 bytes, pass an explicit shorter name via
+`probe("short_name")` / `EbpfStmt::Probe`). On ARM64, userspace uprobes require
+exit-time clocking (`--clock exits`) because software branch counting rewrites
+instructions into an anonymous shadow cache.
 Falsim compiles the probes in pure Rust on the host and attaches them inside
 `falsim-init` before the guest process starts, so every exploration snapshot
 rewind restores the active JIT-compiled trampolines with zero reload cost and

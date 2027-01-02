@@ -74,7 +74,7 @@ export type EbpfCond<TScope extends EbpfScope = EbpfScope> = (
 ) & { readonly [EBPF_SCOPE]?: TScope };
 
 export type EbpfStmt<TScope extends EbpfScope = EbpfScope> = (
-  | { kind: "probe"; name: string }
+  | { kind: "probe"; name?: string }
   | { kind: "probe_max"; name: string; value: EbpfExpr<EbpfScope> }
   | { kind: "state_set"; slot: number; value: EbpfExpr<EbpfScope> }
   | { kind: "state_clear"; slot: number }
@@ -103,7 +103,7 @@ export type EbpfAttach =
 export interface EbpfHook {
   attach: EbpfAttach;
   filter?: EbpfCond<EbpfScope>;
-  ops: EbpfStmt<EbpfScope>[];
+  ops?: EbpfStmt<EbpfScope>[];
 }
 
 export interface EbpfProgramSpec {
@@ -197,7 +197,7 @@ export interface EbpfHookOptions<TScope extends EbpfScope = EbpfScope> {
   where?: EbpfCond<TScope>;
   when?: EbpfCond<TScope>;
   filter?: EbpfCond<TScope>;
-  ops: readonly EbpfStmt<TScope>[];
+  ops?: readonly EbpfStmt<TScope>[];
 }
 
 /** Fluent Drizzle-style hook builder returned by `fentry`, `fexit`, `rawTp`, `uprobe`, and `uretprobe`. */
@@ -440,8 +440,10 @@ function toWireStmtWithDefault(stmt: EbpfStmt, defaultProbe?: string): EbpfStmt<
 
 function toWireHook(hook: EbpfHook): EbpfHook {
   const defaultName = defaultProbeName(hook.attach);
+  // Omitted `ops` defaults to probing the trapped function/symbol name;
+  // an explicit empty `ops: []` stays inert.
   const ops =
-    hook.ops.length === 0
+    hook.ops === undefined
       ? [{ kind: "probe" as const, name: defaultName }]
       : hook.ops.map((s) => toWireStmtWithDefault(s, defaultName));
   const out: EbpfHook = {
@@ -858,11 +860,9 @@ function makeHookBuilder<TScope extends EbpfScope>(
     },
     do: {
       value: (...args: readonly (EbpfStmt<TScope> | readonly EbpfStmt<TScope>[])[]): EbpfHook => {
-        const rawOps = flattenOps(args);
-        const ops =
-          rawOps.length === 0
-            ? [{ kind: "probe" as const, name: defaultName }]
-            : rawOps.map((s) => toWireStmtWithDefault(s, defaultName));
+        // Explicit `.do([])` stays inert (`ops: []`); use bare `uprobe(...)` or
+        // `.do(probe())` to record the default trapped function name.
+        const ops = flattenOps(args).map((s) => toWireStmtWithDefault(s, defaultName));
         const hook: EbpfHook = { attach: { ...attach }, ops };
         if (filter !== undefined) {
           hook.filter = toWireCond(filter);
@@ -880,15 +880,12 @@ function buildDirectHook<TScope extends EbpfScope>(
 ): EbpfHook {
   const defaultName = defaultProbeName(attach);
   if (Array.isArray(bodyOrOpts)) {
-    const ops =
-      bodyOrOpts.length === 0
-        ? [{ kind: "probe" as const, name: defaultName }]
-        : bodyOrOpts.map((s) => toWireStmtWithDefault(s, defaultName));
+    const ops = bodyOrOpts.map((s) => toWireStmtWithDefault(s, defaultName));
     return { attach: { ...attach }, ops };
   }
   const opts = bodyOrOpts as EbpfHookOptions<TScope>;
   const ops =
-    opts.ops.length === 0
+    opts.ops === undefined
       ? [{ kind: "probe" as const, name: defaultName }]
       : opts.ops.map((s) => toWireStmtWithDefault(s, defaultName));
   const hook: EbpfHook = { attach: { ...attach }, ops };
@@ -1162,13 +1159,11 @@ export function ebpfRustFile(
 }
 
 function isEbpfHook(item: unknown): item is EbpfHook {
-  return (
-    typeof item === "object" &&
-    item !== null &&
-    "attach" in item &&
-    "ops" in item &&
-    Array.isArray((item as EbpfHook).ops)
-  );
+  if (typeof item !== "object" || item === null || !("attach" in item)) {
+    return false;
+  }
+  const rec = item as { ops?: unknown };
+  return rec.ops === undefined || Array.isArray(rec.ops);
 }
 
 /** Normalizes any `EbpfInput` (programs, raw objects, or bare hooks) into wire-ready `EbpfSpec[]`. */

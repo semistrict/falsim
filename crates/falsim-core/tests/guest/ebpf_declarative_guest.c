@@ -215,10 +215,10 @@ int main(int argc, char **argv)
 	}
 
 	if (strcmp(mode, "uprobe") == 0) {
-		for (int i = 0; i < 4; i++) {
-			int a = uprobe_stage_one(i);
-			(void)uprobe_stage_two(a);
-		}
+		int sum = 0;
+		for (int i = 0; i < 4; i++)
+			sum += uprobe_stage_one(i);
+		(void)uprobe_stage_two(sum);
 		FALSIM_PROBE("decl_guest_uprobe_done");
 		return 0;
 	}

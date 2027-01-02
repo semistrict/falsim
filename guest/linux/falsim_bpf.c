@@ -431,7 +431,9 @@ __bpf_kfunc_start_defs();
  * @name__str: Constant NUL-terminated probe name (from BPF .rodata).
  *
  * Updates the site table and bucket-crossing event log locklessly with zero
- * VM exits, feeding directly into coverage guidance and trigger_probes.
+ * VM exits on ordinary runs, taking a synchronous falsim_yield() only when
+ * SetProbePoints arms this probe's hash in HDR_POINT_PROBES. Feeds directly
+ * into coverage guidance, trigger_probes, and probe-ordering exploration.
  */
 __bpf_kfunc notrace int bpf_falsim_probe(const char *name__str)
 {

@@ -286,9 +286,9 @@ fn try_skip_char_literal(bytes: &[u8], quote_pos: usize) -> Option<usize> {
 }
 
 /// Validates that a compiled Aya ELF64 object contains at least one supported
-/// hook section (`fentry/*`, `fexit/*`, `raw_tp/*`, `raw_tracepoint/*`) and no
-/// unsupported executable hook sections (allowing `.text` and `.text.*`
-/// subprogram sections).
+/// hook section (`fentry/*`, `fexit/*`, `raw_tp/*`, `raw_tracepoint/*`,
+/// `uprobe/*`, `uretprobe/*`) and no unsupported executable hook sections
+/// (allowing `.text` and `.text.*` subprogram sections).
 pub fn validate_compiled_aya_elf(bytes: &[u8]) -> Result<()> {
     validate_raw_elf64(bytes)?;
     let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().expect("8-byte slice")) as usize;
@@ -327,16 +327,30 @@ pub fn validate_compiled_aya_elf(bytes: &[u8]) -> Result<()> {
             {
                 found_hook = true;
             }
+            Some(("uprobe" | "uretprobe", rest))
+                if rest.split_once(':').is_some_and(|(path, target)| {
+                    let trimmed = path.trim_start_matches('/');
+                    !trimmed.is_empty()
+                        && !path.starts_with('.')
+                        && !target.is_empty()
+                        && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
+                        && !target.bytes().any(|b| b < 0x20 || b == 0x7f)
+                }) =>
+            {
+                found_hook = true;
+            }
             _ => {
                 bail!(
-                    "unsupported Rust eBPF program section {name:?}: specify a target for each fentry, fexit, or raw_tp hook and omit sleepable"
+                    "unsupported Rust eBPF program section {name:?}: specify a target for each fentry, fexit, raw_tp, uprobe, or uretprobe hook and omit sleepable"
                 );
             }
         }
     }
 
     if !found_hook {
-        bail!("compiled Rust eBPF module contains no supported fentry, fexit, or raw_tp hooks");
+        bail!(
+            "compiled Rust eBPF module contains no supported fentry, fexit, raw_tp, uprobe, or uretprobe hooks"
+        );
     }
     Ok(())
 }
@@ -1873,5 +1887,76 @@ mod tests {
 
         stop.store(true, Ordering::Relaxed);
         let _ = bg.join();
+    }
+
+    #[test]
+    fn validate_elf_hooks_accepts_aya_uprobes_and_rejects_unsupported_forms() {
+        let make_elf = |sec_name: &str| {
+            let mut shstrtab = vec![0u8];
+            let sec_name_off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(sec_name.as_bytes());
+            shstrtab.push(0);
+            let shstr_name_off = shstrtab.len() as u32;
+            shstrtab.extend_from_slice(b".shstrtab\0");
+
+            let code = [0x95u8, 0, 0, 0, 0, 0, 0, 0]; // BPF_EXIT
+            let code_off = 64u64;
+            let shstr_off = code_off + code.len() as u64;
+            let shoff = (shstr_off + shstrtab.len() as u64 + 7) & !7;
+            let mut buf = vec![0u8; shoff as usize + 3 * 64];
+
+            buf[0..4].copy_from_slice(b"\x7fELF");
+            buf[4] = 2; // ELFCLASS64
+            buf[5] = 1; // ELFDATA2LSB
+            buf[16..18].copy_from_slice(&1u16.to_le_bytes()); // ET_REL
+            buf[18..20].copy_from_slice(&247u16.to_le_bytes()); // EM_BPF
+            buf[40..48].copy_from_slice(&shoff.to_le_bytes());
+            buf[58..60].copy_from_slice(&64u16.to_le_bytes());
+            buf[60..62].copy_from_slice(&3u16.to_le_bytes());
+            buf[62..64].copy_from_slice(&2u16.to_le_bytes());
+
+            buf[code_off as usize..code_off as usize + code.len()].copy_from_slice(&code);
+            buf[shstr_off as usize..shstr_off as usize + shstrtab.len()].copy_from_slice(&shstrtab);
+
+            let s1 = shoff as usize + 64;
+            buf[s1..s1 + 4].copy_from_slice(&sec_name_off.to_le_bytes());
+            buf[s1 + 4..s1 + 8].copy_from_slice(&1u32.to_le_bytes()); // SHT_PROGBITS
+            buf[s1 + 8..s1 + 16].copy_from_slice(&0x4u64.to_le_bytes()); // SHF_EXECINSTR
+            buf[s1 + 24..s1 + 32].copy_from_slice(&code_off.to_le_bytes());
+            buf[s1 + 32..s1 + 40].copy_from_slice(&(code.len() as u64).to_le_bytes());
+
+            let s2 = shoff as usize + 128;
+            buf[s2..s2 + 4].copy_from_slice(&shstr_name_off.to_le_bytes());
+            buf[s2 + 4..s2 + 8].copy_from_slice(&3u32.to_le_bytes()); // SHT_STRTAB
+            buf[s2 + 24..s2 + 32].copy_from_slice(&shstr_off.to_le_bytes());
+            buf[s2 + 32..s2 + 40].copy_from_slice(&(shstrtab.len() as u64).to_le_bytes());
+            buf
+        };
+
+        // Aya 0.4 emits single-slash `uprobe/usr/bin/app:foo`; declarative/libbpf emits double-slash.
+        assert!(validate_compiled_aya_elf(&make_elf("uprobe/usr/bin/app:foo")).is_ok());
+        assert!(validate_compiled_aya_elf(&make_elf("uprobe//usr/bin/app:foo")).is_ok());
+        assert!(validate_compiled_aya_elf(&make_elf("uretprobe/usr/bin/app:bar")).is_ok());
+        assert!(
+            validate_compiled_aya_elf(&make_elf(
+                "uprobe/usr/bin/gh:os.doInRoot[go.shape.struct {}]"
+            ))
+            .is_ok()
+        );
+
+        // Bare, sleepable, multi, relative, and missing-symbol forms must be rejected.
+        for bad in [
+            "uprobe",
+            "uprobe.s/usr/bin/app:foo",
+            "uprobe.multi/usr/bin/app:foo",
+            "uprobe/./app:foo",
+            "uprobe/usr/bin/app:",
+            "uprobe/:foo",
+        ] {
+            assert!(
+                validate_compiled_aya_elf(&make_elf(bad)).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
     }
 }

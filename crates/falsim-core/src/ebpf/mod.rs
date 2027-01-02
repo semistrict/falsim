@@ -370,20 +370,19 @@ mod tests {
         let prog = EbpfProgram::uprobes("/usr/local/bin/etcd", [wal_save]);
         let elf_from_helper = compile_program(&prog).expect("compile uprobes helper");
 
-        // Omitting `ops` or leaving `Probe.name` empty compiles identically.
-        let prog_empty_ops = EbpfProgram {
-            hooks: vec![EbpfHook {
-                attach: EbpfAttach::Uprobe {
-                    path: "/usr/local/bin/etcd".into(),
-                    symbol: wal_save.into(),
-                },
-                filter: None,
-                ops: Vec::new(),
-            }],
-            ..Default::default()
-        };
-        let elf_empty_ops = compile_program(&prog_empty_ops).expect("compile empty ops uprobe");
-        assert_eq!(elf_from_helper, elf_empty_ops);
+        // Omitting `ops` in JSON/YAML or leaving `Probe.name` empty compiles identically.
+        let prog_omitted_ops: EbpfProgram = serde_json::from_value(serde_json::json!({
+            "hooks": [{
+                "attach": {
+                    "kind": "uprobe",
+                    "path": "/usr/local/bin/etcd",
+                    "symbol": wal_save
+                }
+            }]
+        }))
+        .expect("deserialize hook with omitted ops");
+        let elf_omitted_ops = compile_program(&prog_omitted_ops).expect("compile omitted ops");
+        assert_eq!(elf_from_helper, elf_omitted_ops);
 
         let prog_empty_probe_name = EbpfProgram {
             hooks: vec![EbpfHook {
@@ -402,6 +401,61 @@ mod tests {
             compile_program(&prog_empty_probe_name).expect("compile empty probe name uprobe");
         assert_eq!(elf_from_helper, elf_empty_probe_name);
 
+        // An explicit empty `ops: []` must stay inert (must NOT emit `bpf_falsim_probe`).
+        let inert_fentry = EbpfProgram {
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Fentry {
+                    func: "ksys_sync".into(),
+                },
+                filter: None,
+                ops: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let inert_elf = compile_program(&inert_fentry).expect("compile inert empty-ops hook");
+        assert!(
+            !inert_elf
+                .windows(b"bpf_falsim_probe".len())
+                .any(|w| w == b"bpf_falsim_probe"),
+            "explicit empty ops must stay inert and not call bpf_falsim_probe"
+        );
+
+        // Go generic symbols containing spaces must compile and preserve exact bytes.
+        let go_generic = "os.doInRoot[go.shape.struct {}]";
+        let generic_elf = compile_program(&EbpfProgram::uprobes("/usr/bin/gh", [go_generic]))
+            .expect("compile Go generic symbol with spaces");
+        let generic_sec = format!("uprobe//usr/bin/gh:{go_generic}");
+        assert!(
+            generic_elf
+                .windows(generic_sec.len())
+                .any(|w| w == generic_sec.as_bytes()),
+            "expected Go generic section {generic_sec:?}"
+        );
+
+        // 256-byte default probe name succeeds; 257-byte default fails unless overridden.
+        let sym_256 = "f".repeat(256);
+        let sym_257 = "f".repeat(257);
+        compile_program(&EbpfProgram::uprobes("/bin/app", [sym_256.as_str()]))
+            .expect("256-byte default probe name must succeed");
+        assert!(
+            compile_program(&EbpfProgram::uprobes("/bin/app", [sym_257.as_str()])).is_err(),
+            "257-byte default probe name must fail"
+        );
+        compile_program(&EbpfProgram {
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Uprobe {
+                    path: "/bin/app".into(),
+                    symbol: sym_257,
+                },
+                filter: None,
+                ops: vec![EbpfStmt::Probe {
+                    name: "short_override".into(),
+                }],
+            }],
+            ..Default::default()
+        })
+        .expect("257-byte symbol with explicit short probe name override must succeed");
+
         let section = format!("uprobe//usr/local/bin/etcd:{wal_save}");
         assert!(
             elf_from_helper
@@ -416,7 +470,7 @@ mod tests {
             "expected ELF .rodata to contain default probe name {wal_save:?}"
         );
 
-        // Reject relative paths, colon-containing paths, empty symbols, and ctx args.
+        // Reject relative paths, colon-containing paths, empty symbols, control chars, and ctx args.
         for bad_attach in [
             EbpfAttach::Uprobe {
                 path: "relative/bin".into(),
@@ -429,6 +483,10 @@ mod tests {
             EbpfAttach::Uprobe {
                 path: "/bin/app".into(),
                 symbol: String::new(),
+            },
+            EbpfAttach::Uprobe {
+                path: "/bin/app".into(),
+                symbol: "bad\nsym".into(),
             },
         ] {
             let bad = EbpfProgram {

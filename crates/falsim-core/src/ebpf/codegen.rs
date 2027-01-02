@@ -173,18 +173,14 @@ pub fn compile_program(program: &EbpfProgram) -> Result<CompiledObject> {
                 &mut counter_set,
             )?;
         }
-        if hook.ops.is_empty() {
-            validate_probe_name(default_probe)?;
-        } else {
-            validate_stmts(
-                &hook.ops,
-                default_probe,
-                is_fexit,
-                allow_ctx_args,
-                &mut tracked_set,
-                &mut counter_set,
-            )?;
-        }
+        validate_stmts(
+            &hook.ops,
+            default_probe,
+            is_fexit,
+            allow_ctx_args,
+            &mut tracked_set,
+            &mut counter_set,
+        )?;
     }
 
     let mut layout = Layout::default();
@@ -256,16 +252,15 @@ fn validate_kernel_target(kind: &str, target: &str) -> Result<()> {
 fn validate_uprobe_target(kind: &str, path: &str, symbol: &str) -> Result<()> {
     if !path.starts_with('/')
         || path.len() < 2
-        || path.contains('\0')
-        || path.bytes().any(|b| b.is_ascii_whitespace() || b == b':')
+        || path.contains(':')
+        || path.bytes().any(|b| b < 0x20 || b == 0x7f)
     {
-        bail!("invalid {kind} binary path {path:?} (must be an absolute path without ':')");
+        bail!(
+            "invalid {kind} binary path {path:?} (must be an absolute path without ':' or control characters)"
+        );
     }
-    if symbol.is_empty()
-        || symbol.contains('\0')
-        || symbol.bytes().any(|b| b.is_ascii_whitespace())
-    {
-        bail!("invalid {kind} symbol {symbol:?}");
+    if symbol.is_empty() || symbol.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        bail!("invalid {kind} symbol {symbol:?} (must be non-empty without control characters)");
     }
     Ok(())
 }
@@ -833,13 +828,7 @@ fn emit_hook(hook: &EbpfHook, index: usize, layout: &mut Layout) -> Result<Compi
     }
 
     let default_probe = hook.attach.default_probe_name();
-    if hook.ops.is_empty() {
-        let off = layout.intern_str(default_probe);
-        a.load_rodata_ptr(1, off);
-        a.call_kfunc("bpf_falsim_probe");
-    } else {
-        emit_stmts(&mut a, &hook.ops, default_probe, exit_lbl, layout);
-    }
+    emit_stmts(&mut a, &hook.ops, default_probe, exit_lbl, layout);
 
     a.bind(exit_lbl);
     a.mov64_imm(0, 0);

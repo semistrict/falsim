@@ -336,5 +336,94 @@ describe("Drizzle-style eBPF DSL & defineWorkload integration", () => {
         },
       ],
     });
+
+    // Omitted `ops` in JSON/Compose specs normalizes cleanly without crashing,
+    // while explicit empty `ops: []` / `.do([])` stays inert.
+    const omittedOpsSpec = {
+      kind: "program" as const,
+      hooks: [
+        {
+          attach: { kind: "uprobe" as const, path: "/usr/local/bin/app", symbol: "app.Handle" },
+        },
+      ],
+    };
+    assert.deepEqual(normalizeEbpfSpecs(omittedOpsSpec), [
+      {
+        kind: "program",
+        hooks: [
+          {
+            attach: { kind: "uprobe", path: "/usr/local/bin/app", symbol: "app.Handle" },
+            ops: [{ kind: "probe", name: "app.Handle" }],
+          },
+        ],
+      },
+    ]);
+    assert.deepEqual(
+      normalizeEbpfSpecs({
+        attach: { kind: "uprobe", path: "/usr/local/bin/app", symbol: "app.Handle" },
+      }),
+      [
+        {
+          kind: "program",
+          hooks: [
+            {
+              attach: { kind: "uprobe", path: "/usr/local/bin/app", symbol: "app.Handle" },
+              ops: [{ kind: "probe", name: "app.Handle" }],
+            },
+          ],
+        },
+      ],
+    );
+    assert.deepEqual(uprobe("/usr/local/bin/app", "app.Handle", { where: eq(proc, "app") }), {
+      attach: { kind: "uprobe", path: "/usr/local/bin/app", symbol: "app.Handle" },
+      filter: { kind: "proc_eq", name: "app" },
+      ops: [{ kind: "probe", name: "app.Handle" }],
+    });
+
+    // Explicit empty action lists stay inert (do not implicitly emit a probe).
+    assert.deepEqual(fentry("ksys_sync").do([]), {
+      attach: { kind: "fentry", func: "ksys_sync" },
+      ops: [],
+    });
+    assert.deepEqual(
+      normalizeEbpfSpecs({
+        kind: "program",
+        hooks: [{ attach: { kind: "fentry", func: "ksys_sync" }, ops: [] }],
+      }),
+      [{ kind: "program", hooks: [{ attach: { kind: "fentry", func: "ksys_sync" }, ops: [] }] }],
+    );
+  });
+
+  test("Cluster.applySpec accepts omitted-ops uprobe hooks from JSON/Compose specs", async () => {
+    const cluster = new Cluster({ name: "omitted-ops-spec", dedicated: true });
+    try {
+      cluster.applySpec({
+        name: "omitted-ops-spec",
+        ebpf: [
+          {
+            kind: "program",
+            hooks: [
+              {
+                attach: { kind: "uprobe", path: "/usr/local/bin/app", symbol: "app.Handle" },
+              },
+            ],
+          },
+        ],
+        nodes: [{ name: "n1", command: ["/bin/true"] }],
+      });
+      assert.deepEqual(cluster.toSpec().ebpf, [
+        {
+          kind: "program",
+          hooks: [
+            {
+              attach: { kind: "uprobe", path: "/usr/local/bin/app", symbol: "app.Handle" },
+              ops: [{ kind: "probe", name: "app.Handle" }],
+            },
+          ],
+        },
+      ]);
+    } finally {
+      await cluster.close();
+    }
   });
 });
