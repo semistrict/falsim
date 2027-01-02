@@ -5,21 +5,21 @@ cluster (pinned by multi-arch OCI digest) backed by crash-consistent ext4
 VirtIO-blk disks. A single Rust test file, [`tests/etcd.rs`](tests/etcd.rs),
 exercises all four guided exploration capabilities together:
 
-1. **Typed operations (`sim::operations`)**: drives `Put`, `Delete`, and
+1. **Typed operations (`sim::operations_async`)**: drives `Put`, `Delete`, and
    `Compact` against the warm, already-elected cluster and shrinks failing
    sequences.
-2. **Held replies (`sim::arm_response` / `sim::response_point`)**: a small
-   HTTP/1.1 reverse proxy on the `proxy` node forwards `POST /v3/kv/put` to the
-   current `etcd` leader, parses the committed Raft revision from the `200 OK`
-   body, and parks the reply *after* Raft commits and *before* the client
-   receives any response bytes.
-3. **Explicit checkpoint alternatives (`sim::explore_alternatives`)**: from
+2. **Held replies (`sim::arm_response_async` / `sim::response_point_async`)**:
+   an async `hyper` reverse proxy on the `proxy` node forwards
+   `POST /v3/kv/put` to the current `etcd` leader, parses the committed Raft
+   revision from the `200 OK` body, and parks the reply *after* Raft commits
+   and *before* the client receives any response bytes.
+3. **Explicit checkpoint alternatives (`sim::explore_alternatives_async`)**: from
    that exact parked-reply checkpoint, branches across `Deliver`,
    `SuppressAndCrashLeader`, and `SuppressAndPartitionLeader`, asserting full
    alternative coverage in `check_coverage`.
-4. **Disposable guided audits (`sim::audit_map`)**: without disturbing the live
-   cluster, compares live linearizable reads against a disposable copy that
-   compacts, defragments, and crashes and restarts the leader VM (with
+4. **Disposable guided audits (`sim::audit_map_async`)**: without disturbing
+   the live cluster, compares live linearizable reads against a disposable copy
+   that compacts, defragments, and crashes and restarts the leader VM (with
    `partial_flush_on_crash_ppm` enabled).
 5. **Temporal properties (`GuestMonitor`)**: checks two streaming LTL
    properties across operations, alternatives, held replies, and audits:
