@@ -6,6 +6,9 @@ which dynamically loads ``/usr/lib/libsqlite3.so.0`` against an ext4 disk at
 
 - ``full``: ``PRAGMA synchronous = FULL`` (every commit flushes via ext4_sync_file).
 - ``unsafe``: ``PRAGMA synchronous = OFF`` (commits skip fsync while still exiting 0).
+- ``mixed``: creates the schema with ``synchronous = FULL``, then switches to
+  ``synchronous = OFF`` before inserting rows (earlier sync must not mask later
+  unsynced writes).
 
 Zero Falsim SDK calls are present in this guest program: all probes, maps,
 state slots, and durability assertions run in host-supplied eBPF attached
@@ -33,6 +36,9 @@ def main() -> int:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS entries (id INTEGER PRIMARY KEY, payload TEXT NOT NULL)"
         )
+        conn.commit()
+        if mode == "mixed":
+            conn.execute("PRAGMA synchronous = OFF")
         for i in range(1, rows + 1):
             conn.execute(
                 "INSERT INTO entries (id, payload) VALUES (?, ?)",

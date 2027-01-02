@@ -3,8 +3,9 @@
 //!
 //! 1. Guided probe-ordering exploration using uprobe symbol globs and
 //!    `trigger_probes` globs (`etcd_uprobe_probe_ordering`).
-//! 2. Surgical `after_probe` fault injection triggered right at etcd's
-//!    internal WAL save boundary (`etcd_uprobe_surgical_wal_fault`).
+//! 2. Probe-triggered `after_probe` fault injection scoped to `etcd1`'s
+//!    `(*WAL).Save` bucket crossings at committed slice ends
+//!    (`etcd_uprobe_surgical_wal_fault`).
 //! 3. Go runtime internals probing (`runtime.gcStart`, `net.(*conn).Read`,
 //!    and a fatal `runtime.throw` trap) (`etcd_uprobe_go_runtime_internals`).
 
@@ -130,10 +131,12 @@ fn surgical_wal_fault_suite() -> Suite {
     let mut spec = cluster::spec("uprobe-wal-fault");
     spec.nodes.retain(|n| n.name != "proxy");
 
-    // Inject surgical faults right on etcd's internal WAL save boundary:
-    // 1. Stall etcd1's disk for 100 ms when etcd1/cluster crosses `(*WAL).Save`.
-    // 2. Crash etcd2 at the exact `(*WAL).Save` boundary and restart it 600 ms
-    //    later while etcd1 + etcd3 maintain Raft quorum.
+    // Scope the WAL uprobe exclusively to `etcd1` so `after_probe` schedules
+    // faults at the committed slice end of `etcd1`'s `(*WAL).Save` bucket
+    // crossings (1, 2, 4, ...):
+    // 1. Stall `etcd1`'s disk for 100 ms.
+    // 2. Crash `etcd2` and restart it 600 ms later while `etcd1` + `etcd3`
+    //    maintain Raft quorum.
     spec.faults = vec![
         FaultSpecFile {
             after_signal: None,
@@ -170,19 +173,15 @@ fn surgical_wal_fault_suite() -> Suite {
         },
     ];
 
-    let ebpf = EbpfSpec::uprobes(ETCD_BIN, ["*/wal.(*WAL).Save*", "*/etcdserver.(*EtcdServer).applyEntry*"]);
+    let ebpf = EbpfSpec::uprobes(ETCD_BIN, ["*/wal.(*WAL).Save*"]);
 
-    let mut suite = Suite::new(spec)
+    Suite::new(spec)
         .test_node("driver")
         .seed(7)
         .timeout_ms(60_000)
         .wall_timeout_ms(180_000)
-        .verify_replay(Replay::Every);
-
-    for node in ETCD_NODES {
-        suite = suite.node_ebpf(node, ebpf.clone());
-    }
-    suite
+        .node_ebpf("etcd1", ebpf)
+        .verify_replay(Replay::Every)
 }
 
 #[falsim_test::test(surgical_wal_fault_suite())]
@@ -198,6 +197,25 @@ async fn etcd_uprobe_surgical_wal_fault() -> Result<()> {
     let (val, read_rev) = client
         .get(&ETCD_NODES, "wal-key", false, deadline)
         .await?;
+
+    // Verify from the cluster event feed that `etcd1`'s `(*WAL).Save` uprobe
+    // actually triggered disk stalls on `etcd1` plus crash and restart of
+    // `etcd2` via `after_probe` (no other fault triggers exist in this spec).
+    let feed = sim::feed_async(0, None, Some(512)).await?;
+    let events = feed["events"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let saw_stall = events
+        .iter()
+        .any(|e| e["kind"] == "disk_stall" && e["node"] == "etcd1");
+    let saw_crash = events
+        .iter()
+        .any(|e| e["kind"] == "node_crash" && e["node"] == "etcd2");
+    let saw_restart = events
+        .iter()
+        .any(|e| e["kind"] == "node_restart" && e["node"] == "etcd2");
+    ensure!(
+        saw_stall && saw_crash && saw_restart,
+        "expected after_probe(WAL.Save) on etcd1 to trigger etcd1 disk_stall and etcd2 node_crash/node_restart; feed={feed}"
+    );
 
     sdk::always!(
         val.as_deref() == Some("v2") && read_rev >= rev2 && rev2 > rev1,

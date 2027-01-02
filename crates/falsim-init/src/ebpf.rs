@@ -78,6 +78,8 @@ const MAX_ELF_PHDRS: usize = 512;
 const MAX_ELF_SHDRS: usize = 8192;
 const MAX_SYMLINK_HOPS: usize = 40;
 const MAX_UPROBE_GLOB_MATCHES: usize = 128;
+const MAX_UPROBE_GLOB_SINGLE_NAME_BYTES: usize = 4096;
+const MAX_UPROBE_GLOB_NAME_BYTES: usize = 64 * 1024;
 const MAX_PROBE_NAME_LEN: usize = 256;
 
 // BPF relocation types.
@@ -3603,17 +3605,17 @@ fn is_uprobe_glob(symbol: &str) -> bool {
     if symbol.starts_with("0x") || symbol.starts_with("0X") {
         return false;
     }
-    let bytes = symbol.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'?' {
+    let chars: Vec<char> = symbol.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '?' {
             return true;
         }
-        if b == b'*' {
+        if c == '*' {
             let is_go_ptr = i > 0
-                && bytes[i - 1] == b'('
-                && bytes
+                && chars[i - 1] == '('
+                && chars
                     .get(i + 1)
-                    .is_some_and(|&next| next.is_ascii_alphabetic() || next == b'_');
+                    .is_some_and(|&next| next.is_alphabetic() || next == '_');
             if !is_go_ptr {
                 return true;
             }
@@ -3640,7 +3642,7 @@ fn parse_uprobe_glob(pattern: &str) -> Vec<GlobTok> {
                     && chars[i - 1] == '('
                     && chars
                         .get(i + 1)
-                        .is_some_and(|&next| next.is_ascii_alphabetic() || next == '_');
+                        .is_some_and(|&next| next.is_alphabetic() || next == '_');
                 if is_go_ptr {
                     out.push(GlobTok::Literal('*'));
                 } else if !matches!(out.last(), Some(GlobTok::Star)) {
@@ -3771,14 +3773,35 @@ fn open_and_resolve_uprobe_offset(
 
 fn record_glob_match(
     matches: &mut BTreeMap<u64, String>,
+    total_name_bytes: &mut usize,
     foff: u64,
     sym_name: &str,
     target: &str,
     binary_path: &Path,
 ) -> Result<()> {
+    if sym_name.len() > MAX_UPROBE_GLOB_SINGLE_NAME_BYTES {
+        return Err(format!(
+            "uprobe glob {target:?} matched oversized symbol ({} bytes > {MAX_UPROBE_GLOB_SINGLE_NAME_BYTES}) in {binary_path:?}",
+            sym_name.len()
+        ));
+    }
     match matches.get_mut(&foff) {
         Some(existing) => {
             if sym_name < existing.as_str() {
+                let new_total = total_name_bytes
+                    .saturating_sub(existing.len())
+                    .checked_add(sym_name.len())
+                    .ok_or_else(|| {
+                        format!(
+                            "uprobe glob {target:?} retained symbol names exceed {MAX_UPROBE_GLOB_NAME_BYTES} bytes in {binary_path:?}"
+                        )
+                    })?;
+                if new_total > MAX_UPROBE_GLOB_NAME_BYTES {
+                    return Err(format!(
+                        "uprobe glob {target:?} retained symbol names exceed {MAX_UPROBE_GLOB_NAME_BYTES} bytes in {binary_path:?}; narrow the pattern"
+                    ));
+                }
+                *total_name_bytes = new_total;
                 existing.clear();
                 existing.push_str(sym_name);
             }
@@ -3789,6 +3812,19 @@ fn record_glob_match(
                     "uprobe glob {target:?} matched more than {MAX_UPROBE_GLOB_MATCHES} symbols in {binary_path:?}; narrow the pattern"
                 ));
             }
+            let new_total = total_name_bytes
+                .checked_add(sym_name.len())
+                .ok_or_else(|| {
+                    format!(
+                        "uprobe glob {target:?} retained symbol names exceed {MAX_UPROBE_GLOB_NAME_BYTES} bytes in {binary_path:?}"
+                    )
+                })?;
+            if new_total > MAX_UPROBE_GLOB_NAME_BYTES {
+                return Err(format!(
+                    "uprobe glob {target:?} retained symbol names exceed {MAX_UPROBE_GLOB_NAME_BYTES} bytes in {binary_path:?}; narrow the pattern"
+                ));
+            }
+            *total_name_bytes = new_total;
             matches.insert(foff, sym_name.to_string());
         }
     }
@@ -3882,6 +3918,7 @@ fn resolve_elf_uprobe_matches(
     let shstrtab = read_bounded_range(file, file_len, shstr_off, shstr_size, ".shstrtab")?;
 
     let mut glob_matches: BTreeMap<u64, String> = BTreeMap::new();
+    let mut total_name_bytes = 0usize;
 
     // 1. Scan ELF `.symtab` and `.dynsym` (executable STT_FUNC symbols only).
     for &(_, sh_type, _, sh_offset, sh_size, sh_link, sh_entsize) in &shdrs {
@@ -3912,6 +3949,7 @@ fn resolve_elf_uprobe_matches(
                 file_len,
                 binary_path,
                 &mut glob_matches,
+                &mut total_name_bytes,
             )?;
         } else if let Some(vaddr) = find_elf_symbol_vaddr(&sym_bytes, entsize, &str_bytes, target) {
             if let Some(foff) = vaddr_to_file_offset(&exec_loads, file_len, vaddr) {
@@ -3929,6 +3967,7 @@ fn resolve_elf_uprobe_matches(
     let mut text_sec: Option<ElfSecRange> = None;
     let mut pcln_sec: Option<ElfSecRange> = None;
     let mut gomod_sec: Option<ElfSecRange> = None;
+    let mut relro_sec: Option<ElfSecRange> = None;
     let mut noptr_sec: Option<ElfSecRange> = None;
     let mut data_sec: Option<ElfSecRange> = None;
     let mut rela_sec: Option<ElfSecRange> = None;
@@ -3943,8 +3982,9 @@ fn resolve_elf_uprobe_matches(
         };
         match name {
             ".text" => text_sec = Some(sec),
-            ".gopclntab" if sh_size >= 72 => pcln_sec = Some(sec),
+            ".gopclntab" | ".data.rel.ro.gopclntab" if sh_size >= 72 => pcln_sec = Some(sec),
             ".go.module" => gomod_sec = Some(sec),
+            ".data.rel.ro" => relro_sec = Some(sec),
             ".noptrdata" => noptr_sec = Some(sec),
             ".data" => data_sec = Some(sec),
             ".rela.dyn" if sh_type == SHT_RELA => rela_sec = Some(sec),
@@ -3957,7 +3997,7 @@ fn resolve_elf_uprobe_matches(
         let pc_bytes = read_bounded_range(file, file_len, pcln.off, pcln.size, ".gopclntab")?;
         if let Some(hdr) = parse_go_pcln_header(&pc_bytes) {
             let mut text_base = hdr.text_start;
-            let mod_secs = [gomod_sec, noptr_sec, data_sec];
+            let mod_secs = [gomod_sec, relro_sec, noptr_sec, data_sec];
             if text_base == 0
                 && let Some(rela) = rela_sec
                 && let Some(found) =
@@ -3996,6 +4036,7 @@ fn resolve_elf_uprobe_matches(
                     file_len,
                     binary_path,
                     &mut glob_matches,
+                    &mut total_name_bytes,
                 )?;
             } else if let Some(vaddr) = find_gopclntab_symbol_vaddr(&pc_bytes, text_base, target) {
                 if let Some(foff) = vaddr_to_file_offset(&exec_loads, file_len, vaddr) {
@@ -4086,6 +4127,7 @@ fn collect_elf_glob_symbols(
     file_len: u64,
     binary_path: &Path,
     matches: &mut BTreeMap<u64, String>,
+    total_name_bytes: &mut usize,
 ) -> Result<()> {
     if entsize < 24 {
         return Ok(());
@@ -4106,7 +4148,7 @@ fn collect_elf_glob_symbols(
                 && uprobe_glob_match(pattern, name)
                 && let Some(foff) = vaddr_to_file_offset(exec_loads, file_len, st_value)
             {
-                record_glob_match(matches, foff, name, pattern, binary_path)?;
+                record_glob_match(matches, total_name_bytes, foff, name, pattern, binary_path)?;
             }
         }
         let Some(next) = off.checked_add(entsize) else {
@@ -4117,6 +4159,10 @@ fn collect_elf_glob_symbols(
     Ok(())
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "gopclntab glob scan threads table bytes, text base, executable load ranges, and match map"
+)]
 fn collect_gopclntab_glob_symbols(
     pc: &[u8],
     text_base: u64,
@@ -4125,6 +4171,7 @@ fn collect_gopclntab_glob_symbols(
     file_len: u64,
     binary_path: &Path,
     matches: &mut BTreeMap<u64, String>,
+    total_name_bytes: &mut usize,
 ) -> Result<()> {
     let Some(hdr) = parse_go_pcln_header(pc) else {
         return Ok(());
@@ -4183,7 +4230,7 @@ fn collect_gopclntab_glob_symbols(
                 && let Some(vaddr) = text_base.checked_add(entry_off)
                 && let Some(foff) = vaddr_to_file_offset(exec_loads, file_len, vaddr)
             {
-                record_glob_match(matches, foff, name, pattern, binary_path)?;
+                record_glob_match(matches, total_name_bytes, foff, name, pattern, binary_path)?;
             }
         }
     }
@@ -6499,6 +6546,46 @@ mod tests {
         // Expected: (0x44b540 + 0x100) - 0x44b440 + 0x1000 = 0x1200 (NOT 0x1100!).
         assert_eq!(foff, 0x1200);
 
+        // Internally linked Go `-buildmode=pie` emits `.data.rel.ro.gopclntab`
+        // and places moduledata in `.data.rel.ro` (or `.noptrdata`). Verify
+        // that spelling resolves identically.
+        let mut internal_pie = img.clone();
+        let mut internal_shstr = vec![0u8];
+        let mut push_s = |s: &str| -> u32 {
+            let o = internal_shstr.len() as u32;
+            internal_shstr.extend_from_slice(s.as_bytes());
+            internal_shstr.push(0);
+            o
+        };
+        let is_text = push_s(".text");
+        let is_pcln = push_s(".data.rel.ro.gopclntab");
+        let is_relro = push_s(".data.rel.ro");
+        let is_rela = push_s(".rela.dyn");
+        let is_interp = push_s(".interp");
+        let is_shstr = push_s(".shstrtab");
+        let new_shstr_foff = internal_pie.len();
+        internal_pie.extend_from_slice(&internal_shstr);
+        for (idx, name_off) in [
+            (1usize, is_text),
+            (2, is_pcln),
+            (3, is_relro),
+            (4, is_rela),
+            (5, is_interp),
+            (6, is_shstr),
+        ] {
+            let b = shoff + idx * 64;
+            internal_pie[b..b + 4].copy_from_slice(&name_off.to_le_bytes());
+        }
+        let b6 = shoff + 6 * 64;
+        internal_pie[b6 + 24..b6 + 32].copy_from_slice(&(new_shstr_foff as u64).to_le_bytes());
+        internal_pie[b6 + 32..b6 + 40]
+            .copy_from_slice(&(internal_shstr.len() as u64).to_le_bytes());
+        fs::write(&tmp, &internal_pie).expect("write internal PIE");
+        let (_, internal_foff) = open_and_resolve_uprobe_offset(&tmp, "main.main")
+            .expect("resolve internally linked Go PIE")
+            .expect("find main.main in .data.rel.ro.gopclntab");
+        assert_eq!(internal_foff, 0x1200);
+
         // If `.rela.dyn` is wiped on an externally linked PIE (`.interp` present),
         // we must fail closed rather than silently guessing `.text.sh_addr`.
         let mut ambiguous = img.clone();
@@ -6601,13 +6688,17 @@ mod tests {
     #[test]
     fn uprobe_glob_matcher_and_resolution_dedup_bound_and_fail_closed() {
         assert!(!is_uprobe_glob("go.etcd.io/etcd/server/v3/wal.(*WAL).Save"));
+        assert!(!is_uprobe_glob("pkg.(*Δ).Read"));
         assert!(!is_uprobe_glob("0x1000"));
         assert!(is_uprobe_glob("sqlite3Pager*"));
         assert!(is_uprobe_glob("*.(*EtcdServer).*"));
+        assert!(is_uprobe_glob("pkg.(*Δ).*"));
         assert!(is_uprobe_glob("uprobe_stage_?"));
 
         assert!(uprobe_glob_match("sqlite3Pager*", "sqlite3PagerCommitPhaseOne"));
         assert!(!uprobe_glob_match("sqlite3Pager*", "my_sqlite3PagerCommit"));
+        assert!(uprobe_glob_match("pkg.(*Δ).*", "pkg.(*Δ).Read"));
+        assert!(!uprobe_glob_match("pkg.(*Δ).*", "pkg.(Δ).Read"));
         assert!(uprobe_glob_match(
             "*.(*EtcdServer).*",
             "go.etcd.io/etcd/server/v3/etcdserver.(*EtcdServer).applyEntryNormal"
@@ -6759,6 +6850,34 @@ mod tests {
         assert!(
             err.contains("matched more than"),
             "unexpected over-cap error: {err}"
+        );
+
+        // Oversized retained symbol names must fail closed before exhausting PID 1 memory.
+        let huge_sym = format!("big_{}", "a".repeat(MAX_UPROBE_GLOB_SINGLE_NAME_BYTES + 1));
+        fs::write(&tmp, build_sym_elf(&[(huge_sym.as_str(), 0x1000)])).expect("write huge sym");
+        let err = open_and_resolve_uprobes(&tmp, "big_*")
+            .expect_err("oversized single symbol name must fail closed");
+        assert!(
+            err.contains("oversized symbol"),
+            "unexpected oversized symbol error: {err}"
+        );
+
+        // Aggregate retained name bytes (> MAX_UPROBE_GLOB_NAME_BYTES) must fail closed
+        // even when the distinct-offset count is below MAX_UPROBE_GLOB_MATCHES.
+        let agg_names: Vec<String> = (0..20)
+            .map(|i| format!("agg_{i:02}_{}", "x".repeat(3500)))
+            .collect();
+        let agg_refs: Vec<(&str, u64)> = agg_names
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.as_str(), 0x1000 + (i as u64) * 16))
+            .collect();
+        fs::write(&tmp, build_sym_elf(&agg_refs)).expect("write aggregate cap elf");
+        let err = open_and_resolve_uprobes(&tmp, "agg_*")
+            .expect_err("aggregate retained name bytes over cap must fail closed");
+        assert!(
+            err.contains("retained symbol names exceed"),
+            "unexpected aggregate cap error: {err}"
         );
 
         let _ = fs::remove_file(&tmp);

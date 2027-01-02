@@ -12,12 +12,12 @@ use falsim_test::{
 #[falsim_test::ebpf]
 mod durability_guard {
     use aya_ebpf::{
-        macros::{fentry, map, uprobe},
+        macros::{fexit, map, uprobe},
         maps::HashMap,
-        programs::{FEntryContext, ProbeContext},
+        programs::{FExitContext, ProbeContext},
     };
     use falsim_ebpf::{
-        always_fmt, current_comm, current_tgid, fail, probe, probe_max, state_set,
+        always_fmt, current_comm, current_tgid, fail, fexit_retval, probe, probe_max, state_set,
     };
 
     #[map]
@@ -57,11 +57,18 @@ mod durability_guard {
         0
     }
 
-    /// Kernel `fentry` hook observing real ext4 `fsync` durability barriers
-    /// from the same TGID and clearing its unsynced counter.
-    #[fentry(function = "ext4_sync_file")]
-    pub fn on_ext4_sync(_ctx: FEntryContext) -> u32 {
+    /// Kernel `fexit` hook observing completed ext4 `fsync` durability barriers
+    /// from the same TGID. Only a successful sync (`ret == 0`) counts and
+    /// clears `UNSYNCED_STEPS`.
+    #[fexit(function = "ext4_sync_file")]
+    pub fn on_ext4_sync(ctx: FExitContext) -> u32 {
         if !is_python() {
+            return 0;
+        }
+        let Ok(ret) = fexit_retval::<i32>(&ctx) else {
+            return 0;
+        };
+        if ret != 0 {
             return 0;
         }
         let tgid = current_tgid();
@@ -77,8 +84,9 @@ mod durability_guard {
 
     /// Userspace uprobe glob (`sqlite3_close*`) matching both `sqlite3_close`
     /// and `sqlite3_close_v2` in `libsqlite3.so.0`. Verifies the cross-boundary
-    /// invariant: if SQLite executed statements, the kernel must have synced
-    /// the database file to ext4 before closing.
+    /// invariant: every stepped write sequence must have been followed by a
+    /// successful `ext4_sync_file` (`UNSYNCED_STEPS == 0` and `EXT4_FSYNCS > 0`)
+    /// before closing, so earlier schema syncs cannot mask later unsynced rows.
     #[uprobe(path = "/usr/lib/libsqlite3.so.0", function = "sqlite3_close*")]
     pub fn on_sqlite_close(_ctx: ProbeContext) -> u32 {
         if !is_python() {
@@ -86,14 +94,15 @@ mod durability_guard {
         }
         let tgid = current_tgid();
         let steps = unsafe { SQLITE_STEPS.get(&tgid).copied().unwrap_or(0) };
+        let unsynced = unsafe { UNSYNCED_STEPS.get(&tgid).copied().unwrap_or(0) };
         let syncs = unsafe { EXT4_FSYNCS.get(&tgid).copied().unwrap_or(0) };
         probe(c"uprobe_sqlite3_close");
         if steps > 0 {
             always_fmt(
-                syncs > 0,
+                syncs > 0 && unsynced == 0,
                 c"sqlite_commit_durability",
-                c"sqlite closed after %llu steps with 0 ext4_sync_file calls",
-                &[steps],
+                c"sqlite closed with %llu unsynced steps (successful ext4_sync_file=%llu)",
+                &[unsynced, syncs],
             );
         }
         0
@@ -169,6 +178,32 @@ async fn sqlite_synchronous_off_fails_durability_oracle_even_on_exit_zero() -> R
         run.probes.get("kernel_ext4_sync_file").copied().unwrap_or(0),
         0,
         "synchronous=OFF must produce zero ext4_sync_file calls: {:?}",
+        run.probes
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn sqlite_mixed_mode_dropping_sync_after_schema_fails_oracle() -> Result<()> {
+    let run = record_with_aya("mixed").await?;
+    assert!(run.verdict.failed(), "{:?}", run.verdict);
+    let ledger = &run.outcome.as_ref().expect("recorded outcome").nodes[0];
+    assert_eq!(ledger.status, Some(0));
+    let Verdict::Failed { reasons } = &ledger.verdict else {
+        panic!("unexpected worker verdict: {:?}", ledger.verdict);
+    };
+    let [Reason::FailedAssertions { assertions }] = reasons.as_slice() else {
+        panic!("unexpected failure reasons: {reasons:?}");
+    };
+    assert!(
+        assertions
+            .iter()
+            .any(|a| a.text.contains("sqlite_commit_durability")),
+        "expected sqlite_commit_durability failure in mixed mode: {assertions:?}"
+    );
+    assert!(
+        run.probes.get("kernel_ext4_sync_file").copied().unwrap_or(0) > 0,
+        "mixed mode must observe earlier schema ext4_sync_file before failing on unsynced inserts: {:?}",
         run.probes
     );
     Ok(())

@@ -948,6 +948,81 @@ fn uprobe_default_probe_names_set_probe_points_and_replay_determinism() {
         replayed.identical,
         "SetProbePoints uprobe + uretprobe run must replay bit-for-bit under CompareMachine::Every: {replayed:?}"
     );
+
+    // 5. Same-VM arm -> disarm transition: run 4 hits before a 20 ms sleep and
+    //    4 hits after; disarming at 10 ms must stop yields for the second phase
+    //    and replay bit-for-bit across the transition.
+    let run_disarm_case =
+        |name: &str, faults: Vec<falsim_vmm::net::ScheduledFault>, kf: Keyframes| {
+            let spec = make_spec(name, &root, "uprobe_disarm", ebpf.clone());
+            let src = serde_json::to_string(&spec).expect("serialize disarm spec");
+            let mut prep =
+                prepare_cluster(&home, &guest, &spec, Path::new("."), &src, &run_opts(kf))
+                    .expect("prepare disarm cluster");
+            prep.cluster_config.parallel = false;
+            prep.cluster_config.network.faults.extend(faults);
+            prep.manifest.network_json =
+                serde_json::to_value(&prep.cluster_config.network).expect("encode network_json");
+            let mut c =
+                Cluster::boot(prep.cluster_config.clone(), DirtyLog::On).expect("boot disarm");
+            run_to_end_ok(&mut c);
+            (prep, c.node_steps(0), node_coverage(&c).probes())
+        };
+
+    let (_p0, disarm_base_steps, disarm_base_probes) =
+        run_disarm_case("decl-uprobe-disarm-base", Vec::new(), Keyframes::Skip);
+    assert_eq!(disarm_base_probes.get("decl_guest_uprobe_disarm_done"), Some(&1));
+    assert_eq!(disarm_base_probes.get("uprobe_stage_one"), Some(&8));
+
+    let (_p1, disarm_all_steps, _) = run_disarm_case(
+        "decl-uprobe-disarm-all",
+        vec![falsim_vmm::net::ScheduledFault {
+            at_ns: 0,
+            at_step: None,
+            kind: falsim_vmm::net::FaultKind::SetProbePoints {
+                hashes: vec![stage_one_hash],
+            },
+        }],
+        Keyframes::Skip,
+    );
+    assert!(
+        disarm_all_steps >= disarm_base_steps + 8,
+        "arming across both phases must yield >= 8 times: all={disarm_all_steps} base={disarm_base_steps}"
+    );
+
+    let (prep_mid, disarm_mid_steps, disarm_mid_probes) = run_disarm_case(
+        "decl-uprobe-disarm-mid",
+        vec![
+            falsim_vmm::net::ScheduledFault {
+                at_ns: 0,
+                at_step: None,
+                kind: falsim_vmm::net::FaultKind::SetProbePoints {
+                    hashes: vec![stage_one_hash],
+                },
+            },
+            falsim_vmm::net::ScheduledFault {
+                at_ns: 10_000_000,
+                at_step: None,
+                kind: falsim_vmm::net::FaultKind::SetProbePoints { hashes: Vec::new() },
+            },
+        ],
+        Keyframes::Take,
+    );
+    assert_eq!(disarm_mid_probes.get("uprobe_stage_one"), Some(&8));
+    assert!(
+        disarm_mid_steps >= disarm_base_steps + 4 && disarm_mid_steps <= disarm_all_steps - 3,
+        "disarming at 10 ms must yield in phase 1 (>=4) and stop yielding in phase 2: mid={disarm_mid_steps} base={disarm_base_steps} all={disarm_all_steps}"
+    );
+
+    let disarm_run = ClusterRun::record(&home, &prep_mid, Keyframes::Take, false, None)
+        .expect("record same-VM disarm run");
+    let disarm_replayed = disarm_run
+        .replay(&home, CompareMachine::Every)
+        .expect("replay same-VM disarm run");
+    assert!(
+        disarm_replayed.identical,
+        "same-VM arm->disarm transition must replay bit-for-bit under CompareMachine::Every: {disarm_replayed:?}"
+    );
 }
 
 #[test]

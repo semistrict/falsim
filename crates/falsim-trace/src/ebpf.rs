@@ -195,17 +195,17 @@ pub fn is_uprobe_glob(symbol: &str) -> bool {
     if symbol.starts_with("0x") || symbol.starts_with("0X") {
         return false;
     }
-    let bytes = symbol.as_bytes();
-    for (i, &b) in bytes.iter().enumerate() {
-        if b == b'?' {
+    let chars: Vec<char> = symbol.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '?' {
             return true;
         }
-        if b == b'*' {
+        if c == '*' {
             let is_go_ptr = i > 0
-                && bytes[i - 1] == b'('
-                && bytes
+                && chars[i - 1] == '('
+                && chars
                     .get(i + 1)
-                    .is_some_and(|&next| next.is_ascii_alphabetic() || next == b'_');
+                    .is_some_and(|&next| next.is_alphabetic() || next == '_');
             if !is_go_ptr {
                 return true;
             }
@@ -571,12 +571,14 @@ mod tests {
         assert!(!is_uprobe_glob(
             "go.etcd.io/etcd/server/v3/etcdserver.(*EtcdServer).applyEntryNormal"
         ));
+        assert!(!is_uprobe_glob("pkg.(*Δ).Read"));
 
         assert!(is_uprobe_glob("sqlite3Pager*"));
         assert!(is_uprobe_glob("wal.*"));
         assert!(is_uprobe_glob("(*EtcdServer).*"));
         assert!(is_uprobe_glob("*.(*EtcdServer).*"));
         assert!(is_uprobe_glob("*.(*Etcd*).*"));
+        assert!(is_uprobe_glob("pkg.(*Δ).*"));
         assert!(is_uprobe_glob("uprobe_stage_?"));
         assert!(is_uprobe_glob("*"));
     }
