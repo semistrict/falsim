@@ -102,8 +102,10 @@ fn parse_response_headers(head: &str) -> Result<(StatusCode, Option<usize>, bool
     Ok((status, content_length, chunked, keep_alive))
 }
 
-fn sync_pool() -> &'static Mutex<Vec<(u32, BufReader<TcpStream>)>> {
-    static POOL: OnceLock<Mutex<Vec<(u32, BufReader<TcpStream>)>>> = OnceLock::new();
+type SyncConnPool = Mutex<Vec<(u32, BufReader<TcpStream>)>>;
+
+fn sync_pool() -> &'static SyncConnPool {
+    static POOL: OnceLock<SyncConnPool> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 
@@ -212,8 +214,10 @@ fn request(path: &str, body: Option<Value>) -> Result<Value> {
     decode_response(path, status, &bytes)
 }
 
-fn async_pool() -> &'static Mutex<Vec<(u32, AsyncBufReader<AsyncTcpStream>)>> {
-    static POOL: OnceLock<Mutex<Vec<(u32, AsyncBufReader<AsyncTcpStream>)>>> = OnceLock::new();
+type AsyncConnPool = Mutex<Vec<(u32, AsyncBufReader<AsyncTcpStream>)>>;
+
+fn async_pool() -> &'static AsyncConnPool {
+    static POOL: OnceLock<AsyncConnPool> = OnceLock::new();
     POOL.get_or_init(|| Mutex::new(Vec::new()))
 }
 

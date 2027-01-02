@@ -321,41 +321,14 @@ fn verify_audits() -> Result<()> {
             .min(cases.len())
     };
     let next = std::sync::atomic::AtomicUsize::new(0);
-    std::thread::scope(|scope| -> Result<()> {
-        let mut handles = Vec::with_capacity(workers);
-        for _ in 0..workers {
-            let exe = &exe;
-            let root_tmp = temp.path();
-            let next = &next;
-            handles.push(scope.spawn(move || -> Result<()> {
-                loop {
-                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&(case, reason)) = cases.get(idx) else {
-                        break;
-                    };
-                    verify_audit_case(exe, root_tmp, case, reason)?;
-                }
-                Ok(())
-            }));
-        }
-        for handle in handles {
-            match handle.join() {
-                Ok(res) => res?,
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        Ok(())
-    })
-}
-
-fn verify_audit_case(exe: &Path, root_tmp: &Path, case: &str, reason: &str) -> Result<()> {
-    let case_dir = root_tmp.join(case);
-    fs::create_dir_all(&case_dir)?;
-    let output = Command::new(exe)
-        .args(["--exact", "compare_cleanup", "--ignored", "--nocapture"])
-        .env("AUDIT_CASE", case)
-        .env("TMPDIR", &case_dir)
-        .output()?;
+    let run_case = |case: &str, reason: &str| -> Result<()> {
+        let case_dir = temp.path().join(case);
+        fs::create_dir_all(&case_dir)?;
+        let output = Command::new(&exe)
+            .args(["--exact", "compare_cleanup", "--ignored", "--nocapture"])
+            .env("AUDIT_CASE", case)
+            .env("TMPDIR", &case_dir)
+            .output()?;
     let stderr = String::from_utf8(output.stderr)?;
     assert!(!output.status.success(), "{case}: {stderr}");
     let path = stderr
@@ -552,4 +525,29 @@ fn verify_audit_case(exe: &Path, root_tmp: &Path, case: &str, reason: &str) -> R
         assert!(error.contains("audit evidence differs"), "{error}");
     }
     Ok(())
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let run_case = &run_case;
+            let next = &next;
+            handles.push(scope.spawn(move || -> Result<()> {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(case, reason)) = cases.get(idx) else {
+                        break;
+                    };
+                    run_case(case, reason)?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => res?,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        Ok(())
+    })
 }

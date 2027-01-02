@@ -27,13 +27,15 @@ pub struct HttpResponse {
     pub body: Vec<u8>,
 }
 
+type ConnPool = Arc<Mutex<Vec<(u32, BufReader<TcpStream>)>>>;
+
 /// Client talking HTTP/1.1 to `http://falsim` inside a cluster VM.
 #[derive(Clone, Debug)]
 pub struct SimClient {
     addr: String,
     host_header: String,
     timeout: Option<Duration>,
-    pool: Arc<Mutex<Vec<(u32, BufReader<TcpStream>)>>>,
+    pool: ConnPool,
 }
 
 impl Default for SimClient {
