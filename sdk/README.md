@@ -134,14 +134,26 @@ guest loader: declare hooks directly with the typed `falsim/ebpf` DSL
 Userspace `uprobe` hooks attach to unmodified binaries in the guest rootfs by
 resolving `.symtab`/`.dynsym`, Go `.gopclntab` (for stripped Go binaries),
 wildcard globs (`*`, `?`, e.g. `sqlite3Pager*` or `*/wal.(*WAL).*`), or
-explicit `0x` file offsets inside `falsim-init`, and default their probe name to
-the full trapped (or glob-resolved) function name when `ops` is omitted or
-`probe()` omits a name (for symbols longer than 256 UTF-8 bytes, pass an
-explicit shorter name via `probe("short_name")` / `EbpfStmt::Probe`). Glob
-patterns deduplicate matches deterministically by file offset, fail closed on
-zero matches, and cap expansion at 128 symbols per hook. On ARM64, userspace
-uprobes require exit-time clocking (`--clock exits`) because software branch
-counting rewrites instructions into an anonymous shadow cache.
+explicit `0x` file offsets inside `falsim-init`. Omitting the binary path
+(`uprobe("runtime.gcStart*")`, `uprobes(["*/wal.(*WAL).Save*"])`, Rust
+`EbpfHook::uprobe_self(...)` / `Suite::uprobes_on(...)`, or Compose
+`x-falsim.uprobes: [...]`) targets the node's own spawned executable
+automatically; pass an explicit path (or Compose `uprobes: { "/path/to/lib.so": [...] }`)
+to probe shared libraries. Each hook defaults its probe name to the full
+trapped (or glob-resolved) function name when `ops` is omitted or `probe()`
+omits a name (in Aya `#[uprobe]` hooks, call `falsim_ebpf::probe_uprobe_symbol()`;
+for symbols longer than 256 UTF-8 bytes, pass an explicit shorter name via
+`probe("short_name")` / `EbpfStmt::Probe`). Use `trigger_uprobes: true`
+(`--trigger-uprobes`, `Explore::trigger_uprobes()`, `triggerUprobes: true`) to
+register all declarative uprobe hooks as guided trigger probes without
+repeating the symbol list, `after_probe_node` + `once: true` (`Fault::...on_node(...).once()`)
+for node-scoped one-shot fault injection on probe crossings, and
+`falsim symbols [--image <ref>] [binary] [glob]` to preview exact symbols and
+glob expansions locally. Glob patterns deduplicate matches deterministically by
+file offset, fail closed on zero matches (reporting scanned `.symtab`,
+`.dynsym`, and `.gopclntab` counts), and cap expansion at 128 symbols per hook.
+On ARM64, userspace uprobes require exit-time clocking (`--clock exits`) because
+software branch counting rewrites instructions into an anonymous shadow cache.
 Falsim compiles the probes in pure Rust on the host and attaches them inside
 `falsim-init` before the guest process starts, so every exploration snapshot
 rewind restores the active JIT-compiled trampolines with zero reload cost and

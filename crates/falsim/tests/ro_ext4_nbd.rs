@@ -361,6 +361,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
     };
     let spec_pmem_json = serde_json::to_string(&spec_pmem).expect("serialize pmem spec");
@@ -430,6 +431,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: Vec::new(),
     };
     let spec_nbd_json = serde_json::to_string_pretty(&spec_nbd).expect("serialize nbd spec");

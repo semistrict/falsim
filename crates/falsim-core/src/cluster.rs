@@ -1862,8 +1862,8 @@ pub(crate) fn node_sources_match(
 
 type ParsedClusterFaults = (
     Vec<ScheduledFault>,
-    BTreeMap<String, Vec<(u64, FaultKind)>>,
-    BTreeMap<String, Vec<(u64, FaultKind)>>,
+    BTreeMap<String, Vec<falsim_vmm::net::TriggeredFault>>,
+    BTreeMap<String, Vec<falsim_vmm::net::TriggeredFault>>,
     Option<u64>,
 );
 
@@ -1874,8 +1874,8 @@ fn parse_cluster_faults(
     max_virtual_ns: Option<u64>,
 ) -> Result<ParsedClusterFaults> {
     let mut faults = Vec::new();
-    let mut signal_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
-    let mut probe_faults = BTreeMap::<String, Vec<(u64, FaultKind)>>::new();
+    let mut signal_faults = BTreeMap::<String, Vec<falsim_vmm::net::TriggeredFault>>::new();
+    let mut probe_faults = BTreeMap::<String, Vec<falsim_vmm::net::TriggeredFault>>::new();
     let mut recovery_at_ns = None;
     for f in spec_faults {
         let at_ns = f.at_ms.saturating_mul(1_000_000);
@@ -2008,18 +2008,50 @@ fn parse_cluster_faults(
             other => bail!("unknown fault kind {other:?}"),
         };
         if let Some(name) = &f.after_signal {
+            if f.after_probe_node.is_some() {
+                bail!("after_probe_node is only valid with after_probe");
+            }
             if name.trim().is_empty() || f.until_ms.is_some_and(|end| end <= f.at_ms) {
                 bail!("after_signal needs a nonempty signal and until_ms greater than at_ms");
             }
-            signal_faults.entry(name.clone()).or_default().push((at_ns, kind));
+            signal_faults.entry(name.clone()).or_default().push(
+                falsim_vmm::net::TriggeredFault {
+                    delay_ns: at_ns,
+                    kind,
+                    source_node: None,
+                    once: f.once,
+                },
+            );
             continue;
         }
         if let Some(name) = &f.after_probe {
             if name.trim().is_empty() || f.until_ms.is_some_and(|end| end <= f.at_ms) {
                 bail!("after_probe needs a nonempty probe name and until_ms greater than at_ms");
             }
-            probe_faults.entry(name.clone()).or_default().push((at_ns, kind));
+            let source_node = match &f.after_probe_node {
+                Some(node_name) => {
+                    let &i = name_to_idx.get(node_name).with_context(|| {
+                        format!("after_probe_node references unknown node {node_name:?}")
+                    })?;
+                    Some(i)
+                }
+                None => None,
+            };
+            probe_faults.entry(name.clone()).or_default().push(
+                falsim_vmm::net::TriggeredFault {
+                    delay_ns: at_ns,
+                    kind,
+                    source_node,
+                    once: f.once,
+                },
+            );
             continue;
+        }
+        if f.after_probe_node.is_some() {
+            bail!("after_probe_node requires after_probe");
+        }
+        if f.once {
+            bail!("once is only valid on after_probe or after_signal faults");
         }
         faults.push(ScheduledFault {
             at_ns,
@@ -10417,7 +10449,12 @@ mod keyframe_file_tests {
         let mut with_probe_fault = NetSwitchConfig::default();
         with_probe_fault.probe_faults.insert(
             "handoff_accepted".to_string(),
-            vec![(0, FaultKind::Pause { node: 0 })],
+            vec![falsim_vmm::net::TriggeredFault {
+                delay_ns: 0,
+                kind: FaultKind::Pause { node: 0 },
+                source_node: None,
+                once: false,
+            }],
         );
         let probe_json = serde_json::to_string(&with_probe_fault).unwrap();
         assert!(probe_json.contains("probe_faults"));
@@ -10476,6 +10513,8 @@ mod keyframe_file_tests {
         let bad_both = [falsim_trace::cluster::FaultSpecFile {
             after_signal: Some("sig".into()),
             after_probe: Some("prb".into()),
+            after_probe_node: None,
+            once: false,
             at_ms: 0,
             kind: "pause".into(),
             groups: Vec::new(),
@@ -10493,6 +10532,8 @@ mod keyframe_file_tests {
         let bad_empty = [falsim_trace::cluster::FaultSpecFile {
             after_signal: None,
             after_probe: Some("   ".into()),
+            after_probe_node: None,
+            once: false,
             at_ms: 0,
             kind: "pause".into(),
             groups: Vec::new(),
@@ -10510,6 +10551,8 @@ mod keyframe_file_tests {
         let bad_recover = [falsim_trace::cluster::FaultSpecFile {
             after_signal: None,
             after_probe: Some("done".into()),
+            after_probe_node: None,
+            once: false,
             at_ms: 500,
             kind: "recover".into(),
             groups: Vec::new(),
@@ -10524,9 +10567,39 @@ mod keyframe_file_tests {
                 .to_string()
                 .contains("recover requires")
         );
+        let bad_node_without_probe = [falsim_trace::cluster::FaultSpecFile::crash("n0").on_node("n0")];
+        assert!(
+            parse_cluster_faults(
+                &bad_node_without_probe,
+                &name_to_idx,
+                &roles,
+                Some(1_000_000_000)
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("after_probe_node requires after_probe")
+        );
+        let bad_unknown_node = [falsim_trace::cluster::FaultSpecFile::crash("n0")
+            .after_probe("handoff_accepted")
+            .on_node("missing")];
+        assert!(
+            parse_cluster_faults(&bad_unknown_node, &name_to_idx, &roles, Some(1_000_000_000))
+                .unwrap_err()
+                .to_string()
+                .contains("after_probe_node references unknown node")
+        );
+        let bad_once_timed = [falsim_trace::cluster::FaultSpecFile::crash("n0").once()];
+        assert!(
+            parse_cluster_faults(&bad_once_timed, &name_to_idx, &roles, Some(1_000_000_000))
+                .unwrap_err()
+                .to_string()
+                .contains("once is only valid on after_probe or after_signal")
+        );
         let ok_probe = [falsim_trace::cluster::FaultSpecFile {
             after_signal: None,
             after_probe: Some("handoff_accepted".into()),
+            after_probe_node: Some("n0".into()),
+            once: true,
             at_ms: 5,
             kind: "pause".into(),
             groups: Vec::new(),
@@ -10538,6 +10611,8 @@ mod keyframe_file_tests {
         let (_, _, parsed_probes, _) =
             parse_cluster_faults(&ok_probe, &name_to_idx, &roles, Some(1_000_000_000)).unwrap();
         assert_eq!(parsed_probes["handoff_accepted"].len(), 1);
+        assert_eq!(parsed_probes["handoff_accepted"][0].source_node, Some(0));
+        assert!(parsed_probes["handoff_accepted"][0].once);
     }
 
     #[test]

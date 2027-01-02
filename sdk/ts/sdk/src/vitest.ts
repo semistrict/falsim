@@ -241,6 +241,7 @@ export function resolveSnapshotCacheSpec(
       nemesisEnabled: clusterOpts.nemesisEnabled ?? null,
       buggify: clusterOpts.buggify ?? false,
       triggerProbes: clusterOpts.triggerProbes ?? [],
+      triggerUprobes: clusterOpts.triggerUprobes ?? false,
       keyframes: clusterOpts.keyframes ?? false,
       cpu: clusterOpts.cpu ?? "",
       clock: clusterOpts.clock ?? "",

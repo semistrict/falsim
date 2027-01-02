@@ -518,6 +518,7 @@ fn validate_uprobe_attr_args(attr: &syn::Attribute, kind: &str) -> io::Result<()
         return Err(Error::other(err.to_string()));
     }
     match path.as_deref() {
+        Some("") => {}
         Some(p)
             if p.starts_with('/')
                 && p.len() >= 2
@@ -525,12 +526,12 @@ fn validate_uprobe_attr_args(attr: &syn::Attribute, kind: &str) -> io::Result<()
                 && !p.bytes().any(|b| b < 0x20 || b == 0x7f) => {}
         Some(p) => {
             return Err(Error::other(format!(
-                "invalid #[{kind}] path {p:?}: must be an absolute path without ':' or control characters"
+                "invalid #[{kind}] path {p:?}: must be empty (for the node's own binary) or an absolute path without ':' or control characters"
             )));
         }
         None => {
             return Err(Error::other(format!(
-                "#[{kind}] must specify path = \"/<binary>\""
+                "#[{kind}] must specify path = \"/<binary>\" (or path = \"\" for the node's own binary)"
             )));
         }
     }
@@ -549,11 +550,12 @@ fn valid_uprobe_section_rest(rest: &str) -> bool {
     let Some((path, target)) = rest.split_once(':') else {
         return false;
     };
-    let trimmed = path.trim_start_matches('/');
-    !trimmed.is_empty()
-        && !path.starts_with('.')
+    let valid_path = path.is_empty()
+        || (!path.trim_start_matches('/').is_empty()
+            && !path.starts_with('.')
+            && !path.bytes().any(|b| b < 0x20 || b == 0x7f));
+    valid_path
         && !target.is_empty()
-        && !path.bytes().any(|b| b < 0x20 || b == 0x7f)
         && !target.bytes().any(|b| b < 0x20 || b == 0x7f)
 }
 

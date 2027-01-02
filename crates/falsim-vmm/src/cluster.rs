@@ -13678,7 +13678,8 @@ impl Cluster {
                             fault_events.push(sp.event);
                         }
                         obs.slice_probes(idx, boot_count, slice_cns, &observed);
-                        self.switch.schedule_probe_faults(slice_cns, &fault_events);
+                        self.switch
+                            .schedule_probe_faults(idx, slice_cns, &fault_events);
                     }
                     self.nodes[idx].pending_probe_slots = reply
                         .probes

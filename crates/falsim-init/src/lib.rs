@@ -7,6 +7,8 @@
 
 use serde::{Deserialize, Serialize};
 
+pub mod symbols;
+
 /// Where the job file lands in the guest. It keeps the project's old name:
 /// a replay hands this file to the init the run was recorded with.
 pub const JOB_PATH: &str = "/falsum/job.json";

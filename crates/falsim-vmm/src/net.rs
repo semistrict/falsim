@@ -399,6 +399,24 @@ pub struct NemesisConfig {
     pub disk_error_io_ppm: u32,
 }
 
+/// One relative fault action triggered by an `after_probe` or `after_signal`
+/// event on the virtual switch.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TriggeredFault {
+    pub delay_ns: u64,
+    pub kind: FaultKind,
+    /// Optional source node index restricting `after_probe` triggers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_node: Option<usize>,
+    /// When true, fires at most once per run (preserved across snapshots).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub once: bool,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 /// Static configuration of the virtual L2 switch.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NetSwitchConfig {
@@ -407,10 +425,10 @@ pub struct NetSwitchConfig {
     pub recovery_at_ns: Option<u64>,
     /// Relative times, scheduled into the existing checkpointed dynamic queue.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub signal_faults: BTreeMap<String, Vec<(u64, FaultKind)>>,
+    pub signal_faults: BTreeMap<String, Vec<TriggeredFault>>,
     /// Relative times triggered on matching named probe crossings in committed slices.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub probe_faults: BTreeMap<String, Vec<(u64, FaultKind)>>,
+    pub probe_faults: BTreeMap<String, Vec<TriggeredFault>>,
     /// Active probe name hashes armed for synchronous `point()` exits on targeted branches.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub point_probes: Vec<u64>,
@@ -732,6 +750,10 @@ pub struct NetSwitchState {
     pub stalled_disks: BTreeMap<usize, u64>,
     /// Active `FaultKind::SetDiskError` windows (`node -> (io_error_ppm, until_ns)`).
     pub disk_errors: BTreeMap<usize, (u32, u64)>,
+    /// Fired one-shot `after_probe` triggers `(probe_name, action_idx)`.
+    pub fired_probe_faults: BTreeSet<(String, usize)>,
+    /// Fired one-shot `after_signal` triggers `(signal_name, action_idx)`.
+    pub fired_signal_faults: BTreeSet<(String, usize)>,
 }
 
 /// Maximum distinct switch-level signatures recorded per run when black-box
@@ -980,6 +1002,8 @@ pub struct NetSwitch {
     clogged_recv: BTreeMap<usize, u64>,
     stalled_disks: BTreeMap<usize, u64>,
     disk_errors: BTreeMap<usize, (u32, u64)>,
+    fired_probe_faults: BTreeSet<(String, usize)>,
+    fired_signal_faults: BTreeSet<(String, usize)>,
     nemesis_enabled: bool,
     links: BTreeMap<(usize, usize), LinkOverride>,
     /// Per-source monotonic TX sequence counters.
@@ -1121,6 +1145,8 @@ impl NetSwitch {
             clogged_recv: BTreeMap::new(),
             stalled_disks: BTreeMap::new(),
             disk_errors: BTreeMap::new(),
+            fired_probe_faults: BTreeSet::new(),
+            fired_signal_faults: BTreeSet::new(),
             nemesis_enabled: true,
             links,
             src_tx_seq: vec![0; node_count],
@@ -1212,6 +1238,8 @@ impl NetSwitch {
             clogged_recv: state.clogged_recv,
             stalled_disks: state.stalled_disks,
             disk_errors: state.disk_errors,
+            fired_probe_faults: state.fired_probe_faults,
+            fired_signal_faults: state.fired_signal_faults,
             nemesis_enabled: state.nemesis_enabled,
             links,
             src_tx_seq,
@@ -1336,6 +1364,8 @@ impl NetSwitch {
             control: self.control.snapshot(),
             stalled_disks: self.stalled_disks.clone(),
             disk_errors: self.disk_errors.clone(),
+            fired_probe_faults: self.fired_probe_faults.clone(),
+            fired_signal_faults: self.fired_signal_faults.clone(),
         }
     }
 
@@ -1673,9 +1703,10 @@ impl NetSwitch {
     }
 
     /// Schedules dynamic faults triggered by newly published probe events
-    /// observed in a committed slice ending at `slice_ns`.
+    /// observed in a committed slice on `source_node` ending at `slice_ns`.
     pub fn schedule_probe_faults(
         &mut self,
+        source_node: usize,
         slice_ns: u64,
         events: &[crate::coverage::Event],
     ) {
@@ -1691,20 +1722,31 @@ impl NetSwitch {
             return;
         }
         for ev in events {
-            let Some(actions) = self
+            let Some((probe_name, actions)) = self
                 .config
                 .probe_faults
                 .iter()
                 .find(|(name, _)| crate::coverage::name_hash(name.as_bytes()) == ev.hash)
-                .map(|(_, actions)| actions.clone())
+                .map(|(name, actions)| (name.clone(), actions.clone()))
             else {
                 continue;
             };
-            for (delay, mut kind) in actions {
-                let at = slice_ns.saturating_add(delay);
+            for (action_idx, action) in actions.into_iter().enumerate() {
+                if action
+                    .source_node
+                    .is_some_and(|want| want != source_node)
+                {
+                    continue;
+                }
+                let at = slice_ns.saturating_add(action.delay_ns);
                 if at >= end {
                     continue;
                 }
+                if action.once && !self.fired_probe_faults.insert((probe_name.clone(), action_idx))
+                {
+                    continue;
+                }
+                let mut kind = action.kind;
                 if let FaultKind::StallDisk { until_ns, .. }
                 | FaultKind::SetDiskError { until_ns, .. } = &mut kind
                 {
@@ -1728,11 +1770,19 @@ impl NetSwitch {
             let Some(actions) = self.config.signal_faults.get(&sig.name).cloned() else {
                 continue;
             };
-            for (delay, mut kind) in actions {
-                let at = sig.ns.saturating_add(delay);
+            for (action_idx, action) in actions.into_iter().enumerate() {
+                let at = sig.ns.saturating_add(action.delay_ns);
                 if at >= end {
                     continue;
                 }
+                if action.once
+                    && !self
+                        .fired_signal_faults
+                        .insert((sig.name.clone(), action_idx))
+                {
+                    continue;
+                }
+                let mut kind = action.kind;
                 if let FaultKind::StallDisk { until_ns, .. }
                 | FaultKind::SetDiskError { until_ns, .. } = &mut kind
                 {
@@ -4082,16 +4132,33 @@ mod tests {
             signal_faults: BTreeMap::from([(
                 "ready".into(),
                 vec![
-                    (0, pause.clone()),
-                    (0, resume.clone()),
-                    (
-                        1,
-                        FaultKind::StallDisk {
+                    TriggeredFault {
+                        delay_ns: 0,
+                        kind: pause.clone(),
+                        source_node: None,
+                        once: false,
+                    },
+                    TriggeredFault {
+                        delay_ns: 0,
+                        kind: resume.clone(),
+                        source_node: None,
+                        once: false,
+                    },
+                    TriggeredFault {
+                        delay_ns: 1,
+                        kind: FaultKind::StallDisk {
                             node: 0,
                             until_ns: 30,
                         },
-                    ),
-                    (10, FaultKind::Crash { node: 0 }),
+                        source_node: None,
+                        once: false,
+                    },
+                    TriggeredFault {
+                        delay_ns: 10,
+                        kind: FaultKind::Crash { node: 0 },
+                        source_node: None,
+                        once: false,
+                    },
                 ],
             )]),
             ..Default::default()
@@ -4677,19 +4744,23 @@ mod tests {
         probe_faults.insert(
             "handoff_accepted".to_string(),
             vec![
-                (
-                    0,
-                    FaultKind::AsymmetricPartition {
+                TriggeredFault {
+                    delay_ns: 0,
+                    kind: FaultKind::AsymmetricPartition {
                         blocked: vec![(1, 0)],
                     },
-                ),
-                (
-                    5_000_000,
-                    FaultKind::StallDisk {
+                    source_node: Some(1),
+                    once: true,
+                },
+                TriggeredFault {
+                    delay_ns: 5_000_000,
+                    kind: FaultKind::StallDisk {
                         node: 1,
                         until_ns: 20_000_000,
                     },
-                ),
+                    source_node: None,
+                    once: false,
+                },
             ],
         );
         let cfg = NetSwitchConfig {
@@ -4744,23 +4815,46 @@ mod tests {
             bucket: 1,
             time_ns: 25_000_000,
         };
-        sw.schedule_probe_faults(25_000_000, &[other, matching]);
-        sw.schedule_probe_faults(120_000_000, &[matching]);
-        let dyn_faults = sw.dynamic_faults();
-        assert_eq!(dyn_faults.len(), 2);
-        assert_eq!(dyn_faults[0].0, 25_000_000);
+        // Node 0 does NOT match `source_node: Some(1)` (only the unscoped StallDisk fires).
+        sw.schedule_probe_faults(0, 20_000_000, &[other, matching]);
+        assert_eq!(sw.dynamic_faults().len(), 1);
         assert!(matches!(
-            dyn_faults[0].1,
-            FaultKind::AsymmetricPartition { .. }
-        ));
-        assert_eq!(dyn_faults[1].0, 30_000_000);
-        assert!(matches!(
-            dyn_faults[1].1,
+            sw.dynamic_faults()[0].1,
             FaultKind::StallDisk {
                 node: 1,
-                until_ns: 45_000_000
+                until_ns: 40_000_000
             }
         ));
+
+        // Node 1 matches both: one-shot AsymmetricPartition fires once plus StallDisk.
+        sw.schedule_probe_faults(1, 25_000_000, &[other, matching]);
+        // Second crossing on node 1 does NOT re-fire the `once: true` AsymmetricPartition,
+        // and post-window events are ignored.
+        sw.schedule_probe_faults(1, 35_000_000, &[matching]);
+        sw.schedule_probe_faults(1, 120_000_000, &[matching]);
+        let dyn_faults = sw.dynamic_faults();
+        assert_eq!(dyn_faults.len(), 4);
+        assert_eq!(
+            dyn_faults
+                .iter()
+                .filter(|(_, k)| matches!(k, FaultKind::AsymmetricPartition { .. }))
+                .count(),
+            1,
+            "once: true after_probe fault must fire at most once"
+        );
+        // Snapshot/restore preserves fired one-shot state.
+        let snap = sw.snapshot();
+        let mut restored = NetSwitch::restore(sw.config().clone(), snap);
+        restored.schedule_probe_faults(1, 45_000_000, &[matching]);
+        assert_eq!(
+            restored
+                .dynamic_faults()
+                .iter()
+                .filter(|(_, k)| matches!(k, FaultKind::AsymmetricPartition { .. }))
+                .count(),
+            0,
+            "restored snapshot must remember fired once: true probe trigger"
+        );
 
         // Disarming emits action and clears point_probes.
         actions.clear();

@@ -1062,6 +1062,10 @@ struct ExploreParams {
     trigger_probes: Vec<String>,
     #[serde(default)]
     spec_trigger_probes: Vec<String>,
+    #[serde(default)]
+    trigger_uprobes: bool,
+    #[serde(default)]
+    spec_trigger_uprobes: bool,
 }
 
 fn resolve_oci_image_ref(raw: String, defaults: &ServeDefaults) -> String {
@@ -1156,6 +1160,7 @@ fn start_params_into_spec(
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        trigger_uprobes: false,
         ebpf: p.ebpf,
         nodes: p
             .nodes
@@ -1313,6 +1318,7 @@ fn explore_inline_spec(params: &mut ExploreParams, defaults: &ServeDefaults) -> 
             .take()
             .map(|p| resolve_path(p, defaults)),
         trigger_probes: std::mem::take(&mut params.spec_trigger_probes),
+        trigger_uprobes: params.spec_trigger_uprobes,
         ebpf: std::mem::take(&mut params.ebpf),
         nodes: std::mem::take(&mut params.nodes)
             .into_iter()
@@ -1420,6 +1426,7 @@ fn build_explore_plan(mut params: ExploreParams, defaults: &ServeDefaults) -> Re
         corpus_in: params.corpus_in.map(|p| resolve_path(p, defaults)),
         corpus_out: params.corpus_out.map(|p| resolve_path(p, defaults)),
         trigger_probes: params.trigger_probes,
+        trigger_uprobes: params.trigger_uprobes,
     };
     Ok(ExplorePlan {
         spec_file,

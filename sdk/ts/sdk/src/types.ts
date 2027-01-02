@@ -751,6 +751,8 @@ export interface NetworkSpecFile {
 export interface FaultSpecFile {
   after_signal?: string;
   after_probe?: string;
+  after_probe_node?: string;
+  once?: boolean;
   at_ms: number;
   kind: string;
   groups?: string[][];
@@ -851,6 +853,7 @@ export interface ClusterSpecFile {
   corpus_in?: string;
   corpus_out?: string;
   trigger_probes?: string[];
+  trigger_uprobes?: boolean;
   ebpf?: import("./ebpf.js").EbpfSpec[];
   nodes: NodeSpecFile[];
 }
@@ -893,6 +896,7 @@ export interface ExploreWireOptions {
   minimize_budget_ms?: number;
   wall_timeout_ms?: number;
   trigger_probes?: string[];
+  trigger_uprobes?: boolean;
   want_report_html?: boolean;
   want_repro?: boolean;
   [key: string]: unknown;

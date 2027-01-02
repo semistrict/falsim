@@ -355,6 +355,7 @@ fn main() -> Result<()> {
             sites_from: Vec::new(),
             known_probes: Vec::new(),
             trigger_probes: Vec::new(),
+            trigger_uprobes: false,
             shard: None,
             report_out: None,
             coverage_out: None,

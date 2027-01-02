@@ -25,6 +25,9 @@ pub use falsim_trace::ebpf;
 pub use falsim_trace::verdict;
 pub use spec::{ClusterSpecFile, ForkBranchResult, SourceMount};
 
+/// Fluent alias for [`spec::FaultSpecFile`], for use with [`Suite::fault`].
+pub type Fault = spec::FaultSpecFile;
+
 /// The server keeps the root recording on disk. Its ID appears in the report.
 pub type Report = spec::ForkRunReport;
 
@@ -110,6 +113,8 @@ pub struct Suite {
     test_node: Option<String>,
     runtime: Option<PathBuf>,
     mounts: Vec<(Option<String>, SourceMount)>,
+    extra_ebpf: Vec<ebpf::EbpfSpec>,
+    extra_faults: Vec<spec::FaultSpecFile>,
     overrides: BTreeMap<String, NodeOverrides>,
     entry_point: Option<PathBuf>,
     seed: Option<u64>,
@@ -172,13 +177,89 @@ impl Suite {
         self
     }
 
+    /// Attach an additional eBPF program to every node in the cluster.
+    pub fn ebpf(mut self, program: impl Into<ebpf::EbpfSpec>) -> Self {
+        self.extra_ebpf.push(program.into());
+        self
+    }
+
     /// Attach an additional program to one service before it starts.
-    pub fn node_ebpf(mut self, node: impl Into<String>, program: ebpf::EbpfSpec) -> Self {
+    pub fn node_ebpf(
+        mut self,
+        node: impl Into<String>,
+        program: impl Into<ebpf::EbpfSpec>,
+    ) -> Self {
         self.overrides
             .entry(node.into())
             .or_default()
             .ebpf
-            .push(program);
+            .push(program.into());
+        self
+    }
+
+    /// Attach an additional eBPF program to each named service before it starts.
+    pub fn ebpf_on(
+        mut self,
+        nodes: impl IntoIterator<Item = impl Into<String>>,
+        program: impl Into<ebpf::EbpfSpec>,
+    ) -> Self {
+        let program = program.into();
+        for node in nodes {
+            self.overrides
+                .entry(node.into())
+                .or_default()
+                .ebpf
+                .push(program.clone());
+        }
+        self
+    }
+
+    /// Attach entry uprobes for `symbols` (exact names or globs) on one
+    /// service's own spawned executable, defaulting each probe name to the
+    /// full trapped symbol name.
+    pub fn node_uprobes(
+        self,
+        node: impl Into<String>,
+        symbols: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.node_ebpf(node, ebpf::EbpfSpec::uprobes_self(symbols))
+    }
+
+    /// Attach entry uprobes for `symbols` (exact names or globs) on each named
+    /// service's own spawned executable.
+    pub fn uprobes_on(
+        self,
+        nodes: impl IntoIterator<Item = impl Into<String>>,
+        symbols: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.ebpf_on(nodes, ebpf::EbpfSpec::uprobes_self(symbols))
+    }
+
+    /// Attach entry uprobes for `symbols` inside an explicit binary or shared
+    /// library path (e.g. `"/usr/lib/libsqlite3.so.0"`) on one service.
+    pub fn node_uprobes_in(
+        self,
+        node: impl Into<String>,
+        path: impl Into<String>,
+        symbols: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.node_ebpf(node, ebpf::EbpfSpec::uprobes(path, symbols))
+    }
+
+    /// Attach entry uprobes for `symbols` inside an explicit binary or shared
+    /// library path on each named service.
+    pub fn uprobes_in(
+        self,
+        nodes: impl IntoIterator<Item = impl Into<String>>,
+        path: impl Into<String>,
+        symbols: impl IntoIterator<Item = impl Into<String>>,
+    ) -> Self {
+        self.ebpf_on(nodes, ebpf::EbpfSpec::uprobes(path, symbols))
+    }
+
+    /// Append a deterministic or probe/signal-triggered fault to the workload.
+    pub fn fault(mut self, fault: spec::FaultSpecFile) -> Self {
+        self.extra_faults.push(fault);
         self
     }
 
@@ -360,6 +441,10 @@ impl Suite {
             Some(Workload::Inline(spec)) => *spec,
             None => serde_json::from_value(json!({"name":"rust", "nodes":[]}))?,
         };
+        workload.ebpf.extend(std::mem::take(&mut self.extra_ebpf));
+        workload
+            .faults
+            .extend(std::mem::take(&mut self.extra_faults));
         for (name, overrides) in std::mem::take(&mut self.overrides) {
             let node = workload
                 .nodes

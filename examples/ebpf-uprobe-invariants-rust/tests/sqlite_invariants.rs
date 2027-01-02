@@ -4,7 +4,6 @@
 
 use falsim_test::{
     Replay, Result, Suite,
-    ebpf::EbpfSpec,
     spec::ClusterManifest,
     verdict::{Reason, Verdict},
 };
@@ -17,7 +16,8 @@ mod durability_guard {
         programs::{FExitContext, ProbeContext},
     };
     use falsim_ebpf::{
-        always_fmt, current_comm, current_tgid, fail, fexit_retval, probe, probe_max, state_set,
+        always_fmt, current_comm, current_tgid, fail, fexit_retval, probe, probe_max,
+        probe_uprobe_symbol, state_set,
     };
 
     #[map]
@@ -97,6 +97,7 @@ mod durability_guard {
         let unsynced = unsafe { UNSYNCED_STEPS.get(&tgid).copied().unwrap_or(0) };
         let syncs = unsafe { EXT4_FSYNCS.get(&tgid).copied().unwrap_or(0) };
         probe(c"uprobe_sqlite3_close");
+        probe_uprobe_symbol();
         if steps > 0 {
             always_fmt(
                 syncs > 0 && unsynced == 0,
@@ -146,6 +147,12 @@ async fn sqlite_full_sync_satisfies_durability_invariant() -> Result<()> {
     assert!(
         run.probes.get("uprobe_sqlite3_close").copied().unwrap_or(0) > 0,
         "expected sqlite3_close* glob uprobe hits: {:?}",
+        run.probes
+    );
+    assert!(
+        run.probes.get("sqlite3_close_v2").copied().unwrap_or(0) > 0
+            || run.probes.get("sqlite3_close").copied().unwrap_or(0) > 0,
+        "expected Aya probe_uprobe_symbol() to record resolved sqlite3_close* symbol: {:?}",
         run.probes
     );
     Ok(())
@@ -211,18 +218,18 @@ async fn sqlite_mixed_mode_dropping_sync_after_schema_fails_oracle() -> Result<(
 
 #[tokio::test]
 async fn shared_library_uprobe_globs_resolve_individual_sqlite_symbols() -> Result<()> {
-    let ebpf = EbpfSpec::uprobes(
-        "/usr/lib/libsqlite3.so.0",
-        [
-            "sqlite3_open*",
-            "sqlite3_prepare_v*",
-            "sqlite3_step",
-            "sqlite3_close*",
-        ],
-    );
     let run = Suite::from_path("compose.yaml")
         .node_command("ledger", ["python3", "-B", "/build/ledger.py", "full", "3"])
-        .node_ebpf("ledger", ebpf)
+        .node_uprobes_in(
+            "ledger",
+            "/usr/lib/libsqlite3.so.0",
+            [
+                "sqlite3_open*",
+                "sqlite3_prepare_v*",
+                "sqlite3_step",
+                "sqlite3_close*",
+            ],
+        )
         .verify_replay(Replay::Every)
         .record_async()
         .await?;

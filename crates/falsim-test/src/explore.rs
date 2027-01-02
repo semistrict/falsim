@@ -76,6 +76,7 @@ pub struct Explore {
     sancov: Option<String>,
     sancov_nodes: Option<Vec<String>>,
     trigger_probes: Vec<String>,
+    trigger_uprobes: bool,
     epoch: Option<u64>,
     edge_pause_ppm: u32,
     edge_pause_mode: Option<String>,
@@ -165,6 +166,13 @@ impl Explore {
 
     pub fn trigger_probes(mut self, names: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.trigger_probes = names.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Automatically register every declarative uprobe/uretprobe hook's probe
+    /// name (or glob pattern) from the workload as a trigger probe.
+    pub fn trigger_uprobes(mut self) -> Self {
+        self.trigger_uprobes = true;
         self
     }
 
@@ -352,6 +360,9 @@ impl Suite {
             }
         }
         options["trigger_probes"] = Value::Array(probes);
+        let trigger_uprobes =
+            spec["trigger_uprobes"].as_bool().unwrap_or(false) || search.trigger_uprobes;
+        options["trigger_uprobes"] = json!(trigger_uprobes);
         if let Some(nodes) = &search.sancov_nodes {
             for node in nodes {
                 ensure!(

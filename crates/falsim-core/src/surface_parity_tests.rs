@@ -80,6 +80,8 @@ fn full_cluster_spec() -> ClusterSpecFile {
             FaultSpecFile {
                 after_signal: Some("commit".into()),
                 after_probe: None,
+                after_probe_node: None,
+                once: true,
                 at_ms: 1_200,
                 kind: "set_disk_error".to_string(),
                 groups: vec![vec!["n1".to_string()], vec!["n2".to_string()]],
@@ -91,6 +93,8 @@ fn full_cluster_spec() -> ClusterSpecFile {
             FaultSpecFile {
                 after_signal: None,
                 after_probe: Some("handoff_accepted".into()),
+                after_probe_node: Some("n1".into()),
+                once: true,
                 at_ms: 0,
                 kind: "asymmetric_partition".to_string(),
                 groups: Vec::new(),
@@ -125,6 +129,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
         corpus_in: Some(PathBuf::from("/workspace/corpus-in.json")),
         corpus_out: Some(PathBuf::from("/workspace/corpus-out.json")),
         trigger_probes: vec!["raft.append_entries".to_string(), "syscall:fsync".to_string()],
+        trigger_uprobes: true,
         ebpf: vec![EbpfSpec::Program(EbpfProgram {
             name: Some("cluster-prog".to_string()),
             track_procs: Vec::new(),
@@ -138,7 +143,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
                         name: "ebpf_cluster_sync".to_string(),
                     }],
                 },
-                EbpfHook::uprobe("/usr/local/bin/app", "app.Handle"),
+                EbpfHook::uprobe_self("app.Handle"),
                 EbpfHook::uprobe("/usr/lib/libsqlite3.so.0", "sqlite3Pager*"),
             ],
         })],
@@ -280,6 +285,7 @@ fn grpc_start_params_preserves_cluster_and_node_spec_fields() {
     expected.corpus_in = None;
     expected.corpus_out = None;
     expected.trigger_probes.clear();
+    expected.trigger_uprobes = false;
 
     assert_eq!(decoded, expected);
 }
@@ -292,6 +298,8 @@ fn grpc_explore_params_preserves_cluster_and_node_spec_fields() {
     // a swap or missed resolve_path() fails immediately.
     val["spec_trigger_probes"] = serde_json::json!(original.trigger_probes);
     val["trigger_probes"] = serde_json::json!(["cli.override_probe"]);
+    val["spec_trigger_uprobes"] = serde_json::json!(original.trigger_uprobes);
+    val["trigger_uprobes"] = serde_json::json!(true);
     val["spec_corpus_in"] = serde_json::json!("corpus-in.json");
     val["spec_corpus_out"] = serde_json::json!("corpus-out.json");
     val["corpus_in"] = serde_json::json!("rel/override-in.json");
@@ -310,6 +318,7 @@ fn grpc_explore_params_preserves_cluster_and_node_spec_fields() {
         Some(PathBuf::from("/workspace/rel/override-out.json"))
     );
     assert_eq!(opts.trigger_probes, vec!["cli.override_probe"]);
+    assert!(opts.trigger_uprobes);
     assert_eq!(opts.sched_fuzz_ppm, original.sched_fuzz_ppm);
 
     assert_eq!(decoded_spec, original);
@@ -342,10 +351,17 @@ x-falsim:
   faults:
     - at_ms: 1200
       after_signal: commit
+      once: true
       kind: set_disk_error
       node: n1
       until_ms: 2400
       io_error_ppm: 50000
+    - at_ms: 0
+      after_probe: wal.Save
+      after_probe_node: n1
+      once: true
+      kind: crash
+      node: n2
   nemesis:
     tick_ms: 80
     partition_prob_ppm: 100000
@@ -373,6 +389,9 @@ x-falsim:
   trigger_probes:
     - raft.append_entries
     - syscall:fsync
+  trigger_uprobes: true
+  uprobes:
+    - "app.Handle*"
   ebpf:
     - kind: program
       name: compose-cluster-ebpf
@@ -424,6 +443,10 @@ services:
         - path: /etc/app.conf
           contents: "mode=deterministic\n"
           mode: 420
+      uprobes:
+        "/usr/lib/libsqlite3.so.0":
+          - sqlite3_step
+          - "sqlite3_close*"
       ebpf:
         - kind: program
           name: compose-node-ebpf
@@ -470,13 +493,18 @@ services:
         spec.trigger_probes,
         vec!["raft.append_entries", "syscall:fsync"]
     );
-    assert_eq!(spec.ebpf.len(), 1);
+    assert!(spec.trigger_uprobes);
+    assert_eq!(spec.ebpf.len(), 2);
     assert_eq!(spec.network.subnet.as_deref(), Some("10.42.0.0/24"));
     assert_eq!(spec.network.links.len(), 1);
-    assert_eq!(spec.faults.len(), 1);
+    assert_eq!(spec.faults.len(), 2);
     assert_eq!(spec.faults[0].after_signal.as_deref(), Some("commit"));
+    assert!(spec.faults[0].once);
     assert_eq!(spec.faults[0].until_ms, Some(2_400));
     assert_eq!(spec.faults[0].io_error_ppm, Some(50_000));
+    assert_eq!(spec.faults[1].after_probe.as_deref(), Some("wal.Save"));
+    assert_eq!(spec.faults[1].after_probe_node.as_deref(), Some("n1"));
+    assert!(spec.faults[1].once);
 
     let nem = spec.nemesis.as_ref().expect("nemesis preserved");
     assert_eq!(nem.replace_prob_ppm, 15_000);
@@ -502,7 +530,14 @@ services:
     assert!(n1.nested_kvm);
     assert_eq!(n1.aliases, vec!["primary"]);
     assert_eq!(n1.extra_hosts, vec!["peer.local:10.42.0.11"]);
-    assert_eq!(n1.ebpf.len(), 1);
+    assert_eq!(n1.ebpf.len(), 2);
+    assert_eq!(
+        n1.ebpf[1],
+        EbpfSpec::uprobes(
+            "/usr/lib/libsqlite3.so.0",
+            ["sqlite3_step", "sqlite3_close*"]
+        )
+    );
 }
 
 #[test]

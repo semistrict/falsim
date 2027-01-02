@@ -653,6 +653,7 @@ export interface ClusterOptions {
   nemesisEnabled?: boolean;
   buggify?: boolean;
   triggerProbes?: readonly string[];
+  triggerUprobes?: boolean;
   ebpf?: EbpfInput;
   corpusIn?: PathInput;
   corpusOut?: PathInput;
@@ -721,6 +722,7 @@ export interface ExploreOptions {
   sitesFrom?: readonly PathInput[];
   knownProbes?: readonly string[];
   triggerProbes?: readonly string[];
+  triggerUprobes?: boolean;
   shardIndex?: number;
   shardCount?: number;
   backend?: string;
@@ -787,6 +789,7 @@ export class Cluster<TNodeName extends string = string> {
   private nemesisEnabled?: boolean;
   private buggifyConfig?: boolean;
   private triggerProbes: string[];
+  private triggerUprobes: boolean;
   private ebpfSpecs: EbpfSpec[];
   private corpusIn?: string;
   private corpusOut?: string;
@@ -870,6 +873,7 @@ export class Cluster<TNodeName extends string = string> {
     this.nemesisEnabled = opts.nemesisEnabled;
     this.buggifyConfig = opts.buggify;
     this.triggerProbes = opts.triggerProbes ? opts.triggerProbes.map(String) : [];
+    this.triggerUprobes = Boolean(opts.triggerUprobes ?? false);
     this.ebpfSpecs = normalizeEbpfSpecs(opts.ebpf);
     this.corpusIn = opts.corpusIn !== undefined ? this.hostPath(opts.corpusIn) : undefined;
     this.corpusOut = opts.corpusOut !== undefined ? this.hostPath(opts.corpusOut) : undefined;
@@ -1267,6 +1271,7 @@ export class Cluster<TNodeName extends string = string> {
       spec.nemesis = { ...(this.nemesisConfig as NemesisSpecFile) };
     }
     if (this.triggerProbes.length > 0) spec.trigger_probes = [...this.triggerProbes];
+    if (this.triggerUprobes) spec.trigger_uprobes = true;
     if (this.ebpfSpecs.length > 0) spec.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
     if (this.corpusIn !== undefined) spec.corpus_in = this.corpusIn;
     if (this.corpusOut !== undefined) spec.corpus_out = this.corpusOut;
@@ -1330,6 +1335,9 @@ export class Cluster<TNodeName extends string = string> {
     };
     if (opts.triggerProbes && opts.triggerProbes.length > 0) {
       options.trigger_probes = opts.triggerProbes.map(String);
+    }
+    if (opts.triggerUprobes) {
+      options.trigger_uprobes = true;
     }
     if (opts.branches !== undefined) options.branches = Math.trunc(opts.branches);
     if (timeBudgetMs !== undefined) options.time_budget_ms = Math.trunc(timeBudgetMs);
@@ -1497,6 +1505,8 @@ export class Cluster<TNodeName extends string = string> {
     const stagedTriggerProbes = Array.isArray(spec.trigger_probes)
       ? spec.trigger_probes.map(String)
       : [...this.triggerProbes];
+    const stagedTriggerUprobes =
+      typeof spec.trigger_uprobes === "boolean" ? spec.trigger_uprobes : this.triggerUprobes;
     const stagedEbpf = Array.isArray(spec.ebpf)
       ? normalizeEbpfSpecs(spec.ebpf as EbpfInput)
       : [...this.ebpfSpecs];
@@ -1562,6 +1572,7 @@ export class Cluster<TNodeName extends string = string> {
     this.sliceUs = stagedSliceUs;
     this.schedFuzzPpm = stagedSchedFuzzPpm;
     this.triggerProbes = stagedTriggerProbes;
+    this.triggerUprobes = stagedTriggerUprobes;
     this.ebpfSpecs = stagedEbpf;
     this.corpusIn = stagedCorpusIn;
     this.corpusOut = stagedCorpusOut;
@@ -3014,6 +3025,7 @@ export class Cluster<TNodeName extends string = string> {
       if (this.faults.length > 0) params.faults = this.faults;
       if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
       if (this.triggerProbes.length > 0) params.spec_trigger_probes = [...this.triggerProbes];
+      if (this.triggerUprobes) params.spec_trigger_uprobes = true;
       if (this.ebpfSpecs.length > 0) params.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
       if (this.corpusIn !== undefined) params.spec_corpus_in = this.hostPath(this.corpusIn);
       if (this.corpusOut !== undefined) params.spec_corpus_out = this.hostPath(this.corpusOut);
@@ -3057,6 +3069,9 @@ export class Cluster<TNodeName extends string = string> {
     }
     if (opts.triggerProbes && opts.triggerProbes.length > 0) {
       params.trigger_probes = opts.triggerProbes.map(String);
+    }
+    if (opts.triggerUprobes) {
+      params.trigger_uprobes = true;
     }
     if (opts.shardIndex !== undefined || opts.shardCount !== undefined) {
       if (opts.shardIndex === undefined || opts.shardCount === undefined) {
