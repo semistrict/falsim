@@ -1087,5 +1087,62 @@ class GuestSimClient:
     async def report(self, data: Any) -> Dict[str, Any]:
         return await self.call("report", {"data": data})
 
+    async def feed(
+        self,
+        *,
+        since_seq: int = 0,
+        wait_until_ns: Optional[int] = None,
+        max_events: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """Read faults, signals and observations after ``since_seq`` in order.
+
+        Events are in time order, and nothing earlier than a page's
+        ``cluster_ns`` arrives after it. With ``wait_until_ns`` the call parks
+        until an event arrives or cluster time reaches it. Read again from ``next_seq`` while it is below
+        ``latest_seq``. ``gap`` means the host no longer has older events.
+        """
+        body: Dict[str, Any] = {"since_seq": int(since_seq)}
+        if wait_until_ns is not None:
+            body["wait_until_ns"] = int(wait_until_ns)
+        if max_events is not None:
+            body["max_events"] = int(max_events)
+        # A parked read lasts as long as the caller asked for.
+        timeout = 30.0 if wait_until_ns is None else None
+        return await self.call("feed", body, timeout=timeout)
+
+    async def observe(
+        self,
+        key: str,
+        value: Any,
+        *,
+        node: Optional[str] = None,
+        id: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """Add one observation to the feed, attributed to ``node`` or this guest.
+
+        Give it an ``id`` unique to this guest to make a retry safe. Repeating a
+        recent ``id`` returns the first call's result and adds nothing.
+        """
+        body: Dict[str, Any] = {"key": key, "value": value}
+        if id is not None:
+            body["id"] = id
+        if node is not None:
+            body["node"] = node
+        return await self.call("observe", body)
+
+    async def ltl(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        """Send one temporal-property report from a monitor in this guest.
+
+        ``action`` is ``register``, ``obligation_open``, ``obligation_close``,
+        ``violation``, ``ack``, ``verdicts`` or ``finish``. ``register`` returns
+        the ``monitor`` id that every later report must carry. Give it a ``registration``
+        string to make a retry return the same id. After reporting on feed
+        events, ``ack`` the last ``seq`` so the host can judge obligations that
+        are still open when the run ends. ``verdicts`` sends some results ahead
+        of ``finish`` when they do not fit in one request. A run fails if a registered monitor
+        never finishes.
+        """
+        return await self.call("ltl", payload)
+
 
 sim = GuestSimClient(DEFAULT_CONTROL_URL)

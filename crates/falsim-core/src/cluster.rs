@@ -4088,6 +4088,41 @@ impl ClusterRun {
         db.load_net_events(self.manifest.id.as_str())
     }
 
+    /// Evaluates native Rust LTL properties offline over this recorded cluster
+    /// run by merge-sorting every node's trace and `network.bin` events into
+    /// the shared streaming [`falsim_trace::ltl::LtlMonitor`].
+    ///
+    /// Recorded guest events carry the node's own clock. Fails if that differs
+    /// from cluster time, because events of different nodes then have no known
+    /// order. That happens when a node has clock skew or drift, or was restarted,
+    /// replaced or had its clock adjusted. Check such runs with a guest monitor.
+    pub fn evaluate_ltl(
+        &self,
+        properties: Vec<falsim_trace::ltl::LtlProperty>,
+        stop_on_first_violation: bool,
+    ) -> Result<Vec<falsim_trace::ltl::LtlPropertyResult>> {
+        let mut node_runs = Vec::with_capacity(self.manifest.nodes.len());
+        for nm in &self.manifest.nodes {
+            node_runs.push((nm.name.clone(), self.node_run(&nm.name)?));
+        }
+        let mut node_traces = Vec::with_capacity(node_runs.len());
+        for (name, run) in &node_runs {
+            node_traces.push((name.clone(), run.trace()?));
+        }
+        let net_events = self.net_events()?;
+        if let Some(node) = node_off_cluster_time(&self.manifest.nodes, &net_events) {
+            bail!(
+                "cannot evaluate LTL properties offline: the clock of node {node:?} did not follow cluster time (skew, drift, clock fault, restart or replacement)"
+            );
+        }
+        Ok(falsim_trace::ltl::LtlMonitor::offline_evaluate(
+            properties,
+            &node_traces,
+            &net_events,
+            stop_on_first_violation,
+        ))
+    }
+
     /// Restores a cluster at the latest recorded keyframe at or before `from_ns`
     /// (or boots from virtual time 0 when `from_ns == 0` or no earlier keyframe
     /// exists).
@@ -5737,6 +5772,24 @@ pub(crate) struct ReplayCapture {
     pub keyframe: Option<u64>,
 }
 
+/// A node whose recorded event times are not cluster times.
+fn node_off_cluster_time<'a>(
+    nodes: &'a [ClusterNodeManifest],
+    net_events: &[NetEvent],
+) -> Option<&'a str> {
+    let configured = nodes
+        .iter()
+        .find(|n| n.clock_skew_ns != 0 || n.clock_drift_ppm != 0);
+    let changed = net_events.iter().find_map(|event| match event {
+        NetEvent::ClockStep { node, .. }
+        | NetEvent::ClockDrift { node, .. }
+        | NetEvent::NodeRestart { node, .. }
+        | NetEvent::NodeReplace { node, .. } => nodes.get(*node),
+        _ => None,
+    });
+    configured.or(changed).map(|n| n.name.as_str())
+}
+
 struct ReplayObserver<'a> {
     trace: Option<&'a mut crate::tracing::Collector>,
     actual_nodes: Vec<Vec<(u64, Vec<u8>)>>,
@@ -6762,6 +6815,8 @@ pub(crate) struct PropertyBranchObs {
     pub(crate) hits: u64,
     pub(crate) true_hits: u64,
     pub(crate) false_hits: u64,
+    #[serde(default)]
+    pub(crate) inconclusive_hits: u64,
 }
 
 /// Zero-I/O observer that tracks exit statuses, failed SDK assertions, and
@@ -6874,6 +6929,17 @@ pub(crate) struct InMemoryJudgeObserver {
     signals: Vec<falsim_vmm::control::ControlSignal>,
     /// Next sequence number for synthetic mark signals (matches `SessionRecorder`).
     next_mark_signal_seq: u64,
+    /// Cluster node names indexed by node id (for `/sim/feed` and guest LTL).
+    node_names: Vec<String>,
+    /// Last observed canonical cluster virtual timestamp (ns).
+    /// Cluster time of the trace event about to arrive as a record.
+    event_ns: Option<u64>,
+    /// Sequenced infrastructure + observation event feed (`POST /sim/feed`).
+    sim_events: crate::guest_ltl::SimEventLog,
+    /// Host-side tracker for guest-owned live LTL properties (`POST /sim/ltl`).
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
+    /// Optional host-side streaming LTL monitor cloned into each exploration branch.
+    ltl: Option<falsim_trace::ltl::LiveMonitor>,
 }
 
 impl InMemoryJudgeObserver {
@@ -6906,6 +6972,11 @@ impl InMemoryJudgeObserver {
             pending_guest_fork: Vec::new(),
             signals: Vec::new(),
             next_mark_signal_seq: crate::guest_control::SYNTHETIC_MARK_SEQ_BASE,
+            node_names: (0..nodes).map(|i| format!("node{i}")).collect(),
+            event_ns: None,
+            sim_events: crate::guest_ltl::SimEventLog::default(),
+            guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
+            ltl: None,
         }
     }
 
@@ -6917,8 +6988,13 @@ impl InMemoryJudgeObserver {
         node_slice_ns: &[u64],
         interventions: &crate::intervention::Controller,
         pending: impl Iterator<Item = falsim_vmm::control::ControlSignal>,
+        monitors: crate::guest_ltl::Monitors,
     ) -> Self {
         Self {
+            node_names: monitors.node_names,
+            sim_events: monitors.sim_events,
+            guest_ltl: monitors.guest_ltl,
+            ltl: monitors.ltl,
             audits: crate::explore::audit::Log {
                 exits: Some(Vec::new()),
                 ..Default::default()
@@ -6967,7 +7043,162 @@ impl InMemoryJudgeObserver {
             pending_guest_fork: Vec::new(),
             signals,
             next_mark_signal_seq,
+            node_names: (0..nodes).map(|i| format!("node{i}")).collect(),
+            event_ns: None,
+            sim_events: crate::guest_ltl::SimEventLog::default(),
+            guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
+            ltl: None,
         }
+    }
+
+    pub(crate) fn set_node_names(&mut self, node_names: Vec<String>) {
+        self.node_names = node_names;
+    }
+
+    pub(crate) fn sim_events_snapshot(&self) -> crate::guest_ltl::SimEventLog {
+        self.sim_events.clone()
+    }
+
+    pub(crate) fn guest_ltl_snapshot(&self) -> crate::guest_ltl::GuestLtlTracker {
+        self.guest_ltl.clone_for_branch()
+    }
+
+    pub(crate) fn restore_guest_ltl_state(
+        &mut self,
+        sim_events: crate::guest_ltl::SimEventLog,
+        guest_ltl: crate::guest_ltl::GuestLtlTracker,
+        root_ns: u64,
+    ) {
+        self.sim_events = sim_events;
+        self.sim_events.note_clock(root_ns);
+        self.guest_ltl = guest_ltl;
+    }
+
+    pub(crate) fn set_ltl(
+        &mut self,
+        node_names: Vec<String>,
+        properties: Vec<falsim_trace::ltl::LtlProperty>,
+    ) {
+        self.node_names = node_names.clone();
+        if properties.is_empty() {
+            self.ltl = None;
+            return;
+        }
+        self.ltl = Some(falsim_trace::ltl::LiveMonitor::new(
+            falsim_trace::ltl::LtlMonitor::new(node_names, properties, true),
+        ));
+    }
+
+    pub(crate) fn should_stop_ltl_fail_fast(&self) -> bool {
+        self.guest_ltl.should_stop_fail_fast()
+            || self
+                .ltl
+                .as_ref()
+                .is_some_and(|m| m.monitor().should_stop_fail_fast())
+    }
+
+    pub(crate) fn sim_feed_poll(
+        &mut self,
+        sig: &falsim_vmm::control::ControlSignal,
+        since_seq: u64,
+        wait_until_ns: Option<u64>,
+        max_events: usize,
+    ) {
+        self.sim_events
+            .park_waiter(crate::guest_ltl::ParkedEventWaiter {
+                barrier_name: sig.name.clone(),
+                node: sig.node,
+                asked_ns: sig.ns,
+                since_seq,
+                wait_until_ns,
+                max_events,
+            });
+    }
+
+    fn keep_signal(&mut self, signal: falsim_vmm::control::ControlSignal) {
+        if self
+            .stop_on_signal
+            .as_deref()
+            .is_some_and(|name| crate::explore::matches_warm_signal(name, &signal))
+        {
+            self.signal_matched = true;
+        }
+        self.signals.push(signal);
+    }
+
+    pub(crate) fn sim_observe(&mut self, obs: crate::guest_ltl::Observation) {
+        let (node, key, value) = (obs.node.clone(), obs.key.clone(), obs.value.clone());
+        let (ns, step) = (obs.asked_ns, obs.step);
+        if self.sim_events.observe(obs)
+            && let Some(mon) = &mut self.ltl
+        {
+            mon.observe(node, key, value, ns, step);
+        }
+    }
+
+    pub(crate) fn sim_ltl(
+        &mut self,
+        src_node: usize,
+        cluster_ns: u64,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.guest_ltl
+            .handle_action(src_node, cluster_ns, &self.sim_events, body)
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
+    pub(crate) fn drain_ready_event_waiters(
+        &mut self,
+        cluster_ns: u64,
+    ) -> Vec<crate::guest_ltl::ReadyEventWaiter> {
+        self.sim_events.drain_ready_waiters(cluster_ns)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn finalize_ltl(
+        &mut self,
+        end_ns: u64,
+    ) -> Vec<falsim_trace::ltl::LtlPropertyResult> {
+        self.finalize_ltl_with_cutoff(end_ns, false)
+    }
+
+    pub(crate) fn finalize_ltl_with_cutoff(
+        &mut self,
+        end_ns: u64,
+        budget_cutoff: bool,
+    ) -> Vec<falsim_trace::ltl::LtlPropertyResult> {
+        let host_fail_fast = self
+            .ltl
+            .as_ref()
+            .is_some_and(|m| m.monitor().should_stop_fail_fast());
+        let mut out = match self.ltl.as_mut() {
+            Some(mon) => mon.finalize(end_ns, budget_cutoff),
+            None => Vec::new(),
+        };
+        out.extend(
+            self.guest_ltl
+                .finalize(
+                    end_ns,
+                    budget_cutoff,
+                    host_fail_fast,
+                    &self.sim_events,
+                    &self.node_names,
+                ),
+        );
+        out
+    }
+
+    pub(crate) fn drain_ltl_obligations(&mut self) -> Vec<falsim_trace::ltl::ObligationFrontier> {
+        let mut out = match self.ltl.as_mut() {
+            Some(mon) => mon.monitor_mut().drain_new_obligations(),
+            None => Vec::new(),
+        };
+        out.extend(self.guest_ltl.drain_new_obligations());
+        out
+    }
+
+    pub(crate) fn drain_ltl_triggers(&mut self) -> Vec<crate::guest_ltl::ObligationTrigger> {
+        self.guest_ltl.drain_obligation_triggers()
     }
 
     pub(crate) fn set_stop_on_signal(&mut self, name: Option<String>) {
@@ -7044,6 +7275,32 @@ impl InMemoryJudgeObserver {
         if let Some(watch) = &mut self.syscall_trigger_watch {
             watch.hits.clear();
         }
+        self.guest_ltl.begin_continuation(at_ns);
+    }
+
+    /// See [`crate::guest_ltl::Monitors`].
+    pub(crate) fn monitors(&self) -> crate::guest_ltl::Monitors {
+        crate::guest_ltl::Monitors {
+            node_names: self.node_names.clone(),
+            sim_events: self.sim_events.clone(),
+            guest_ltl: self.guest_ltl.clone_for_branch(),
+            ltl: self.ltl.as_ref().map(falsim_trace::ltl::LiveMonitor::clone_for_branch),
+        }
+    }
+
+    /// Temporal property evidence that a disposable copy adds to its parent's.
+    /// `returned` says the computation is over, so a monitor it started and
+    /// never finished will not be finished by anyone.
+    pub(crate) fn monitor_failures(&self, parent: &Self, returned: bool) -> Vec<String> {
+        let mut failures = self.guest_ltl.failures_since(&parent.guest_ltl, returned);
+        let host = |obs: &Self| -> Vec<falsim_trace::ltl::LtlViolation> {
+            let results = obs.ltl.as_ref().map(|m| m.monitor().results(0));
+            results.into_iter().flatten().flat_map(|r| r.violations).collect()
+        };
+        let before = host(parent);
+        let new = host(self).into_iter().filter(|v| !before.contains(v));
+        failures.extend(new.map(|v| v.to_string()));
+        failures
     }
 
     pub(crate) fn syscall_trigger_hits(&self) -> Vec<(u16, u64, u8, u64)> {
@@ -7094,6 +7351,11 @@ impl InMemoryJudgeObserver {
             prop.hits = 0;
             prop.true_hits = 0;
             prop.false_hits = 0;
+            prop.inconclusive_hits = 0;
+        }
+        out.guest_ltl = self.guest_ltl.clone_for_branch();
+        if let Some(mon) = &self.ltl {
+            out.ltl = Some(mon.clone_for_branch());
         }
         out
     }
@@ -7147,6 +7409,10 @@ impl InMemoryJudgeObserver {
 }
 
 impl ClusterObserver for InMemoryJudgeObserver {
+    fn trace_event(&mut self, _node: usize, _boot: u32, ns: u64, _event: &Event) {
+        self.event_ns = Some(ns);
+    }
+
     fn wants_slice_probes(&self) -> bool {
         self.probe_trace.as_ref().is_some_and(|t| !t.full())
     }
@@ -7164,7 +7430,9 @@ impl ClusterObserver for InMemoryJudgeObserver {
     }
 
     fn wants_trace_records(&self) -> bool {
-        false
+        self.ltl
+            .as_ref()
+            .is_some_and(|m| m.monitor().needs_full_trace_records())
     }
 
     fn control_signal(&mut self, signal: &falsim_vmm::control::ControlSignal) {
@@ -7176,25 +7444,66 @@ impl ClusterObserver for InMemoryJudgeObserver {
             self.pending_guest_fork.push(signal.clone());
             return;
         }
-        self.signals.push(signal.clone());
-        if self
-            .stop_on_signal
-            .as_deref()
-            .is_some_and(|name| crate::explore::matches_warm_signal(name, signal))
-        {
-            self.signal_matched = true;
+        let node_name = self
+            .node_names
+            .get(signal.node)
+            .cloned()
+            .unwrap_or_else(|| format!("node{}", signal.node));
+        self.sim_events.push_signal(
+            signal.ns,
+            node_name,
+            None,
+            &signal.name,
+            &signal.payload,
+        );
+        if let Some(mon) = &mut self.ltl {
+            mon.on_control_signal(signal.node, &signal.name, &signal.payload, signal.ns);
         }
+        self.keep_signal(signal.clone());
+    }
+
+    fn on_quiescent(
+        &mut self,
+        cluster_ns: u64,
+        _state: &falsim_vmm::cluster::QuiescentState,
+    ) -> bool {
+        if let Some(mon) = &mut self.ltl {
+            mon.on_quiescent(cluster_ns);
+            return mon.monitor().should_stop_fail_fast();
+        }
+        false
     }
 
     fn stop(&self) -> bool {
         self.signal_matched
             || !self.pending_guest_control.is_empty()
             || !self.pending_guest_fork.is_empty()
+            || self.sim_events.has_ready_waiter()
+            || self.should_stop_ltl_fail_fast()
+    }
+
+    fn next_wake_ns(&self) -> Option<u64> {
+        let feed_wake = self.sim_events.next_wake_ns();
+        let ltl_wake = self
+            .ltl
+            .as_ref()
+            .and_then(falsim_trace::ltl::LiveMonitor::next_wake_ns);
+        [feed_wake, ltl_wake].into_iter().flatten().min()
+    }
+
+    fn on_clock_advance(&mut self, cluster_ns: u64) {
+        self.sim_events.note_clock(cluster_ns);
+        if let Some(mon) = &mut self.ltl {
+            mon.advance(cluster_ns);
+        }
     }
 
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
         if let Some(slot) = self.node_slice_ns.get_mut(node) {
             *slot = (*slot).max(cluster_ns);
+        }
+        if let Some(mon) = &mut self.ltl {
+            mon.note_activity();
         }
     }
 
@@ -7203,14 +7512,25 @@ impl ClusterObserver for InMemoryJudgeObserver {
             return;
         }
         let kind = u16::from_le_bytes([record[4], record[5]]);
-        // Only Mark (10) and Console (1, when capturing a divergence trace)
-        // affect in-memory judging; skip Event::decode for everything else.
-        if kind != 10 && !(kind == 1 && self.trace.is_some()) {
+        let ltl_wants_all = self
+            .ltl
+            .as_ref()
+            .is_some_and(|m| m.monitor().needs_full_trace_records());
+        // Only Mark (10), Console (1, when capturing a divergence trace), or
+        // full events when an active LTL property references them need decode.
+        if kind != 10 && !(kind == 1 && self.trace.is_some()) && !ltl_wants_all {
             return;
         }
         let Ok(event) = Event::decode(step, record) else {
             return;
         };
+        let at_ns = self.event_ns.take().unwrap_or_else(|| {
+            let slice_ns = self.node_slice_ns.get(node).copied();
+            slice_ns.unwrap_or(event.ns).max(event.ns)
+        });
+        if let Some(mon) = &mut self.ltl {
+            mon.on_guest_event(node, &event, at_ns);
+        }
         match &event.kind {
             EventKind::Console { text } => {
                 if let Some(tr) = &mut self.trace {
@@ -7223,6 +7543,9 @@ impl ClusterObserver for InMemoryJudgeObserver {
                 }
             }
             EventKind::Mark { .. } => {
+                let node_name = self.node_names.get(node).cloned();
+                let node_name = node_name.unwrap_or_else(|| format!("node{node}"));
+                self.sim_events.push_mark(at_ns, &node_name, &event);
                 if let Some(falsim_init::Mark::Exit { status }) =
                     self.init_marks[node].mark(&event)
                 {
@@ -7254,6 +7577,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
                             hits: 0,
                             true_hits: 0,
                             false_hits: 0,
+                            inconclusive_hits: 0,
                         });
                     if prop.must_hit {
                         entry.must_hit = true;
@@ -7313,7 +7637,8 @@ impl ClusterObserver for InMemoryJudgeObserver {
                         barrier: false,
                         conn_id: None,
                     };
-                    self.control_signal(&sig);
+                    // The feed and properties already have it from the mark.
+                    self.keep_signal(sig);
                 }
             }
             _ => {}
@@ -7333,6 +7658,10 @@ impl ClusterObserver for InMemoryJudgeObserver {
     }
 
     fn net_event(&mut self, event: &NetEvent) {
+        self.sim_events.push_net_event(event, &self.node_names);
+        if let Some(mon) = &mut self.ltl {
+            mon.on_net_event(event);
+        }
         match event {
             NetEvent::NodeCrash { ns, node } => {
                 self.lifecycle_resets
@@ -7656,6 +7985,11 @@ pub(crate) fn format_reason(r: &Reason) -> String {
         Reason::FailedAssertions { assertions } => assertions
             .iter()
             .map(|a| format!("step {}: {}", a.step, a.text))
+            .collect::<Vec<_>>()
+            .join("; "),
+        Reason::FailedLtl { violations } => violations
+            .iter()
+            .map(ToString::to_string)
             .collect::<Vec<_>>()
             .join("; "),
     }
@@ -10661,12 +10995,45 @@ mod keyframe_file_tests {
             &[0],
             &parent.interventions,
             std::iter::empty(),
+            parent.monitors(),
         );
         assert!(child.audits.exits.as_ref().unwrap().is_empty());
         child.clear_status(0);
         child.node_record(0, 2, &record);
         assert_eq!(child.statuses, parent.statuses);
         assert_eq!(child.audits.exits.unwrap(), [(0, status)]);
+    }
+
+    #[test]
+    fn an_audit_child_continues_the_parents_feed_and_monitors() {
+        let mut parent = InMemoryJudgeObserver::new(1);
+        parent.set_node_names(vec!["driver".into()]);
+        parent.sim_events.note_clock(5);
+        parent.net_event(&NetEvent::Heal { ns: 5 });
+        let register = serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] });
+        let id = parent.sim_ltl(0, 5, &register).unwrap()["monitor"].clone();
+        let mut child = InMemoryJudgeObserver::for_audit(
+            &parent.statuses,
+            &[],
+            &[0],
+            &parent.interventions,
+            std::iter::empty(),
+            parent.monitors(),
+        );
+        // The guest in the copy holds this id and a cursor after event 1.
+        child.net_event(&NetEvent::NodeCrash { ns: 6, node: 0 });
+        child.sim_events.note_clock(6);
+        assert_eq!(child.sim_events.latest_seq(), 2);
+        let violation = serde_json::json!({
+            "action": "violation", "monitor": id, "violation": {
+                "property_id": "p", "onset_ns": 5, "violation_ns": 6,
+                "summary": "lost", "proof": [],
+            },
+        });
+        child.sim_ltl(0, 6, &violation).unwrap();
+        assert_eq!(child.monitor_failures(&parent, false).len(), 1);
+        assert_eq!(parent.sim_events.latest_seq(), 1);
+        assert!(parent.monitor_failures(&parent, true).is_empty());
     }
 
     #[test]
@@ -11480,5 +11847,74 @@ mod keyframe_file_tests {
         let (_, _, parsed_probes, _) =
             parse_cluster_faults(&ok_probe, &name_to_idx, &roles, Some(1_000_000_000)).unwrap();
         assert_eq!(parsed_probes["handoff_accepted"].len(), 1);
+    }
+
+    #[test]
+    fn judge_observer_ltl_branches_obligations_and_stops_fail_fast() {
+        use falsim_trace::ltl::{
+            LtlProperty, LtlPropertyStatus, SnapshotView, always, eventually_within, named, thunk,
+        };
+        use falsim_vmm::cluster::ClusterObserver;
+
+        let prop = LtlProperty::new(
+            "heal_within_500ms",
+            always(|s: &SnapshotView<'_>| {
+                named("net_partition", s.net_partition()).implies(eventually_within(
+                    Duration::from_millis(500),
+                    thunk("net_heal", |s: &SnapshotView<'_>| s.net_heal()),
+                ))
+            }),
+        );
+
+        let mut root = InMemoryJudgeObserver::new(2);
+        root.set_ltl(vec!["a".into(), "b".into()], vec![prop]);
+        assert!(!root.wants_trace_records());
+        assert!(!root.stop());
+
+        root.net_event(&NetEvent::Partition {
+            ns: 200_000_000,
+            blocked_pairs: 2,
+            asymmetric: false,
+        });
+        // Another node can still report something earlier.
+        assert!(root.drain_ltl_obligations().is_empty());
+        assert_eq!(root.next_wake_ns(), Some(200_000_001));
+        root.on_clock_advance(200_000_001);
+        assert!(!root.stop());
+        let root_obs = root.drain_ltl_obligations();
+        assert!(
+            !root_obs.is_empty(),
+            "opening an eventually obligation must emit a frontier signal"
+        );
+
+        // Branch 1 inherits the open obligation from the warm root and heals in time.
+        let mut branch_heal = root.clone_for_branch();
+        assert!(branch_heal.drain_ltl_obligations().is_empty());
+        branch_heal.net_event(&NetEvent::Heal { ns: 450_000_000 });
+        assert!(!branch_heal.stop());
+        let ok_res = branch_heal.finalize_ltl(1_000_000_000);
+        assert_eq!(ok_res.len(), 1);
+        assert_eq!(ok_res[0].status, LtlPropertyStatus::Pass);
+        assert_eq!(ok_res[0].antecedent_hits, 1);
+
+        // Branch 2 never heals; advancing slice time past the 700ms deadline triggers fail-fast.
+        let mut branch_timeout = root.clone_for_branch();
+        // An idle cluster jumps straight to the requested wake, so that instant
+        // must expire the inclusive bound instead of asking for it again.
+        let mut idle = root.clone_for_branch();
+        assert_eq!(idle.next_wake_ns(), Some(700_000_001));
+        idle.on_clock_advance(700_000_001);
+        assert!(idle.stop());
+        assert_eq!(idle.next_wake_ns(), None);
+        // One node being past the deadline proves nothing about the others.
+        branch_timeout.node_slice_time(0, 750_000_000);
+        assert!(!branch_timeout.stop());
+        branch_timeout.on_clock_advance(750_000_000);
+        assert!(branch_timeout.stop());
+        let fail_res = branch_timeout.finalize_ltl(750_000_000);
+        assert_eq!(fail_res.len(), 1);
+        assert_eq!(fail_res[0].status, LtlPropertyStatus::Fail);
+        assert_eq!(fail_res[0].violations[0].onset_ns, 200_000_000);
+        assert_eq!(fail_res[0].violations[0].violation_ns, 750_000_000);
     }
 }

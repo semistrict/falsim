@@ -6,5 +6,6 @@
     "allowArbitraryExtensions": true,
     "types": ["node"]
   },
-  "include": ["./**/*.ts"]
+  "include": ["./**/*.ts"],
+  "exclude": ["todomvc-bombadil/**"]
 }

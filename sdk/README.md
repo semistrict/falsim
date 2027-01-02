@@ -193,7 +193,7 @@ Fallback API:
   zero-dependency ELF shared library built from [`c/libvoidstar.c`](c/libvoidstar.c)
   at `/usr/lib/libvoidstar.so` (unless the guest image ships its own). It
   implements the Antithesis `libvoidstar` C ABI (`fuzz_json_data`,
-  `fuzz_flush`, `fuzz_get_random`, `init_coverage_module`, `notify_coverage`,
+  `fuzz_flush`, `fuzz_get_random`, `fuzz_getchar`, `init_coverage_module`, `notify_coverage`,
   `instrumentation_request_abi_version`, `coverage_lease_generation_addr`,
   `notify_coverage_v2`, and `__sanitizer_cov_trace_pc_guard*`), routing
   assertions and lifecycle events directly into `/dev/falsim`, randomness into
@@ -1202,6 +1202,30 @@ workload factory for CLI options, and use `afterRun(report)` for recording
 analysis. The runner rejects the old live handlers and `autoStart` so that
 test code cannot silently go missing. Use `signal` for trace annotations and
 exploration warmup.
+
+### Temporal properties from inside a guest
+
+A guest can check properties that span time, such as "an acknowledged write
+is readable within 300 ms of losing its writer". Three operations are shared
+by the Rust, Python and TypeScript guest SDKs:
+
+| Operation     | Purpose                                                                                                    |
+| ------------- | ---------------------------------------------------------------------------------------------------------- |
+| `sim.feed`    | Read crashes, partitions, disk faults, signals and observations in one order, or park until a cluster time. |
+| `sim.observe` | Add a value from the test to that order.                                                                   |
+| `sim.ltl`     | Report pending obligations, violations and final verdicts to the host.                                     |
+
+Rust tests normally use `falsim_test::ltl::GuestMonitor`, which drives all
+three from properties written as closures. See the
+[recovery example](../examples/ltl-recovery-rust/README.md). The host fails
+a run whose registered monitor never finishes, so a dead driver cannot pass.
+
+A monitor carries on through guided exploration. Each alternative continues
+with its own copy of the pending obligations and reports its own verdict. An
+audit's copy can use the monitor too. What it observes is discarded with it,
+but a violation there fails the branch, as does a monitor that it starts and
+never finishes. A campaign fails if every branch was cut off before a property
+was decided.
 
 ### Snapshot reuse
 

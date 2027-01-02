@@ -140,6 +140,7 @@ fn reason_lines(run: &Recording, reason: &Reason) -> Vec<String> {
             .iter()
             .map(|assertion| assertion_line(run, assertion))
             .collect(),
+        Reason::FailedLtl { violations } => violations.iter().map(ToString::to_string).collect(),
     }
 }
 

@@ -7,8 +7,9 @@
  *
  *   - fuzz_json_data / fuzz_flush: writes single-line JSONL assertions and
  *     lifecycle events directly to /dev/falsim (no-op outside Falsim).
- *   - fuzz_get_random: draws 64-bit entropy from Linux getrandom() (falling
- *     back to /dev/urandom), which Falsim seeds deterministically per run.
+ *   - fuzz_get_random / fuzz_getchar: draw deterministic 64-bit or byte
+ *     entropy from Linux getrandom() (falling back to /dev/urandom), which
+ *     Falsim seeds deterministically per run.
  *   - init_coverage_module / notify_coverage / notify_coverage_v2 /
  *     coverage_lease_generation_addr / instrumentation_request_abi_version:
  *     registers dynamic-language edge tables (Go, Python, Java, JS/TS, .NET)
@@ -1551,6 +1552,11 @@ VS_EXPORT VS_NO_COV uint64_t fuzz_get_random(void)
 	for (size_t i = 0; i < got; i++)
 		out |= ((uint64_t)bytes[i]) << (i * 8u);
 	return out;
+}
+
+VS_EXPORT VS_NO_COV int fuzz_getchar(void)
+{
+	return (int)(fuzz_get_random() & 0xffu);
 }
 
 VS_EXPORT VS_NO_COV size_t init_coverage_module(size_t edge_count, const char *symbol_file_name)

@@ -2,7 +2,7 @@ import * as React from "react";
 import { Badge } from "@/components/ui/badge";
 import type { PropertySummary } from "@/lib/types";
 
-export type PropertyStatus = "FAIL" | "UNMET" | "PASS";
+export type PropertyStatus = "FAIL" | "INCONCLUSIVE" | "UNMET" | "PASS";
 
 export function classifyProperty(p: PropertySummary): PropertyStatus {
   const kind = p.kind.toLowerCase();
@@ -17,6 +17,11 @@ export function classifyProperty(p: PropertySummary): PropertyStatus {
   if (kind === "sometimes" || kind === "reachable") {
     return p.true_hits === 0 ? "UNMET" : "PASS";
   }
+  if (kind === "ltl") {
+    if (p.false_hits > 0) return "FAIL";
+    if ((p.inconclusive_hits ?? 0) > 0 && p.true_hits === 0) return "INCONCLUSIVE";
+    return p.must_hit && p.hits === 0 ? "UNMET" : "PASS";
+  }
   return p.false_hits > 0 ? "FAIL" : "PASS";
 }
 
@@ -30,11 +35,12 @@ export function PropertyScorecard({
   const rows = Object.entries(properties)
     .map(([id, prop]) => ({ id, prop, status: classifyProperty(prop) }))
     .sort((a, b) => {
-      const rank = { FAIL: 0, UNMET: 1, PASS: 2 };
+      const rank = { FAIL: 0, INCONCLUSIVE: 1, UNMET: 2, PASS: 3 };
       return rank[a.status] - rank[b.status] || a.id.localeCompare(b.id);
     });
 
   const failCount = rows.filter((r) => r.status === "FAIL").length;
+  const inconclusiveCount = rows.filter((r) => r.status === "INCONCLUSIVE").length;
   const unmetCount = rows.filter((r) => r.status === "UNMET").length;
   const passCount = rows.filter((r) => r.status === "PASS").length;
   const filtered = filter === "ALL" ? rows : rows.filter((r) => r.status === filter);
@@ -54,6 +60,7 @@ export function PropertyScorecard({
           [
             { key: "ALL", label: `ALL (${rows.length})` },
             { key: "FAIL", label: `FAIL (${failCount})` },
+            { key: "INCONCLUSIVE", label: `INCONCLUSIVE (${inconclusiveCount})` },
             { key: "UNMET", label: `UNMET (${unmetCount})` },
             { key: "PASS", label: `PASS (${passCount})` },
           ] as const
@@ -104,7 +111,7 @@ export function PropertyScorecard({
                 <td className="whitespace-nowrap px-2.5 py-2">
                   <Badge
                     variant={
-                      status === "FAIL" ? "fail" : status === "UNMET" ? "warn" : "pass"
+                      status === "FAIL" ? "fail" : status === "PASS" ? "pass" : "warn"
                     }
                   >
                     {status}

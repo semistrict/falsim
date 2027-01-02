@@ -218,6 +218,19 @@ pub trait ClusterObserver {
     fn stop(&self) -> bool {
         false
     }
+    /// Optional earliest cluster virtual time (ns) the observer waits for, such
+    /// as a parked guest `/sim/feed` deadline. Used only to decide how far an
+    /// idle cluster may jump. It must never shorten a running node's slice:
+    /// replay has no such observer and would schedule the nodes differently.
+    /// With nodes running, the observer hears of the time at the first round
+    /// boundary that reaches it.
+    fn next_wake_ns(&self) -> Option<u64> {
+        None
+    }
+    /// Called at a round boundary with the time every node has reached. Nothing
+    /// reported later happened before it. Individual slices can already be
+    /// ahead, so their times are not a substitute.
+    fn on_clock_advance(&mut self, _cluster_ns: u64) {}
     /// Return true to interrupt an individual node's slice mid-way (used when
     /// running sequentially with an ad-hoc stop condition).
     fn stop_mid_slice(&self) -> bool {
@@ -13194,6 +13207,7 @@ impl Cluster {
                 let next_rx = self.switch.next_delivery_ns();
                 let next_timed_fault = self.switch.next_timed_fault_ns();
                 let next_pinned_fault = self.switch.next_ready_pinned_fault_ns(self.cluster_step);
+                let next_obs_wake = obs.next_wake_ns();
 
                 if next_rx.is_none()
                     && !self.nodes.iter().any(|n| {
@@ -13202,16 +13216,26 @@ impl Cluster {
                                 || n.meta.as_ref().is_some_and(|m| m.net_rx_pending))
                     })
                 {
-                    let q = self.quiescent_state(next_timer);
+                    let q = self.quiescent_state(
+                        next_timer.into_iter().chain(next_obs_wake).min(),
+                    );
                     if obs.on_quiescent(self.cluster_ns, &q) {
                         return Ok(self.outcome(ClusterStop::Paused));
                     }
                 }
 
-                let next_wake = [next_timer, next_rx, next_timed_fault, next_pinned_fault]
-                    .into_iter()
-                    .flatten()
-                    .min();
+                // Hearing about quiescence can change what the observer awaits.
+                let next_obs_wake = obs.next_wake_ns();
+                let next_wake = [
+                    next_timer,
+                    next_rx,
+                    next_timed_fault,
+                    next_pinned_fault,
+                    next_obs_wake,
+                ]
+                .into_iter()
+                .flatten()
+                .min();
 
                 let Some(wake_ns) = next_wake else {
                     let stop = if self.nodes.iter().all(|node| node.exited) {
@@ -13261,6 +13285,12 @@ impl Cluster {
                     .has_due_pinned_fault(self.cluster_ns, self.cluster_step)
                 {
                     continue;
+                }
+                // Same point as above, so replay applies the observer's reply
+                // before anything else that is due now.
+                obs.on_clock_advance(self.cluster_ns);
+                if obs.stop() {
+                    return Ok(self.outcome(ClusterStop::Paused));
                 }
 
                 // Fire timed faults / nemesis ticks due at <= jump_to.
@@ -13339,6 +13369,10 @@ impl Cluster {
                     TimedFaultStep::TimedOut => return Ok(self.outcome(ClusterStop::TimedOut)),
                     TimedFaultStep::Fired | TimedFaultStep::None => continue,
                 }
+            }
+            obs.on_clock_advance(self.cluster_ns);
+            if obs.stop() {
+                return Ok(self.outcome(ClusterStop::Paused));
             }
 
             // 3b. Purge in-flight frames addressed to dead (!is_alive) nodes

@@ -454,6 +454,52 @@ export interface GuestDiskFaultsOptions {
   [key: string]: unknown;
 }
 
+export interface GuestFeedOptions {
+  /** Return events after this sequence number (default: `0`). */
+  sinceSeq?: number;
+  /** Park until an event arrives or cluster time reaches this many nanoseconds. */
+  waitUntilNs?: number;
+  /** Page size. */
+  maxEvents?: number;
+}
+
+export interface GuestFeedEvent {
+  seq: number;
+  cluster_ns: number;
+  node?: string;
+  step?: number;
+  kind: string;
+  payload: Record<string, unknown>;
+}
+
+export interface GuestFeedBatch {
+  ok: true;
+  cluster_ns: number;
+  next_seq: number;
+  latest_seq: number;
+  woke_reason: "events" | "deadline" | "gap";
+  /** Present when the host no longer has the next event. */
+  gap?: { expected_seq: number; first_available_seq: number };
+  events: GuestFeedEvent[];
+}
+
+export interface GuestLtlReport extends Record<string, unknown> {
+  action:
+    | "register"
+    | "obligation_open"
+    | "obligation_close"
+    | "violation"
+    | "ack"
+    | "verdicts"
+    | "finish";
+  /** For `register`: names the registration, so a retry returns the same id. */
+  registration?: string;
+  /** For `ack`: last feed event whose reports were all sent. */
+  seq?: number;
+  /** Id returned by `register`. Required for every other action. */
+  monitor?: number;
+}
+
 export interface GuestForkOptions {
   /** Optional human-readable label for this fork snapshot. */
   name?: string;
@@ -1236,6 +1282,48 @@ export class GuestSimClient {
   /** Attaches a structured JSON report (e.g. Playwright results) to this branch's ForkBranchResult. */
   report(data: unknown): Promise<{ ok: true }> {
     return this.call("report", { data });
+  }
+
+  /**
+   * Reads faults, signals and observations after `sinceSeq` in time order.
+   * Nothing earlier than a page's `cluster_ns` arrives after it. With
+   * `waitUntilNs` the call parks until an event arrives or cluster time reaches
+   * it. Read again from `next_seq` while it is below `latest_seq`.
+   */
+  feed(opts: GuestFeedOptions = {}): Promise<GuestFeedBatch> {
+    const body: Record<string, unknown> = { since_seq: Math.trunc(opts.sinceSeq ?? 0) };
+    if (opts.waitUntilNs !== undefined) body.wait_until_ns = Math.trunc(opts.waitUntilNs);
+    if (opts.maxEvents !== undefined) body.max_events = Math.trunc(opts.maxEvents);
+    // A parked read lasts as long as the caller asked for.
+    return this.call("feed", body, {
+      timeoutMs: opts.waitUntilNs === undefined ? 30_000 : null,
+    });
+  }
+
+  /**
+   * Adds one observation to the feed, attributed to `node` or this guest. Give
+   * it an `id` unique to this guest to make a retry safe. Repeating a recent
+   * `id` returns the first call's result and adds nothing.
+   */
+  observe(
+    key: string,
+    value: unknown,
+    opts: { node?: string; id?: string } = {},
+  ): Promise<{ ok: true; seq: number; cluster_ns: number }> {
+    const body: Record<string, unknown> = { key, value: value ?? null };
+    if (opts.node !== undefined) body.node = opts.node;
+    if (opts.id !== undefined) body.id = opts.id;
+    return this.call("observe", body);
+  }
+
+  /**
+   * Sends one temporal-property report from a monitor in this guest. `register`
+   * returns the `monitor` id that later reports carry. After reporting on feed
+   * events, `ack` the last one so the host can judge obligations still open when
+   * the run ends. A run fails if a registered monitor never finishes.
+   */
+  ltl(report: GuestLtlReport): Promise<{ ok: true; cluster_ns: number; monitor?: number }> {
+    return this.call("ltl", report);
   }
 }
 

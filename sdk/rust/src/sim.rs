@@ -614,6 +614,49 @@ impl SimClient {
         self.call("signals", json!({ "since_seq": since_seq }))
     }
 
+    /// Polls or long-polls `POST /sim/feed` for deterministically ordered
+    /// cluster infrastructure events, signals, and observations after `since_seq`.
+    /// When `wait_until_ns` is set, the virtual switch wakes the caller as soon
+    /// as either a new event arrives or canonical cluster time reaches
+    /// `wait_until_ns` (even when all other nodes are quiet).
+    pub fn feed(
+        &self,
+        since_seq: u64,
+        wait_until_ns: Option<u64>,
+        max_events: Option<usize>,
+    ) -> io::Result<Value> {
+        let mut body = json!({ "since_seq": since_seq });
+        if let Some(until) = wait_until_ns {
+            body["wait_until_ns"] = json!(until);
+        }
+        if let Some(max) = max_events {
+            body["max_events"] = json!(max);
+        }
+        let timeout = if wait_until_ns.is_some() {
+            None
+        } else {
+            self.timeout
+        };
+        self.post_json_with_timeout("/sim/feed", &body, timeout)
+    }
+
+    /// Records a single structured observation `(node, step, cluster_ns, key, value)`
+    /// into the cluster's ordered `/sim/feed` stream.
+    pub fn observe(&self, node: Option<&str>, key: &str, value: Value) -> io::Result<Value> {
+        let mut body = json!({ "key": key, "value": value });
+        if let Some(n) = node {
+            body["node"] = json!(n);
+        }
+        self.call("observe", body)
+    }
+
+    /// Sends one structured guest-LTL control record (`register`,
+    /// `obligation_open`, `obligation_close`, `violation`, `finish`) to
+    /// `POST /sim/ltl`.
+    pub fn ltl(&self, payload: Value) -> io::Result<Value> {
+        self.call("ltl", payload)
+    }
+
     pub fn report(&self, data: Value) -> io::Result<Value> {
         self.call("report", json!({ "data": data }))
     }

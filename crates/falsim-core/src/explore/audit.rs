@@ -358,6 +358,12 @@ fn check_child(
             parent.names[idx]
         ));
     }
+    // Violation times move while shrinking, so keep only what identifies one.
+    let done = matches!(returned, Ok(Some(_)));
+    for failure in observer.monitor_failures(&parent.observer, done) {
+        let reason = super::canonicalize_failure_reason(&failure);
+        failures.push(format!("child property failed: {reason}"));
+    }
     match &returned {
         Ok(Some(_)) => observer
             .interventions

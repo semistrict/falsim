@@ -188,6 +188,11 @@ struct SessionRecorder {
     line_echo: Option<Vec<[String; 2]>>,
     pending_echo: Option<Vec<(usize, usize)>>,
     echo: bool,
+    /// Cluster time of the trace event about to arrive as a record.
+    event_ns: Option<u64>,
+    sim_events: crate::guest_ltl::SimEventLog,
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
+    ltl: Option<falsim_trace::ltl::LiveMonitor>,
 }
 
 impl SessionRecorder {
@@ -217,12 +222,74 @@ impl SessionRecorder {
             line_echo: None,
             pending_echo: None,
             echo,
+            event_ns: None,
+            sim_events: crate::guest_ltl::SimEventLog::default(),
+            guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
+            ltl: None,
+        }
+    }
+
+    fn should_stop_ltl_fail_fast(&self) -> bool {
+        self.guest_ltl.should_stop_fail_fast()
+            || self
+                .ltl
+                .as_ref()
+                .is_some_and(|m| m.monitor().should_stop_fail_fast())
+    }
+
+    fn next_wake_ns(&self) -> Option<u64> {
+        let feed_wake = self.sim_events.next_wake_ns();
+        let ltl_wake = self
+            .ltl
+            .as_ref()
+            .and_then(falsim_trace::ltl::LiveMonitor::next_wake_ns);
+        [feed_wake, ltl_wake].into_iter().flatten().min()
+    }
+
+    fn note_clock(&mut self, cluster_ns: u64) {
+        self.sim_events.note_clock(cluster_ns);
+        if let Some(mon) = &mut self.ltl {
+            mon.advance(cluster_ns);
+        }
+    }
+
+    fn set_ltl(&mut self, properties: Vec<falsim_trace::ltl::LtlProperty>) {
+        if properties.is_empty() {
+            self.ltl = None;
+            return;
+        }
+        self.ltl = Some(falsim_trace::ltl::LiveMonitor::new(
+            falsim_trace::ltl::LtlMonitor::new(self.node_names.clone(), properties, true),
+        ));
+    }
+
+    /// Everything a disposable copy of this cluster needs to keep answering
+    /// guests and judging properties.
+    fn monitors(&self) -> crate::guest_ltl::Monitors {
+        crate::guest_ltl::Monitors {
+            node_names: self.node_names.clone(),
+            sim_events: self.sim_events.clone(),
+            guest_ltl: self.guest_ltl.clone_for_branch(),
+            ltl: self.ltl.as_ref().map(falsim_trace::ltl::LiveMonitor::clone_for_branch),
+        }
+    }
+
+    fn observe(&mut self, obs: crate::guest_ltl::Observation) {
+        let (node, key, value) = (obs.node.clone(), obs.key.clone(), obs.value.clone());
+        let (ns, step) = (obs.asked_ns, obs.step);
+        if self.sim_events.observe(obs)
+            && let Some(mon) = &mut self.ltl
+        {
+            mon.observe(node, key, value, ns, step);
         }
     }
 
     fn note_slice_time(&mut self, node: usize, cluster_ns: u64) {
         if let Some(slot) = self.node_slice_ns.get_mut(node) {
             *slot = (*slot).max(cluster_ns);
+        }
+        if let Some(mon) = &mut self.ltl {
+            mon.note_activity();
         }
     }
 
@@ -255,6 +322,17 @@ impl SessionRecorder {
         };
         if let Some(output) = self.command_output.as_mut() {
             output.record(&event);
+        }
+        let at_ns = self.event_ns.take().unwrap_or_else(|| {
+            let slice_ns = self.node_slice_ns.get(node).copied();
+            slice_ns.unwrap_or(event.ns).max(event.ns)
+        });
+        if let Some(mon) = &mut self.ltl {
+            mon.on_guest_event(node, &event, at_ns);
+        }
+        if matches!(event.kind, EventKind::Mark { .. }) {
+            self.sim_events
+                .push_mark(at_ns, &self.node_names[node], &event);
         }
         match &event.kind {
             EventKind::Output { fd, bytes } => {
@@ -293,7 +371,8 @@ impl SessionRecorder {
                     let seq = self.next_mark_signal_seq;
                     self.next_mark_signal_seq = seq.saturating_add(1);
                     let ns = self.node_slice_ns.get(node).copied().unwrap_or(0);
-                    self.record_signal(&ControlSignal {
+                    // The feed and properties already have it from the mark.
+                    self.keep_signal(ControlSignal {
                         seq,
                         ns,
                         node,
@@ -313,6 +392,10 @@ impl SessionRecorder {
     }
 
     fn record_net(&mut self, event: &NetEvent) {
+        self.sim_events.push_net_event(event, &self.node_names);
+        if let Some(mon) = &mut self.ltl {
+            mon.on_net_event(event);
+        }
         if let NetEvent::NodeRestart { node, .. } | NetEvent::NodeReplace { node, .. } = event {
             if let Some(marks) = self.init_marks.get_mut(*node) {
                 *marks = falsim_trace::InitMarks::default();
@@ -333,16 +416,39 @@ impl SessionRecorder {
             self.pending_guest_fork.push_back(signal.clone());
             return;
         }
+        let node_name = self
+            .node_names
+            .get(signal.node)
+            .cloned()
+            .unwrap_or_else(|| format!("node{}", signal.node));
+        self.sim_events.push_signal(
+            signal.ns,
+            node_name,
+            None,
+            &signal.name,
+            &signal.payload,
+        );
+        if let Some(mon) = &mut self.ltl {
+            mon.on_control_signal(signal.node, &signal.name, &signal.payload, signal.ns);
+        }
+        self.keep_signal(signal.clone());
+    }
+
+    fn keep_signal(&mut self, signal: ControlSignal) {
         if let Some(warmup) = &mut self.warmup
-            && crate::explore::matches_warm_signal(&warmup.signal, signal)
+            && crate::explore::matches_warm_signal(&warmup.signal, &signal)
         {
             warmup.matched = true;
         }
-        self.signals.push(signal.clone());
+        self.signals.push(signal);
     }
 }
 
 impl ClusterObserver for SessionRecorder {
+    fn trace_event(&mut self, _node: usize, _boot: u32, ns: u64, _event: &Event) {
+        self.event_ns = Some(ns);
+    }
+
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
         self.note_slice_time(node, cluster_ns);
     }
@@ -363,10 +469,20 @@ impl ClusterObserver for SessionRecorder {
         self.record_signal(signal);
     }
 
+    fn on_quiescent(&mut self, cluster_ns: u64, _state: &QuiescentState) -> bool {
+        if let Some(mon) = &mut self.ltl {
+            mon.on_quiescent(cluster_ns);
+            return mon.monitor().should_stop_fail_fast();
+        }
+        false
+    }
+
     fn stop(&self) -> bool {
         !self.pending_guest_control.is_empty()
             || (self.explore_compat && !self.pending_guest_fork.is_empty())
             || self.warmup.as_ref().is_some_and(|w| w.matched)
+            || self.sim_events.has_ready_waiter()
+            || self.should_stop_ltl_fail_fast()
             || self.command_output.as_ref().is_some_and(|command| {
                 (command.wait_start && command.start.is_some())
                     || command
@@ -374,6 +490,14 @@ impl ClusterObserver for SessionRecorder {
                         .is_some_and(|at| command.through_step >= at)
                     || (command.wait_exit && self.statuses[0].is_some())
             })
+    }
+
+    fn next_wake_ns(&self) -> Option<u64> {
+        SessionRecorder::next_wake_ns(self)
+    }
+
+    fn on_clock_advance(&mut self, cluster_ns: u64) {
+        self.note_clock(cluster_ns);
     }
 
     fn node_slice_end(&mut self, _node: usize, through_step: u64) {
@@ -512,6 +636,10 @@ struct WaitExitObserver<'a> {
 }
 
 impl ClusterObserver for WaitExitObserver<'_> {
+    fn trace_event(&mut self, node: usize, boot: u32, ns: u64, event: &Event) {
+        self.rec.trace_event(node, boot, ns, event);
+    }
+
     fn node_slice_time(&mut self, node: usize, cluster_ns: u64) {
         self.last_ns = self.last_ns.max(cluster_ns);
         self.rec.note_slice_time(node, cluster_ns);
@@ -568,6 +696,12 @@ impl ClusterObserver for WaitExitObserver<'_> {
 
     fn on_quiescent(&mut self, cluster_ns: u64, state: &QuiescentState) -> bool {
         self.last_ns = self.last_ns.max(cluster_ns);
+        if let Some(mon) = &mut self.rec.ltl {
+            mon.on_quiescent(cluster_ns);
+            if mon.monitor().should_stop_fail_fast() {
+                return true;
+            }
+        }
         if !self.rec.pending_guest_control.is_empty() || !self.rec.pending_guest_fork.is_empty() {
             return true;
         }
@@ -576,6 +710,11 @@ impl ClusterObserver for WaitExitObserver<'_> {
         {
             return true;
         }
+        // A parked `/sim/feed` waiter with an armed virtual-time deadline is not
+        // deadlocked; let `Cluster::run` jump to `next_wake_ns()`.
+        if self.rec.sim_events.next_wake_ns().is_some() {
+            return false;
+        }
         self.deadlock.check_quiescent(cluster_ns, state)
     }
 
@@ -583,10 +722,21 @@ impl ClusterObserver for WaitExitObserver<'_> {
         self.checkpoint
             || !self.rec.pending_guest_control.is_empty()
             || !self.rec.pending_guest_fork.is_empty()
+            || self.rec.sim_events.has_ready_waiter()
+            || self.rec.should_stop_ltl_fail_fast()
             || self
                 .target_node
                 .is_some_and(|idx| self.rec.statuses[idx].is_some())
             || self.deadlock.detected.is_some()
+    }
+
+    fn next_wake_ns(&self) -> Option<u64> {
+        self.rec.next_wake_ns()
+    }
+
+    fn on_clock_advance(&mut self, cluster_ns: u64) {
+        self.last_ns = self.last_ns.max(cluster_ns);
+        self.rec.note_clock(cluster_ns);
     }
 }
 
@@ -612,6 +762,9 @@ struct SessionBranchState {
     consumed_signals: BTreeSet<u64>,
     pending_guest_fork: std::collections::VecDeque<ControlSignal>,
     guest_reports: Vec<serde_json::Value>,
+    sim_events: crate::guest_ltl::SimEventLog,
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
+    ltl: Option<falsim_trace::ltl::LiveMonitor>,
     last_stop: ClusterStop,
     cluster_ns: u64,
     cluster_step: u64,
@@ -835,6 +988,8 @@ struct ValidatedSavedSnapshot {
     consumed_signals: BTreeSet<u64>,
     guest_reports: Vec<serde_json::Value>,
     pending_guest_fork: Vec<ControlSignal>,
+    sim_events: crate::guest_ltl::SimEventLog,
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
 }
 
 /// Ready-to-restore saved snapshot with any legacy v3 inline disk blocks
@@ -858,6 +1013,8 @@ pub(crate) struct DecodedSavedSnapshot {
     consumed_signals: BTreeSet<u64>,
     guest_reports: Vec<serde_json::Value>,
     pending_guest_fork: Vec<ControlSignal>,
+    sim_events: crate::guest_ltl::SimEventLog,
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
 }
 
 fn check_node_vec_len(field: &str, actual: usize, expected: usize) -> Result<()> {
@@ -885,6 +1042,7 @@ struct RawSavedSnapshot {
     consumed_signals: BTreeSet<u64>,
     guest_reports_json: Option<String>,
     pending_guest_fork: Vec<ControlSignal>,
+    guest_feed: SavedGuestFeed,
 }
 
 fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSavedSnapshot> {
@@ -961,6 +1119,16 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
         }
     }
 
+    raw.guest_feed
+        .sim_events
+        .validate(node_count)
+        .and_then(|()| {
+            raw.guest_feed
+                .guest_ltl
+                .validate(node_count, &raw.guest_feed.sim_events)
+        })
+        .map_err(|e| anyhow::anyhow!("saved cluster snapshot guest feed: {e}"))?;
+
     Ok(ValidatedSavedSnapshot {
         manifest,
         manifest_images,
@@ -978,6 +1146,8 @@ fn validate_saved_snapshot_fields(raw: RawSavedSnapshot) -> Result<ValidatedSave
         consumed_signals: raw.consumed_signals,
         guest_reports,
         pending_guest_fork: raw.pending_guest_fork,
+        sim_events: raw.guest_feed.sim_events,
+        guest_ltl: raw.guest_feed.guest_ltl,
     })
 }
 
@@ -1109,6 +1279,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json: Some(control_ext.guest_reports_json),
                 pending_guest_fork: control_ext.pending_guest_fork,
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V8 => {
@@ -1166,6 +1337,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V7 => {
@@ -1203,6 +1375,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V4 => {
@@ -1224,6 +1397,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: snap.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         SAVED_SNAP_VERSION_V3 => {
@@ -1245,6 +1419,7 @@ fn parse_and_validate_saved_snapshot(bytes: &[u8]) -> Result<ValidatedSavedSnaps
                 consumed_signals: legacy.consumed_signals,
                 guest_reports_json: None,
                 pending_guest_fork: Vec::new(),
+                guest_feed: SavedGuestFeed::default(),
             }
         }
         v if v > SAVED_SNAP_VERSION => {
@@ -1296,6 +1471,8 @@ fn decode_saved_snapshot(bytes: &[u8], store: &mut Store) -> Result<DecodedSaved
         consumed_signals: validated.consumed_signals,
         guest_reports: validated.guest_reports,
         pending_guest_fork: validated.pending_guest_fork,
+        sim_events: validated.sim_events,
+        guest_ltl: validated.guest_ltl,
     })
 }
 
@@ -1323,6 +1500,61 @@ struct SavedSessionState {
     pending_guest_fork: Vec<ControlSignal>,
 }
 
+/// Event feed and guest monitor registrations, so a restored guest keeps its
+/// feed cursor, parked `/sim/feed` request and liveness check.
+#[derive(Default)]
+struct SavedGuestFeed {
+    sim_events: crate::guest_ltl::SimEventLog,
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
+}
+
+/// Leading byte of a session state that carries a [`SavedGuestFeed`]. Older
+/// payloads start with the `manifest_json` option tag, which is 0 or 1, and
+/// older readers reject this byte as an invalid tag.
+const SESSION_STATE_WITH_FEED: u8 = 2;
+
+fn encode_session_state(
+    state: &SavedSessionState,
+    sim_events: &crate::guest_ltl::SimEventLog,
+    guest_ltl: &crate::guest_ltl::GuestLtlTracker,
+) -> Result<Vec<u8>> {
+    let mut out = vec![SESSION_STATE_WITH_FEED];
+    bincode::serialize_into(&mut out, state)?;
+    bincode::serialize_into(
+        &mut out,
+        &(
+            serde_json::to_string(sim_events)?,
+            serde_json::to_string(guest_ltl)?,
+        ),
+    )?;
+    Ok(out)
+}
+
+fn decode_session_state(payload: &[u8]) -> Result<(SavedSessionState, SavedGuestFeed)> {
+    let Some((&SESSION_STATE_WITH_FEED, mut rest)) = payload.split_first() else {
+        let state = crate::cluster::bincode_deserialize_exact(payload)?;
+        return Ok((state, SavedGuestFeed::default()));
+    };
+    let state: SavedSessionState = bincode::deserialize_from(&mut rest)?;
+    let (sim_events, guest_ltl): (String, String) =
+        crate::cluster::bincode_deserialize_exact(rest)?;
+    let feed = SavedGuestFeed {
+        sim_events: serde_json::from_str(&sim_events).context("decoding saved event feed")?,
+        guest_ltl: serde_json::from_str(&guest_ltl).context("decoding saved guest monitors")?,
+    };
+    Ok((state, feed))
+}
+
+/// In-process properties are Rust closures, so a file cannot carry them.
+fn ensure_no_host_ltl(branch: &SessionBranchState) -> Result<()> {
+    if branch.ltl.is_some() {
+        bail!(
+            "cannot save a snapshot while in-process LTL properties are attached; use a guest monitor or an in-memory checkpoint"
+        );
+    }
+    Ok(())
+}
+
 fn parse_and_validate_saved_snapshot_sqlite(
     path: &Path,
     verify_chunks: bool,
@@ -1337,7 +1569,7 @@ fn parse_and_validate_saved_snapshot_sqlite(
                 path.display()
             )
         })?;
-    let state: SavedSessionState = crate::cluster::bincode_deserialize_exact(&saved_row.payload)
+    let (state, guest_feed) = decode_session_state(&saved_row.payload)
         .with_context(|| {
             format!(
                 "decoding saved session state from snapshot {}",
@@ -1397,6 +1629,7 @@ fn parse_and_validate_saved_snapshot_sqlite(
         consumed_signals: state.consumed_signals,
         guest_reports_json: Some(state.guest_reports_json),
         pending_guest_fork: state.pending_guest_fork,
+        guest_feed,
     };
     let validated = validate_saved_snapshot_fields(raw)?;
     crate::cluster::visit_sources(
@@ -1488,8 +1721,7 @@ pub(crate) fn read_tree_snapshot(
         ))
         .context(payload);
     }
-    let state: SavedSessionState =
-        crate::cluster::bincode_deserialize_exact(&saved_row.payload).context(payload)?;
+    let (state, guest_feed) = decode_session_state(&saved_row.payload).context(payload)?;
     let manifest_json = match state.manifest_json {
         Some(json) => json,
         None => serde_json::to_string(&db.read_cluster_manifest()?)?,
@@ -1545,6 +1777,7 @@ pub(crate) fn read_tree_snapshot(
         consumed_signals: state.consumed_signals,
         guest_reports_json: Some(state.guest_reports_json),
         pending_guest_fork: state.pending_guest_fork,
+        guest_feed,
     };
     let validated = validate_saved_snapshot_fields(raw).context(payload)?;
     crate::cluster::check_source_roots(
@@ -1575,6 +1808,8 @@ pub(crate) fn read_tree_snapshot(
         consumed_signals: validated.consumed_signals,
         guest_reports: validated.guest_reports,
         pending_guest_fork: validated.pending_guest_fork,
+        sim_events: validated.sim_events,
+        guest_ltl: validated.guest_ltl,
     })
 }
 
@@ -1624,6 +1859,8 @@ fn decode_saved_snapshot_sqlite(path: &Path) -> Result<(DecodedSavedSnapshot, Op
             consumed_signals: validated.consumed_signals,
             guest_reports: validated.guest_reports,
             pending_guest_fork: validated.pending_guest_fork,
+            sim_events: validated.sim_events,
+            guest_ltl: validated.guest_ltl,
         },
         ancestor_store,
     ))
@@ -1965,6 +2202,17 @@ impl ClusterSession {
         })
     }
 
+    /// Attaches native Rust streaming LTL properties to this live session.
+    ///
+    /// In-flight obligations are cloned across [`ClusterSession::checkpoint`],
+    /// [`ClusterSession::rewind`], [`ClusterSession::snapshot`], and
+    /// [`ClusterSession::restore`], and finalized into
+    /// [`falsim_trace::cluster::ClusterRunOutcome::ltl_results`] when the
+    /// session finishes.
+    pub fn set_ltl_properties(&mut self, properties: Vec<falsim_trace::ltl::LtlProperty>) {
+        self.recorder.set_ltl(properties);
+    }
+
     fn layered_pages(&self) -> LayeredPages<'_> {
         LayeredPages {
             local: self.store.as_ref(),
@@ -2142,6 +2390,10 @@ impl ClusterSession {
             line_echo: None,
             pending_echo: None,
             echo,
+            event_ns: None,
+            sim_events: saved.sim_events,
+            guest_ltl: saved.guest_ltl.clone_for_branch(),
+            ltl: None,
         };
         let prepared = PreparedCluster {
             id: manifest.id.clone(),
@@ -2276,6 +2528,10 @@ impl ClusterSession {
             line_echo: None,
             pending_echo: None,
             echo,
+            event_ns: None,
+            sim_events: saved.sim_events,
+            guest_ltl: saved.guest_ltl.clone_for_branch(),
+            ltl: None,
         };
         let prepared = PreparedCluster {
             id: manifest.id.clone(),
@@ -2446,6 +2702,77 @@ impl ClusterSession {
     /// replies HTTP `409 Conflict` to any `POST /fork` request and rejects
     /// trace-backed ops identically to `WarmCluster`.
     /// Returns `true` if at least one request was serviced.
+    pub(crate) fn sim_feed_poll(
+        &mut self,
+        sig: &ControlSignal,
+        since_seq: u64,
+        wait_until_ns: Option<u64>,
+        max_events: usize,
+    ) {
+        self.recorder
+            .sim_events
+            .park_waiter(crate::guest_ltl::ParkedEventWaiter {
+                barrier_name: sig.name.clone(),
+                node: sig.node,
+                asked_ns: sig.ns,
+                since_seq,
+                wait_until_ns,
+                max_events,
+            });
+    }
+
+    pub(crate) fn sim_observe(
+        &mut self,
+        sig: &ControlSignal,
+        node: Option<&str>,
+        key: String,
+        value: serde_json::Value,
+        id: Option<String>,
+    ) -> Result<()> {
+        let idx = match node {
+            Some(name) => self.node_index(name)?,
+            None => sig.node,
+        };
+        let node_name = self
+            .node_names
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| format!("node{idx}"));
+        let step = self
+            .cluster
+            .current_outcome(ClusterStop::Paused)
+            .nodes
+            .get(idx)
+            .map(|n| n.steps);
+        self.recorder.observe(crate::guest_ltl::Observation {
+            barrier_name: sig.name.clone(),
+            src_node: sig.node,
+            node: node_name,
+            asked_ns: sig.ns,
+            step,
+            key,
+            value,
+            id,
+        });
+        Ok(())
+    }
+
+    pub(crate) fn sim_ltl(
+        &mut self,
+        src_node: usize,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.recorder
+            .guest_ltl
+            .handle_action(
+                src_node,
+                self.cluster.cluster_ns(),
+                &self.recorder.sim_events,
+                body,
+            )
+            .map_err(|e| anyhow::anyhow!("{e}"))
+    }
+
     fn service_pending_guest_control(&mut self, deadline: Option<Instant>) -> Result<bool> {
         let mut serviced = false;
         if !self.recorder.pending_guest_control.is_empty() {
@@ -2485,6 +2812,7 @@ impl ClusterSession {
                                 &self.recorder.node_slice_ns,
                                 interventions,
                                 pending.as_slice().iter().cloned(),
+                                self.recorder.monitors(),
                             ),
                             deadline,
                             bounded_by_budget: false,
@@ -2500,7 +2828,12 @@ impl ClusterSession {
                         .context("unexpected exploration alternative")?
                         .recorded_reply(&sig, self.cluster_ns())?
                 } else {
-                    crate::guest_control::dispatch_guest_control(self, &sig)
+                    // Feed and observe requests are answered from the feed below.
+                    let Some(resp) = crate::guest_control::dispatch_guest_control(self, &sig)
+                    else {
+                        continue;
+                    };
+                    resp
                 };
                 self.reply_to_guest_raw(
                     &sig.name,
@@ -2515,6 +2848,19 @@ impl ClusterSession {
                     queue.pop_front();
                 }
             }
+        }
+        let now_ns = self.cluster.cluster_ns();
+        let ready_waiters = self.recorder.sim_events.drain_ready_waiters(now_ns);
+        for waiter in ready_waiters {
+            serviced = true;
+            let body = serde_json::to_vec(&waiter.body).unwrap_or_else(|_| b"{}".to_vec());
+            self.reply_to_guest_raw(
+                &waiter.barrier_name,
+                waiter.node,
+                200,
+                "application/json",
+                body,
+            )?;
         }
         if self.recorder.explore_compat && !self.recorder.pending_guest_fork.is_empty() {
             let pending: Vec<_> = self.recorder.pending_guest_fork.drain(..).collect();
@@ -2936,7 +3282,9 @@ impl ClusterSession {
                 Some(falsim_vmm::Deadline::At(d)) => Some(d),
                 _ => None,
             })?;
-            if self.recorder.warmup.as_ref().is_some_and(|w| w.matched) {
+            if self.recorder.warmup.as_ref().is_some_and(|w| w.matched)
+                || self.recorder.should_stop_ltl_fail_fast()
+            {
                 break out.stop;
             }
             if serviced {
@@ -3078,6 +3426,7 @@ impl ClusterSession {
         if detect_deadlock
             && !self.cluster.has_in_flight_network()
             && !self.cluster.has_pending_faults()
+            && self.recorder.sim_events.next_wake_ns().is_none()
         {
             let q = self.cluster.quiescent_state(None);
             let all_live_targets_idle = tracker
@@ -3151,7 +3500,9 @@ impl ClusterSession {
                 continue;
             }
             let serviced = self.service_pending_guest_control(deadline)?;
-            if !self.recorder.pending_guest_fork.is_empty() {
+            if !self.recorder.pending_guest_fork.is_empty()
+                || self.recorder.should_stop_ltl_fail_fast()
+            {
                 break false;
             }
             if serviced {
@@ -3882,6 +4233,13 @@ impl ClusterSession {
             consumed_signals: self.recorder.consumed_signals.clone(),
             pending_guest_fork: self.recorder.pending_guest_fork.clone(),
             guest_reports: self.recorder.guest_reports.clone(),
+            sim_events: self.recorder.sim_events.clone(),
+            guest_ltl: self.recorder.guest_ltl.clone_for_branch(),
+            ltl: self
+                .recorder
+                .ltl
+                .as_ref()
+                .map(falsim_trace::ltl::LiveMonitor::clone_for_branch),
             last_stop: self.last_stop,
             cluster_ns: self.cluster.cluster_ns(),
             cluster_step: self.cluster.cluster_step(),
@@ -3901,6 +4259,9 @@ impl ClusterSession {
         self.recorder.pending_guest_control.clear();
         self.recorder.pending_guest_fork = branch.pending_guest_fork;
         self.recorder.guest_reports = branch.guest_reports;
+        self.recorder.sim_events = branch.sim_events;
+        self.recorder.guest_ltl = branch.guest_ltl.clone_for_branch();
+        self.recorder.ltl = branch.ltl.map(|mon| mon.clone_for_branch());
         self.recorded_faults = branch.recorded_faults;
         self.keyframes = branch.keyframes;
         self.callback_keyframe = branch.callback_keyframe;
@@ -3944,6 +4305,7 @@ impl ClusterSession {
     ) -> Result<(u64, u64)> {
         static SNAP_STAGE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+        ensure_no_host_ltl(&snap.branch)?;
         if let Some(store) = self.store.as_ref() {
             store.sync()?;
         }
@@ -4007,7 +4369,7 @@ impl ClusterSession {
             guest_reports_json: serde_json::to_string(&b.guest_reports)?,
             pending_guest_fork: b.pending_guest_fork.iter().cloned().collect(),
         };
-        let state_bytes = bincode::serialize(&state)?;
+        let state_bytes = encode_session_state(&state, &b.sim_events, &b.guest_ltl)?;
 
         {
             let mut db = SessionDb::create(&staged_db, "snapshot")?;
@@ -4149,6 +4511,7 @@ impl ClusterSession {
         let parent_snap_id = if kind == SNAPSHOT_KIND_STARTUP {
             None
         } else {
+            ensure_no_host_ltl(branch)?;
             self.parent_snap_id
         };
         let manifest_json = serde_json::to_string(&manifest)?;
@@ -4166,7 +4529,7 @@ impl ClusterSession {
             guest_reports_json: serde_json::to_string(&branch.guest_reports)?,
             pending_guest_fork: branch.pending_guest_fork.iter().cloned().collect(),
         };
-        let state_bytes = bincode::serialize(&state)?;
+        let state_bytes = encode_session_state(&state, &branch.sim_events, &branch.guest_ltl)?;
 
         let encoded = branch
             .keyframes
@@ -4208,6 +4571,11 @@ impl ClusterSession {
     /// compacted standalone keyframe without growing `self.keyframes` or
     /// persisting keyframes when `--no-keyframes` (`Keyframes::Skip`) is set.
     pub(crate) fn callback_snapshot(&mut self) -> Result<DecodedSavedSnapshot> {
+        if self.recorder.ltl.is_some() {
+            bail!(
+                "callback forks cannot check in-process LTL properties; use a guest monitor or remove them"
+            );
+        }
         let step = self.cluster.cluster_step();
         let ns = self.cluster.cluster_ns();
         let compacted = if let Some(cb) = self.callback_keyframe.as_mut()
@@ -4276,6 +4644,8 @@ impl ClusterSession {
             consumed_signals: branch.consumed_signals,
             guest_reports: branch.guest_reports,
             pending_guest_fork: branch.pending_guest_fork.into_iter().collect(),
+            sim_events: branch.sim_events,
+            guest_ltl: branch.guest_ltl,
         }
     }
 
@@ -4600,10 +4970,41 @@ impl ClusterSession {
             &self.recorder.signals,
             &mut failure_reasons,
         );
-        if let Some(gates) = &self.recorder.interventions {
+        // A fail-fast violation stops the run before its driver can resolve
+        // what it armed. The exploration judge makes the same exception.
+        if let Some(gates) = &self.recorder.interventions
+            && !self.recorder.should_stop_ltl_fail_fast()
+        {
             gates.check(&mut failure_reasons);
         }
         self.recorder.audits.check(&mut failure_reasons);
+        let budget_cutoff = matches!(
+            outcome.stop,
+            ClusterStop::MaxVirtualTime | ClusterStop::TimedOut
+        );
+        let host_fail_fast = self
+            .recorder
+            .ltl
+            .as_ref()
+            .is_some_and(|m| m.monitor().should_stop_fail_fast());
+        let mut ltl_results = self
+            .recorder
+            .ltl
+            .as_mut()
+            .map(|mon| mon.finalize(final_ns, budget_cutoff))
+            .unwrap_or_default();
+        ltl_results.extend(self.recorder.guest_ltl.finalize(
+            final_ns,
+            budget_cutoff,
+            host_fail_fast,
+            &self.recorder.sim_events,
+            &self.node_names,
+        ));
+        for res in &ltl_results {
+            for v in &res.violations {
+                failure_reasons.push(v.to_string());
+            }
+        }
         let verdict = match verdict_override {
             Some(true) if before_checks == failure_reasons.len() => ClusterVerdict::Passed,
             Some(true) => ClusterVerdict::Failed { reasons: failure_reasons },
@@ -4710,6 +5111,7 @@ impl ClusterSession {
             crashes: outcome.net_stats.crashes,
             restarts: outcome.net_stats.restarts,
             replacements: outcome.replacements,
+            ltl_results,
         });
         manifest.verdict = verdict;
         manifest.trace_hash = trace_hash;
@@ -6068,6 +6470,9 @@ mod saved_snapshot_tests {
                 consumed_signals: rec.consumed_signals.clone(),
                 pending_guest_fork: rec.pending_guest_fork.clone(),
                 guest_reports: rec.guest_reports.clone(),
+                sim_events: rec.sim_events.clone(),
+                guest_ltl: rec.guest_ltl.clone(),
+                ltl: None,
                 last_stop: ClusterStop::Paused,
                 cluster_ns: step * 10,
                 cluster_step: step,
@@ -6919,5 +7324,470 @@ mod saved_snapshot_tests {
         assert_eq!(n1.parent, None);
         assert_eq!(n1.pages, vec![(0, h4)]);
         assert!(compacted.nodes[2].keyframe.is_none());
+    }
+
+    #[test]
+    fn one_signal_mark_is_one_event_at_its_own_time() {
+        use falsim_trace::ltl::{LtlProperty, SnapshotView, eventually, named, next};
+        let twice = LtlProperty::new(
+            "twice",
+            eventually(|s: &SnapshotView<'_>| {
+                named("first", s.signal("n0", "ready")).and(next(eventually(
+                    |s: &SnapshotView<'_>| named("second", s.signal("n0", "ready")),
+                )))
+            }),
+        );
+        let mut rec = SessionRecorder::new(vec!["n0".into()], false);
+        rec.set_ltl(vec![twice]);
+        let text = br#"{"ready":1}"#;
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&((28 + text.len()) as u32).to_le_bytes());
+        raw.extend_from_slice(&10u16.to_le_bytes());
+        raw.extend_from_slice(&0u16.to_le_bytes());
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&10u32.to_le_bytes());
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&4_950u64.to_le_bytes());
+        raw.extend_from_slice(text);
+        let event = Event::decode(1, &raw).unwrap();
+        rec.note_slice_time(0, 5_100);
+        rec.trace_event(0, 1, 4_950, &event);
+        rec.record_event(0, 1, &raw);
+        rec.note_clock(6_000);
+        assert_eq!(rec.signals.len(), 1);
+        assert_eq!(rec.sim_events.latest_seq(), 1);
+        rec.sim_events.park_waiter(crate::guest_ltl::ParkedEventWaiter {
+            barrier_name: "w".into(),
+            node: 0,
+            asked_ns: 0,
+            since_seq: 0,
+            wait_until_ns: None,
+            max_events: 9,
+        });
+        let page = rec.sim_events.drain_ready_waiters(6_000).remove(0).body;
+        assert_eq!(page["events"][0]["cluster_ns"], 4_950);
+        let res = rec.ltl.as_mut().unwrap().finalize(6_000, false);
+        assert_eq!(res[0].status, falsim_trace::ltl::LtlPropertyStatus::Fail);
+    }
+
+    #[test]
+    fn saved_session_state_keeps_the_guest_feed_and_rejects_damage() {
+        let legacy = test_encode_saved_session_state(1, "[]");
+        let (state, feed) = decode_session_state(&legacy).expect("legacy state");
+        assert_eq!(feed.sim_events.latest_seq(), 0);
+
+        let mut sim_events = crate::guest_ltl::SimEventLog::default();
+        sim_events.note_clock(2);
+        for i in 0..3u64 {
+            sim_events.push_observation(i, "n0".into(), Some(i), "k".into(), i.into());
+        }
+        sim_events.park_waiter(crate::guest_ltl::ParkedEventWaiter {
+            barrier_name: "feed".into(),
+            node: 0,
+            asked_ns: 2,
+            since_seq: 3,
+            wait_until_ns: Some(500),
+            max_events: 10,
+        });
+        let mut guest_ltl = crate::guest_ltl::GuestLtlTracker::default();
+        let register = serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] });
+        guest_ltl
+            .handle_action(0, 2, &sim_events, &register)
+            .unwrap();
+
+        let bytes = encode_session_state(&state, &sim_events, &guest_ltl).unwrap();
+        let (_, mut feed) = decode_session_state(&bytes).expect("state with feed");
+        assert_eq!(feed.sim_events.latest_seq(), 3);
+        assert_eq!(feed.sim_events.next_wake_ns(), Some(500));
+        let results = feed
+            .guest_ltl
+            .finalize(900, false, false, &feed.sim_events, &["n0".into()]);
+        assert_eq!(results[0].id, "driver_liveness");
+
+        // A build without the feed refuses it instead of dropping it.
+        assert!(
+            crate::cluster::bincode_deserialize_exact::<SavedSessionState>(&bytes).is_err()
+        );
+        for len in 0..bytes.len() {
+            assert!(decode_session_state(&bytes[..len]).is_err(), "cut at {len}");
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(decode_session_state(&trailing).is_err());
+    }
+
+    #[test]
+    fn restore_and_gc_both_read_and_reject_the_saved_guest_feed() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let dir = tmp.path();
+        let path = cluster_db_path(dir);
+        let mut db = SessionDb::create(&path, "fork_tree")?;
+        db.write_cluster_manifest(&test_cluster_manifest(&["n0"]))?;
+        let snapshot = sample_snapshot(vec![sample_node_kf(None)]);
+        let keyframe = encode_keyframe(&snapshot.keyframes[0])?;
+        let (state, _) = decode_session_state(&test_encode_saved_session_state(1, "[]"))?;
+        let save = |db: &mut SessionDb, node: usize| {
+            let mut guest_ltl = crate::guest_ltl::GuestLtlTracker::default();
+            let register =
+                serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] });
+            let mut sim_events = crate::guest_ltl::SimEventLog::default();
+            guest_ltl
+                .handle_action(node, 2, &sim_events, &register)
+                .unwrap();
+            sim_events.note_clock(1);
+            sim_events.push_observation(1, "n0".into(), None, "k".into(), 1.into());
+            let payload = encode_session_state(&state, &sim_events, &guest_ltl)?;
+            db.snapshot_transaction(|writer| {
+                writer.write_fork_snapshot(
+                    ForkSnapshot {
+                        kind: SNAPSHOT_KIND_SAVED,
+                        cache: None,
+                        parent_id: None,
+                        label: None,
+                        ns: 10,
+                        step: 1,
+                        payload: &payload,
+                    },
+                    &[(10, 1, keyframe.clone())],
+                    &[],
+                    &[vec![]],
+                )
+            })
+        };
+        let good = save(&mut db, 0)?;
+        let mut restored = decode_tree_snapshot(dir, good)?;
+        assert_eq!(restored.sim_events.latest_seq(), 1);
+        let results =
+            restored
+                .guest_ltl
+                .finalize(900, false, false, &restored.sim_events, &["n0".into()]);
+        assert_eq!(results[0].id, "driver_liveness");
+        crate::cluster::scan_cluster_dir_assets(dir)?;
+
+        // The manifest has one node, so a monitor on node 7 is damage.
+        let bad = save(&mut db, 7)?;
+        assert!(decode_tree_snapshot(dir, bad).is_err());
+        assert!(crate::cluster::scan_cluster_dir_assets(dir).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn saved_snapshot_accepts_v17_with_or_without_feed_and_rejects_retired_v16() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let snapshot = sample_snapshot(vec![sample_node_kf(None)]);
+        let v17_kf = encode_keyframe(&snapshot.keyframes[0])?;
+        assert_eq!(u32::from_le_bytes(v17_kf[8..12].try_into().unwrap()), 17);
+        let mut retired_v16_kf = v17_kf.clone();
+        retired_v16_kf[8..12].copy_from_slice(&16u32.to_le_bytes());
+        let legacy_state = test_encode_saved_session_state(1, "[]");
+        let (state, _) = decode_session_state(&legacy_state)?;
+        let mut sim_events = crate::guest_ltl::SimEventLog::default();
+        sim_events.note_clock(1);
+        sim_events.push_observation(1, "n0".into(), None, "k".into(), 1.into());
+        let mut guest_ltl = crate::guest_ltl::GuestLtlTracker::default();
+        guest_ltl
+            .handle_action(
+                0,
+                2,
+                &sim_events,
+                &serde_json::json!({ "action": "register", "properties": [{ "id": "p" }] }),
+            )
+            .unwrap();
+        let feed_state = encode_session_state(&state, &sim_events, &guest_ltl)?;
+
+        let write_exported =
+            |name: &str, session_payload: &[u8], kf_bytes: &[u8]| -> Result<PathBuf> {
+                let snap_path = tmp.path().join(name);
+                let mut db = SessionDb::create(&snap_path, "snapshot")?;
+                db.write_cluster_manifest(&test_cluster_manifest(&["n0"]))?;
+                db.write_net_events(SNAPSHOT_STREAM_RUN_ID, &[])?;
+                db.write_node_traces(SNAPSHOT_STREAM_RUN_ID, &[Vec::new()])?;
+                let kf_id = db.insert_snapshot(
+                    None,
+                    None,
+                    SNAPSHOT_KIND_KEYFRAME,
+                    None,
+                    10,
+                    1,
+                    kf_bytes,
+                )?;
+                db.insert_snapshot(
+                    Some(kf_id),
+                    None,
+                    SNAPSHOT_KIND_SAVED,
+                    Some("snap-1"),
+                    10,
+                    1,
+                    session_payload,
+                )?;
+                db.seal_single_file()?;
+                Ok(snap_path)
+            };
+
+        // Both v17 with guest feed (merged #102+#109) and v17 without feed
+        // (#109-only) restore cleanly and pass GC inspection.
+        let with_feed = write_exported("v17-with-feed.db", &feed_state, &v17_kf)?;
+        let (validated, _, _) = parse_and_validate_saved_snapshot_sqlite(&with_feed, false)?;
+        assert_eq!(validated.sim_events.latest_seq(), 1);
+        decode_saved_snapshot_file_live_assets(&with_feed)?;
+
+        let without_feed = write_exported("v17-without-feed.db", &legacy_state, &v17_kf)?;
+        let (validated_legacy, _, _) =
+            parse_and_validate_saved_snapshot_sqlite(&without_feed, false)?;
+        assert_eq!(validated_legacy.sim_events.latest_seq(), 0);
+        decode_saved_snapshot_file_live_assets(&without_feed)?;
+
+        // Pre-#109 retired keyframe layout (v16) must be refused by both
+        // restore and GC, whether or not the session state carries the #102
+        // guest-feed prefix byte.
+        for (name, payload) in [
+            ("v16-without-feed.db", legacy_state.as_slice()),
+            ("v16-with-feed.db", feed_state.as_slice()),
+        ] {
+            let retired = write_exported(name, payload, &retired_v16_kf)?;
+            let restore_err = format!(
+                "{:#}",
+                parse_and_validate_saved_snapshot_sqlite(&retired, false)
+                    .err()
+                    .expect("retired v16 snapshot must fail restore")
+            );
+            assert!(
+                restore_err.contains("cluster keyframe version 16 is not supported (expected 17)"),
+                "{name}: {restore_err}"
+            );
+            let gc_err = format!(
+                "{:#}",
+                decode_saved_snapshot_file_live_assets(&retired)
+                    .expect_err("retired v16 snapshot must fail GC")
+            );
+            assert!(
+                gc_err.contains("cluster keyframe version 16 is not supported (expected 17)"),
+                "{name}: {gc_err}"
+            );
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn session_recorder_and_cluster_run_evaluate_ltl_match() {
+        use falsim_trace::cluster::{
+            CLUSTER_MANIFEST_VERSION, ClusterManifest, ClusterNodeManifest, ClusterVerdict,
+        };
+        use falsim_trace::ltl::{
+            LtlProperty, LtlPropertyStatus, SnapshotView, always, eventually_within, named, next,
+            pure, thunk,
+        };
+        use falsim_trace::machine::{ClockSource, CpuModel, Extras, Preemption};
+        use falsim_trace::manifest::{RunId, Spec};
+        use falsim_trace::schedule::StallMax;
+
+        // Wire record format: 20-byte guest header + 8-byte ns stamp + payload.
+        let make_mark = |ns: u64, text: &str| {
+            let payload = text.as_bytes();
+            let total_len = (20 + 8 + payload.len()) as u32;
+            let mut raw = Vec::with_capacity(total_len as usize);
+            raw.extend_from_slice(&total_len.to_le_bytes());
+            raw.extend_from_slice(&10u16.to_le_bytes()); // Mark
+            raw.extend_from_slice(&0u16.to_le_bytes());
+            raw.extend_from_slice(&10u32.to_le_bytes());
+            raw.extend_from_slice(&10u32.to_le_bytes());
+            raw.extend_from_slice(&0u32.to_le_bytes());
+            raw.extend_from_slice(&ns.to_le_bytes());
+            raw.extend_from_slice(payload);
+            raw
+        };
+
+        let props = || {
+            vec![
+                LtlProperty::new(
+                    "partition_heals",
+                    always(|s: &SnapshotView<'_>| {
+                        named("net_partition", s.net_partition()).implies(eventually_within(
+                            Duration::from_millis(400),
+                            thunk("net_heal", |s: &SnapshotView<'_>| s.net_heal()),
+                        ))
+                    }),
+                ),
+                LtlProperty::new(
+                    "term_monotonic",
+                    always(|s: &SnapshotView<'_>| {
+                        if let Some(term) = s.obs_i64("store", "term") {
+                            next(move |s: &SnapshotView<'_>| {
+                                named(
+                                    format!("term >= {term}"),
+                                    s.obs_i64("store", "term").is_none_or(|t| t >= term),
+                                )
+                            })
+                        } else {
+                            pure(true)
+                        }
+                    }),
+                ),
+            ]
+        };
+
+        let mut rec = SessionRecorder::new(vec!["store".into()], false);
+        rec.set_ltl(props());
+        assert!(!rec.stop());
+
+        let r1 = make_mark(100_000_000, r#"{"falsim_obs":{"term":3}}"#);
+        rec.note_slice_time(0, 100_000_000);
+        rec.record_event(0, 10, &r1);
+        rec.record_net(&NetEvent::Partition {
+            ns: 200_000_000,
+            blocked_pairs: 1,
+            asymmetric: false,
+        });
+        rec.record_net(&NetEvent::Heal { ns: 400_000_000 });
+        assert!(!rec.stop());
+
+        // Non-monotonic term drop triggers fail-fast stop on the live recorder.
+        let r2 = make_mark(500_000_000, r#"{"falsim_obs":{"term":2}}"#);
+        rec.note_slice_time(0, 500_000_000);
+        rec.record_event(0, 20, &r2);
+        // Applied once every node has passed it.
+        assert!(!rec.stop());
+        rec.note_clock(500_000_001);
+        assert!(rec.stop());
+
+        let online = rec.ltl.as_mut().unwrap().finalize(500_000_000, false);
+        assert_eq!(online[0].status, LtlPropertyStatus::Pass);
+        assert_eq!(online[1].status, LtlPropertyStatus::Fail);
+        assert_eq!(online[1].violations[0].violation_ns, 500_000_000);
+
+        // Persist the recorded streams into `falsim.sqlite` and verify offline
+        // `ClusterRun::evaluate_ltl` matches the live streaming result exactly.
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let run_id = RunId::parse("0123456789abcdef").expect("valid run id");
+        let dummy_spec = Spec {
+            kernel: PathBuf::from("vmlinux"),
+            initrd: PathBuf::from("initrd"),
+            kernel_debug: None,
+            image: None,
+            image_hash: None,
+            layers: Vec::new(),
+            mem_mib: 64,
+            cores: 1,
+            seed: 1,
+            epoch: 0,
+            quantum: 0,
+            schedule: 1,
+            schedule_from: 0,
+            schedule_until: 0,
+            stall_max: StallMax::default(),
+            inherited_schedules: Vec::new(),
+            reseeds: Vec::new(),
+            cpu: CpuModel::Host,
+            clock: ClockSource::Exits,
+            preemption: Preemption::default(),
+            extras: Extras::default(),
+            virtio_devices: false,
+            cmdline: String::new(),
+            job: falsim_init::Job {
+                program: None,
+                argv: vec!["/bin/true".into()],
+                env: Vec::new(),
+                cwd: "/".into(),
+                uid: 0,
+                gid: 0,
+                hostname: "store".into(),
+                root: falsim_init::Root::Initramfs,
+                files: Vec::new(),
+                sources: None,
+                outputs: Vec::new(),
+                output: falsim_init::Output::Plain,
+                sandbox: falsim_init::Sandbox::default(),
+                layers: 0,
+                boot: None,
+                net: None,
+                disk_mount: None,
+                root_blk: false,
+                ebpf: Vec::new(),
+            },
+            ebpf_objects: Vec::new(),
+        };
+        let manifest = ClusterManifest {
+            source_inputs_omitted: false,
+            version: CLUSTER_MANIFEST_VERSION,
+            id: run_id,
+            name: "ltl-offline-parity".into(),
+            created: 1,
+            spec_source: "{}".into(),
+            seed: 1,
+            schedule: 1,
+            fault_window_from_ns: 0,
+            fault_window_until_ns: 0,
+            epoch: 0,
+            cpu: CpuModel::Host,
+            clock: ClockSource::Exits,
+            stop_when: "all".into(),
+            max_virtual_ns: None,
+            stop_at_step: None,
+            slice_ns: 50_000,
+            network_json: serde_json::json!({}),
+            nodes: vec![ClusterNodeManifest {
+                source_inputs: None,
+                oci_digest: None,
+                command: None,
+                name: "store".into(),
+                ip: "10.0.0.1".into(),
+                mac: [0x02, 0, 0, 0, 0, 1],
+                role: "service".into(),
+                zone: None,
+                rack: None,
+                dc: None,
+                clock_skew_ns: 0,
+                clock_drift_ppm: 0,
+                display: false,
+                display_width: None,
+                display_height: None,
+                disk_mib: None,
+                disk_image: None,
+                disk_image_hash: None,
+                disk_mount: None,
+                nested_kvm: false,
+                x86_nested_kvm: false,
+                x86_nested_phys_bits: None,
+                coverage: false,
+                virtio_devices: false,
+                virtio_devices_v2: false,
+                fast_cluster_exits: false,
+                virtio_fast_path: false,
+                fast_restart: false,
+                root_blk: false,
+                spec: dummy_spec,
+            }],
+            parent: None,
+            outcome: None,
+            verdict: ClusterVerdict::Passed,
+            trace_hash: None,
+            probes: BTreeMap::new(),
+            buggify_sites: BTreeMap::new(),
+            explore_branch: None,
+            recorded_by: "test".into(),
+        };
+        let mut db = SessionDb::create(&cluster_db_path(tmp.path()), "cluster").expect("create db");
+        db.write_run_recording(
+            &manifest,
+            None,
+            &[],
+            &rec.net_events,
+            &rec.node_records,
+            true,
+        )
+        .expect("write recording");
+        drop(db);
+
+        let mut cluster_run = ClusterRun::open(tmp.path()).expect("open cluster run");
+        let offline = cluster_run
+            .evaluate_ltl(props(), true)
+            .expect("evaluate ltl offline");
+        assert_eq!(offline, online);
+
+        // A node on its own clock has no known order against the others.
+        cluster_run.manifest.nodes[0].clock_drift_ppm = 5;
+        let err = cluster_run.evaluate_ltl(props(), true).unwrap_err();
+        assert!(err.to_string().contains("did not follow cluster time"), "{err}");
     }
 }

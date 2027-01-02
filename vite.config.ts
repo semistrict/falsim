@@ -46,11 +46,16 @@ export default defineConfig({
       "**/*.py",
       "**/*.sh",
       "examples/scroll-jank/*.js",
+      "examples/todomvc-bombadil/app/**",
     ],
     sortPackageJson: {},
   },
   lint: {
-    ignorePatterns: [...IGNORE_PATTERNS, "examples/scroll-jank/*.js"],
+    ignorePatterns: [
+      ...IGNORE_PATTERNS,
+      "examples/scroll-jank/*.js",
+      "examples/todomvc-bombadil/app/**",
+    ],
     plugins: ["eslint", "oxc", "unicorn", "typescript"],
     // A rule is an error or it is off: warnings fail nothing, so nobody fixes them.
     categories: {

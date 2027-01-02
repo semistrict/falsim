@@ -687,6 +687,33 @@ describe("in-guest http://falsim control-plane client", () => {
     }
   });
 
+  test("GuestSimClient reads the event feed and reports temporal properties", async () => {
+    const calls: unknown[] = [];
+    class RecordingClient extends GuestSimClient {
+      override call<T>(
+        op: string,
+        payload: Record<string, unknown> = {},
+        opts: { timeoutMs?: number | null } = {},
+      ): Promise<T> {
+        calls.push([op, payload, opts.timeoutMs]);
+        return Promise.resolve({ ok: true } as T);
+      }
+    }
+    const client = new RecordingClient();
+    await client.feed();
+    await client.feed({ sinceSeq: 4, waitUntilNs: 90_000_000_000, maxEvents: 2 });
+    await client.observe("commit", undefined);
+    await client.observe("commit", 7, { node: "db", id: "c1" });
+    await client.ltl({ action: "register", properties: [{ id: "p" }] });
+    assert.deepEqual(calls, [
+      ["feed", { since_seq: 0 }, 30_000],
+      ["feed", { since_seq: 4, wait_until_ns: 90_000_000_000, max_events: 2 }, null],
+      ["observe", { key: "commit", value: null }, undefined],
+      ["observe", { key: "commit", value: 7, node: "db", id: "c1" }, undefined],
+      ["ltl", { action: "register", properties: [{ id: "p" }] }, undefined],
+    ]);
+  });
+
   test("GuestSimClient fails closed on truncated Content-Length, malformed chunk sizes, trailers, and bad PIDs", async () => {
     const net = await import("node:net");
     const responses = [

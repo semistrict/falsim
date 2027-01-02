@@ -70,7 +70,7 @@ use falsim_trace::cluster::RUST_OPERATIONS_BARRIER;
 pub use operations::Operation;
 pub(crate) use operations::matches_warm_signal;
 
-const FRAME_MAGIC: [u8; 4] = *b"FA10";
+const FRAME_MAGIC: [u8; 4] = *b"FA11";
 const WORKER_ACTIVE_ENV: &str = "FALSIM_EXPLORE_WORKER_ACTIVE";
 
 /// An immediate cluster fault applied at a [`LineageStep`]'s branch moment.
@@ -2752,6 +2752,62 @@ impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
             since_seq,
         )
     }
+
+    fn sim_feed_poll(
+        &mut self,
+        sig: &falsim_vmm::control::ControlSignal,
+        since_seq: u64,
+        wait_until_ns: Option<u64>,
+        max_events: usize,
+    ) {
+        self.observer
+            .sim_feed_poll(sig, since_seq, wait_until_ns, max_events);
+    }
+
+    fn sim_observe(
+        &mut self,
+        sig: &falsim_vmm::control::ControlSignal,
+        node: Option<&str>,
+        key: String,
+        value: serde_json::Value,
+        id: Option<String>,
+    ) -> Result<()> {
+        let idx = match node {
+            Some(name) => self.resolve_node(name)?,
+            None => sig.node,
+        };
+        let node_name = self
+            .node_names
+            .get(idx)
+            .cloned()
+            .unwrap_or_else(|| format!("node{idx}"));
+        let step = self
+            .cluster
+            .current_outcome(ClusterStop::Paused)
+            .nodes
+            .get(idx)
+            .map(|n| n.steps);
+        self.observer.sim_observe(crate::guest_ltl::Observation {
+            barrier_name: sig.name.clone(),
+            src_node: sig.node,
+            node: node_name,
+            asked_ns: sig.ns,
+            step,
+            key,
+            value,
+            id,
+        });
+        Ok(())
+    }
+
+    fn sim_ltl(
+        &mut self,
+        src_node: usize,
+        body: &serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        self.observer
+            .sim_ltl(src_node, self.cluster.cluster_ns(), body)
+    }
 }
 
 /// Services all pending `http://falsim/sim/<op>` guest control calls and
@@ -2799,6 +2855,7 @@ fn service_warm_guest_control(
                 observer.node_slice_ns(),
                 &observer.interventions,
                 observer.pending_guest_control.iter().skip(1).cloned(),
+                observer.monitors(),
             );
             let response = observer.audits.run(
                 cluster,
@@ -2840,6 +2897,11 @@ fn service_warm_guest_control(
             if let Some(error) = target.control.error.take() {
                 return Err(error);
             }
+            let Some(response) = response else {
+                // Feed and observe requests are answered from the feed below.
+                observer.pending_guest_control.pop_front();
+                continue;
+            };
             response
         };
         if observer.audits.interrupted.is_some() || deadline_expired(audit_deadline) {
@@ -2854,6 +2916,19 @@ fn service_warm_guest_control(
         };
         cluster.apply_fault_now(&release, observer)?;
         observer.pending_guest_control.pop_front();
+    }
+    let ready_waiters = observer.drain_ready_event_waiters(cluster.cluster_ns());
+    for waiter in ready_waiters {
+        serviced = true;
+        let body = serde_json::to_vec(&waiter.body).unwrap_or_else(|_| b"{}".to_vec());
+        let release = FaultKind::ControlRelease {
+            name: waiter.barrier_name,
+            node: Some(waiter.node),
+            status: 200,
+            content_type: Some("application/json".into()),
+            body,
+        };
+        cluster.apply_fault_now(&release, observer)?;
     }
     let pending_forks = observer.drain_pending_guest_fork();
     if !pending_forks.is_empty() {
@@ -2910,7 +2985,7 @@ fn drive_warm(
             out.stop = ClusterStop::TimedOut;
             return Ok(out);
         }
-        if observer.signal_matched() {
+        if observer.signal_matched() || observer.should_stop_ltl_fail_fast() {
             return Ok(out);
         }
         if out.stop != ClusterStop::Paused {
@@ -2971,7 +3046,7 @@ fn run_sampled(
             deadline,
             Some((trial, sampler)),
         )?;
-        if out.stop != ClusterStop::Paused {
+        if out.stop != ClusterStop::Paused || observer.should_stop_ltl_fail_fast() {
             return Ok(out);
         }
         if sample_ns.is_some() {
@@ -3689,8 +3764,12 @@ impl WarmCluster {
             );
         }
         // A campaign cutoff can interrupt a healthy operation. Report
-        // outstanding gates separately from reproducible guest failures.
-        if !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut) {
+        // outstanding gates separately from reproducible guest failures. A
+        // fail-fast violation also stops the run before its driver can resolve
+        // what it armed, and is the failure to report.
+        if !(bounded_by_budget && outcome.stop == ClusterStop::TimedOut)
+            && !observer.should_stop_ltl_fail_fast()
+        {
             observer.interventions.check(&mut failure_reasons);
         }
         observer.audits.check(&mut failure_reasons);
@@ -3706,6 +3785,41 @@ impl WarmCluster {
         }
         trial.observed.interrupted_audit = observer.audits.interrupted.take();
         trial.observed.audits = std::mem::take(&mut observer.audits.calls);
+        let budget_cutoff = matches!(
+            outcome.stop,
+            ClusterStop::MaxVirtualTime | ClusterStop::TimedOut
+        );
+        let ltl_results = observer.finalize_ltl_with_cutoff(outcome.cluster_ns, budget_cutoff);
+        for res in &ltl_results {
+            let entry = observer
+                .properties
+                .entry(res.id.clone())
+                .or_insert(PropertyBranchObs {
+                    kind: falsim_trace::sdk::PropertyKind::Ltl,
+                    must_hit: res.has_implication && res.require_antecedent,
+                    registered: true,
+                    hits: 0,
+                    true_hits: 0,
+                    false_hits: 0,
+                    inconclusive_hits: 0,
+                });
+            // Hits always mean antecedent hits. A branch whose formula never
+            // produced the implication must not make up for one that did.
+            entry.hits = entry.hits.saturating_add(res.antecedent_hits);
+            if res.status == falsim_trace::ltl::LtlPropertyStatus::Pass {
+                entry.true_hits = entry.true_hits.saturating_add(1);
+            } else if res.status == falsim_trace::ltl::LtlPropertyStatus::Inconclusive {
+                entry.inconclusive_hits = entry.inconclusive_hits.saturating_add(1);
+            }
+            if !res.violations.is_empty() {
+                entry.false_hits = entry.false_hits.saturating_add(res.violations.len() as u64);
+                for v in &res.violations {
+                    failure_reasons.push(v.to_string());
+                }
+            }
+        }
+        let ltl_obligations = observer.drain_ltl_obligations();
+        let ltl_triggers = observer.drain_ltl_triggers();
         let trace = match capture_trace_from_ns {
             Some(_) => Some(build_run_trace(
                 &mut self.cluster,
@@ -3743,6 +3857,27 @@ impl WarmCluster {
         coverage
             .properties
             .extend(observer.properties.iter().map(|(k, v)| (k.clone(), v.clone())));
+        for ob in ltl_obligations {
+            coverage.features.push((
+                Feature {
+                    node: 0,
+                    point: Point::LtlObligation {
+                        property_hash: ob.property_hash,
+                        obligation_hash: ob.obligation_hash,
+                    },
+                    bucket: 1,
+                },
+                ob.at_ns,
+            ));
+        }
+        for trig in ltl_triggers {
+            let mut h = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash("ltl_trigger", &mut h);
+            std::hash::Hash::hash(&trig.property_id, &mut h);
+            std::hash::Hash::hash(&trig.scenario, &mut h);
+            let probe_hash = std::hash::Hasher::finish(&h);
+            coverage.trigger_hits.push((0, probe_hash, 1, trig.at_ns));
+        }
         if let Some(t) = t_finish {
             falsim_vmm::profile_stats::add(
                 &falsim_vmm::profile_stats::STATS.finish_ns,
@@ -3831,6 +3966,10 @@ struct WarmRootMeta {
     sched_fuzz_events: u64,
     #[serde(default)]
     signals: Vec<falsim_vmm::control::ControlSignal>,
+    #[serde(default)]
+    sim_events: crate::guest_ltl::SimEventLog,
+    #[serde(default)]
+    guest_ltl: crate::guest_ltl::GuestLtlTracker,
 }
 
 /// Envelope for the observer column, verifying that observer metadata was not
@@ -4293,6 +4432,8 @@ fn save_warm_root(
         edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
         sched_fuzz_events: cluster.total_sched_fuzz_events().unwrap_or(0),
         signals: root_observer.signals().to_vec(),
+        sim_events: root_observer.sim_events_snapshot(),
+        guest_ltl: root_observer.guest_ltl_snapshot(),
     };
     warm_cache::publish(dir, cache_key, &WarmRootEnvelope::seal(&meta)?, &keyframe)
 }
@@ -4502,7 +4643,7 @@ fn load_warm_root(
     // while publishing `meta.sched_fuzz_events` so the campaign total keeps
     // pre-crash warm-up perturbations identical to a cold boot.
     let root_sched_fuzz_baseline = cluster.total_sched_fuzz_events().unwrap_or(0);
-    let root_observer = InMemoryJudgeObserver::from_warm_root(
+    let mut root_observer = InMemoryJudgeObserver::from_warm_root(
         meta.statuses,
         meta.failed_assertions,
         meta.lifecycle_resets,
@@ -4511,6 +4652,8 @@ fn load_warm_root(
         meta.properties,
         meta.signals,
     );
+    root_observer.set_node_names(node_meta.iter().map(|(n, _)| n.clone()).collect());
+    root_observer.restore_guest_ltl_state(meta.sim_events, meta.guest_ltl, meta.root_ns);
     let boot_ms = boot_started.elapsed().as_millis() as u64;
     if falsim_vmm::profile_stats::enabled() {
         eprintln!(
@@ -4551,9 +4694,18 @@ fn load_warm_root(
 
 impl WarmCluster {
     /// Boots a cluster up to `root_until_ns` (or restores from `warm_root`),
-    /// recording warm-up assertions and exit marks in `root_observer`,
-    /// optionally publishing the warm root to `save_warm_root_target`, and takes
-    /// the shared in-RAM root checkpoint (#1365).
+    /// recording warm-up assertions, exit marks, and optional in-process native
+    /// Rust LTL properties in `root_observer`, optionally publishing the warm
+    /// root to `save_warm_root_target`, and takes the shared in-RAM root
+    /// checkpoint (#1365).
+    ///
+    /// Out-of-process `_explore-worker` IPC does not serialize Rust closures;
+    /// callers pass `ltl` directly when running in-process on `WarmCluster`,
+    /// `ClusterSession`, or offline via `ClusterRun::evaluate_ltl`.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "warm boot accepts cluster config, signal, coverage mask, warm cache, and LTL properties"
+    )]
     fn boot(
         mut config: ClusterConfig,
         root_until_ns: u64,
@@ -4562,6 +4714,7 @@ impl WarmCluster {
         edge_node_mask: Vec<bool>,
         warm_root: Option<(&Path, &str)>,
         save_warm_root_target: Option<(&Path, &str)>,
+        ltl: Vec<falsim_trace::ltl::LtlProperty>,
     ) -> Result<(WarmCluster, u64)> {
         if let Some((dir, expected_key)) = warm_root {
             return load_warm_root(config, dir, expected_key, edge_buckets, edge_node_mask)
@@ -4581,6 +4734,7 @@ impl WarmCluster {
         // once the warm root is reached.
         let mut cluster = Cluster::boot(config, DirtyLog::Off)?;
         let mut root_observer = InMemoryJudgeObserver::new(node_meta.len());
+        root_observer.set_ltl(node_names.clone(), ltl);
         if let Some(sig) = warm_until_signal {
             root_observer.set_stop_on_signal(Some(sig.to_string()));
             let cap = (root_until_ns > 0).then_some(root_until_ns);
@@ -4778,6 +4932,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 edge_node_mask,
                 None,
                 save_ref,
+                Vec::new(),
             )
             .map_err(WarmRootLoadError::Runtime)
         }
@@ -5417,9 +5572,13 @@ pub struct PropertySummary {
     pub hits: u64,
     pub true_hits: u64,
     pub false_hits: u64,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub inconclusive_hits: u64,
     pub branches_hit: usize,
     pub branches_true: usize,
     pub branches_false: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub branches_inconclusive: usize,
 }
 
 /// Returns human-readable descriptions of every campaign-level property whose
@@ -5447,6 +5606,9 @@ fn compute_unmet_properties(properties: &BTreeMap<String, PropertySummary>) -> V
             }
             falsim_trace::sdk::PropertyKind::Always => {
                 unmet.push(format!("always \"{id}\" was never reached (0 hits)"));
+            }
+            falsim_trace::sdk::PropertyKind::Ltl => {
+                unmet.push(format!("ltl \"{id}\" was vacuous (antecedent never fired)"));
             }
             falsim_trace::sdk::PropertyKind::AlwaysOrUnreachable
             | falsim_trace::sdk::PropertyKind::Unreachable => {}
@@ -5647,6 +5809,14 @@ fn hash_point_u64(node: u16, point: Point) -> u64 {
             h.update(&[slot]);
             h.update(&value.to_le_bytes());
             h.update(&peer_value.to_le_bytes());
+        }
+        Point::LtlObligation {
+            property_hash,
+            obligation_hash,
+        } => {
+            h.update(&[5u8]);
+            h.update(&property_hash.to_le_bytes());
+            h.update(&obligation_hash.to_le_bytes());
         }
     }
     let out = h.finalize();
@@ -6383,7 +6553,9 @@ impl PointTier {
     #[inline]
     fn of(point: Point) -> Self {
         match point {
-            Point::State { .. } | Point::CrossNodeState { .. } => Self::State,
+            Point::State { .. }
+            | Point::CrossNodeState { .. }
+            | Point::LtlObligation { .. } => Self::State,
             Point::Probe(_) => Self::Probe,
             Point::Syscall { .. } => Self::Syscall,
             Point::Edge { .. } => Self::Edge,
@@ -7873,9 +8045,12 @@ impl<'a> Search<'a> {
                         let p_hat = (hits + 0.5) / (completed as f64 + 1.0);
                         (0.01, (1.0 / p_hat).sqrt())
                     };
-                    // Prioritize simultaneous cross-node state combinations over
-                    // single-node semantic state values.
-                    let state_boost = if matches!(f.point, Point::CrossNodeState { .. }) {
+                    // Prioritize simultaneous cross-node state combinations and
+                    // newly opened LTL recovery/liveness obligation windows.
+                    let state_boost = if matches!(
+                        f.point,
+                        Point::CrossNodeState { .. } | Point::LtlObligation { .. }
+                    ) {
                         2.0
                     } else {
                         1.0
@@ -8654,6 +8829,18 @@ impl<'a> Search<'a> {
         }
     }
 
+    /// Keeps the temporal properties that a branch discarded at the campaign
+    /// cutoff had left open. Unless another branch decides them, the campaign
+    /// has not checked them and must not pass.
+    fn note_undecided(&mut self, props: &[(String, PropertyBranchObs)]) {
+        let undecided: Vec<_> = props
+            .iter()
+            .filter(|(_, p)| p.inconclusive_hits > 0)
+            .cloned()
+            .collect();
+        self.merge_properties(&undecided, true);
+    }
+
     fn merge_properties(&mut self, props: &[(String, PropertyBranchObs)], count_branch: bool) {
         for (id, prop) in props {
             let entry = self
@@ -8666,9 +8853,11 @@ impl<'a> Search<'a> {
                     hits: 0,
                     true_hits: 0,
                     false_hits: 0,
+                    inconclusive_hits: 0,
                     branches_hit: 0,
                     branches_true: 0,
                     branches_false: 0,
+                    branches_inconclusive: 0,
                 });
             if prop.must_hit {
                 entry.must_hit = true;
@@ -8682,6 +8871,9 @@ impl<'a> Search<'a> {
             entry.hits = entry.hits.saturating_add(prop.hits);
             entry.true_hits = entry.true_hits.saturating_add(prop.true_hits);
             entry.false_hits = entry.false_hits.saturating_add(prop.false_hits);
+            entry.inconclusive_hits = entry
+                .inconclusive_hits
+                .saturating_add(prop.inconclusive_hits);
             if count_branch {
                 if prop.hits > 0 {
                     entry.branches_hit += 1;
@@ -8691,6 +8883,9 @@ impl<'a> Search<'a> {
                 }
                 if prop.false_hits > 0 {
                     entry.branches_false += 1;
+                }
+                if prop.inconclusive_hits > 0 {
+                    entry.branches_inconclusive += 1;
                 }
             }
         }
@@ -8977,7 +9172,9 @@ impl<'a> Search<'a> {
                 let count = self.organic_point_runs.entry(key).or_insert(0);
                 if *count == 0 {
                     match key.1 {
-                        Point::State { .. } | Point::CrossNodeState { .. } => {
+                        Point::State { .. }
+                        | Point::CrossNodeState { .. }
+                        | Point::LtlObligation { .. } => {
                             brand_new_state = true;
                             self.has_semantic_states = true;
                         }
@@ -9620,6 +9817,12 @@ impl<'a> Search<'a> {
                             "n{node}[{slot}]={value:#x} x n{peer_node}[{slot}]={peer_value:#x}"
                         ));
                     }
+                    Point::LtlObligation {
+                        property_hash,
+                        obligation_hash,
+                    } => {
+                        new_states.insert(format!("ltl:{property_hash:016x}#{obligation_hash:016x}"));
+                    }
                     Point::Edge { .. } => {}
                 }
             }
@@ -9928,6 +10131,10 @@ impl<'a> Search<'a> {
                 Point::CrossNodeState { .. } => {
                     cross_node_state_pairs += 1;
                     cross_node_state_pair_hashes.push(ph);
+                }
+                Point::LtlObligation { .. } => {
+                    state_features += 1;
+                    state_hashes.push(ph);
                 }
                 Point::Probe(_) | Point::Edge { .. } => {}
             }
@@ -10589,6 +10796,7 @@ impl ExplorePool {
                                     .cloned(),
                             );
                             if discard_budget_only_timeout(&mut r.outcome) {
+                                state.note_undecided(&r.coverage.properties);
                                 state.alternatives.observe(
                                     wid,
                                     &job.lineage,
@@ -11586,6 +11794,7 @@ pub fn replay_minimized_reproducer(
         Vec::new(),
         None,
         None,
+        Vec::new(),
     )?;
     if let Some(q) = quiesce_at_ns
         && warm.root_ns >= q
@@ -11646,6 +11855,7 @@ pub fn replay_minimized_reproducer_with_record(
         Vec::new(),
         None,
         None,
+        Vec::new(),
     )?;
     let actual_root_ns = warm.root_ns;
     if let Some(q) = quiesce_at_ns
@@ -12121,6 +12331,10 @@ fn canonicalize_failure_reason(reason: &str) -> String {
                 && let Some(end) = after_prefix.find("\" reached")
             {
                 &without_step[.."unreachable \"".len() + end + "\" reached".len()]
+            } else if let Some(after_prefix) = without_step.strip_prefix("ltl \"")
+                && let Some(end) = after_prefix.find(" failed")
+            {
+                &without_step[.."ltl \"".len() + end + " failed".len()]
             } else {
                 without_step
             }
@@ -13858,6 +14072,22 @@ pub struct ExploreReport {
 const NO_BRANCH_COMPLETED: &str = "no branch completed before exploration stopped";
 
 impl ExploreReport {
+    /// Temporal properties that no branch decided before it was cut off.
+    pub fn undecided_properties(&self) -> Vec<&str> {
+        self.ltl_properties(crate::scorecard::PropertyStatus::Inconclusive)
+    }
+
+    fn ltl_properties(&self, status: crate::scorecard::PropertyStatus) -> Vec<&str> {
+        self.properties
+            .iter()
+            .filter(|(_, p)| {
+                p.kind == falsim_trace::sdk::PropertyKind::Ltl
+                    && crate::scorecard::classify_property(p) == status
+            })
+            .map(|(id, _)| id.as_str())
+            .collect()
+    }
+
     // Local and merged results start without a verdict. An older bridge may
     // omit it too. Keep explicit failures even if newer details are absent.
     pub(crate) fn finalize_verdict(&mut self) {
@@ -13872,6 +14102,10 @@ impl ExploreReport {
             || !self.interrupted_audits.is_empty()
             || !self.interrupted_interventions.is_empty()
             || self.alternatives.iter().any(|a| !a.missing.is_empty())
+            || !self.undecided_properties().is_empty()
+            || !self
+                .ltl_properties(crate::scorecard::PropertyStatus::Fail)
+                .is_empty()
         {
             "failed"
         } else if self.errors > 0
@@ -15019,9 +15253,12 @@ pub fn merge_explore_reports(
                     cur.hits = cur.hits.saturating_add(p.hits);
                     cur.true_hits = cur.true_hits.saturating_add(p.true_hits);
                     cur.false_hits = cur.false_hits.saturating_add(p.false_hits);
+                    cur.inconclusive_hits = cur.inconclusive_hits.saturating_add(p.inconclusive_hits);
                     cur.branches_hit = cur.branches_hit.saturating_add(p.branches_hit);
                     cur.branches_true = cur.branches_true.saturating_add(p.branches_true);
                     cur.branches_false = cur.branches_false.saturating_add(p.branches_false);
+                    cur.branches_inconclusive =
+                        cur.branches_inconclusive.saturating_add(p.branches_inconclusive);
                 })
                 .or_insert_with(|| p.clone());
         }
@@ -15360,6 +15597,29 @@ fn discard_budget_only_timeout(outcome: &mut BranchOutcome) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_branch_discarded_at_the_cutoff_leaves_its_open_properties() {
+        let cfg = config(ExploreMode::Guided);
+        let mut search = Search::new(&cfg, 0, 1, 1);
+        let property = |kind, open: u64| PropertyBranchObs {
+            kind,
+            must_hit: true,
+            registered: true,
+            hits: 1,
+            true_hits: 0,
+            false_hits: 0,
+            inconclusive_hits: open,
+        };
+        use falsim_trace::sdk::PropertyKind::{Ltl, Sometimes};
+        search.note_undecided(&[
+            ("open".into(), property(Ltl, 1)),
+            ("seen".into(), property(Sometimes, 0)),
+        ]);
+        assert_eq!(search.properties.len(), 1);
+        let open = &search.properties["open"];
+        assert_eq!((open.inconclusive_hits, open.branches_inconclusive), (1, 1));
+    }
 
     #[test]
     fn read_frame_rejects_non_protocol_stdout() {
@@ -17417,6 +17677,7 @@ mod tests {
             Vec::new(),
             None,
             None,
+            Vec::new(),
         )
             .expect("warm boot");
         assert!(
@@ -19301,6 +19562,8 @@ mod tests {
             edge_pauses: 0,
             sched_fuzz_events: 0,
             signals: Vec::new(),
+            sim_events: crate::guest_ltl::SimEventLog::default(),
+            guest_ltl: crate::guest_ltl::GuestLtlTracker::default(),
         };
         let reset_entry = |meta: &WarmRootMeta, kf: &[u8]| {
             warm_cache::publish(&bad, &k_disk, &WarmRootEnvelope::seal(meta).unwrap(), kf).unwrap();
@@ -20320,6 +20583,7 @@ mod tests {
                         hits: 0,
                         true_hits: 0,
                         false_hits: 0,
+                        inconclusive_hits: 0,
                     },
                 ),
                 (
@@ -20331,6 +20595,7 @@ mod tests {
                         hits: 0,
                         true_hits: 0,
                         false_hits: 0,
+                        inconclusive_hits: 0,
                     },
                 ),
                 (
@@ -20342,6 +20607,7 @@ mod tests {
                         hits: 2,
                         true_hits: 0,
                         false_hits: 2,
+                        inconclusive_hits: 0,
                     },
                 ),
                 (
@@ -20353,6 +20619,7 @@ mod tests {
                         hits: 1,
                         true_hits: 0,
                         false_hits: 1,
+                        inconclusive_hits: 0,
                     },
                 ),
                 (
@@ -20364,6 +20631,7 @@ mod tests {
                         hits: 0,
                         true_hits: 0,
                         false_hits: 0,
+                        inconclusive_hits: 0,
                     },
                 ),
                 (
@@ -20375,6 +20643,7 @@ mod tests {
                         hits: 0,
                         true_hits: 0,
                         false_hits: 0,
+                        inconclusive_hits: 0,
                     },
                 ),
             ]),
@@ -20393,6 +20662,7 @@ mod tests {
                     hits: 1,
                     true_hits: 1,
                     false_hits: 0,
+                    inconclusive_hits: 0,
                 },
             )]),
         );
@@ -20929,9 +21199,11 @@ mod tests {
                         hits: 1,
                         true_hits: if shard_idx == 1 { 1 } else { 0 },
                         false_hits: if shard_idx == 0 { 1 } else { 0 },
+                        inconclusive_hits: 0,
                         branches_hit: 1,
                         branches_true: if shard_idx == 1 { 1 } else { 0 },
                         branches_false: if shard_idx == 0 { 1 } else { 0 },
+                        branches_inconclusive: 0,
                     },
                 )]),
                 unmet_properties: if shard_idx == 0 {
@@ -21016,6 +21288,41 @@ mod tests {
             remote.finalize_verdict();
             assert_eq!(remote.verdict, expected);
         }
+        // A property no branch decided is not checked. Another shard can
+        // decide it, and a violation always wins.
+        let ltl = |passes: u64, open: u64, violations: u64| {
+            let mut report = passing.clone();
+            report.verdict.clear();
+            let summary = PropertySummary {
+                kind: falsim_trace::sdk::PropertyKind::Ltl,
+                must_hit: true,
+                registered: true,
+                hits: 1,
+                true_hits: passes,
+                false_hits: violations,
+                inconclusive_hits: open,
+                branches_hit: 1,
+                branches_true: 0,
+                branches_false: 0,
+                branches_inconclusive: 0,
+            };
+            report.properties.insert("recovers".into(), summary);
+            report
+        };
+        for (input, expected) in [
+            (ltl(0, 1, 0), "failed"),
+            (ltl(1, 1, 0), "passed"),
+            (ltl(1, 0, 1), "failed"),
+        ] {
+            let mut report = input;
+            report.finalize_verdict();
+            assert_eq!(report.verdict, expected);
+        }
+        let mut open = ltl(0, 1, 0);
+        open.finalize_verdict();
+        assert_eq!(open.undecided_properties(), ["recovers"]);
+        let merged = merge_explore_reports(&[open, ltl(1, 0, 0)], &[], None, None, &[]).unwrap();
+        assert_eq!(merged.verdict, "passed");
         let mut partial = passing.clone();
         partial.passed -= 1;
         partial.finalize_verdict();

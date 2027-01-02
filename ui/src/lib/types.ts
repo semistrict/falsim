@@ -451,6 +451,8 @@ export interface PropertySummary {
   registered: boolean;
   hits: number;
   true_hits: number;
+  /** Branches cut off while a temporal property was still open. */
+  inconclusive_hits?: number;
   false_hits: number;
   branches_hit: number;
   branches_true: number;

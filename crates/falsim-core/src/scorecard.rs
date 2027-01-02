@@ -17,19 +17,23 @@ const SCORECARD_HTML_TEMPLATE: &str = include_str!("scorecard_template.html");
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum PropertyStatus {
     /// Property invariant was explicitly violated (`Always`/`AlwaysOrUnreachable`
-    /// evaluated false, or `Unreachable` was hit).
+    /// evaluated false, `Unreachable` was hit, or LTL violation confirmed).
     Fail = 0,
-    /// Property was never satisfied (`Sometimes`/`Reachable` never true, or
-    /// `Always` with `must_hit: true` never reached).
-    Unmet = 1,
+    /// Property was cut off by the exploration budget while a bounded temporal
+    /// obligation remained pending before its deadline.
+    Inconclusive = 1,
+    /// Property was never satisfied (`Sometimes`/`Reachable` never true,
+    /// `Always` with `must_hit: true` never reached, or vacuous LTL implication).
+    Unmet = 2,
     /// Property satisfied across all explored branches.
-    Pass = 2,
+    Pass = 3,
 }
 
 impl PropertyStatus {
     pub fn as_str(self) -> &'static str {
         match self {
             PropertyStatus::Fail => "FAIL",
+            PropertyStatus::Inconclusive => "INCON",
             PropertyStatus::Unmet => "UNMET",
             PropertyStatus::Pass => "PASS",
         }
@@ -38,6 +42,7 @@ impl PropertyStatus {
     fn css_class(self) -> &'static str {
         match self {
             PropertyStatus::Fail => "badge-fail",
+            PropertyStatus::Inconclusive => "badge-inconclusive",
             PropertyStatus::Unmet => "badge-unmet",
             PropertyStatus::Pass => "badge-pass",
         }
@@ -66,6 +71,18 @@ pub fn classify_property(p: &PropertySummary) -> PropertyStatus {
         }
         PropertyKind::Sometimes | PropertyKind::Reachable => {
             if p.true_hits == 0 {
+                PropertyStatus::Unmet
+            } else {
+                PropertyStatus::Pass
+            }
+        }
+        PropertyKind::Ltl => {
+            if p.false_hits > 0 {
+                PropertyStatus::Fail
+            } else if p.inconclusive_hits > 0 && p.true_hits == 0 {
+                PropertyStatus::Inconclusive
+            } else if p.must_hit && p.hits == 0 {
+                // Implication property whose antecedent never fired (vacuous).
                 PropertyStatus::Unmet
             } else {
                 PropertyStatus::Pass
@@ -143,6 +160,52 @@ pub fn format_property_scorecard(properties: &BTreeMap<String, PropertySummary>)
                     format!(
                         "{}/{} true ({}/{} branches)",
                         p.true_hits, p.hits, p.branches_true, p.branches_hit
+                    )
+                }
+            }
+            PropertyKind::Ltl => {
+                if p.false_hits > 0 {
+                    format!(
+                        "{} violation(s) across {} branch{}",
+                        p.false_hits,
+                        p.branches_false,
+                        if p.branches_false == 1 { "" } else { "es" }
+                    )
+                } else if p.inconclusive_hits > 0 && p.true_hits == 0 {
+                    format!(
+                        "inconclusive ({} cut-off branch{})",
+                        p.branches_inconclusive.max(1),
+                        if p.branches_inconclusive.max(1) == 1 {
+                            ""
+                        } else {
+                            "es"
+                        }
+                    )
+                } else if p.must_hit && p.hits == 0 {
+                    "0 antecedent hits (vacuous)".to_string()
+                } else if p.must_hit {
+                    let extra = if p.inconclusive_hits > 0 {
+                        format!(", {} inconclusive", p.branches_inconclusive.max(1))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "passed ({} antecedent hit{}, {} branch{}{extra})",
+                        p.hits,
+                        if p.hits == 1 { "" } else { "s" },
+                        p.branches_true,
+                        if p.branches_true == 1 { "" } else { "es" }
+                    )
+                } else {
+                    let extra = if p.inconclusive_hits > 0 {
+                        format!(", {} inconclusive", p.branches_inconclusive.max(1))
+                    } else {
+                        String::new()
+                    };
+                    format!(
+                        "passed ({} branch{}{extra})",
+                        p.branches_true,
+                        if p.branches_true == 1 { "" } else { "es" }
                     )
                 }
             }
@@ -577,9 +640,11 @@ mod tests {
             hits,
             true_hits,
             false_hits,
+            inconclusive_hits: 0,
             branches_hit: usize::from(hits > 0),
             branches_true: usize::from(true_hits > 0),
             branches_false: usize::from(false_hits > 0),
+            branches_inconclusive: 0,
         }
     }
 
@@ -803,9 +868,11 @@ mod tests {
                 hits: 1,
                 true_hits: 1,
                 false_hits: 0,
+                inconclusive_hits: 0,
                 branches_hit: 0,
                 branches_true: 0,
                 branches_false: 0,
+                branches_inconclusive: 0,
             },
         );
         warm_props.insert(
@@ -817,9 +884,11 @@ mod tests {
                 hits: 2,
                 true_hits: 2,
                 false_hits: 0,
+                inconclusive_hits: 0,
                 branches_hit: 0,
                 branches_true: 0,
                 branches_false: 0,
+                branches_inconclusive: 0,
             },
         );
         let warm_lines = format_property_scorecard(&warm_props);
@@ -834,5 +903,109 @@ mod tests {
         let warm_html = render_properties_section(&warm_props);
         assert!(warm_html.contains(">warm root<"));
         assert!(!warm_html.contains(">0 / 0<"));
+    }
+
+    #[test]
+    fn ltl_properties_classify_and_format_fail_unmet_and_pass() {
+        let mut props = BTreeMap::new();
+        props.insert(
+            "partition_heals".to_string(),
+            PropertySummary {
+                kind: PropertyKind::Ltl,
+                registered: true,
+                must_hit: true,
+                hits: 3,
+                true_hits: 2,
+                false_hits: 0,
+                inconclusive_hits: 0,
+                branches_hit: 2,
+                branches_true: 2,
+                branches_false: 0,
+                branches_inconclusive: 0,
+            },
+        );
+        props.insert(
+            "vacuous_disk_recovery".to_string(),
+            PropertySummary {
+                kind: PropertyKind::Ltl,
+                registered: true,
+                must_hit: true,
+                hits: 0,
+                true_hits: 0,
+                false_hits: 0,
+                inconclusive_hits: 0,
+                branches_hit: 0,
+                branches_true: 0,
+                branches_false: 0,
+                branches_inconclusive: 0,
+            },
+        );
+        props.insert(
+            "term_monotonic".to_string(),
+            PropertySummary {
+                kind: PropertyKind::Ltl,
+                registered: true,
+                must_hit: false,
+                hits: 10,
+                true_hits: 1,
+                false_hits: 1,
+                inconclusive_hits: 0,
+                branches_hit: 2,
+                branches_true: 1,
+                branches_false: 1,
+                branches_inconclusive: 0,
+            },
+        );
+        props.insert(
+            "cutoff_recovery".to_string(),
+            PropertySummary {
+                kind: PropertyKind::Ltl,
+                registered: true,
+                must_hit: true,
+                hits: 1,
+                true_hits: 0,
+                false_hits: 0,
+                inconclusive_hits: 1,
+                branches_hit: 1,
+                branches_true: 0,
+                branches_false: 0,
+                branches_inconclusive: 1,
+            },
+        );
+        assert_eq!(classify_property(&props["partition_heals"]), PropertyStatus::Pass);
+        assert_eq!(
+            classify_property(&props["vacuous_disk_recovery"]),
+            PropertyStatus::Unmet
+        );
+        assert_eq!(
+            classify_property(&props["cutoff_recovery"]),
+            PropertyStatus::Inconclusive
+        );
+        assert_eq!(classify_property(&props["term_monotonic"]), PropertyStatus::Fail);
+
+        let lines = format_property_scorecard(&props);
+        assert!(lines.iter().any(|l| l.contains("term_monotonic") && l.contains("1 violation(s)")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("cutoff_recovery") && l.contains("inconclusive"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("vacuous_disk_recovery") && l.contains("0 antecedent hits"))
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("partition_heals") && l.contains("3 antecedent hits"))
+        );
+
+        let html = render_properties_section(&props);
+        assert!(html.contains("<code>ltl</code>"));
+        assert!(html.contains("badge-fail"));
+        assert!(html.contains("badge-inconclusive"));
+        assert!(html.contains("badge-unmet"));
+        assert!(html.contains("badge-pass"));
     }
 }
