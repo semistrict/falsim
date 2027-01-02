@@ -385,6 +385,7 @@ fn ext4_pmem_and_nbd_root_blk_coexist_with_data_disk_replay_and_sharded_explore(
         parent: None,
         fast_restart: None,
         sched_fuzz_ppm: None,
+        source_mount_overrides: Default::default(),
     };
     let prepared_pmem =
         prepare_cluster(&home_pmem, &guest, &spec_pmem, &tmp.0, &spec_pmem_json, &opts)

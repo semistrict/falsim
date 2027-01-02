@@ -1229,6 +1229,7 @@ fn start_session_from_params(
         parent: None,
         fast_restart: None,
         sched_fuzz_ppm: None,
+        source_mount_overrides: Default::default(),
     };
 
     if clear && cache_key.is_none() {
@@ -2183,6 +2184,7 @@ fn handle_worker_op(
                 parent: None,
                 fast_restart: None,
                 sched_fuzz_ppm: None,
+                source_mount_overrides: Default::default(),
             };
             let fork_opts = crate::guest_control::ForkRunOptions {
                 cache_key: p.fork_cache_key,

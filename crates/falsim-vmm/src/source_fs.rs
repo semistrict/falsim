@@ -5,10 +5,11 @@ use falsim_store::source::{BlockCache, EXTENT_PAGE, Layer};
 use sql::{inode as read_inode, save};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fs;
+use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::FileExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
@@ -41,6 +42,49 @@ struct CachedHostFile {
     fingerprint: Hash,
     pinned: bool,
 }
+
+#[derive(Debug)]
+struct PinnedMountFile {
+    binding_path: PathBuf,
+    file: fs::File,
+    fingerprint: Hash,
+    /// `(dev, ino, len, mtime, mtime_nsec)` without `ctime`, because `unlink` /
+    /// `rename` of a rebuilt binary bumps `ctime` (link count change) without
+    /// modifying any file bytes, while in-place writes bump `mtime` or `len`.
+    content_fingerprint: Hash,
+    len: u64,
+    mode: u32,
+    times: Times,
+}
+
+/// Host source mount binding passed to [`SourceConfig::prepare_with_bindings`].
+#[derive(Clone, Debug)]
+pub struct SourceBinding {
+    pub actual_path: PathBuf,
+    /// Optional logical canonical path hashed into the boot root identity when
+    /// replaying from a content-addressed frozen copy after the original host
+    /// file was rebuilt or removed.
+    pub binding_path: Option<PathBuf>,
+    pub read_only: bool,
+    /// Optional preserved `[atime_s, atime_ns, mtime_s, mtime_ns, ctime_s, ctime_ns]`
+    /// for a frozen regular-file mount so guest `stat()` stays identical across
+    /// reproducer fallbacks.
+    pub times_override: Option<[i64; 6]>,
+}
+
+/// Content-addressed copy of a mounted read-only regular file frozen on
+/// reproducer export so `replay-repro` reproduces even after rebuild or
+/// deletion of the original binary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenSourceFile {
+    pub mount_index: usize,
+    pub canonical_source: PathBuf,
+    pub blake3_hash: String,
+    pub pinned_path: PathBuf,
+    pub times: [i64; 6],
+}
+
+static NEXT_FREEZE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug)]
 struct SharedInput {
@@ -167,6 +211,8 @@ pub struct SourceConfig {
     requests: RequestStore,
     #[serde(skip)]
     block_cache: Arc<BlockCache>,
+    #[serde(skip)]
+    pinned_files: Arc<BTreeMap<u64, PinnedMountFile>>,
 }
 
 #[derive(Debug)]
@@ -188,6 +234,20 @@ impl Drop for Branch {
             let _ = store.release(self.id);
         }
     }
+}
+
+fn content_stamp(meta: &fs::Metadata) -> Hash {
+    let mut key = blake3::Hasher::new_derive_key("falsim source content stat v1");
+    for value in [
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime() as u64,
+        meta.mtime_nsec() as u64,
+    ] {
+        key.update(&value.to_le_bytes());
+    }
+    *key.finalize().as_bytes()
 }
 
 fn stamp(meta: &fs::Metadata) -> Hash {
@@ -244,6 +304,34 @@ impl Times {
             changed: Timestamp {
                 seconds: meta.ctime(),
                 nanos: meta.ctime_nsec() as u32,
+            },
+        }
+    }
+
+    fn to_raw(self) -> [i64; 6] {
+        [
+            self.access.seconds,
+            i64::from(self.access.nanos),
+            self.modified.seconds,
+            i64::from(self.modified.nanos),
+            self.changed.seconds,
+            i64::from(self.changed.nanos),
+        ]
+    }
+
+    fn from_raw(raw: [i64; 6]) -> Self {
+        Self {
+            access: Timestamp {
+                seconds: raw[0],
+                nanos: raw[1] as u32,
+            },
+            modified: Timestamp {
+                seconds: raw[2],
+                nanos: raw[3] as u32,
+            },
+            changed: Timestamp {
+                seconds: raw[4],
+                nanos: raw[5] as u32,
             },
         }
     }
@@ -952,38 +1040,103 @@ impl SourceConfig {
         uid: u32,
         gid: u32,
     ) -> Result<Self> {
+        let bindings: Vec<SourceBinding> = mounts
+            .iter()
+            .map(|(path, ro)| SourceBinding {
+                actual_path: path.clone(),
+                binding_path: None,
+                read_only: *ro,
+                times_override: None,
+            })
+            .collect();
+        Self::prepare_with_bindings(database, &bindings, uid, gid)
+    }
+
+    pub fn prepare_with_bindings(
+        database: PathBuf,
+        mounts: &[SourceBinding],
+        uid: u32,
+        gid: u32,
+    ) -> Result<Self> {
         let mut objects = Objects::open(&database, true)?;
         let mut tree = Changes::new();
         let mut paths = Vec::new();
         let mut entries = BTreeMap::new();
         let mut bindings = blake3::Hasher::new();
+        let mut pinned_files = BTreeMap::new();
         let digests = pinned_source_digests()?;
-        for (index, (path, ro)) in mounts.iter().enumerate() {
+        for (index, mount) in mounts.iter().enumerate() {
+            let path = &mount.actual_path;
+            let ro = mount.read_only;
             let meta =
                 fs::symlink_metadata(path).with_context(|| format!("stat {}", path.display()))?;
             ensure!(
                 meta.is_dir() || meta.is_file(),
                 "source mount must be a file or directory"
             );
-            let path = path.canonicalize()?;
+            let actual_canon = path.canonicalize()?;
+            let binding_canon = mount
+                .binding_path
+                .as_ref()
+                .unwrap_or(&actual_canon)
+                .clone();
             let id = index as u64 + 3;
             ensure!(id < LOCAL_COOKIE, "too many source mounts");
             let pinned = digests
-                .get(path.as_os_str().as_bytes())
+                .get(binding_canon.as_os_str().as_bytes())
                 .map(String::as_str);
             if let Some(digest) = pinned {
                 bindings.update(b"falsim-pinned-source-v1\0");
                 bindings.update(blake3::hash(digest.as_bytes()).as_bytes());
             } else {
-                bindings.update(blake3::hash(path.as_os_str().as_bytes()).as_bytes());
+                bindings.update(blake3::hash(binding_canon.as_os_str().as_bytes()).as_bytes());
             }
-            paths.push((id, path.as_os_str().as_bytes().to_vec()));
+            paths.push((id, actual_canon.as_os_str().as_bytes().to_vec()));
             entries.insert(format!("src{index}"), id);
+            let effective_meta = if ro && meta.is_file() {
+                // Pin read-only regular-file mounts by opening an FD once so
+                // concurrent rebuilds or `cargo clean` during a campaign never
+                // mix two binaries across workers or branches.
+                let file = open_file(&actual_canon)
+                    .with_context(|| format!("opening mounted source {}", actual_canon.display()))?;
+                let fd_meta = file.metadata()?;
+                ensure!(
+                    fd_meta.is_file(),
+                    "expected regular source file at {}",
+                    actual_canon.display()
+                );
+                let times = mount.times_override.map(Times::from_raw).unwrap_or_else(|| {
+                    if pinned.is_some() {
+                        Times::default()
+                    } else {
+                        Times::host(&fd_meta)
+                    }
+                });
+                let fingerprint = stamp(&fd_meta);
+                let content_fingerprint = content_stamp(&fd_meta);
+                let len = fd_meta.len();
+                let mode = fd_meta.mode();
+                pinned_files.insert(
+                    id,
+                    PinnedMountFile {
+                        binding_path: binding_canon,
+                        file,
+                        fingerprint,
+                        content_fingerprint,
+                        len,
+                        mode,
+                        times,
+                    },
+                );
+                fd_meta
+            } else {
+                meta
+            };
             tree.insert(
                 id,
                 Inode {
-                    times: if meta.is_dir() && pinned.is_none() {
-                        Times::host(&meta)
+                    times: if effective_meta.is_dir() && pinned.is_none() {
+                        Times::host(&effective_meta)
                     } else {
                         Times::default()
                     },
@@ -993,14 +1146,14 @@ impl SourceConfig {
                         captured: None,
                     }),
                     mount: index as u64 + 1,
-                    read_only: *ro,
-                    mode: mount_root_mode(&meta, *ro, pinned),
+                    read_only: ro,
+                    mode: mount_root_mode(&effective_meta, ro, pinned),
                     uid,
                     gid,
-                    data: if meta.is_dir() {
+                    data: if effective_meta.is_dir() {
                         Data::Directory(Directory::default())
                     } else {
-                        input_data(meta.len(), false)?
+                        input_data(effective_meta.len(), false)?
                     },
                 },
             );
@@ -1031,8 +1184,109 @@ impl SourceConfig {
         let root = db.seal(None)?;
         objects.register(&root, &paths)?;
         let mut config = Self::recorded(database, root);
+        config.pinned_files = Arc::new(pinned_files);
         config.start_branch()?;
         Ok(config)
+    }
+
+    /// Freezes every pinned read-only regular-file mount into content-addressed
+    /// copies under `dest_dir` by reading from the open mount FD captured at
+    /// `prepare` time. Fails closed if the underlying inode was mutated in place.
+    pub fn freeze_regular_mounts(&self, dest_dir: &Path) -> Result<Vec<FrozenSourceFile>> {
+        if self.pinned_files.is_empty() {
+            return Ok(Vec::new());
+        }
+        fs::create_dir_all(dest_dir)
+            .with_context(|| format!("creating {}", dest_dir.display()))?;
+        let mut out = Vec::with_capacity(self.pinned_files.len());
+        let mut buf = vec![0u8; 256 * 1024];
+        for (&id, pinned) in self.pinned_files.iter() {
+            let mut hasher = blake3::Hasher::new();
+            let mut off = 0u64;
+            while off < pinned.len {
+                let want = (pinned.len - off).min(buf.len() as u64) as usize;
+                pinned
+                    .file
+                    .read_exact_at(&mut buf[..want], off)
+                    .with_context(|| {
+                        format!("hashing mounted source {}", pinned.binding_path.display())
+                    })?;
+                hasher.update(&buf[..want]);
+                off += want as u64;
+            }
+            ensure!(
+                content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
+                "mounted source file changed during run: {}",
+                pinned.binding_path.display()
+            );
+            let hash = hasher.finalize().to_hex().to_string();
+            let dest_path = dest_dir.join(&hash);
+            let already_valid = dest_path
+                .metadata()
+                .ok()
+                .is_some_and(|m| m.is_file() && m.len() == pinned.len)
+                && blake3_file_matches(&dest_path, &hash)?;
+            if !already_valid {
+                let tmp = if let Some(cloned) =
+                    crate::disk::try_cow_clone_named(&pinned.file, dest_dir, &format!(".tmp-{hash}"))
+                {
+                    cloned
+                } else {
+                    let seq = NEXT_FREEZE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let tmp_path = dest_dir.join(format!(
+                        ".tmp-{hash}-{}-{seq}",
+                        std::process::id()
+                    ));
+                    let copy_res = (|| -> Result<()> {
+                        let mut dst = fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .mode(0o600)
+                            .open(&tmp_path)
+                            .with_context(|| format!("creating {}", tmp_path.display()))?;
+                        let mut copy_off = 0u64;
+                        while copy_off < pinned.len {
+                            let want = (pinned.len - copy_off).min(buf.len() as u64) as usize;
+                            pinned.file.read_exact_at(&mut buf[..want], copy_off)?;
+                            dst.write_all(&buf[..want])?;
+                            copy_off += want as u64;
+                        }
+                        dst.flush()?;
+                        Ok(())
+                    })();
+                    if let Err(err) = copy_res {
+                        let _ = fs::remove_file(&tmp_path);
+                        return Err(err);
+                    }
+                    tmp_path
+                };
+                ensure!(
+                    content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
+                    "mounted source file changed while freezing: {}",
+                    pinned.binding_path.display()
+                );
+                let perms = fs::Permissions::from_mode(pinned.mode & 0o777);
+                if let Err(err) = fs::set_permissions(&tmp, perms)
+                    .and_then(|()| fs::rename(&tmp, &dest_path))
+                {
+                    let _ = fs::remove_file(&tmp);
+                    return Err(err).with_context(|| {
+                        format!(
+                            "installing frozen source mount {}",
+                            dest_path.display()
+                        )
+                    });
+                }
+            }
+            out.push(FrozenSourceFile {
+                mount_index: (id - 3) as usize,
+                canonical_source: pinned.binding_path.clone(),
+                blake3_hash: hash,
+                pinned_path: dest_path,
+                times: pinned.times.to_raw(),
+            });
+        }
+        Ok(out)
     }
 
     pub fn recorded(database: PathBuf, root: Hash) -> Self {
@@ -1045,6 +1299,7 @@ impl SourceConfig {
             owner: None,
             requests: RequestStore::default(),
             block_cache: Arc::new(BlockCache::new()),
+            pinned_files: Arc::new(BTreeMap::new()),
         }
     }
 
@@ -1580,6 +1835,15 @@ impl SourceConfig {
                     };
                     ensure!(file.observed, "uncaptured VirtioFS prefix metadata");
                     (original.times, file.len as u64)
+                } else if origin.relative.is_empty()
+                    && let Some(pinned) = self.pinned_files.get(&origin.input)
+                {
+                    ensure!(
+                        content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
+                        "mounted source file changed during run: {}",
+                        pinned.binding_path.display()
+                    );
+                    (pinned.times, pinned.len)
                 } else {
                     let path = self.input_path(catalog, &input)?;
                     let meta = fs::symlink_metadata(&path)?;
@@ -1677,6 +1941,26 @@ impl SourceConfig {
                     .origin
                     .and_then(|o| o.captured)
                     .context("missing recorded stat")?
+            } else if let Some(pinned) = self.pinned_files.get(&id) {
+                for span in &gaps {
+                    let bytes = &mut out[span.start - offset..span.end - offset];
+                    pinned
+                        .file
+                        .read_exact_at(bytes, span.start as u64)
+                        .with_context(|| {
+                            format!(
+                                "reading mounted source {} at {}",
+                                pinned.binding_path.display(),
+                                span.start
+                            )
+                        })?;
+                }
+                ensure!(
+                    content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
+                    "mounted source file changed during run: {}",
+                    pinned.binding_path.display()
+                );
+                pinned.fingerprint
             } else {
                 let (path, pinned) = if let Some(cached) = shared.input_paths.get(&id) {
                     cached.clone()
@@ -2351,6 +2635,17 @@ impl SourceConfig {
     }
 }
 
+fn blake3_file_matches(path: &Path, expected_hex: &str) -> Result<bool> {
+    let mut file = match fs::File::open(path) {
+        Ok(f) => f,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err.into()),
+    };
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().as_str() == expected_hex)
+}
+
 #[cfg(test)]
 mod bench;
 
@@ -2819,7 +3114,7 @@ mod tests {
         fs::write(&file, &content)?;
 
         let db = init_source_db(&dir)?;
-        let cfg = SourceConfig::prepare(db.clone(), &[(file.clone(), true)], 0, 0)?;
+        let cfg = SourceConfig::prepare(db.clone(), &[(file.clone(), false)], 0, 0)?;
         let mut root = cfg.root;
 
         // Warmup records page 0 only, then seals `warm_inputs`.
@@ -2908,6 +3203,67 @@ mod tests {
         assert_eq!(io(&replay, &mut rroot, 0, 14, None)?, b"COMMIT_ON_DROP");
 
         drop((owner, replay));
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_regular_file_mount_survives_rebuild_unlink_and_catches_in_place_edit() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-pinned-file-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let bin = dir.join("test-bin");
+        let mut orig = vec![b'A'; EXTENT_PAGE * 2];
+        orig[EXTENT_PAGE..].fill(b'B');
+        fs::write(&bin, &orig)?;
+
+        let db = init_source_db(&dir)?;
+        let owner = SourceConfig::prepare(db.clone(), &[(bin.clone(), true)], 0, 0)?;
+        let worker = owner.clone();
+        let mut root_a = owner.root;
+        assert_eq!(io(&owner, &mut root_a, 0, 4, None)?, b"AAAA");
+
+        // Atomic replace (simulating `cargo build` mid-campaign): unread pages
+        // on both owner and cloned worker MUST keep reading the original inode.
+        let tmp = dir.join("test-bin.new");
+        fs::write(&tmp, vec![b'X'; EXTENT_PAGE * 2])?;
+        fs::rename(&tmp, &bin)?;
+        let mut root_b = worker.root;
+        assert_eq!(
+            io(&worker, &mut root_b, EXTENT_PAGE as u64, 4, None)?,
+            b"BBBB"
+        );
+
+        // Deleting the host path (simulating `cargo clean` mid-campaign) MUST
+        // still allow reading and freezing from the pinned open FD.
+        fs::remove_file(&bin)?;
+        assert_eq!(io(&owner, &mut root_a, EXTENT_PAGE as u64, 4, None)?, b"BBBB");
+        let frozen_dir = dir.join("frozen");
+        let frozen = owner.freeze_regular_mounts(&frozen_dir)?;
+        assert_eq!(frozen.len(), 1);
+        assert_eq!(fs::read(&frozen[0].pinned_path)?, orig);
+
+        // In-place overwrite of a live pinned inode MUST fail closed immediately.
+        let live_bin = dir.join("live-bin");
+        fs::write(&live_bin, vec![b'M'; EXTENT_PAGE * 2])?;
+        let live = SourceConfig::prepare(db.clone(), &[(live_bin.clone(), true)], 0, 0)?;
+        let mut live_root = live.root;
+        assert_eq!(io(&live, &mut live_root, 0, 4, None)?, b"MMMM");
+        let mut rw = fs::OpenOptions::new().write(true).open(&live_bin)?;
+        rw.write_all(b"ZZZZ")?;
+        rw.flush()?;
+        drop(rw);
+        let err = io(&live, &mut live_root, EXTENT_PAGE as u64, 4, None)
+            .expect_err("in-place mutation of pinned read-only mount must fail closed");
+        assert!(
+            format!("{err:#}").contains("changed during run"),
+            "unexpected error: {err:#}"
+        );
+
+        drop((owner, worker, live));
         Objects::sweep(&db, &Default::default())?;
         fs::remove_dir_all(dir)?;
         Ok(())

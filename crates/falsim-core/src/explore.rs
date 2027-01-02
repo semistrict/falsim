@@ -11273,9 +11273,23 @@ pub struct MinimizedFailure {
     pub reproducer_path: Option<String>,
 }
 
+/// Frozen identity and content-addressed fallback copy of a mounted read-only
+/// regular file (such as `/.falsim-test`) captured when exporting a
+/// [`MinimizedReproducer`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReproducerSourceMount {
+    pub target: String,
+    pub canonical_source: String,
+    pub blake3_hash: String,
+    pub pinned_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub times: Option<[i64; 6]>,
+}
+
 /// Immutable per-node input image identities captured from the prepared cluster
 /// manifest when exporting a [`MinimizedReproducer`] so replay fails closed if
-/// referenced root directories, Nix packages, or disk images changed (#1570).
+/// referenced root directories, Nix packages, disk images, or mounted binaries
+/// changed (#1570).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReproducerNodeInput {
     pub name: String,
@@ -11289,6 +11303,8 @@ pub struct ReproducerNodeInput {
     pub disk_image: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub disk_image_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_mounts: Vec<ReproducerSourceMount>,
 }
 
 impl ReproducerNodeInput {
@@ -11303,8 +11319,30 @@ impl ReproducerNodeInput {
                 lower_hashes: n.spec.layers.iter().map(|l| l.hash.clone()).collect(),
                 disk_image: n.disk_image.as_ref().map(|p| p.display().to_string()),
                 disk_image_hash: n.disk_image_hash.clone(),
+                source_mounts: Vec::new(),
             })
             .collect()
+    }
+
+    pub(crate) fn from_template_frozen(
+        home: &Home,
+        template: &PreparedClusterTemplate,
+    ) -> Result<Vec<Self>> {
+        let mut inputs = Self::from_manifest(template.base_manifest());
+        let frozen_per_node = template.freeze_source_mounts(&home.repro_inputs())?;
+        for (inp, frozen) in inputs.iter_mut().zip(frozen_per_node) {
+            inp.source_mounts = frozen
+                .into_iter()
+                .map(|(target, f)| ReproducerSourceMount {
+                    target,
+                    canonical_source: f.canonical_source.display().to_string(),
+                    blake3_hash: f.blake3_hash,
+                    pinned_path: f.pinned_path.display().to_string(),
+                    times: Some(f.times),
+                })
+                .collect();
+        }
+        Ok(inputs)
     }
 }
 
@@ -11613,6 +11651,21 @@ pub struct MinimizeReproducerReport {
     pub recorded_run_id: Option<String>,
 }
 
+fn hash_regular_file_blake3(path: &Path) -> Result<Option<String>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if !meta.is_file() {
+        return Ok(None);
+    }
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(Some(hasher.finalize().to_hex().to_string()))
+}
+
 /// Validates and prepares a [`MinimizedReproducer`]'s pinned cluster template,
 /// failing closed if any referenced input image hash or `base_cluster_id`
 /// drifted since export (#1569, #1570, #1571, #1584).
@@ -11623,7 +11676,7 @@ fn prepare_verified_reproducer_template(
     effective_timeout: Option<Duration>,
 ) -> Result<(PreparedClusterTemplate, ClusterConfig, u64, Option<u64>)> {
     repro.validate()?;
-    let run_opts = ClusterRunOptions {
+    let mut run_opts = ClusterRunOptions {
         seed: repro.seed,
         schedule: 0,
         epoch: Some(repro.epoch),
@@ -11643,11 +11696,69 @@ fn prepare_verified_reproducer_template(
     };
     let spec_dir = Path::new(&repro.spec_dir);
     let mut spec_to_prepare = repro.spec.clone();
-    // If an original source root directory or disk_image path was removed
-    // after export but its prepared image file recorded in `node_inputs` still
-    // exists on disk, fall back to the prepared image and still verify its
-    // exact BLAKE3 hash below (#1570).
+    // If an original source root directory, disk_image, or mounted regular file
+    // was rebuilt or removed after export, fall back to its frozen copy and
+    // verify its exact BLAKE3 hash before starting (#1570).
     for (node_spec, expected) in spec_to_prepare.nodes.iter_mut().zip(&repro.node_inputs) {
+        for exp_mount in &expected.source_mounts {
+            let Some(mount_spec) = node_spec
+                .mounts
+                .iter()
+                .find(|m| m.target == exp_mount.target)
+            else {
+                bail!(
+                    "reproducer source mount {:?} missing from node {:?} spec",
+                    exp_mount.target,
+                    node_spec.name
+                );
+            };
+            let orig_path = if mount_spec.source.is_absolute() {
+                mount_spec.source.clone()
+            } else {
+                spec_dir.join(&mount_spec.source)
+            };
+            let orig_hash = hash_regular_file_blake3(&orig_path)?;
+            let logical = PathBuf::from(&exp_mount.canonical_source);
+            if orig_hash.as_deref() == Some(exp_mount.blake3_hash.as_str()) {
+                run_opts.source_mount_overrides.insert(
+                    (node_spec.name.clone(), exp_mount.target.clone()),
+                    crate::cluster::SourceMountOverride {
+                        actual_path: orig_path,
+                        binding_path: logical,
+                        times: exp_mount.times,
+                    },
+                );
+            } else {
+                let pinned_path = PathBuf::from(&exp_mount.pinned_path);
+                let pinned_hash = hash_regular_file_blake3(&pinned_path)?;
+                if pinned_hash.as_deref() == Some(exp_mount.blake3_hash.as_str()) {
+                    run_opts.source_mount_overrides.insert(
+                        (node_spec.name.clone(), exp_mount.target.clone()),
+                        crate::cluster::SourceMountOverride {
+                            actual_path: pinned_path,
+                            binding_path: logical,
+                            times: exp_mount.times,
+                        },
+                    );
+                } else if let Some(actual) = orig_hash {
+                    bail!(
+                        "reproducer source mount {:?} ({}) changed since export: expected blake3 {}, got {}, and frozen copy at {} is missing or mismatched",
+                        exp_mount.target,
+                        orig_path.display(),
+                        exp_mount.blake3_hash,
+                        actual,
+                        exp_mount.pinned_path
+                    );
+                } else {
+                    bail!(
+                        "reproducer source mount {:?} ({}) was removed since export and frozen copy at {} is missing or mismatched",
+                        exp_mount.target,
+                        orig_path.display(),
+                        exp_mount.pinned_path
+                    );
+                }
+            }
+        }
         if let Some(raw_root) = &node_spec.root
             && !falsim_vmm::ro_block::is_root_uri(raw_root)
             && node_spec.packages.is_empty()
@@ -14743,7 +14854,7 @@ pub fn explore_cluster_spec(
                     max_virtual_ms_override: opts.max_virtual_ms_override,
                     wall_timeout_ms: opts.wall_timeout.map(|d| d.as_millis() as u64),
                     base_cluster_id: template.base_id().as_str().to_string(),
-                    node_inputs: ReproducerNodeInput::from_manifest(template.base_manifest()),
+                    node_inputs: ReproducerNodeInput::from_template_frozen(home, &template)?,
                     branch_template: branch_template.clone(),
                     lineage: min_outcome.lineage.clone(),
                     stop: min_outcome.stop,
@@ -14811,7 +14922,7 @@ pub fn explore_cluster_spec(
                 max_virtual_ms_override: opts.max_virtual_ms_override,
                 wall_timeout_ms: opts.wall_timeout.map(|d| d.as_millis() as u64),
                 base_cluster_id: template.base_id().as_str().to_string(),
-                node_inputs: ReproducerNodeInput::from_manifest(template.base_manifest()),
+                node_inputs: ReproducerNodeInput::from_template_frozen(home, &template)?,
                 branch_template: branch_template.clone(),
                 lineage: target.lineage.clone(),
                 stop: target.stop,

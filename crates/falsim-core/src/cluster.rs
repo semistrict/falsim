@@ -619,6 +619,18 @@ pub fn fast_restart_enabled() -> bool {
     )
 }
 
+/// Host path and logical identity override for one node's VirtioFS mount
+/// (used when replaying a reproducer from content-addressed frozen files).
+#[derive(Clone, Debug)]
+pub struct SourceMountOverride {
+    pub actual_path: PathBuf,
+    pub binding_path: PathBuf,
+    pub times: Option<[i64; 6]>,
+}
+
+/// Map of `(node_name, mount_target)` to [`SourceMountOverride`].
+pub type SourceMountOverrides = BTreeMap<(String, String), SourceMountOverride>;
+
 /// Options controlling how a cluster spec is resolved and executed.
 #[derive(Clone, Debug)]
 pub struct ClusterRunOptions {
@@ -648,6 +660,9 @@ pub struct ClusterRunOptions {
     /// perturbation rate in parts per million (`0..=1_000_000`). When `None`,
     /// uses `spec.sched_fuzz_ppm` (which defaults to `0`).
     pub sched_fuzz_ppm: Option<u32>,
+    /// Per-(node_name, mount_target) host overrides used when replaying a
+    /// reproducer from content-addressed frozen copies of mounted regular files.
+    pub source_mount_overrides: SourceMountOverrides,
 }
 
 impl Default for ClusterRunOptions {
@@ -676,6 +691,7 @@ impl Default for ClusterRunOptions {
             parent: None,
             fast_restart: None,
             sched_fuzz_ppm: None,
+            source_mount_overrides: BTreeMap::new(),
         }
     }
 }
@@ -2032,6 +2048,44 @@ impl PreparedClusterTemplate {
         &self.base.id
     }
 
+    /// Freezes read-only regular-file VirtioFS mounts on each node into
+    /// content-addressed copies under `dest_dir` so exported reproducers keep
+    /// working after the original binaries are rebuilt or deleted.
+    pub fn freeze_source_mounts(
+        &self,
+        dest_dir: &Path,
+    ) -> Result<Vec<Vec<(String, falsim_vmm::source_fs::FrozenSourceFile)>>> {
+        let mut per_node = Vec::with_capacity(self.base.cluster_config.nodes.len());
+        for (node_cfg, node_manifest) in self
+            .base
+            .cluster_config
+            .nodes
+            .iter()
+            .zip(&self.base.manifest.nodes)
+        {
+            let mut frozen = Vec::new();
+            if let (Some(sources), Some(tree)) =
+                (&node_cfg.config.sources, &node_manifest.spec.job.sources)
+            {
+                for item in sources.freeze_regular_mounts(dest_dir)? {
+                    let target = tree
+                        .mounts
+                        .get(item.mount_index)
+                        .map(|m| m.target.clone())
+                        .with_context(|| {
+                            format!(
+                                "node {:?}: frozen source mount index {} out of range",
+                                node_manifest.name, item.mount_index
+                            )
+                        })?;
+                    frozen.push((target, item));
+                }
+            }
+            per_node.push(frozen);
+        }
+        Ok(per_node)
+    }
+
     /// Old minimized OCI reproducers pin one filesystem. Keep the resolved
     /// runtime defaults, rebuild the original job archive and check the
     /// resulting cluster ID against the artifact before starting any VM.
@@ -2475,12 +2529,74 @@ fn source_bindings(
     Ok(inputs)
 }
 
+fn source_bindings_with_overrides(
+    n: &falsim_trace::cluster::NodeSpecFile,
+    spec_dir: &Path,
+    overrides: &SourceMountOverrides,
+) -> Result<Vec<falsim_vmm::source_fs::SourceBinding>> {
+    let mut inputs = Vec::with_capacity(n.mounts.len());
+    let mut targets: Vec<&Path> = Vec::new();
+    if (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() != Some("") {
+        targets.push(Path::new(n.disk_mount.as_deref().unwrap_or("/data")));
+    }
+    for m in &n.mounts {
+        let target = Path::new(&m.target);
+        if m.source.as_os_str().is_empty()
+            || !target.is_absolute()
+            || m.target[1..]
+                .split('/')
+                .any(|p| matches!(p, "" | "." | "..") || p.contains('\0'))
+            || targets
+                .iter()
+                .any(|p| target.starts_with(p) || p.starts_with(target))
+            || n.files
+                .iter()
+                .any(|f| Path::new(&f.path).starts_with(target) || target.starts_with(&f.path))
+            || ["/dev", "/sys", "/proc"]
+                .iter()
+                .any(|p| target.starts_with(p))
+        {
+            bail!(
+                "node {:?}: invalid or overlapping VirtioFS target {:?}",
+                n.name,
+                m.target
+            );
+        }
+        targets.push(target);
+        let (actual_path, binding_path, times_override) =
+            if let Some(ov) = overrides.get(&(n.name.clone(), m.target.clone())) {
+                (
+                    ov.actual_path.clone(),
+                    Some(ov.binding_path.clone()),
+                    ov.times,
+                )
+            } else {
+                (spec_dir.join(&m.source), None, None)
+            };
+        let meta = fs::symlink_metadata(&actual_path)
+            .with_context(|| format!("stat {}", actual_path.display()))?;
+        anyhow::ensure!(
+            meta.is_file() || meta.is_dir(),
+            "source mount must be a file or directory"
+        );
+        inputs.push(falsim_vmm::source_fs::SourceBinding {
+            actual_path,
+            binding_path,
+            read_only: m.read_only,
+            times_override,
+        });
+    }
+
+    Ok(inputs)
+}
+
 fn prepare_sources(
     home: &Home,
     n: &falsim_trace::cluster::NodeSpecFile,
     spec_dir: &Path,
     uid: u32,
     gid: u32,
+    overrides: &SourceMountOverrides,
 ) -> Result<(
     Option<falsim_init::SourceTree>,
     Option<falsim_vmm::source_fs::SourceConfig>,
@@ -2488,11 +2604,12 @@ fn prepare_sources(
     if n.mounts.is_empty() {
         return Ok((None, None));
     }
-    let inputs = source_bindings(n, spec_dir)?;
+    let inputs = source_bindings_with_overrides(n, spec_dir, overrides)?;
     let dir = crate::cluster_session::recording_dir(home)?;
     let db = crate::session_db::cluster_db_path(&dir);
     crate::session_db::SessionDb::create(&db, "fork_tree")?;
-    let config = falsim_vmm::source_fs::SourceConfig::prepare(db, &inputs, uid, gid)?;
+    let config =
+        falsim_vmm::source_fs::SourceConfig::prepare_with_bindings(db, &inputs, uid, gid)?;
     let tree = falsim_init::SourceTree {
         root: config.root,
         mounts: n
@@ -3174,7 +3291,8 @@ pub fn prepare_cluster(
                 track_procs: o.track_procs.clone(),
             })
             .collect();
-        let (sources, source_config) = prepare_sources(home, n, spec_dir, uid, gid)?;
+        let (sources, source_config) =
+            prepare_sources(home, n, spec_dir, uid, gid, &opts.source_mount_overrides)?;
         let job = Job {
             program: None,
             argv,

@@ -551,7 +551,7 @@ enum BaseSealPolicy {
 /// private `0o600` named file `falsim-xfer-<pid>-<seq>.bin` inside `dst_dir`
 /// (`fclonefileat` on macOS APFS, `FICLONE` on Linux Btrfs/XFS). Returns `None`
 /// if unsupported or across filesystems.
-fn try_cow_clone_named(src: &File, dst_dir: &Path, prefix: &str) -> Option<PathBuf> {
+pub(crate) fn try_cow_clone_named(src: &File, dst_dir: &Path, prefix: &str) -> Option<PathBuf> {
     #[cfg(target_os = "macos")]
     {
         use std::ffi::CString;
