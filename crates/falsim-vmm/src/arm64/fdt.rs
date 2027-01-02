@@ -11,8 +11,7 @@ use crate::arm64::layout::{
     VIRTIO_INPUT_KBD_SPI, VIRTIO_INPUT_PTR_MMIO_BASE, VIRTIO_INPUT_PTR_MMIO_SIZE,
     VIRTIO_INPUT_PTR_SPI, VIRTIO_NET_MMIO_BASE, VIRTIO_NET_MMIO_SIZE, VIRTIO_NET_SPI,
     VIRTIO_RNG_MMIO_BASE, VIRTIO_RNG_MMIO_SIZE, VIRTIO_RNG_SPI, VIRTIO_ROOT_BLK_MMIO_BASE,
-    VIRTIO_ROOT_BLK_MMIO_SIZE, VIRTIO_ROOT_BLK_SPI, VIRTIO_VSOCK_MMIO_BASE,
-    VIRTIO_VSOCK_MMIO_SIZE, VIRTIO_VSOCK_SPI,
+    VIRTIO_ROOT_BLK_MMIO_SIZE, VIRTIO_ROOT_BLK_SPI,
 };
 
 const FDT_MAGIC: u32 = 0xd00d_feed;
@@ -177,8 +176,6 @@ pub struct FdtConfig<'a> {
     pub arch_timer: bool,
     /// Whether to expose the `virtio-mmio` `virtio-fs` coverage DAX device.
     pub virtio_fs: bool,
-    /// Whether to expose the `virtio-mmio` `virtio-vsock` control channel.
-    pub virtio_vsock: bool,
     /// Whether to expose the `virtio-mmio` `virtio-net` device.
     pub virtio_net: bool,
     /// Whether to expose `virtio-gpu` and `virtio-input` devices.
@@ -342,14 +339,6 @@ pub fn build(cfg: &FdtConfig<'_>) -> Vec<u8> {
         );
     }
     if cfg.gic.is_some() {
-        if cfg.virtio_vsock {
-            emit_virtio_mmio_node(
-                &mut fdt,
-                VIRTIO_VSOCK_MMIO_BASE,
-                VIRTIO_VSOCK_MMIO_SIZE,
-                VIRTIO_VSOCK_SPI,
-            );
-        }
         if cfg.virtio_net {
             emit_virtio_mmio_node(
                 &mut fdt,
@@ -448,7 +437,6 @@ mod tests {
             gic: None,
             arch_timer: false,
             virtio_fs: false,
-            virtio_vsock: false,
             virtio_net: false,
             virtio_fb: false,
             virtio_blk: false,
@@ -509,7 +497,6 @@ mod tests {
             gic: Some((0x0800_0000, 0x1_0000, 0x0a00_0000, 0x2_0000)),
             arch_timer: false,
             virtio_fs: false,
-            virtio_vsock: true,
             virtio_net: false,
             virtio_fb: true,
             virtio_blk: true,
@@ -518,9 +505,12 @@ mod tests {
             virtio_rng: true,
         };
         let dtb = build(&cfg);
-        assert!(
-            dtb.windows(b"virtio,mmio".len()).any(|w| w == b"virtio,mmio"),
-            "virtio-gpu/input FDT nodes must be present"
+        assert_eq!(
+            dtb.windows(b"virtio,mmio".len())
+                .filter(|w| *w == b"virtio,mmio")
+                .count(),
+            6,
+            "expected only GPU, two input devices, block, console and RNG"
         );
         assert!(
             !dtb.windows(b"simple-framebuffer".len())

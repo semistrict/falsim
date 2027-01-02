@@ -28,12 +28,6 @@ pub const VIRTIO_FS_MMIO_BASE: u64 = 0x0901_0000;
 /// Length of the VirtIO-MMIO `virtio-fs` register page.
 pub const VIRTIO_FS_MMIO_SIZE: u64 = PAGE_SIZE as u64;
 
-/// Guest physical address of the VirtIO-MMIO `virtio-vsock` device.
-pub const VIRTIO_VSOCK_MMIO_BASE: u64 = 0x0902_0000;
-
-/// Length of the VirtIO-MMIO `virtio-vsock` register page.
-pub const VIRTIO_VSOCK_MMIO_SIZE: u64 = PAGE_SIZE as u64;
-
 /// Guest physical addresses and sizes of VirtIO-MMIO net, GPU, and input devices.
 pub const VIRTIO_NET_MMIO_BASE: u64 = 0x0903_0000;
 pub const VIRTIO_NET_MMIO_SIZE: u64 = PAGE_SIZE as u64;
@@ -108,12 +102,6 @@ pub const VIRTIO_FS_SPI: u32 = 2;
 
 /// Full GIC INTID for VirtIO-MMIO `virtio-fs` (`32 + VIRTIO_FS_SPI`).
 pub const VIRTIO_FS_SPI_INTID: u32 = 32 + VIRTIO_FS_SPI;
-
-/// GIC SPI number used by VirtIO-MMIO `virtio-vsock` (INTID 35 = SPI 3).
-pub const VIRTIO_VSOCK_SPI: u32 = 3;
-
-/// Full GIC INTID for VirtIO-MMIO `virtio-vsock` (`32 + VIRTIO_VSOCK_SPI`).
-pub const VIRTIO_VSOCK_SPI_INTID: u32 = 32 + VIRTIO_VSOCK_SPI;
 
 pub const VIRTIO_NET_SPI: u32 = 4;
 pub const VIRTIO_NET_SPI_INTID: u32 = 32 + VIRTIO_NET_SPI;

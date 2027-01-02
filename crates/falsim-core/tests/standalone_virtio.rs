@@ -1,5 +1,5 @@
 //! End-to-end standalone VirtIO integration test (`virtio-console`, `virtio-rng`,
-//! `virtio-vsock`, whole-machine replay, and `inspect::{cat, list, files, shell}`).
+//! whole-machine replay, and `inspect::{cat, list, files, shell}`).
 //!
 //! Runs on Linux x86_64 and ARM64 KVM when `/dev/kvm`, `FALSIM_KERNEL`, and
 //! `FALSIM_INITRD` are available.
@@ -210,7 +210,7 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
     assert_ne!(rng_a, rng_c, "standalone virtio-rng must vary with seed");
 
     // Every recorded keyframe must carry valid standalone VirtIO state and pass
-    // whole-machine replay (covering virtio-vsock, virtio-console, virtio-rng,
+    // whole-machine replay (covering virtio-console, virtio-rng,
     // and ARM64 GICv3 state_differences).
     let layers = run_a.keyframes().expect("open keyframes");
     let kf_steps = layers.steps();
@@ -220,7 +220,7 @@ fn standalone_virtio_console_rng_replay_and_inspect_end_to_end() {
         let devices = kf.virtio_state();
         devices.validate().expect("valid command devices");
         assert!(devices.fs.is_some(), "coverage uses virtio-fs");
-        assert!(devices.vsock.is_some() && devices.console.is_some() && devices.rng.is_some());
+        assert!(devices.console.is_some() && devices.rng.is_some());
         assert!(devices.net.is_none() && devices.gpu.is_none() && devices.blk.is_none());
     }
 

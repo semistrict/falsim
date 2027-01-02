@@ -1,6 +1,6 @@
 //! Shared VirtIO-MMIO v2 split-virtqueue transport helpers.
 //!
-//! Every VirtIO-MMIO device (`virtio-fs`, `virtio-vsock`, `virtio-net`,
+//! Every VirtIO-MMIO device (`virtio-fs`, `virtio-net`,
 //! `virtio-gpu`, `virtio-input`) validates descriptor indices, chain
 //! termination, guest physical address bounds (including the x86_64 32-bit
 //! MMIO hole), cumulative byte budgets, and writable capacity before mutating
@@ -778,43 +778,10 @@ pub fn restore_queues<const N: usize>(dst: &mut [VringState; N], src: &[VringSta
     }
 }
 
-/// Historical 6-device VirtIO-MMIO snapshot layout serialized in `.kf` v2,
-/// `.ckf` v9, and saved cluster snapshots v9.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct VirtioDevicesSnapshotV1 {
-    pub fs: Option<crate::virtio_fs::VirtioFs>,
-    pub vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
-    pub net: Option<crate::virtio_net::VirtioNetSnapshot>,
-    pub gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
-    pub input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
-    pub input_kbd: Option<crate::virtio_input::VirtioInputSnapshot>,
-}
-
-impl From<VirtioDevicesSnapshotV1> for VirtioDevicesSnapshot {
-    fn from(v1: VirtioDevicesSnapshotV1) -> Self {
-        Self {
-            fs: v1.fs,
-            vsock: v1.vsock,
-            net: v1.net,
-            gpu: v1.gpu,
-            input_ptr: v1.input_ptr,
-            input_kbd: v1.input_kbd,
-            blk: None,
-            console: None,
-            rng: None,
-            root_blk: None,
-        }
-    }
-}
-
-/// Platform-neutral snapshot of all optional VirtIO-MMIO devices attached to a
-/// VM. Stored out-of-band in versioned keyframe/snapshot envelopes (`KEYFRAME_VERSION >= 2`,
-/// `CKF_VERSION >= 9`, `SAVED_SNAP_VERSION >= 9`) so pre-VirtIO bincode streams
-/// remain byte-for-byte decodable.
+/// Platform-neutral device state stored alongside the VM keyframe.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct VirtioDevicesSnapshot {
     pub fs: Option<crate::virtio_fs::VirtioFs>,
-    pub vsock: Option<crate::virtio_vsock::VirtioVsockSnapshot>,
     pub net: Option<crate::virtio_net::VirtioNetSnapshot>,
     pub gpu: Option<crate::virtio_gpu::VirtioGpuSnapshot>,
     pub input_ptr: Option<crate::virtio_input::VirtioInputSnapshot>,
@@ -822,9 +789,7 @@ pub struct VirtioDevicesSnapshot {
     pub blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
     pub console: Option<crate::virtio_console::VirtioConsoleSnapshot>,
     pub rng: Option<crate::virtio_rng::VirtioRngSnapshot>,
-    /// Out-of-band read-only root `virtio-blk` state, skipped from the v1/v2/v3
-    /// bincode body so existing keyframe and `.ckf` formats remain byte-for-byte
-    /// decodable, and carried in v5 `.kf` / v14 `.ckf` trailers when present.
+    /// The keyframe trailer stores the read-only root disk separately.
     #[serde(skip)]
     pub root_blk: Option<crate::virtio_blk::VirtioBlkSnapshot>,
 }
@@ -833,7 +798,6 @@ impl VirtioDevicesSnapshot {
     /// Returns true if no VirtIO devices are present in this snapshot.
     pub fn is_empty(&self) -> bool {
         self.fs.is_none()
-            && self.vsock.is_none()
             && self.net.is_none()
             && self.gpu.is_none()
             && self.input_ptr.is_none()
@@ -852,26 +816,11 @@ impl VirtioDevicesSnapshot {
             || self.rng.is_some()
     }
 
-    /// Projects this snapshot down to the 6-device v1 wire layout.
-    pub fn to_v1(&self) -> VirtioDevicesSnapshotV1 {
-        VirtioDevicesSnapshotV1 {
-            fs: self.fs.clone(),
-            vsock: self.vsock.clone(),
-            net: self.net.clone(),
-            gpu: self.gpu.clone(),
-            input_ptr: self.input_ptr.clone(),
-            input_kbd: self.input_kbd.clone(),
-        }
-    }
-
     /// Validates structural invariants of all serialized VirtIO device states
     /// (shared across restore paths and `falsim gc`).
     pub fn validate(&self) -> Result<()> {
         if let Some(fs) = self.fs.as_ref() {
             fs.validate(4096)?;
-        }
-        if let Some(vsock) = self.vsock.as_ref() {
-            vsock.validate()?;
         }
         if let Some(net) = self.net.as_ref() {
             net.validate()?;
@@ -919,7 +868,6 @@ impl VirtioDevicesSnapshot {
             }
         }
         push(&mut fields, "virtio-fs", &self.fs);
-        push(&mut fields, "virtio-vsock", &self.vsock);
         push(&mut fields, "virtio-net", &self.net);
         push(&mut fields, "virtio-gpu", &self.gpu);
         push(&mut fields, "virtio-input-ptr", &self.input_ptr);
@@ -1005,13 +953,11 @@ mod tests {
         let mut a = blank();
         let mut b = blank();
         a.set_virtio_state(VirtioDevicesSnapshot {
-            vsock: Some(crate::virtio_vsock::VirtioVsock::default().snapshot()),
             console: Some(crate::virtio_console::VirtioConsole::new().snapshot()),
             rng: Some(crate::virtio_rng::VirtioRng::new([1u8; 32]).snapshot()),
             ..Default::default()
         });
         b.set_virtio_state(VirtioDevicesSnapshot {
-            vsock: Some(crate::virtio_vsock::VirtioVsock::default().snapshot()),
             console: Some(crate::virtio_console::VirtioConsole::new().snapshot()),
             rng: Some(crate::virtio_rng::VirtioRng::new([2u8; 32]).snapshot()),
             ..Default::default()

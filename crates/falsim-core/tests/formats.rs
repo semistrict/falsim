@@ -1,4 +1,4 @@
-//! Samples of the file formats falsim writes and later builds must read:
+//! Samples of the file formats falsim writes and later builds must recognize:
 //! a run's manifest, its trace and its keyframes, and the page store. Each
 //! sample under tests/formats/ is named for the version of its format, and
 //! its BLAKE3 hash is pinned below.
@@ -7,8 +7,8 @@
 //! byte for byte, so changing what a format holds without changing its
 //! version fails here. A sample never changes once its version is
 //! released: a new format is a new version with a sample of its own, and
-//! the old samples stay, for the code that reads old versions to be tested
-//! against. `FALSIM_WRITE_SAMPLES=1` writes the samples of the current
+//! the old samples stay to test decoding or rejection of retired formats.
+//! `FALSIM_WRITE_SAMPLES=1` writes the samples of the current
 //! versions that the tests make up (the keyframe). The v1 store is frozen. The
 //! manifest and the trace are copied from a run recorded with the build.
 
@@ -43,6 +43,10 @@ const SAMPLES: &[(&str, &str)] = &[
     (
         "keyframe-5.kf",
         "187d1df26dd2bf450534a2ebc9294a9959a24c6bccb86f29d5c6a8e6038d9a7d",
+    ),
+    (
+        "keyframe-6.kf",
+        "85da2929dd7b4d394bc3b16f2d41e167e9c747313a63bab0a215b1d7e891cf4b",
     ),
     (
         "manifest-2.json",
@@ -122,11 +126,7 @@ fn store_sample() -> PathBuf {
 /// the index and the pack. Opening a store adds locks, which are not.
 const STORE_FILES: [&str; 3] = ["format", "index", "packs/00000000.pack"];
 
-/// The keyframe the keyframe sample holds: every field its default but the
-/// step, the parent, a few pages, the monitor idle flag, and VirtIO v1 + v2
-/// devices so v4 encodes the idle flag alongside the full 9-device VirtIO
-/// extension trailer while v3 encodes 9-device VirtIO state, v2 encodes
-/// 6-device v1 VirtIO state, and v1 encodes the standalone base format.
+/// Exercise page hashes, monitor idle state, and the optional VirtIO devices.
 fn sample_keyframe() -> Keyframe {
     let mut kf = Keyframe::default();
     kf.step = 4096;
@@ -247,6 +247,11 @@ fn the_keyframe_sample_reads_and_writes_back() {
         (kf.step, kf.parent, &kf.pages),
         (want.step, want.parent, &want.pages)
     );
+    assert_eq!(kf.monitor_idle(), want.monitor_idle());
+    assert_eq!(
+        kf.virtio_state().state_fields(),
+        want.virtio_state().state_fields()
+    );
     assert_eq!(keyframes::encode(&kf).unwrap(), bytes);
 
     // Pre-VirtIO v1 keyframe sample decodes cleanly and re-encodes back as v1.
@@ -256,42 +261,19 @@ fn the_keyframe_sample_reads_and_writes_back() {
         (v1_kf.step, v1_kf.parent, &v1_kf.pages),
         (want.step, want.parent, &want.pages)
     );
+    assert!(!v1_kf.monitor_idle());
+    assert!(v1_kf.virtio_state().is_empty());
     assert_eq!(keyframes::encode(&v1_kf).unwrap(), v1_bytes);
+}
 
-    // 6-device VirtIO v2 keyframe sample decodes cleanly and re-encodes back as v2.
-    let v2_bytes = fs::read(samples().join("keyframe-2.kf")).expect("v2 keyframe sample");
-    let v2_kf = keyframes::decode(&v2_bytes).unwrap();
-    assert_eq!(
-        (v2_kf.step, v2_kf.parent, &v2_kf.pages),
-        (want.step, want.parent, &want.pages)
-    );
-    assert!(v2_kf.virtio_state().fs.is_some());
-    assert!(!v2_kf.virtio_state().has_v2_devices());
-    assert!(!v2_kf.monitor_idle());
-    assert_eq!(keyframes::encode(&v2_kf).unwrap(), v2_bytes);
-
-    // 9-device VirtIO v3 keyframe sample decodes cleanly and re-encodes back as v3.
-    let v3_bytes = fs::read(samples().join("keyframe-3.kf")).expect("v3 keyframe sample");
-    let v3_kf = keyframes::decode(&v3_bytes).unwrap();
-    assert_eq!(
-        (v3_kf.step, v3_kf.parent, &v3_kf.pages),
-        (want.step, want.parent, &want.pages)
-    );
-    assert!(v3_kf.virtio_state().has_v2_devices());
-    assert!(!v3_kf.monitor_idle());
-    assert_eq!(keyframes::encode(&v3_kf).unwrap(), v3_bytes);
-
-    // 9-device VirtIO + idle v4 keyframe sample decodes cleanly and re-encodes back as v4.
-    let v4_bytes = fs::read(samples().join("keyframe-4.kf")).expect("v4 keyframe sample");
-    let v4_kf = keyframes::decode(&v4_bytes).unwrap();
-    assert_eq!(
-        (v4_kf.step, v4_kf.parent, &v4_kf.pages),
-        (want.step, want.parent, &want.pages)
-    );
-    assert!(v4_kf.virtio_state().has_v2_devices());
-    assert!(v4_kf.virtio_state().root_blk.is_none());
-    assert!(v4_kf.monitor_idle());
-    assert_eq!(keyframes::encode(&v4_kf).unwrap(), v4_bytes);
+#[test]
+fn keyframes_with_the_retired_device_layout_require_rerecording() {
+    for version in 2..=5 {
+        let old = fs::read(samples().join(format!("keyframe-{version}.kf"))).unwrap();
+        let err = keyframes::decode(&old).unwrap_err().to_string();
+        assert!(err.contains(&format!("format {version}")), "{err}");
+        assert!(err.contains("record the run again"), "{err}");
+    }
 }
 
 /// Never create a new empty store over the retired v1 index.

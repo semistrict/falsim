@@ -154,10 +154,6 @@ pub struct ControlPlaneState {
     legacy_buggify_calls: BTreeMap<String, u64>,
     #[serde(default)]
     legacy_probes: BTreeMap<String, u64>,
-    /// Out-of-band vsock barrier waiters, skipped from the v3..v8 bincode
-    /// payload so legacy `.ckf` and saved cluster snapshots decode cleanly.
-    #[serde(skip)]
-    pub(crate) vsock_barriers: BTreeMap<(usize, u64), String>,
     /// Out-of-band permanent node replacement incarnation counters (`node_idx ->
     /// incarnation`, omitted when 0), skipped from the v3..v14 bincode payload
     /// so legacy `.ckf` and saved cluster snapshots decode cleanly.
@@ -166,17 +162,6 @@ pub struct ControlPlaneState {
 }
 
 impl ControlPlaneState {
-    /// Active `virtio-vsock` barrier waiters `(node_idx, conn_id) -> barrier_name`.
-    pub fn vsock_barriers(&self) -> &BTreeMap<(usize, u64), String> {
-        &self.vsock_barriers
-    }
-
-    /// Replaces the out-of-band `virtio-vsock` barrier waiters after decoding a
-    /// versioned cluster envelope.
-    pub fn set_vsock_barriers(&mut self, barriers: BTreeMap<(usize, u64), String>) {
-        self.vsock_barriers = barriers;
-    }
-
     /// Non-zero permanent replacement incarnations keyed by node index.
     pub fn node_incarnations(&self) -> &BTreeMap<usize, u32> {
         &self.node_incarnations
@@ -204,8 +189,6 @@ pub(crate) struct ControlOutput {
     /// Outbound frames `(deliver_base_ns, dst_node, raw_ethernet_frame)` to
     /// enqueue onto `NetSwitch::in_flight`.
     pub frames: Vec<(u64, usize, Vec<u8>)>,
-    /// Outbound `virtio-vsock` HTTP responses `(node_idx, conn_id, http_response)`.
-    pub vsock_responses: Vec<(usize, u64, Vec<u8>)>,
     /// Newly emitted guest signals / barrier arrivals.
     pub signals: Vec<ControlSignal>,
     /// Number of waiting barrier connections released (for `release_barrier`).
@@ -332,59 +315,6 @@ impl ControlPlane {
     /// starts with a clean slate.
     pub(crate) fn drop_node(&mut self, node: usize) {
         self.state.conns.retain(|k, _| k.node != node);
-        self.state.vsock_barriers.retain(|&(n, _), _| n != node);
-    }
-
-    /// Removes pending vsock barrier waiters whose guests can no longer
-    /// receive replies, including after a device reset.
-    pub(crate) fn prune_vsock_conns(&mut self, node: usize, closed_conns: &[u64]) {
-        for &conn_id in closed_conns {
-            self.state.vsock_barriers.remove(&(node, conn_id));
-        }
-    }
-
-    /// Dispatches one complete HTTP/1.1 request received over `virtio-vsock`.
-    pub(crate) fn on_vsock_http(
-        &mut self,
-        now_ns: u64,
-        src_node: usize,
-        conn_id: u64,
-        req_bytes: &[u8],
-    ) -> ControlOutput {
-        let mut out = ControlOutput::default();
-        let ctrl_ip = self.ip.unwrap_or([10, 0, 0, 254]);
-        let req = match try_parse_http_request(req_bytes) {
-            ParseHttp::Complete(req) => req,
-            ParseHttp::TooLarge => {
-                out.vsock_responses.push((
-                    src_node,
-                    conn_id,
-                    format_http_response(
-                        413,
-                        "application/json",
-                        br#"{"ok":false,"error":"request exceeds 64 KiB control buffer limit"}"#,
-                    ),
-                ));
-                return out;
-            }
-            _ => {
-                out.vsock_responses.push((
-                    src_node,
-                    conn_id,
-                    format_http_response(400, "application/json", br#"{"error":"bad request"}"#),
-                ));
-                return out;
-            }
-        };
-        match self.dispatch_http_common(now_ns, src_node, ctrl_ip, conn_id, &req, &mut out) {
-            HttpAction::Respond(resp) => {
-                out.vsock_responses.push((src_node, conn_id, resp));
-            }
-            HttpAction::WaitBarrier { name } => {
-                self.state.vsock_barriers.insert((src_node, conn_id), name);
-            }
-        }
-        out
     }
 
     /// Handles an inbound Ethernet frame from `src_node` at `now_ns`.
@@ -450,16 +380,12 @@ impl ControlPlane {
         out
     }
 
-    // The switch assigns a fresh sequence in each control barrier name.
-    // Reboots clear connections but never recycle that sequence, even if
-    // a new vsock connection reuses the guest's connection ID.
     pub(crate) fn waiting_for(&self, sig: &ControlSignal) -> bool {
         let Some(id) = sig.conn_id else { return false };
-        self.state.vsock_barriers.get(&(sig.node, id)) == Some(&sig.name)
-            || self.state.conns.iter().any(|(k, c)| {
-                k.node == sig.node && c.conn_id == id &&
-                    matches!(&c.state, ControlConnState::WaitingBarrier { name } if name == &sig.name)
-            })
+        self.state.conns.iter().any(|(k, c)| {
+            k.node == sig.node && c.conn_id == id &&
+                matches!(&c.state, ControlConnState::WaitingBarrier { name } if name == &sig.name)
+        })
     }
 
     /// Returns deterministically sorted `(node_idx, barrier_name)` pairs for
@@ -474,9 +400,6 @@ impl ControlPlane {
                 _ => None,
             })
             .collect();
-        for (&(node, _), name) in &self.state.vsock_barriers {
-            out.push((node, name.clone()));
-        }
         out.sort();
         out
     }
@@ -494,21 +417,6 @@ impl ControlPlane {
         body: &[u8],
     ) -> ControlOutput {
         let mut out = ControlOutput::default();
-        let vsock_keys: Vec<(usize, u64)> = self
-            .state
-            .vsock_barriers
-            .iter()
-            .filter_map(|(&k, n)| {
-                (n == name && target_node.is_none_or(|t| t == k.0)).then_some(k)
-            })
-            .collect();
-        for (node, conn_id) in vsock_keys {
-            self.state.vsock_barriers.remove(&(node, conn_id));
-            let resp = format_http_response(status, content_type, body);
-            out.vsock_responses.push((node, conn_id, resp));
-            out.released += 1;
-        }
-
         let Some(ctrl_ip) = self.ip else {
             return out;
         };
@@ -925,7 +833,7 @@ impl ControlPlane {
         }
     }
 
-    fn dispatch_http_common(
+    fn route_http(
         &mut self,
         now_ns: u64,
         src_node: usize,
@@ -1088,7 +996,7 @@ impl ControlPlane {
         req: HttpRequest,
         out: &mut ControlOutput,
     ) {
-        match self.dispatch_http_common(now_ns, src_node, ctrl_ip, conn.conn_id, &req, out) {
+        match self.route_http(now_ns, src_node, ctrl_ip, conn.conn_id, &req, out) {
             HttpAction::Respond(resp) => {
                 conn.tx_buf = resp;
                 conn.tx_offset = 0;
@@ -1773,6 +1681,24 @@ pub(crate) mod tests {
         now_ns: u64,
         req: &[u8],
     ) -> String {
+        let out = http_request(cp, ctrl_ip, guest_mac, guest_ip, port, now_ns, req);
+        let (payload, _, _) = tcp_payload_from_frame(&out.frames[0].2);
+        let text = String::from_utf8_lossy(payload);
+        match text.split_once("\r\n\r\n") {
+            Some((_, b)) => b.to_string(),
+            None => text.into_owned(),
+        }
+    }
+
+    fn http_request(
+        cp: &mut ControlPlane,
+        ctrl_ip: [u8; 4],
+        guest_mac: [u8; 6],
+        guest_ip: [u8; 4],
+        port: u16,
+        now_ns: u64,
+        req: &[u8],
+    ) -> ControlOutput {
         let syn = guest_tcp(guest_mac, guest_ip, ctrl_ip, port, 100, 0, TCP_SYN, &[]);
         let syn_out = cp.on_frame(now_ns, 0, &syn);
         let (_, _, isn) = tcp_payload_from_frame(&syn_out.frames[0].2);
@@ -1786,13 +1712,7 @@ pub(crate) mod tests {
             TCP_PSH | TCP_ACK,
             req,
         );
-        let out = cp.on_frame(now_ns + 1_000, 0, &psh);
-        let (payload, _, _) = tcp_payload_from_frame(&out.frames[0].2);
-        let text = String::from_utf8_lossy(payload);
-        match text.split_once("\r\n\r\n") {
-            Some((_, b)) => b.to_string(),
-            None => text.into_owned(),
-        }
+        cp.on_frame(now_ns + 1_000, 0, &psh)
     }
 
     /// `/meta` names the node's locality and whether BUGGIFY is on, and legacy
@@ -1896,13 +1816,26 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn queued_controls_expire_when_a_boot_reuses_a_vsock_id() {
+    fn queued_controls_expire_when_a_boot_reuses_a_tcp_port() {
         let mut cp = ControlPlane::new(Some([10, 0, 0, 254]), vec![], false, 7);
         let req = b"POST /sim/intervention HTTP/1.1\r\nHost: falsim\r\nContent-Length: 2\r\n\r\n{}";
-        let old = cp.on_vsock_http(100, 0, 41, req).signals.remove(0);
+        let request = |cp: &mut ControlPlane, now| {
+            http_request(
+                cp,
+                [10, 0, 0, 254],
+                [2, 0, 0, 0, 0, 1],
+                [10, 0, 0, 1],
+                45000,
+                now,
+                req,
+            )
+            .signals
+            .remove(0)
+        };
+        let old = request(&mut cp, 100);
         assert!(cp.waiting_for(&old));
         cp.drop_node(0);
-        let new = cp.on_vsock_http(200, 0, 41, req).signals.remove(0);
+        let new = request(&mut cp, 2000);
         assert!(!cp.waiting_for(&old));
         assert!(cp.waiting_for(&new));
     }

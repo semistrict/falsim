@@ -323,7 +323,6 @@ pub struct Machine {
     pub(crate) interrupt: Arc<interrupt::Shared>,
     pub(crate) gic: Option<DeviceFd>,
     pub(crate) virtio_fs: Option<crate::virtio_fs::VirtioFs>,
-    pub(crate) virtio_vsock: Option<crate::virtio_vsock::VirtioVsock>,
     pub(crate) virtio_net: Option<crate::virtio_net::VirtioNet>,
     pub(crate) virtio_gpu: Option<crate::virtio_gpu::VirtioGpu>,
     pub(crate) virtio_input_ptr: Option<crate::virtio_input::VirtioInput>,
@@ -572,8 +571,6 @@ impl Machine {
                 crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size))
                     .with_sources(config)
             });
-        let virtio_vsock = (config.virtio_devices && gic.is_some())
-            .then(crate::virtio_vsock::VirtioVsock::default);
         let virtio_net = (config.virtio_devices && gic.is_some())
             .then_some(())
             .and(config.net)
@@ -711,7 +708,6 @@ impl Machine {
             interrupt,
             gic,
             virtio_fs,
-            virtio_vsock,
             virtio_net,
             virtio_gpu,
             virtio_input_ptr,
@@ -1406,18 +1402,6 @@ impl Machine {
         out
     }
 
-    pub fn take_vsock_requests(&mut self) -> Vec<(u64, u64, Vec<u8>)> {
-        self.virtio_vsock
-            .as_mut()
-            .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_http_requests)
-    }
-
-    pub fn take_vsock_closed_conns(&mut self) -> Vec<u64> {
-        self.virtio_vsock
-            .as_mut()
-            .map_or_else(Vec::new, crate::virtio_vsock::VirtioVsock::take_closed_conns)
-    }
-
     /// Delivers a VirtIO device interrupt via shared-page `virtio_isr[]` +
     /// `PENDING_VIRTIO_FAST` when `TRACE_FLAG_FAST_VIRTIO` is negotiated, or
     /// falls back to the device's GIC SPI line.
@@ -1454,11 +1438,6 @@ impl Machine {
             && self.virtio_fs.is_some()
         {
             Some((pv::VIRTIO_SLOT_FS, (addr - VIRTIO_FS_MMIO_BASE) as u16))
-        } else if (VIRTIO_VSOCK_MMIO_BASE..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-            .contains(&addr)
-            && self.virtio_vsock.is_some()
-        {
-            Some((pv::VIRTIO_SLOT_VSOCK, (addr - VIRTIO_VSOCK_MMIO_BASE) as u16))
         } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
             .contains(&addr)
             && self.virtio_net.is_some()
@@ -1582,28 +1561,6 @@ impl Machine {
                     self.deliver_virtio_irq(pv::VIRTIO_SLOT_FS, VIRTIO_FS_SPI_INTID, status, false, false)?;
                 } else if let Some(level) = outcome.irq_level {
                     self.deliver_virtio_irq(pv::VIRTIO_SLOT_FS, VIRTIO_FS_SPI_INTID, 0, level, false)?;
-                }
-                Ok(None)
-            }
-            pv::VIRTIO_SLOT_VSOCK => {
-                if let Some(vsock) = self.virtio_vsock.as_mut() {
-                    let now_ns = self.dev.clock.now;
-                    let outcome = vsock.write(offset, val, now_ns, RAM_BASE, &mut self.dev.ram)?;
-                    let status = if self.dev.fast_virtio {
-                        vsock.take_interrupt_status()
-                    } else {
-                        0
-                    };
-                    if self.dev.dirty_log_enabled {
-                        self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-                    }
-                    self.deliver_virtio_irq(
-                        pv::VIRTIO_SLOT_VSOCK,
-                        VIRTIO_VSOCK_SPI_INTID,
-                        status,
-                        outcome.irq_level,
-                        false,
-                    )?;
                 }
                 Ok(None)
             }
@@ -1828,42 +1785,6 @@ impl Machine {
         let slot = (raw >> 16) & 0xff;
         let qidx = u64::from(raw & 0xffff);
         self.write_virtio_slot(slot, crate::virtio_mmio::REG_QUEUE_NOTIFY, qidx, sync, obs)
-    }
-
-    pub fn deliver_vsock_response(&mut self, conn_id: u64, resp_bytes: Vec<u8>) -> Result<()> {
-        let Some(vsock) = self.virtio_vsock.as_mut() else {
-            return Ok(());
-        };
-        let outcome = vsock.push_http_response(conn_id, resp_bytes, RAM_BASE, &mut self.dev.ram)?;
-        let status = if self.dev.fast_virtio {
-            vsock.take_interrupt_status()
-        } else {
-            0
-        };
-        if self.dev.dirty_log_enabled {
-            self.dev.monitor_dirty_pages.extend(outcome.dirty_pages);
-        }
-        if self.dev.fast_virtio {
-            self.deliver_virtio_irq(
-                pv::VIRTIO_SLOT_VSOCK,
-                VIRTIO_VSOCK_SPI_INTID,
-                status,
-                false,
-                outcome.woke,
-            )?;
-        } else if outcome.irq_level {
-            self.deliver_virtio_irq(
-                pv::VIRTIO_SLOT_VSOCK,
-                VIRTIO_VSOCK_SPI_INTID,
-                0,
-                true,
-                false,
-            )?;
-        }
-        if outcome.woke {
-            self.dev.idle = false;
-        }
-        Ok(())
     }
 
     /// Enables or clears a deterministic `virtio-blk` stall (`FaultKind::StallDisk`).
@@ -2399,17 +2320,6 @@ impl Machine {
                         let n = data.len().min(bytes.len());
                         data[..n].copy_from_slice(&bytes[..n]);
                         None
-                    } else if (VIRTIO_VSOCK_MMIO_BASE
-                        ..VIRTIO_VSOCK_MMIO_BASE + VIRTIO_VSOCK_MMIO_SIZE)
-                        .contains(&addr)
-                        && let Some(vsock) = self.virtio_vsock.as_ref()
-                    {
-                        let offset = (addr - VIRTIO_VSOCK_MMIO_BASE) as u16;
-                        let val = vsock.read(offset, data.len());
-                        let bytes = val.to_le_bytes();
-                        let n = data.len().min(bytes.len());
-                        data[..n].copy_from_slice(&bytes[..n]);
-                        None
                     } else if (VIRTIO_NET_MMIO_BASE..VIRTIO_NET_MMIO_BASE + VIRTIO_NET_MMIO_SIZE)
                         .contains(&addr)
                         && let Some(vnet) = self.virtio_net.as_ref()
@@ -2907,7 +2817,6 @@ impl Machine {
         if has_virtio && self.gic.is_some() {
             let spis = [
                 (VIRTIO_FS_SPI_INTID, self.virtio_fs.as_ref().is_some_and(|d| d.irq_pending())),
-                (VIRTIO_VSOCK_SPI_INTID, self.virtio_vsock.as_ref().is_some_and(|d| d.irq_pending())),
                 (VIRTIO_NET_SPI_INTID, self.virtio_net.as_ref().is_some_and(|d| d.irq_pending())),
                 (VIRTIO_GPU_SPI_INTID, self.virtio_gpu.as_ref().is_some_and(|d| d.irq_pending())),
                 (VIRTIO_INPUT_PTR_SPI_INTID, self.virtio_input_ptr.as_ref().is_some_and(|d| d.irq_pending())),
@@ -3232,6 +3141,7 @@ mod tests {
         let mut cfg = test_config();
         cfg.coverage = true; // creates GICv3
         cfg.virtio_devices = true;
+        cfg.virtio_devices_v2 = true;
 
         #[derive(Default)]
         struct TestPages(std::collections::HashMap<[u8; 32], Vec<u8>>);
@@ -3291,7 +3201,7 @@ mod tests {
             val
         };
 
-        let vsock_bit = 1u32 << (VIRTIO_VSOCK_SPI_INTID - 32);
+        let console_bit = 1u32 << (VIRTIO_CONSOLE_SPI_INTID - 32);
         let net_bit = 1u32 << (VIRTIO_NET_SPI_INTID - 32);
         let fs_bit = 1u32 << (VIRTIO_FS_SPI_INTID - 32);
 
@@ -3304,17 +3214,24 @@ mod tests {
         // (matching `GIC_FDT_IRQ_FLAGS_LEVEL_HI` in the FDT), and verify the
         // input line (`LEVEL_INFO`) and software pending latch (`GICD_ISPENDR1`)
         // independently:
-        //   - vsock SPI: level-triggered input line asserted (line_level=1, pending_latch=0)
+        //   - console SPI: level-triggered input line asserted (line_level=1, pending_latch=0)
         //   - fs SPI: software-pended via GICD_ISPENDR1 (line_level=0, pending_latch=1)
         write_dist_u32(gic, 0x0000, 0x3); // GICD_CTLR: EnableGrp0 | EnableGrp1NS
         write_dist_u32(gic, 0x0c08, 0x0); // GICD_ICFGR2: SPIs 32..47 level-sensitive
-        write_dist_u32(gic, 0x0104, vsock_bit | fs_bit); // GICD_ISENABLER1
+        write_dist_u32(gic, 0x0104, console_bit | fs_bit); // GICD_ISENABLER1
         write_dist_u32(gic, 0x0204, fs_bit); // software pending latch on fs SPI
-        let vsock_spi = (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | VIRTIO_VSOCK_SPI_INTID;
-        m.vm.set_irq_line(vsock_spi, true).unwrap();
-        assert_eq!(read_dist_u32(gic, 0x0104) & (vsock_bit | fs_bit), vsock_bit | fs_bit);
-        assert_eq!(read_dist_u32(gic, 0x0204) & (vsock_bit | fs_bit), fs_bit);
-        assert_eq!(read_level_u32(gic, 32) & (vsock_bit | fs_bit), vsock_bit);
+        let console_spi =
+            (KVM_ARM_IRQ_TYPE_SPI << KVM_ARM_IRQ_TYPE_SHIFT) | VIRTIO_CONSOLE_SPI_INTID;
+        m.vm.set_irq_line(console_spi, true).unwrap();
+        assert_eq!(
+            read_dist_u32(gic, 0x0104) & (console_bit | fs_bit),
+            console_bit | fs_bit
+        );
+        assert_eq!(read_dist_u32(gic, 0x0204) & (console_bit | fs_bit), fs_bit);
+        assert_eq!(
+            read_level_u32(gic, 32) & (console_bit | fs_bit),
+            console_bit
+        );
 
         // Capture full keyframe; irqchips must hold GICv3 state!
         let kf = m.keyframe(&mut pages, None).unwrap();
@@ -3323,59 +3240,62 @@ mod tests {
             "ARM64 KVM keyframe with GICv3 must capture non-empty irqchips state"
         );
 
-        // Mutate live GIC state as a later timeline would: disable/deassert vsock+fs,
+        // Mutate live GIC state as a later timeline would: disable/deassert console+fs,
         // enable/pend net instead.
-        m.vm.set_irq_line(vsock_spi, false).unwrap();
+        m.vm.set_irq_line(console_spi, false).unwrap();
         let gic = m.gic.as_ref().unwrap();
-        write_dist_u32(gic, 0x0184, vsock_bit | fs_bit); // GICD_ICENABLER1
-        write_dist_u32(gic, 0x0284, vsock_bit | fs_bit); // GICD_ICPENDR1
+        write_dist_u32(gic, 0x0184, console_bit | fs_bit); // GICD_ICENABLER1
+        write_dist_u32(gic, 0x0284, console_bit | fs_bit); // GICD_ICPENDR1
         write_dist_u32(gic, 0x0104, net_bit);
         write_dist_u32(gic, 0x0204, net_bit);
 
-        // 1. In-place rewind must restore vsock line_level + fs pending_latch independently!
+        // 1. In-place rewind must restore console line_level + fs pending_latch independently!
         m.apply_state(&kf.cpu, &kf.irqchips, &kf.devices).unwrap();
         let gic = m.gic.as_ref().unwrap();
         assert_eq!(
-            read_dist_u32(gic, 0x0104) & (vsock_bit | fs_bit | net_bit),
-            vsock_bit | fs_bit,
+            read_dist_u32(gic, 0x0104) & (console_bit | fs_bit | net_bit),
+            console_bit | fs_bit,
             "in-place rewind must restore GICD_ISENABLER1 and clear later-timeline SPI enables"
         );
         assert_eq!(
-            read_dist_u32(gic, 0x0204) & (vsock_bit | fs_bit | net_bit),
+            read_dist_u32(gic, 0x0204) & (console_bit | fs_bit | net_bit),
             fs_bit,
-            "in-place rewind must restore software pending_latch without setting a spurious latch on vsock"
+            "in-place rewind must restore software pending_latch without setting a spurious latch on console"
         );
         assert_eq!(
-            read_level_u32(gic, 32) & (vsock_bit | fs_bit | net_bit),
-            vsock_bit,
-            "in-place rewind must restore level-triggered vsock line_level"
+            read_level_u32(gic, 32) & (console_bit | fs_bit | net_bit),
+            console_bit,
+            "in-place rewind must restore level-triggered console line_level"
         );
-        m.vm.set_irq_line(vsock_spi, false).unwrap();
+        m.vm.set_irq_line(console_spi, false).unwrap();
         let gic = m.gic.as_ref().unwrap();
-        assert_eq!(read_level_u32(gic, 32) & (vsock_bit | fs_bit), 0);
-        assert_eq!(read_dist_u32(gic, 0x0204) & (vsock_bit | fs_bit), fs_bit);
+        assert_eq!(read_level_u32(gic, 32) & (console_bit | fs_bit), 0);
+        assert_eq!(read_dist_u32(gic, 0x0204) & (console_bit | fs_bit), fs_bit);
 
         // 2. Cold restore must also distinguish line_level vs pending_latch!
         let cold = Machine::restore(&cfg, &[kf], &pages, &[], DirtyLog::Off).unwrap();
         let cold_gic = cold.gic.as_ref().unwrap();
         assert_eq!(
-            read_dist_u32(cold_gic, 0x0104) & (vsock_bit | fs_bit),
-            vsock_bit | fs_bit,
+            read_dist_u32(cold_gic, 0x0104) & (console_bit | fs_bit),
+            console_bit | fs_bit,
             "cold restore must restore GICD_ISENABLER1"
         );
         assert_eq!(
-            read_dist_u32(cold_gic, 0x0204) & (vsock_bit | fs_bit),
+            read_dist_u32(cold_gic, 0x0204) & (console_bit | fs_bit),
             fs_bit,
-            "cold restore must restore software pending_latch without spurious latch on vsock"
+            "cold restore must restore software pending_latch without spurious latch on console"
         );
         assert_eq!(
-            read_level_u32(cold_gic, 32) & (vsock_bit | fs_bit),
-            vsock_bit,
-            "cold restore must restore level-triggered vsock line_level"
+            read_level_u32(cold_gic, 32) & (console_bit | fs_bit),
+            console_bit,
+            "cold restore must restore level-triggered console line_level"
         );
-        cold.vm.set_irq_line(vsock_spi, false).unwrap();
-        assert_eq!(read_level_u32(cold_gic, 32) & (vsock_bit | fs_bit), 0);
-        assert_eq!(read_dist_u32(cold_gic, 0x0204) & (vsock_bit | fs_bit), fs_bit);
+        cold.vm.set_irq_line(console_spi, false).unwrap();
+        assert_eq!(read_level_u32(cold_gic, 32) & (console_bit | fs_bit), 0);
+        assert_eq!(
+            read_dist_u32(cold_gic, 0x0204) & (console_bit | fs_bit),
+            fs_bit
+        );
     }
 
     #[test]
