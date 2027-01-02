@@ -2369,8 +2369,11 @@ fn worker_loop(
                 WorkerResp::ResultUnit(res)
             }
             WorkerReq::VerifyBaseDisk => {
-                let res = match machine.as_ref() {
-                    Some(m) => m.verify_base_disk(),
+                let res = match &disk {
+                    Some(d) => match d.lock() {
+                        Ok(g) => g.verify_base_unchanged(),
+                        Err(_) => Err(anyhow!("virtual disk lock poisoned")),
+                    },
                     None => Ok(()),
                 };
                 WorkerResp::ResultUnit(res)
@@ -4191,8 +4194,11 @@ mod proc_worker {
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
                 }
                 WireReq::VerifyBaseDisk => {
-                    let res = match if vm_live { machine.as_ref() } else { None } {
-                        Some(m) => m.verify_base_disk(),
+                    let res = match &disk {
+                        Some(d) => match d.lock() {
+                            Ok(g) => g.verify_base_unchanged(),
+                            Err(_) => Err(anyhow!("virtual disk lock poisoned")),
+                        },
                         None => Ok(()),
                     };
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
@@ -13000,16 +13006,23 @@ impl Cluster {
         self.run_with_deadline(obs, until_ns, deadline.map(crate::Deadline::At))
     }
 
-    /// Verifies that no live node's read-only base disk image was modified,
-    /// replaced, or removed on disk since it was opened.
+    /// Verifies that no node's open read-only base disk image was modified in
+    /// place on disk since it was opened (including crashed nodes whose disk
+    /// still holds the open base).
     pub fn verify_base_disks(&mut self) -> Result<()> {
         for (idx, node) in self.nodes.iter_mut().enumerate() {
             if node.cfg.config.disk_image.is_none() {
                 continue;
             }
             match &mut node.backend {
-                NodeBackend::Local(Some(m)) => m.verify_base_disk()?,
-                NodeBackend::Local(None) => {}
+                NodeBackend::Local(_) => {
+                    if let Some(d) = node.disk.as_ref() {
+                        let g = d.lock().map_err(|_| {
+                            anyhow!("virtual disk lock poisoned on {}", node.cfg.name)
+                        })?;
+                        g.verify_base_unchanged()?;
+                    }
+                }
                 NodeBackend::Worker(w) => w.send(WorkerReq::VerifyBaseDisk).and_then(|()| {
                     match w.recv() {
                         Ok(WorkerResp::ResultUnit(r)) => r,
@@ -15142,6 +15155,44 @@ mod tests {
             buf, [0xBB; 512],
             "failed rewind must not have rewound disk sector 0 back to 0xAA"
         );
+    }
+
+    #[test]
+    fn verify_base_disks_catches_in_place_edit_on_crashed_node() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-crashed-base-verify-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        std::fs::write(&base_path, vec![0x33u8; crate::disk::BLOCK_SIZE]).unwrap();
+
+        let disk = Arc::new(Mutex::new(
+            crate::disk::VirtualDisk::open(crate::disk::DiskOptions {
+                capacity_bytes: 1024 * 1024,
+                base_image: Some(base_path.clone()),
+                expected_base_hash: None,
+                spill_dir: Some(dir.clone()),
+            })
+            .unwrap(),
+        ));
+        // `dummy_local_cluster` models a crashed/down local node (`Local(None)`).
+        let mut cluster = dummy_local_cluster(Some(Arc::clone(&disk)));
+        cluster.nodes[0].cfg.config.disk_image = Some(base_path.clone());
+        cluster.verify_base_disks().unwrap();
+
+        std::fs::write(&base_path, vec![0x44u8; crate::disk::BLOCK_SIZE * 2]).unwrap();
+        let verify_err = cluster
+            .verify_base_disks()
+            .expect_err("crashed node must still verify its open base disk");
+        assert!(verify_err.to_string().contains("base.img"), "{verify_err:#}");
+        let cp_err = cluster
+            .checkpoint()
+            .expect_err("checkpoint must fail when crashed node base disk changed");
+        assert!(cp_err.to_string().contains("base.img"), "{cp_err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Carried coverage from dead boots appears in `probes()` and

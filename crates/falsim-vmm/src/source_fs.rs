@@ -70,10 +70,10 @@ pub struct SourceBinding {
     /// as regular files or directories (falling back to raw symlinks on cycles
     /// or dangling targets).
     pub follow_external_symlinks: bool,
-    /// Optional preserved `[atime_s, atime_ns, mtime_s, mtime_ns, ctime_s, ctime_ns]`
-    /// for a frozen regular-file mount so guest `stat()` stays identical across
+    /// Optional preserved `[mtime_s, mtime_ns, ctime_s, ctime_ns]` for a
+    /// frozen regular-file mount so guest `stat()` stays identical across
     /// reproducer fallbacks.
-    pub times_override: Option<[i64; 6]>,
+    pub times_override: Option<[i64; 4]>,
 }
 
 /// Content-addressed copy of a mounted regular file frozen on reproducer
@@ -85,7 +85,7 @@ pub struct FrozenSourceFile {
     pub canonical_source: PathBuf,
     pub blake3_hash: String,
     pub pinned_path: PathBuf,
-    pub times: [i64; 6],
+    pub times: [i64; 4],
 }
 
 /// Self-contained host-input check exported into `repro.json` so
@@ -491,10 +491,8 @@ impl Times {
         }
     }
 
-    fn to_raw(self) -> [i64; 6] {
+    fn to_raw(self) -> [i64; 4] {
         [
-            self.modified.seconds,
-            i64::from(self.modified.nanos),
             self.modified.seconds,
             i64::from(self.modified.nanos),
             self.changed.seconds,
@@ -502,15 +500,15 @@ impl Times {
         ]
     }
 
-    fn from_raw(raw: [i64; 6]) -> Self {
+    fn from_raw(raw: [i64; 4]) -> Self {
         Self {
             modified: Timestamp {
-                seconds: raw[2],
-                nanos: raw[3] as u32,
+                seconds: raw[0],
+                nanos: raw[1] as u32,
             },
             changed: Timestamp {
-                seconds: raw[4],
-                nanos: raw[5] as u32,
+                seconds: raw[2],
+                nanos: raw[3] as u32,
             },
         }
     }

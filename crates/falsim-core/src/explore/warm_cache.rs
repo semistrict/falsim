@@ -32,7 +32,13 @@ mod schema {
 use schema::warm_roots as roots;
 
 pub(super) fn prepare(home: &Home, template: &PreparedClusterTemplate) -> Result<PathBuf> {
-    let manifest = template.base_manifest();
+    prepare_manifest(home, template.base_manifest())
+}
+
+pub(super) fn prepare_manifest(
+    home: &Home,
+    manifest: &falsim_trace::cluster::ClusterManifest,
+) -> Result<PathBuf> {
     let dir = match home.entry_dir() {
         Some(path) => path.to_owned(),
         None => {

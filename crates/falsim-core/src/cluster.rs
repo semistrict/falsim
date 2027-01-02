@@ -226,7 +226,7 @@ pub fn fast_restart_enabled() -> bool {
 pub struct SourceMountOverride {
     pub actual_path: PathBuf,
     pub binding_path: PathBuf,
-    pub times: Option<[i64; 6]>,
+    pub times: Option<[i64; 4]>,
 }
 
 /// Map of `(node_name, mount_target)` to [`SourceMountOverride`].
@@ -6976,6 +6976,7 @@ impl ClusterRun {
             None,
             deadline,
         )?;
+        cluster.verify_base_disks()?;
         let wall_ms = started.elapsed().as_millis() as u64;
 
         let mut failure_reasons = Vec::new();
@@ -7077,6 +7078,7 @@ impl ClusterRun {
                     break out;
                 }
             };
+            cluster.verify_base_disks()?;
             drop(cluster);
 
             if !needs_full_session {

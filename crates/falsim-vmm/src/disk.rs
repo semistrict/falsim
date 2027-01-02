@@ -578,7 +578,7 @@ struct BaseDisk {
     len: u64,
     hash: [u8; 32],
     #[cfg(unix)]
-    open_stamp: Option<BaseFileStamp>,
+    open_stamp: Option<Mutex<BaseFileStamp>>,
 }
 
 impl BaseDisk {
@@ -595,7 +595,7 @@ impl BaseDisk {
             .with_context(|| format!("stat disk base image {}", canonical.display()))?;
         let len = meta.len();
         #[cfg(unix)]
-        let open_stamp = Some(base_file_stamp(&meta));
+        let open_stamp = Some(Mutex::new(base_file_stamp(&meta)));
         let hash = hash_open_file(&canonical, &file)?;
 
         if let Some(expected) = expected_hash
@@ -618,9 +618,20 @@ impl BaseDisk {
         }))
     }
 
+    /// Checks that the open base disk inode has not been modified in place
+    /// since it was opened.
+    ///
+    /// Note: atomic rename-over or unlink of the path leaves the open inode
+    /// intact for the running VM, while later opens, restores, and replays fail
+    /// closed on the recorded BLAKE3 hash. Kernel metadata also does not bump
+    /// `mtime`/`ctime` for repeated writes to an already-dirty shared `mmap`.
     fn verify_unchanged(&self) -> Result<()> {
         #[cfg(unix)]
-        if let Some(expected) = self.open_stamp {
+        if let Some(stamp_mu) = &self.open_stamp {
+            let mut guard = stamp_mu
+                .lock()
+                .map_err(|_| anyhow::anyhow!("base disk stamp lock poisoned"))?;
+            let expected = *guard;
             let fd_meta = self
                 .file
                 .metadata()
@@ -628,8 +639,9 @@ impl BaseDisk {
             let actual = base_file_stamp(&fd_meta);
             if actual != expected {
                 // `rename`/`chmod` bumps `ctime` without altering bytes; if
-                // size and mtime still match, re-hash the open FD so renames
-                // keep working while in-place edits with forged mtime still fail.
+                // size and mtime still match, re-hash the open FD once so
+                // benign renames/chmods keep working without paying the hash
+                // cost on every later check, while forged-mtime edits still fail.
                 let same_size_and_mtime =
                     actual.2 == expected.2 && actual.3 == expected.3 && actual.4 == expected.4;
                 if !same_size_and_mtime || hash_open_file(&self.path, &self.file)? != self.hash {
@@ -638,6 +650,18 @@ impl BaseDisk {
                         self.path.display()
                     );
                 }
+                let after_meta = self
+                    .file
+                    .metadata()
+                    .with_context(|| format!("stat base disk image {}", self.path.display()))?;
+                let after = base_file_stamp(&after_meta);
+                if after != actual {
+                    bail!(
+                        "base disk image {} changed on disk while verifying",
+                        self.path.display()
+                    );
+                }
+                *guard = after;
             }
         }
         Ok(())
@@ -2521,8 +2545,9 @@ impl VirtualDisk {
 
     /// Fallibly pre-allocates a fresh backing file generation for a
     /// transactional [`VirtualDisk::commit_wipe`] without mutating live disk
-    /// state.
+    /// state. Verifies any open base disk image before `commit_wipe` drops it.
     pub fn stage_wipe(&self) -> Result<StagedDiskWipe> {
+        self.verify_base_unchanged()?;
         let backing = BackingFile::create(self.owner_id, self.spill_dir.as_deref())?;
         Ok(StagedDiskWipe { backing })
     }
@@ -3048,11 +3073,11 @@ impl VirtualDisk {
 
     /// Streams ONLY live overlay blocks and fixed-width mapping tables
     /// (compacted so zero holes or obsolete overwritten guest blocks are
-    /// exported, with inactive partial-dirty sector lanes zeroed, a sealed base
-    /// transfer that never reopens the mutable external base path, and a
-    /// trailing BLAKE3 integrity digest) to a private `0600` exclusive transfer
-    /// file in bounded memory (#1015, #1016, #1025, #1071, #1072, #1073, #1075,
-    /// #1158).
+    /// exported, with inactive partial-dirty sector lanes zeroed, a base
+    /// transfer copied from the verified open descriptor without reopening
+    /// the path, and a trailing BLAKE3 integrity digest) to a private `0600`
+    /// exclusive transfer file in bounded memory (#1015, #1016, #1025, #1071,
+    /// #1072, #1073, #1075, #1158).
     pub fn export_transfer_file(&self, path: &Path) -> Result<()> {
         self.verify_base_unchanged()?;
         // Count live committed/dirty mappings and compacted overlay length in
@@ -3086,10 +3111,11 @@ impl VirtualDisk {
             }
         }
 
-        // Transfer the already-sealed private `BaseDisk.file` directly (never
-        // reopening the external mutable path, which APFS `mmap` writes or
-        // renames could alter, #1072, #1073): O(1) CoW clone into a sibling
-        // `0o600` file when possible, or inline stream (including 0-byte bases).
+        // Transfer from the open `BaseDisk.file` descriptor directly (never
+        // reopening the path): O(1) CoW clone into a sibling `0o600` file when
+        // possible, or inline stream (including 0-byte bases). Re-verify the
+        // open base stamp after cloning so an edit landing between the initial
+        // check and the clone fails closed instead of publishing stale bytes.
         let mut cloned_base_path: Option<PathBuf> = None;
         let transferred_base = match &self.base {
             None => TransferredBase::None,
@@ -3105,6 +3131,10 @@ impl VirtualDisk {
                     && let Ok(meta) = fs::metadata(&cloned)
                     && meta.len() == base.len
                 {
+                    if let Err(err) = base.verify_unchanged() {
+                        let _ = fs::remove_file(&cloned);
+                        return Err(err);
+                    }
                     cloned_base_path = Some(cloned);
                     TransferredBase::ClonedFile {
                         file_name,
@@ -4811,8 +4841,31 @@ mod tests {
         );
         disk.verify_base_unchanged().unwrap();
 
+        // A harmless `chmod` bumps `ctime` without altering bytes; verification
+        // re-hashes once and caches the accepted stamp.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let orig_mode = fs::metadata(&base_path).unwrap().permissions().mode();
+            fs::set_permissions(&base_path, fs::Permissions::from_mode(0o640)).unwrap();
+            disk.verify_base_unchanged().unwrap();
+            let cached = *disk
+                .base
+                .as_ref()
+                .unwrap()
+                .open_stamp
+                .as_ref()
+                .unwrap()
+                .lock()
+                .unwrap();
+            let current = base_file_stamp(&fs::metadata(&base_path).unwrap());
+            assert_eq!(cached, current, "harmless ctime bump must advance cached stamp");
+            fs::set_permissions(&base_path, fs::Permissions::from_mode(orig_mode)).unwrap();
+            disk.verify_base_unchanged().unwrap();
+        }
+
         // Mutating the base image in place during a run must fail verification,
-        // snapshots, and transfers with an error naming the base image path.
+        // wipe, snapshots, and transfers with an error naming the base image path.
         fs::write(&base_path, vec![99u8; BLOCK_SIZE * 2]).unwrap();
         let err = disk
             .verify_base_unchanged()
@@ -4821,6 +4874,10 @@ mod tests {
             err.to_string().contains("base.img"),
             "expected error naming base.img, got: {err:#}"
         );
+        let wipe_err = disk
+            .wipe()
+            .expect_err("mid-run base edit must fail wipe before dropping base");
+        assert!(wipe_err.to_string().contains("base.img"), "{wipe_err:#}");
         let mut pages = MemPages::default();
         let snap_err = disk
             .snapshot_to_pages(&mut pages)

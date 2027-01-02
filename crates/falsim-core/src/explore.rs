@@ -11248,7 +11248,7 @@ pub struct ReproducerSourceMount {
     pub blake3_hash: String,
     pub pinned_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub times: Option<[i64; 6]>,
+    pub times: Option<[i64; 4]>,
 }
 
 /// Immutable per-node input image identities captured from the prepared cluster
@@ -19954,15 +19954,30 @@ mod tests {
         drop(db);
 
         // An existing fork_tree DB created before warm_cache::prepare (e.g. by
-        // prepare_sources) has a null manifest_json until backfilled.
-        let pre_existing = dir.join("pre-existing-entry");
-        std::fs::create_dir_all(&pre_existing).unwrap();
-        let pre_db_path = cluster_db_path(&pre_existing);
+        // prepare_sources) has a null manifest_json until warm_cache::prepare
+        // backfills it.
+        let pre_home = Home::at(dir.join("pre-existing-home"))
+            .unwrap()
+            .with_entry_point(Path::new("backfill.rs"))
+            .unwrap();
+        let pre_dir = pre_home.entry_dir().unwrap().to_owned();
+        std::fs::create_dir_all(&pre_dir).unwrap();
+        let pre_db_path = cluster_db_path(&pre_dir);
         let mut pre_db = SessionDb::create(&pre_db_path, "fork_tree").unwrap();
         assert!(!pre_db.has_cluster_manifest().unwrap());
-        pre_db.write_raw_manifest_json("{}").unwrap();
-        assert!(pre_db.has_cluster_manifest().unwrap());
         drop(pre_db);
+
+        let manifest = crate::cluster_session::test_cluster_manifest(&["n0"]);
+        let prepared_dir = warm_cache::prepare_manifest(&pre_home, &manifest).unwrap();
+        assert_eq!(prepared_dir, pre_dir);
+        let mut check_db = SessionDb::open_readonly(&pre_db_path).unwrap();
+        assert!(check_db.has_cluster_manifest().unwrap());
+        let stored_manifest = check_db
+            .read_cluster_manifest()
+            .expect("backfilled cluster manifest");
+        assert_eq!(stored_manifest.nodes.len(), 1);
+        assert_eq!(stored_manifest.nodes[0].name, "n0");
+        drop(check_db);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

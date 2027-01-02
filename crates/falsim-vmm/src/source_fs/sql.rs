@@ -5,7 +5,7 @@ use rusqlite::{OptionalExtension, params};
 
 // Keep the projection explicit so the request path can skip per-column
 // name searches, independent of the SQLite table's physical column order.
-const INODE_FIELDS: &str = "inode,mount,read_only,mode,uid,gid,atime,atime_ns,mtime,mtime_ns,ctime,ctime_ns,origin,relative,captured,size,base,observed,target,listed,eof";
+const INODE_FIELDS: &str = "inode,mount,read_only,mode,uid,gid,mtime,mtime_ns,ctime,ctime_ns,origin,relative,captured,size,base,observed,target,listed,eof";
 
 impl Inode {
     pub(super) fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
@@ -13,13 +13,13 @@ impl Inode {
         let external_target = if (mode & 0o170000) == LINK {
             None
         } else {
-            row.get(18)?
+            row.get(16)?
         };
-        let origin = if let Some(input) = row.get(12)? {
+        let origin = if let Some(input) = row.get(10)? {
             Some(Origin {
                 input,
-                relative: row.get(13)?,
-                captured: row.get(14)?,
+                relative: row.get(11)?,
+                captured: row.get(12)?,
                 external_target,
             })
         } else {
@@ -29,33 +29,33 @@ impl Inode {
         let data = match mode & 0o170000 {
             REG => Data::File(FileData {
                 id,
-                len: row.get(15)?,
-                base: row.get(16)?,
-                observed: row.get(17)?,
+                len: row.get(13)?,
+                base: row.get(14)?,
+                observed: row.get(15)?,
                 ..Default::default()
             }),
             DIR => Data::Directory(Directory {
                 id,
                 listing: Listing {
                     id,
-                    count: row.get(19)?,
-                    eof: row.get(20)?,
+                    count: row.get(17)?,
+                    eof: row.get(18)?,
                     ..Default::default()
                 },
                 ..Default::default()
             }),
-            LINK => Data::Link(row.get(18)?),
+            LINK => Data::Link(row.get(16)?),
             _ => return Err(rusqlite::Error::InvalidQuery),
         };
         Ok(Self {
             times: Times {
                 modified: Timestamp {
-                    seconds: row.get(8)?,
-                    nanos: row.get(9)?,
+                    seconds: row.get(6)?,
+                    nanos: row.get(7)?,
                 },
                 changed: Timestamp {
-                    seconds: row.get(10)?,
-                    nanos: row.get(11)?,
+                    seconds: row.get(8)?,
+                    nanos: row.get(9)?,
                 },
             },
             origin,
@@ -141,7 +141,7 @@ impl Inode {
             target = origin.and_then(|o| o.external_target.as_deref());
         }
         sql.prepare_cached(
-            "INSERT OR REPLACE INTO source_inodes VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO source_inodes VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )?
         .execute(params![
             id,
@@ -150,8 +150,6 @@ impl Inode {
             self.mode,
             self.uid,
             self.gid,
-            0i64,
-            0u32,
             self.times.modified.seconds,
             self.times.modified.nanos,
             self.times.changed.seconds,
