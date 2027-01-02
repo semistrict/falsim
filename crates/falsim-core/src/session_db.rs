@@ -675,6 +675,63 @@ impl SnapshotWriter<'_> {
     }
 }
 
+/// Switches `conn` to WAL journal mode if not already in WAL mode.
+///
+/// SQLite returns `SQLITE_BUSY` immediately (ignoring `busy_timeout`) when
+/// two processes concurrently open a brand-new rollback-journal file and race
+/// to execute `PRAGMA journal_mode=WAL;`. Querying the current mode first
+/// avoids taking a write lock on already-initialized databases, and retrying
+/// on transient busy errors serializes initial WAL creation cleanly.
+fn ensure_wal_mode(conn: &mut SqliteConnection, path: &Path) -> Result<()> {
+    #[derive(diesel::QueryableByName)]
+    struct JournalMode {
+        #[diesel(sql_type = diesel::sql_types::Text)]
+        journal_mode: String,
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut backoff_ms = 2u64;
+    loop {
+        match diesel::sql_query("PRAGMA journal_mode;").get_result::<JournalMode>(conn) {
+            Ok(row) if row.journal_mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) => {}
+            Err(e) if is_sqlite_busy(&e) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(50);
+                continue;
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("reading journal_mode of {}", path.display()));
+            }
+        }
+        match diesel::sql_query("PRAGMA journal_mode=WAL;").get_result::<JournalMode>(conn) {
+            Ok(row) if row.journal_mode.eq_ignore_ascii_case("wal") => return Ok(()),
+            Ok(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(50);
+            }
+            Ok(row) => {
+                bail!(
+                    "failed to switch {} to WAL journal mode (got {})",
+                    path.display(),
+                    row.journal_mode
+                );
+            }
+            Err(e) if is_sqlite_busy(&e) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(backoff_ms));
+                backoff_ms = (backoff_ms * 2).min(50);
+            }
+            Err(e) => {
+                return Err(e).with_context(|| format!("enabling WAL mode on {}", path.display()));
+            }
+        }
+    }
+}
+
+fn is_sqlite_busy(err: &diesel::result::Error) -> bool {
+    let msg = err.to_string();
+    msg.contains("database is locked") || msg.contains("database is busy")
+}
+
 impl SessionDb {
     /// Creates (or opens) a read-write [`SessionDb`] at `path`, applies all
     /// embedded Diesel migrations, and initializes the single-row `session` row.
@@ -688,7 +745,7 @@ impl SessionDb {
                 .with_context(|| format!("creating parent dir for {}", path.display()))?;
         }
         let mut conn = connect_sqlite(path, "rwc")?;
-        conn.batch_execute("PRAGMA journal_mode=WAL;")?;
+        ensure_wal_mode(&mut conn, path)?;
         conn.immediate_transaction::<_, anyhow::Error, _>(|conn| {
             #[derive(diesel::QueryableByName)]
             struct TableCount {
@@ -729,16 +786,16 @@ impl SessionDb {
                         .map_err(|e| anyhow!("running migrations on {}: {e}", path.display()))?;
                 }
             }
-            verify_applied_migrations(conn, path)
+            verify_applied_migrations(conn, path)?;
+            diesel::insert_into(sess::session)
+                .values((sess::id.eq(1i64), sess::kind.eq(kind)))
+                .on_conflict(sess::id)
+                .do_update()
+                .set(sess::kind.eq(kind))
+                .execute(conn)
+                .with_context(|| format!("initializing session row in {}", path.display()))?;
+            Ok(())
         })?;
-
-        diesel::insert_into(sess::session)
-            .values((sess::id.eq(1i64), sess::kind.eq(kind)))
-            .on_conflict(sess::id)
-            .do_update()
-            .set(sess::kind.eq(kind))
-            .execute(&mut conn)
-            .with_context(|| format!("initializing session row in {}", path.display()))?;
 
         Ok(Self {
             path: path.to_path_buf(),
@@ -756,7 +813,7 @@ impl SessionDb {
             bail!("sqlite database {} does not exist", path.display());
         }
         let mut conn = connect_sqlite(path, "rw")?;
-        conn.batch_execute("PRAGMA journal_mode=WAL;")?;
+        ensure_wal_mode(&mut conn, path)?;
         verify_applied_migrations(&mut conn, path)?;
 
         let kind: Option<String> = sess::session
@@ -1597,6 +1654,45 @@ impl<'a> Pages for LayeredPages<'a> {
         )
     }
 
+    fn get_many(&self, requests: &mut [(&Hash, &mut [u8])]) -> Result<()> {
+        if let (Some(store), None) | (None, Some(store)) = (self.local, self.ancestor) {
+            return store.get_many(requests);
+        }
+        let (Some(local), Some(ancestor)) = (self.local, self.ancestor) else {
+            for (hash, out) in requests.iter_mut() {
+                if **hash == ZERO_PAGE {
+                    out.fill(0);
+                } else {
+                    bail!(
+                        "page {} is not present in any local chunks store",
+                        hex_hash(hash)
+                    );
+                }
+            }
+            return Ok(());
+        };
+        let mut local_reqs: Vec<(&Hash, &mut [u8])> = Vec::new();
+        let mut anc_reqs: Vec<(&Hash, &mut [u8])> = Vec::new();
+        for (hash, out) in requests.iter_mut() {
+            if **hash == ZERO_PAGE {
+                out.fill(0);
+            } else if local.cached(hash) {
+                local_reqs.push((*hash, *out));
+            } else if ancestor.cached(hash) {
+                anc_reqs.push((*hash, *out));
+            } else {
+                local_reqs.push((*hash, *out));
+            }
+        }
+        if !local_reqs.is_empty() {
+            local.get_many(&mut local_reqs)?;
+        }
+        if !anc_reqs.is_empty() {
+            ancestor.get_many(&mut anc_reqs)?;
+        }
+        Ok(())
+    }
+
     fn store_path(&self) -> Option<&Path> {
         match (self.local, self.ancestor) {
             (Some(s), None) | (None, Some(s)) => Some(s.path()),
@@ -2129,6 +2225,37 @@ mod tests {
 
         assert!(verify_pages_present_in_chunks_dir(&[h3], &out_dir).is_err());
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn concurrent_session_db_create_on_fresh_path_does_not_fail_with_locked() {
+        let tmp = std::env::temp_dir().join(format!(
+            "falsim-session-db-concurrent-wal-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let db_path = tmp.join("falsim.sqlite");
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+        std::thread::scope(|s| {
+            let handles: Vec<_> = (0..8)
+                .map(|_| {
+                    let path = db_path.clone();
+                    let barrier = std::sync::Arc::clone(&barrier);
+                    s.spawn(move || {
+                        barrier.wait();
+                        SessionDb::create(&path, "fork_tree")
+                    })
+                })
+                .collect();
+            for h in handles {
+                h.join()
+                    .expect("SessionDb::create thread panicked")
+                    .expect("concurrent SessionDb::create must not fail with SQLITE_BUSY");
+            }
+        });
+        assert!(SessionDb::open_readonly(&db_path).is_ok());
         let _ = fs::remove_dir_all(&tmp);
     }
 }
