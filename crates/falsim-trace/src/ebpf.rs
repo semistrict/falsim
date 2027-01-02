@@ -157,12 +157,17 @@ pub enum EbpfAttach {
     /// Raw kernel tracepoint (`raw_tp/<name>`).
     RawTp { name: String },
     /// Userspace function entry probe (`uprobe/<path>:<symbol>`).
-    /// `symbol` may be an ELF `.symtab`/`.dynsym` symbol name, a Go
-    /// `.gopclntab` function name, or a `0x`-prefixed file offset.
+    /// `symbol` may be an exact ELF `.symtab`/`.dynsym` symbol name, a Go
+    /// `.gopclntab` function name, a wildcard glob pattern (`*`, `?`, e.g.
+    /// `sqlite3Pager*` or `*/wal.(*WAL).*`), or a `0x`-prefixed file offset.
+    /// Glob patterns expand deterministically over all matching executable
+    /// symbols (failing closed on zero matches or exceeding the match limit),
+    /// recording each matched symbol's own resolved name by default.
     Uprobe { path: String, symbol: String },
     /// Userspace function return probe (`uretprobe/<path>:<symbol>`).
-    /// Avoid on Go binaries where goroutine stack growth conflicts with
-    /// return trampolines; use [`EbpfAttach::Uprobe`] instead.
+    /// Supports exact symbols, wildcard globs, and `0x` file offsets. Avoid on
+    /// Go binaries where goroutine stack growth conflicts with return
+    /// trampolines; use [`EbpfAttach::Uprobe`] instead.
     Uretprobe { path: String, symbol: String },
 }
 
@@ -176,6 +181,37 @@ impl EbpfAttach {
             Self::Uprobe { symbol, .. } | Self::Uretprobe { symbol, .. } => symbol,
         }
     }
+}
+
+/// Returns `true` when `symbol` contains a wildcard (`*` or `?`) for uprobe
+/// symbol glob expansion.
+///
+/// Hex file offsets (`0x...`) are never globs. A `*` in a Go pointer-receiver
+/// prefix (`(*Ident`) is treated as a literal `*` rather than a wildcard so
+/// exact Go method names such as `go.etcd.io/etcd/server/v3/wal.(*WAL).Save`
+/// resolve as exact symbols while `*/wal.(*WAL).*` and `sqlite3Pager*` expand
+/// as globs.
+pub fn is_uprobe_glob(symbol: &str) -> bool {
+    if symbol.starts_with("0x") || symbol.starts_with("0X") {
+        return false;
+    }
+    let chars: Vec<char> = symbol.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if c == '?' {
+            return true;
+        }
+        if c == '*' {
+            let is_go_ptr = i > 0
+                && chars[i - 1] == '('
+                && chars
+                    .get(i + 1)
+                    .is_some_and(|&next| next.is_alphabetic() || next == '_');
+            if !is_go_ptr {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Arithmetic or bitwise binary operator over 64-bit values.
@@ -524,5 +560,26 @@ mod tests {
         let obj_json = serde_json::to_string(&compiled).expect("serialize compiled");
         let round: CompiledEbpfObject = serde_json::from_str(&obj_json).expect("deserialize");
         assert_eq!(round, compiled);
+    }
+
+    #[test]
+    fn uprobe_glob_detection_respects_go_pointer_receivers_and_hex_offsets() {
+        assert!(!is_uprobe_glob("main"));
+        assert!(!is_uprobe_glob("0x1234"));
+        assert!(!is_uprobe_glob("0Xabcd"));
+        assert!(!is_uprobe_glob("go.etcd.io/etcd/server/v3/wal.(*WAL).Save"));
+        assert!(!is_uprobe_glob(
+            "go.etcd.io/etcd/server/v3/etcdserver.(*EtcdServer).applyEntryNormal"
+        ));
+        assert!(!is_uprobe_glob("pkg.(*Δ).Read"));
+
+        assert!(is_uprobe_glob("sqlite3Pager*"));
+        assert!(is_uprobe_glob("wal.*"));
+        assert!(is_uprobe_glob("(*EtcdServer).*"));
+        assert!(is_uprobe_glob("*.(*EtcdServer).*"));
+        assert!(is_uprobe_glob("*.(*Etcd*).*"));
+        assert!(is_uprobe_glob("pkg.(*Δ).*"));
+        assert!(is_uprobe_glob("uprobe_stage_?"));
+        assert!(is_uprobe_glob("*"));
     }
 }

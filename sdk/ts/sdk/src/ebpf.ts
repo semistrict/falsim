@@ -958,9 +958,12 @@ export function rawTp(
 /**
  * Userspace function entry probe (`uprobe/<path>:<symbol>`).
  *
- * `symbol` may be an ELF `.symtab`/`.dynsym` symbol name, a Go `.gopclntab`
- * function name, or a `0x`-prefixed file offset. When used directly without
- * `.do(...)`, records a probe named after `symbol`.
+ * `symbol` may be an exact ELF `.symtab`/`.dynsym` symbol name, a Go
+ * `.gopclntab` function name, a wildcard glob pattern (`*`, `?`, e.g.
+ * `sqlite3Pager*` or `*.(*WAL).*`), or a `0x`-prefixed file offset.
+ * When used directly without `.do(...)`, records a probe named after the
+ * trapped symbol (or each matched symbol's own resolved name for globs).
+ * Glob patterns fail closed on zero matches or more than 128 matches.
  */
 export function uprobe(path: string, symbol: string): EbpfHookBuilder<"any">;
 export function uprobe(
@@ -982,6 +985,7 @@ export function uprobe(
 /**
  * Userspace function return probe (`uretprobe/<path>:<symbol>`).
  *
+ * Supports exact symbols, wildcard globs (`*`, `?`), and `0x` file offsets.
  * Avoid on Go binaries where goroutine stack growth conflicts with return
  * trampolines; prefer `uprobe(...)`.
  */
@@ -1003,9 +1007,9 @@ export function uretprobe(
 }
 
 /**
- * Shorthand program attaching a userspace entry `uprobe` to each symbol in
- * `symbols` inside `binaryPath`, defaulting each probe name to the full
- * trapped symbol name.
+ * Shorthand program attaching a userspace entry `uprobe` to each symbol or
+ * wildcard glob pattern in `symbols` inside `binaryPath`, defaulting each
+ * probe name to the full trapped (or glob-resolved) symbol name.
  */
 export function uprobes(
   binaryPath: string,

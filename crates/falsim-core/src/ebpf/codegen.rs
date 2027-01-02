@@ -8,6 +8,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Result, bail};
 use falsim_trace::ebpf::{
     EbpfAttach, EbpfBinOp, EbpfCmpOp, EbpfCond, EbpfExpr, EbpfHook, EbpfProgram, EbpfStmt,
+    is_uprobe_glob,
 };
 
 // BPF instruction encoding constants (`include/uapi/linux/bpf_common.h`, `bpf.h`).
@@ -96,6 +97,9 @@ pub enum CompiledReloc {
     Kfunc { insn_idx: usize, symbol: String },
     /// Falsim-private `R_FALSIM_FEXIT_RETVAL` (240) patching `insn.off` from BTF `nargs`.
     FexitRetval { insn_idx: usize },
+    /// Falsim-private `R_FALSIM_UPROBE_SYM` (241) patching `LD_IMM64` to the
+    /// resolved matched symbol name string in a frozen per-glob `.rodata` map.
+    UprobeSym { insn_idx: usize },
 }
 
 /// One compiled BPF program section (e.g., `fentry/ksys_sync`).
@@ -158,10 +162,17 @@ pub fn compile_program(program: &EbpfProgram) -> Result<CompiledObject> {
 
     for hook in &program.hooks {
         let is_fexit = matches!(hook.attach, EbpfAttach::Fexit { .. });
-        let allow_ctx_args = !matches!(
+        let is_uprobe = matches!(
             hook.attach,
             EbpfAttach::Uprobe { .. } | EbpfAttach::Uretprobe { .. }
         );
+        let is_glob_uprobe = match &hook.attach {
+            EbpfAttach::Uprobe { symbol, .. } | EbpfAttach::Uretprobe { symbol, .. } => {
+                is_uprobe_glob(symbol)
+            }
+            _ => false,
+        };
+        let allow_ctx_args = !is_uprobe;
         validate_attach(&hook.attach)?;
         let default_probe = hook.attach.default_probe_name();
         if let Some(cond) = &hook.filter {
@@ -176,6 +187,7 @@ pub fn compile_program(program: &EbpfProgram) -> Result<CompiledObject> {
         validate_stmts(
             &hook.ops,
             default_probe,
+            is_glob_uprobe,
             is_fexit,
             allow_ctx_args,
             &mut tracked_set,
@@ -345,6 +357,7 @@ fn validate_cond(
 fn validate_stmts(
     stmts: &[EbpfStmt],
     default_probe: &str,
+    is_glob_uprobe: bool,
     is_fexit: bool,
     allow_ctx_args: bool,
     tracked: &mut BTreeSet<String>,
@@ -353,6 +366,12 @@ fn validate_stmts(
     for stmt in stmts {
         match stmt {
             EbpfStmt::Probe { name } => {
+                if is_glob_uprobe && (name.is_empty() || name == default_probe) {
+                    // Each matched symbol receives its own resolved name at load
+                    // time in `falsim-init`, which validates the 256-byte limit
+                    // per resolved symbol.
+                    continue;
+                }
                 let effective = if name.is_empty() { default_probe } else { name };
                 validate_probe_name(effective)?;
             }
@@ -412,6 +431,7 @@ fn validate_stmts(
                 validate_stmts(
                     then_ops,
                     default_probe,
+                    is_glob_uprobe,
                     is_fexit,
                     allow_ctx_args,
                     tracked,
@@ -420,6 +440,7 @@ fn validate_stmts(
                 validate_stmts(
                     else_ops,
                     default_probe,
+                    is_glob_uprobe,
                     is_fexit,
                     allow_ctx_args,
                     tracked,
@@ -587,6 +608,11 @@ impl Asm {
     fn load_rodata_ptr(&mut self, dst: u8, off: u32) {
         let idx = self.ld_imm64(dst, off as u64);
         self.relocs.push(CompiledReloc::Rodata { insn_idx: idx });
+    }
+
+    fn load_uprobe_sym_ptr(&mut self, dst: u8) {
+        let idx = self.ld_imm64(dst, 0);
+        self.relocs.push(CompiledReloc::UprobeSym { insn_idx: idx });
     }
 
     fn alu64_imm(&mut self, op: u8, dst: u8, imm: i32) {
@@ -828,7 +854,20 @@ fn emit_hook(hook: &EbpfHook, index: usize, layout: &mut Layout) -> Result<Compi
     }
 
     let default_probe = hook.attach.default_probe_name();
-    emit_stmts(&mut a, &hook.ops, default_probe, exit_lbl, layout);
+    let is_glob_uprobe = match &hook.attach {
+        EbpfAttach::Uprobe { symbol, .. } | EbpfAttach::Uretprobe { symbol, .. } => {
+            is_uprobe_glob(symbol)
+        }
+        _ => false,
+    };
+    emit_stmts(
+        &mut a,
+        &hook.ops,
+        default_probe,
+        is_glob_uprobe,
+        exit_lbl,
+        layout,
+    );
 
     a.bind(exit_lbl);
     a.mov64_imm(0, 0);
@@ -1030,16 +1069,22 @@ fn emit_stmts(
     a: &mut Asm,
     stmts: &[EbpfStmt],
     default_probe: &str,
+    is_glob_uprobe: bool,
     exit_lbl: Label,
     layout: &mut Layout,
 ) {
     for stmt in stmts {
         match stmt {
             EbpfStmt::Probe { name } => {
-                let effective = if name.is_empty() { default_probe } else { name };
-                let off = layout.intern_str(effective);
-                a.load_rodata_ptr(1, off);
-                a.call_kfunc("bpf_falsim_probe");
+                if is_glob_uprobe && (name.is_empty() || name == default_probe) {
+                    a.load_uprobe_sym_ptr(1);
+                    a.call_kfunc("bpf_falsim_probe");
+                } else {
+                    let effective = if name.is_empty() { default_probe } else { name };
+                    let off = layout.intern_str(effective);
+                    a.load_rodata_ptr(1, off);
+                    a.call_kfunc("bpf_falsim_probe");
+                }
             }
             EbpfStmt::ProbeMax { name, value } => {
                 emit_expr(a, value, 0, layout);
@@ -1124,16 +1169,16 @@ fn emit_stmts(
                 if else_ops.is_empty() {
                     let after = a.new_label();
                     emit_jump_if_false(a, cond, after, layout);
-                    emit_stmts(a, then_ops, default_probe, exit_lbl, layout);
+                    emit_stmts(a, then_ops, default_probe, is_glob_uprobe, exit_lbl, layout);
                     a.bind(after);
                 } else {
                     let else_lbl = a.new_label();
                     let after = a.new_label();
                     emit_jump_if_false(a, cond, else_lbl, layout);
-                    emit_stmts(a, then_ops, default_probe, exit_lbl, layout);
+                    emit_stmts(a, then_ops, default_probe, is_glob_uprobe, exit_lbl, layout);
                     a.jmp(after);
                     a.bind(else_lbl);
-                    emit_stmts(a, else_ops, default_probe, exit_lbl, layout);
+                    emit_stmts(a, else_ops, default_probe, is_glob_uprobe, exit_lbl, layout);
                     a.bind(after);
                 }
             }

@@ -426,4 +426,33 @@ describe("Drizzle-style eBPF DSL & defineWorkload integration", () => {
       await cluster.close();
     }
   });
+
+  test("uprobe symbol globs preserve pattern defaults and explicit overrides", () => {
+    const globSpec = uprobes("/usr/local/bin/etcd", ["*/wal.(*WAL).Save*", "sqlite3Pager*"]);
+    assert.deepEqual(globSpec, {
+      kind: "program",
+      hooks: [
+        {
+          attach: { kind: "uprobe", path: "/usr/local/bin/etcd", symbol: "*/wal.(*WAL).Save*" },
+          ops: [{ kind: "probe", name: "*/wal.(*WAL).Save*" }],
+        },
+        {
+          attach: { kind: "uprobe", path: "/usr/local/bin/etcd", symbol: "sqlite3Pager*" },
+          ops: [{ kind: "probe", name: "sqlite3Pager*" }],
+        },
+      ],
+    });
+
+    const grouped = uprobe("/usr/lib/libsqlite3.so.0", "sqlite3_close*").do(probe("sqlite_close"));
+    assert.deepEqual(grouped, {
+      attach: { kind: "uprobe", path: "/usr/lib/libsqlite3.so.0", symbol: "sqlite3_close*" },
+      ops: [{ kind: "probe", name: "sqlite_close" }],
+    });
+
+    const inert = uprobe("/usr/lib/libsqlite3.so.0", "sqlite3_close*").do([]);
+    assert.deepEqual(inert, {
+      attach: { kind: "uprobe", path: "/usr/lib/libsqlite3.so.0", symbol: "sqlite3_close*" },
+      ops: [],
+    });
+  });
 });

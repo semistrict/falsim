@@ -329,3 +329,14 @@ The [Aya example](ebpf-direct-io-rust/README.md) uses the same Compose
 service with two kernel hooks written in Rust. Tokio tests replay a clean
 run and one where the third write reaches the page cache. The latter
 must fail the kernel invariant even though the worker exits successfully.
+
+## ebpf-uprobe-invariants-rust
+
+The [shared-library uprobe example](ebpf-uprobe-invariants-rust/README.md)
+attaches Aya `#[uprobe]` hooks to unmodified `/usr/lib/libsqlite3.so.0` and
+`/usr/lib/libpython3.12.so.1.0` alongside a kernel `#[fentry]` hook on
+`ext4_sync_file`, correlating userspace SQLite statement steps with kernel
+ext4 fsyncs through BPF maps. Tokio tests verify passing `PRAGMA synchronous = FULL`,
+bug-catching `PRAGMA synchronous = OFF` (failing the oracle even when Python
+exits zero), and declarative shared-library symbol globs (`sqlite3_open*`,
+`sqlite3_prepare_v*`, `sqlite3_close*`), all replayed with `Replay::Every`.

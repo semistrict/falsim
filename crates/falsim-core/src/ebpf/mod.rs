@@ -515,5 +515,54 @@ mod tests {
             ..Default::default()
         };
         assert!(compile_program(&bad_arg).is_err());
+
+        // Uprobe globs emit __falsim_uprobe_sym for default probe names so each
+        // matched symbol records its own resolved name, while explicit custom
+        // probe names stay static in .rodata.
+        let glob_default = compile_program(&EbpfProgram::uprobes(
+            "/usr/local/bin/etcd",
+            ["*/wal.(*WAL).Save*"],
+        ))
+        .expect("compile glob uprobe with default probe name");
+        validate_raw_elf64(&glob_default).expect("valid glob ELF64");
+        assert!(
+            glob_default
+                .windows(b"__falsim_uprobe_sym".len())
+                .any(|w| w == b"__falsim_uprobe_sym"),
+            "glob uprobe with default probe name must emit __falsim_uprobe_sym reloc"
+        );
+        assert!(
+            glob_default
+                .windows(b"uprobe//usr/local/bin/etcd:*/wal.(*WAL).Save*".len())
+                .any(|w| w == b"uprobe//usr/local/bin/etcd:*/wal.(*WAL).Save*"),
+            "glob uprobe section name must be preserved"
+        );
+
+        let glob_custom = compile_program(&EbpfProgram {
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Uprobe {
+                    path: "/usr/lib/libsqlite3.so.0".into(),
+                    symbol: "sqlite3Pager*".into(),
+                },
+                filter: None,
+                ops: vec![EbpfStmt::Probe {
+                    name: "pager_group".into(),
+                }],
+            }],
+            ..Default::default()
+        })
+        .expect("compile glob uprobe with explicit custom probe name");
+        assert!(
+            !glob_custom
+                .windows(b"__falsim_uprobe_sym".len())
+                .any(|w| w == b"__falsim_uprobe_sym"),
+            "explicit custom probe name on glob must use static .rodata, not __falsim_uprobe_sym"
+        );
+        assert!(
+            glob_custom
+                .windows(b"pager_group".len())
+                .any(|w| w == b"pager_group"),
+            "explicit custom probe name must appear in .rodata"
+        );
     }
 }
