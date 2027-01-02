@@ -1557,6 +1557,12 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         "unexpected two-step replay error: {:?}",
         two_step_outcome.error
     );
+    assert_eq!(
+        two_step_outcome.lineage.len(),
+        2,
+        "two-step replay must execute through step 2 (not stop early): {two_step_outcome:?}"
+    );
+    assert_eq!(two_step_outcome.depth, 1);
 
     // Mutating the root directory after export must fail closed on hash check (#1570).
     fs::write(root.join("tampered.txt"), b"mutated").expect("tamper root");

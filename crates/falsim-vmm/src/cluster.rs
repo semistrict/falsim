@@ -11576,17 +11576,19 @@ impl Cluster {
             }
 
             // Phase 1: preflight dirty-log promotion on every worker before
-            // taking any machine so a promotion error leaves every worker live
-            // and unmodified in parallel mode.
+            // taking any machine so a promotion error rolls back any newly
+            // promoted siblings and leaves every worker live in parallel mode.
+            let mut promoted_workers: Vec<usize> = Vec::new();
             if self.dirty_log == DirtyLog::On {
                 let mut sent = Vec::with_capacity(worker_indices.len());
                 let mut first_err: Option<anyhow::Error> = None;
-                let mut poisoned = false;
+                let mut must_poison = false;
                 for &idx in &worker_indices {
                     if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
                         match w.send(WorkerReq::EnableDirtyLog) {
                             Ok(()) => sent.push(idx),
                             Err(e) => {
+                                must_poison = true;
                                 if first_err.is_none() {
                                     first_err = Some(e);
                                 }
@@ -11598,23 +11600,35 @@ impl Cluster {
                 for idx in sent {
                     if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
                         let res = match w.recv() {
-                            Ok(WorkerResp::ResultBool(r)) => r.map(|_| ()).with_context(|| {
+                            Ok(WorkerResp::ResultBool(Ok(promoted))) => {
+                                if promoted {
+                                    promoted_workers.push(idx);
+                                }
+                                Ok(())
+                            }
+                            Ok(WorkerResp::ResultBool(Err(e))) => Err(e).with_context(|| {
                                 format!(
                                     "enabling dirty logging on node {} before sequential handoff",
                                     self.nodes[idx].cfg.name
                                 )
                             }),
-                            Ok(_) => Err(anyhow!(
-                                "unexpected response to EnableDirtyLog from node {}",
-                                self.nodes[idx].cfg.name
-                            )),
-                            Err(e) => Err(e),
+                            Ok(_) => {
+                                must_poison = true;
+                                Err(anyhow!(
+                                    "unexpected response to EnableDirtyLog from node {}",
+                                    self.nodes[idx].cfg.name
+                                ))
+                            }
+                            Err(e) => {
+                                must_poison = true;
+                                Err(e)
+                            }
                         };
                         if let Err(e) = res {
                             if format!("{e:#}")
                                 .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
                             {
-                                poisoned = true;
+                                must_poison = true;
                             }
                             if first_err.is_none() {
                                 first_err = Some(e);
@@ -11623,7 +11637,23 @@ impl Cluster {
                     }
                 }
                 if let Some(err) = first_err {
-                    if poisoned {
+                    for &idx in promoted_workers.iter().rev() {
+                        if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                            let rb = w.send(WorkerReq::DisableDirtyLog).and_then(|()| {
+                                match w.recv()? {
+                                    WorkerResp::ResultUnit(r) => r,
+                                    _ => Err(anyhow!(
+                                        "unexpected response to DisableDirtyLog from node {}",
+                                        self.nodes[idx].cfg.name
+                                    )),
+                                }
+                            });
+                            if rb.is_err() {
+                                must_poison = true;
+                            }
+                        }
+                    }
+                    if must_poison {
                         let msg = format!(
                             "cluster node poisoned during sequential handoff dirty-log promotion: {err:#}"
                         );
@@ -11635,8 +11665,10 @@ impl Cluster {
             }
 
             // Phase 2: stage every machine transfer without mutating live node
-            // fields or dropping any worker; roll back already-taken workers if
-            // a later worker fails.
+            // fields or dropping any worker. A failure on any live worker
+            // contradicts live metadata or indicates a broken worker channel,
+            // so roll back already-taken workers and newly promoted dirty logs
+            // and poison the cluster fail-closed.
             type StagedSequentialNode = (
                 usize,
                 Machine,
@@ -11695,14 +11727,34 @@ impl Cluster {
                         }
                     }
                 }
-                if let Some(rb) = rb_err {
-                    let msg = format!(
-                        "sequential handoff rollback failed after worker error ({err:#}): {rb:#}"
-                    );
-                    self.poisoned = Some(msg.clone());
-                    return Err(err.context(msg));
+                for &idx in promoted_workers.iter().rev() {
+                    if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                        let rb = w.send(WorkerReq::DisableDirtyLog).and_then(|()| {
+                            match w.recv()? {
+                                WorkerResp::ResultUnit(r) => r,
+                                _ => Err(anyhow!(
+                                    "unexpected response to DisableDirtyLog from node {}",
+                                    self.nodes[idx].cfg.name
+                                )),
+                            }
+                        });
+                        if let Err(e) = rb
+                            && rb_err.is_none()
+                        {
+                            rb_err = Some(e);
+                        }
+                    }
                 }
-                return Err(err);
+                let msg = match rb_err {
+                    Some(rb) => format!(
+                        "sequential handoff failed and rollback failed ({err:#}): {rb:#}"
+                    ),
+                    None => format!(
+                        "sequential handoff failed on live worker and poisoned cluster: {err:#}"
+                    ),
+                };
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
             }
 
             // Phase 3: infallible commit across all staged nodes.
@@ -17554,8 +17606,14 @@ mod tests {
 
         let n0_taken = Arc::new(AtomicBool::new(false));
         let n0_taken_c = Arc::clone(&n0_taken);
+        let n0_rolled_back = Arc::new(AtomicBool::new(false));
+        let n0_rolled_back_c = Arc::clone(&n0_rolled_back);
         let w0 = NodeWorker::mock_for_test("n0", move |req| match req {
             WorkerReq::EnableDirtyLog => Some(WorkerResp::ResultBool(Ok(true))),
+            WorkerReq::DisableDirtyLog => {
+                n0_rolled_back_c.store(true, Ordering::SeqCst);
+                Some(WorkerResp::ResultUnit(Ok(())))
+            }
             WorkerReq::TakeMachine => {
                 n0_taken_c.store(true, Ordering::SeqCst);
                 Some(WorkerResp::Machine(None))
@@ -17594,6 +17652,10 @@ mod tests {
             .expect_err("n1 dirty-log promotion error must abort handoff");
         assert!(format!("{err:#}").contains("injected n1 promotion error"));
         assert!(
+            n0_rolled_back.load(Ordering::SeqCst),
+            "n0 must roll back EnableDirtyLog via DisableDirtyLog when n1 fails"
+        );
+        assert!(
             !n0_taken.load(Ordering::SeqCst),
             "n0 must not receive TakeMachine when n1 preflight fails"
         );
@@ -17607,5 +17669,57 @@ mod tests {
             w.send(WorkerReq::RamHash).unwrap();
             assert!(matches!(w.recv().unwrap(), WorkerResp::RamHash(Some(_))));
         }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn into_sequential_poisons_cluster_on_take_machine_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let n0_disabled = Arc::new(AtomicBool::new(false));
+        let n0_disabled_c = Arc::clone(&n0_disabled);
+        let w0 = NodeWorker::mock_for_test("n0", move |req| match req {
+            WorkerReq::EnableDirtyLog => Some(WorkerResp::ResultBool(Ok(true))),
+            WorkerReq::TakeMachine => Some(WorkerResp::Machine(None)),
+            WorkerReq::DisableDirtyLog => {
+                n0_disabled_c.store(true, Ordering::SeqCst);
+                Some(WorkerResp::ResultUnit(Ok(())))
+            }
+            _ => Some(WorkerResp::Unit),
+        });
+        let w1 = NodeWorker::mock_for_test("n1", |req| match req {
+            WorkerReq::EnableDirtyLog => Some(WorkerResp::ResultBool(Ok(false))),
+            _ => Some(WorkerResp::Unit),
+        });
+
+        let live_meta = || NodeMeta {
+            step: 0,
+            now: 0,
+            is_idle: false,
+            net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: false,
+        };
+        let mut n0 = dummy_live_node(0, "n0", NodeBackend::Worker(w0));
+        n0.meta = Some(live_meta());
+        let mut n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        n1.meta = Some(live_meta());
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+        cluster.config.parallel = true;
+        cluster.dirty_log = DirtyLog::On;
+
+        let err = cluster
+            .into_sequential()
+            .expect_err("TakeMachine failure on a live worker must fail closed");
+        assert!(format!("{err:#}").contains("poisoned"));
+        assert!(cluster.poisoned.is_some());
+        assert!(
+            n0_disabled.load(Ordering::SeqCst),
+            "promoted worker must roll back dirty log on TakeMachine failure"
+        );
+        assert!(cluster.ensure_not_poisoned().is_err());
     }
 }
