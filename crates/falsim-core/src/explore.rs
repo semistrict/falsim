@@ -3660,7 +3660,8 @@ impl WarmCluster {
                     break;
                 }
             }
-            if capture_trace_from_ns.is_none()
+            if self.root.is_some()
+                && capture_trace_from_ns.is_none()
                 && step_idx >= 1
                 && trial.observed.reusable_prefix()
                 && observer.audits.calls.is_empty()
@@ -4190,11 +4191,8 @@ fn prepare_warm_root_cache_key(
 }
 
 fn hash_file_once(path: &Path) -> Result<[u8; 32]> {
-    let mut hasher = blake3::Hasher::new();
-    hasher
-        .update_mmap(path)
-        .with_context(|| format!("hashing {} for warm-root digest check", path.display()))?;
-    Ok(*hasher.finalize().as_bytes())
+    crate::image::hash_file_bytes(path)
+        .with_context(|| format!("hashing {} for warm-root digest check", path.display()))
 }
 
 fn hash_file_cached(
@@ -12020,9 +12018,7 @@ fn hash_regular_file_blake3(path: &Path) -> Result<Option<String>> {
     if !meta.is_file() {
         return Ok(None);
     }
-    let mut hasher = blake3::Hasher::new();
-    hasher.update_mmap(path)?;
-    Ok(Some(hasher.finalize().to_hex().to_string()))
+    Ok(Some(crate::image::hash_file(path)?))
 }
 
 /// Validates and prepares a [`MinimizedReproducer`]'s pinned cluster template,

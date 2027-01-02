@@ -1534,6 +1534,30 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         outcome.failure_reasons
     );
 
+    // Multi-step reproducer replay without audits must not attempt fork
+    // checkpointing while dirty logging is disabled.
+    let mut two_step = loaded.clone();
+    two_step.lineage.push(LineageStep {
+        audits: Vec::new(),
+        alternatives: Vec::new(),
+        operations: None,
+        from_ns: 11_000_000,
+        seed: 43,
+        schedule: 43,
+        buggify: true,
+        nemesis: false,
+        force_buggify: Vec::new(),
+        faults: Vec::new(),
+        delayed_faults: Vec::new(),
+    });
+    let two_step_outcome = replay_minimized_reproducer(&home, &guest, &two_step, None)
+        .expect("two-step replay with DirtyLog::Off must succeed");
+    assert!(
+        two_step_outcome.error.is_none(),
+        "unexpected two-step replay error: {:?}",
+        two_step_outcome.error
+    );
+
     // Mutating the root directory after export must fail closed on hash check (#1570).
     fs::write(root.join("tampered.txt"), b"mutated").expect("tamper root");
     let err = replay_minimized_reproducer(&home, &guest, &loaded, None)
