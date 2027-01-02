@@ -4437,6 +4437,7 @@ fn classify_cache_io_err(err: anyhow::Error) -> WarmRootLoadError {
 struct TrackingReadPages<'a> {
     store: &'a falsim_store::Store,
     store_failed: &'a AtomicBool,
+    fork_images: Option<&'a falsim_vmm::memory::ForkImages>,
 }
 
 impl falsim_vmm::snapshot::Pages for TrackingReadPages<'_> {
@@ -4470,6 +4471,10 @@ impl falsim_vmm::snapshot::Pages for TrackingReadPages<'_> {
 
     fn store_path(&self) -> Option<&Path> {
         Some(self.store.path())
+    }
+
+    fn fork_images(&self) -> Option<&falsim_vmm::memory::ForkImages> {
+        self.fork_images
     }
 }
 
@@ -4539,6 +4544,10 @@ fn load_warm_root_with_mode(
                 match sources.matches_snapshot(*s_root, *s_inputs) {
                     Ok(true) => {
                         let mut rebound = sources.clone().with_inputs(*s_inputs);
+                        rebound.set_ephemeral_inputs(true);
+                        rebound
+                            .reopen_pinned_files()
+                            .map_err(WarmRootLoadError::Runtime)?;
                         rebound
                             .start_branch()
                             .map_err(WarmRootLoadError::Runtime)?;
@@ -4599,10 +4608,42 @@ fn load_warm_root_with_mode(
     }
 
     let store_failed = AtomicBool::new(false);
+    let fork_images = falsim_vmm::memory::ForkImages::default();
     let pages = TrackingReadPages {
         store: &store,
         store_failed: &store_failed,
+        fork_images: Some(&fork_images),
     };
+    // Deduplicate shared pages across all live nodes in the warm-root keyframe
+    // so shared kernel/binary pages are decompressed once across the cluster
+    // and each node restores `MAP_PRIVATE` from a sealed backing image without
+    // allocating a duplicate `cache_restored_origin_pages` copy.
+    {
+        let mut layouts = Vec::with_capacity(kf.nodes.len());
+        for (node_cfg, nk) in config.nodes.iter().zip(&kf.nodes) {
+            if let Some(node_kf) = nk.keyframe.as_ref() {
+                let ram_pages = falsim_vmm::ram_pages_for_mem_bytes(node_cfg.config.mem_bytes)
+                    .map_err(WarmRootLoadError::Runtime)?;
+                let restored = falsim_vmm::snapshot::validate_keyframe_chain(&[node_kf], ram_pages)
+                    .map_err(WarmRootLoadError::Corrupt)?;
+                layouts.push((ram_pages * falsim_vmm::layout::PAGE_SIZE, restored));
+            }
+        }
+        if let Err(e) = fork_images
+            .preload_many(&layouts, &pages)
+            .context("preloading deduplicated warm-root fork images")
+        {
+            return Err(
+                if !is_transient_host_io_error(&e)
+                    && (store_failed.load(Ordering::Relaxed) || is_store_integrity_error(&e))
+                {
+                    WarmRootLoadError::Corrupt(e)
+                } else {
+                    WarmRootLoadError::Runtime(e)
+                },
+            );
+        }
+    }
     let mut cluster = match Cluster::restore(config, &[kf], &pages, &[], dirty_log)
         .context("restoring cluster from warm-root snapshot")
     {
@@ -4759,6 +4800,12 @@ impl WarmCluster {
                 take_root_checkpoint,
             )
             .map_err(WarmRootLoadError::into_anyhow);
+        }
+        for node in &mut config.nodes {
+            if let Some(sources) = node.config.sources.as_mut() {
+                sources.set_ephemeral_inputs(true);
+                sources.reopen_pinned_files()?;
+            }
         }
         crate::cluster_session::branch_sources(&mut config)?;
         let node_source_roots: Vec<Option<falsim_store::Hash>> = config

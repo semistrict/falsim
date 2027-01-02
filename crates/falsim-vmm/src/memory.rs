@@ -14,7 +14,7 @@ use crate::layout::PAGE_SIZE;
 
 mod fork;
 pub(crate) use fork::RamImage;
-pub use fork::{ForkImages, ForkPages, Pages};
+pub use fork::{ForkImages, ForkPages, ForkRamLayout, Pages};
 
 /// Returns `true` if every byte in `page` is zero, scanning 64-bit words.
 #[inline]
