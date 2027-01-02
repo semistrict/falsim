@@ -14664,6 +14664,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn tcp_barrier_reply_wakes_an_idle_machine_without_a_timer() -> Result<()> {
+        use crate::control::{ControlPlane, tests::http_roundtrip};
+        use crate::layout::RAM_BASE;
+        use crate::virtio_mmio::{VRING_DESC_F_WRITE, VringState};
+
+        if let Err(err) = crate::kvm::open() {
+            eprintln!("skipped: hypervisor unavailable: {err}");
+            return Ok(());
+        }
+        let mac = crate::net::mac_for_node(0);
+        let mut cfg = dummy_node_cfg("n0").config;
+        cfg.mem_bytes = 64 << 20;
+        cfg.net = Some(crate::NetDeviceConfig { mac });
+        let mut machine = Machine::create(&cfg, DirtyLog::Off)?;
+
+        let ctrl_ip = [10, 0, 0, 254];
+        let mut cp = ControlPlane::new(Some(ctrl_ip), vec![], false, 7);
+        let pending = http_roundtrip(
+            &mut cp,
+            ctrl_ip,
+            mac,
+            [10, 0, 0, 1],
+            40001,
+            1000,
+            b"GET /barrier/ready HTTP/1.1\r\nHost: falsim\r\n\r\n",
+        );
+        assert!(pending.is_empty());
+
+        // Prepare the RX ring with descriptor zero writable but still unpublished.
+        let net = machine.virtio_net.as_mut().expect("node has virtio-net");
+        let mut state = net.snapshot();
+        let rx = &mut state.queues[0];
+        *rx = VringState {
+            num: 8,
+            ready: true,
+            desc_addr: RAM_BASE + 0x1000,
+            driver_addr: RAM_BASE + 0x2000,
+            device_addr: RAM_BASE + 0x3000,
+            ..Default::default()
+        };
+        let avail_idx = rx.driver_addr + 2;
+        let dev = &mut machine.dev;
+        dev.ram_write(rx.desc_addr, &(RAM_BASE + 0x4000).to_le_bytes())?;
+        dev.ram_write(rx.desc_addr + 8, &2048u32.to_le_bytes())?;
+        dev.ram_write(rx.desc_addr + 12, &VRING_DESC_F_WRITE.to_le_bytes())?;
+        net.restore(&state);
+
+        machine.set_idle(true, false);
+        assert_eq!(machine.timer_deadline(), None);
+        let reply = cp.release_barrier(3000, "ready", None, 200, "text/plain", b"ok");
+        assert_eq!(reply.released, 1);
+        let frame = &reply.frames[0].2;
+        assert!(!machine.deliver_rx_frame(frame)?);
+        assert!(machine.is_idle());
+
+        machine.dev.ram_write(avail_idx, &1u16.to_le_bytes())?;
+        assert!(machine.deliver_rx_frame(frame)?);
+        assert!(!machine.is_idle(), "the RX interrupt must wake the guest");
+        Ok(())
+    }
+
     fn dummy_local_cluster(disk: Option<Arc<Mutex<crate::disk::VirtualDisk>>>) -> Cluster {
         let node_cfg = dummy_node_cfg("n0");
         let net_cfg = NetSwitchConfig {
