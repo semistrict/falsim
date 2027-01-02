@@ -444,6 +444,7 @@ describe("in-guest http://falsim control-plane client", () => {
       assert.equal(received[1].method, "POST");
       assert.deepEqual(JSON.parse(received[1].body), { count: 3 });
     } finally {
+      server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -683,6 +684,7 @@ describe("in-guest http://falsim control-plane client", () => {
       const dir = await sim.node("db").files("/etc");
       assert.equal(dir.found, true);
     } finally {
+      server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });
@@ -742,6 +744,91 @@ describe("in-guest http://falsim control-plane client", () => {
         await assert.rejects(() => sim.node("db").files("/etc", { pid: badPid }), GuestError);
       }
     } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("GuestSimClient reuses keep-alive TCP connections across requests", async () => {
+    const net = await import("node:net");
+    let accepted = 0;
+    let handled = 0;
+    const sockets = new Set<import("node:net").Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      accepted += 1;
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("latin1");
+        while (buf.includes("\r\n\r\n")) {
+          const end = buf.indexOf("\r\n\r\n");
+          buf = buf.slice(end + 4);
+          handled += 1;
+          const body = JSON.stringify({ seq: handled });
+          socket.write(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\nConnection: keep-alive\r\n\r\n${body}`,
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      for (const expected of [1, 2, 3]) {
+        const res = await meta({ baseUrl });
+        assert.deepEqual(res, { seq: expected });
+      }
+      assert.equal(accepted, 1);
+      assert.equal(handled, 3);
+    } finally {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("GuestSimClient finishes chunked keep-alive responses without waiting for EOF", async () => {
+    const net = await import("node:net");
+    let accepted = 0;
+    let handled = 0;
+    const sockets = new Set<import("node:net").Socket>();
+    const server = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      accepted += 1;
+      let buf = "";
+      socket.on("data", (chunk) => {
+        buf += chunk.toString("latin1");
+        while (buf.includes("\r\n\r\n")) {
+          const end = buf.indexOf("\r\n\r\n");
+          buf = buf.slice(end + 4);
+          handled += 1;
+          const body = JSON.stringify({ seq: handled });
+          const lenHex = Buffer.byteLength(body).toString(16);
+          socket.write(
+            `HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n${lenHex}\r\n${body}\r\n0\r\n\r\n`,
+          );
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    try {
+      for (const expected of [1, 2]) {
+        const res = await meta({ baseUrl, timeoutMs: 2_000 });
+        assert.deepEqual(res, { seq: expected });
+      }
+      assert.equal(accepted, 1);
+      assert.equal(handled, 2);
+    } finally {
+      for (const socket of sockets) {
+        socket.destroy();
+      }
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
   });

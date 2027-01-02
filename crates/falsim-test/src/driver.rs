@@ -11,7 +11,7 @@ use crate::{ForkBranchResult, Report, Suite, sim};
 
 pub(super) const DRIVER: &str = "falsim-test";
 const CASE: &str = "FALSIM_RUST_TEST";
-const PROGRAM: &str = "/app/.falsim-test";
+pub(super) const PROGRAM: &str = "/.falsim-test";
 
 pub(super) fn completion_site(name: &str) -> String {
     format!("__falsim_test/{DRIVER}/{name}/completed")
@@ -88,7 +88,6 @@ pub(super) async fn install(
     name: &str,
     explore: bool,
     target: Option<&str>,
-    shared_runtime: bool,
 ) -> Result<std::path::PathBuf> {
     let nodes = spec["nodes"]
         .as_array_mut()
@@ -159,10 +158,10 @@ pub(super) async fn install(
         }
     };
     if !mounts.is_empty() {
-        // A service may run a second libtest case from the shared runtime.
+        // A service may run a second libtest case from the mounted test binary.
         for vm in nodes.iter_mut().filter(|n| {
             let program = n["entrypoint"].get(0).unwrap_or(&n["command"][0]);
-            n["name"] == node || (shared_runtime && program == PROGRAM)
+            n["name"] == node || program == PROGRAM
         }) {
             vm.as_object_mut()
                 .context("missing test node")?
@@ -225,7 +224,7 @@ mod tests {
              "ip":"10.0.0.3","root":"disk.erofs","nested_kvm":true}]});
         let target = "client";
         let mut spec = original.clone();
-        install(&mut spec, "tests::module::one", true, Some(target), false).await?;
+        install(&mut spec, "tests::module::one", true, Some(target)).await?;
         assert_eq!(spec["nodes"].as_array().unwrap().len(), 2);
         let client = &spec["nodes"][1];
         for field in ["disk_mib", "ip", "root", "nested_kvm"] {
@@ -256,7 +255,7 @@ mod tests {
             invalid["nodes"][idx][key] = value;
             let before = invalid.clone();
             assert!(
-                install(&mut invalid, "tests::one", true, Some(target), false)
+                install(&mut invalid, "tests::one", true, Some(target))
                     .await
                     .is_err()
             );
@@ -266,25 +265,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn service_only_gets_test_libraries_for_a_shared_test_binary() -> Result<()> {
-        for shared in [false, true] {
-            let mut spec = json!({"nodes":[
-                {"name":"mock", "command":[PROGRAM, "--exact", "head"]},
-                {"name":"other", "entrypoint":["/bin/other"], "command":[PROGRAM]},
-                {"name":"entry", "entrypoint":[PROGRAM], "command":["--exact", "head"]},
-                {"name":"empty", "entrypoint":[], "command":[PROGRAM]}
-            ]});
-            install(&mut spec, "case::driver", true, None, shared).await?;
-            let nodes = &spec["nodes"];
-            assert!(nodes[1]["mounts"].is_null());
-            assert_eq!(nodes[0]["mounts"], nodes[2]["mounts"]);
-            assert_eq!(nodes[0]["mounts"], nodes[3]["mounts"]);
-            if shared {
-                assert_eq!(nodes[0]["mounts"], nodes[4]["mounts"]);
-            } else {
-                assert!(nodes[0]["mounts"].is_null());
-            }
-        }
+    async fn service_only_gets_test_libraries_when_running_test_binary() -> Result<()> {
+        let mut spec = json!({"nodes":[
+            {"name":"mock", "command":[PROGRAM, "--exact", "head"]},
+            {"name":"other", "entrypoint":["/bin/other"], "command":[PROGRAM]},
+            {"name":"entry", "entrypoint":[PROGRAM], "command":["--exact", "head"]},
+            {"name":"empty", "entrypoint":[], "command":[PROGRAM]}
+        ]});
+        install(&mut spec, "case::driver", true, None).await?;
+        let nodes = &spec["nodes"];
+        assert!(nodes[1]["mounts"].is_null());
+        assert_eq!(nodes[0]["mounts"], nodes[2]["mounts"]);
+        assert_eq!(nodes[0]["mounts"], nodes[3]["mounts"]);
+        assert_eq!(nodes[0]["mounts"], nodes[4]["mounts"]);
         Ok(())
     }
 
@@ -322,7 +315,7 @@ mod tests {
             let mut spec = json!({"nodes":[node]});
             let original = spec.clone();
             assert!(
-                install(&mut spec, "crate::case", false, None, false)
+                install(&mut spec, "crate::case", false, None)
                     .await
                     .is_err()
             );

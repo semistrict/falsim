@@ -32,7 +32,13 @@ mod schema {
 use schema::warm_roots as roots;
 
 pub(super) fn prepare(home: &Home, template: &PreparedClusterTemplate) -> Result<PathBuf> {
-    let manifest = template.base_manifest();
+    prepare_manifest(home, template.base_manifest())
+}
+
+pub(super) fn prepare_manifest(
+    home: &Home,
+    manifest: &falsim_trace::cluster::ClusterManifest,
+) -> Result<PathBuf> {
     let dir = match home.entry_dir() {
         Some(path) => path.to_owned(),
         None => {
@@ -47,9 +53,8 @@ pub(super) fn prepare(home: &Home, template: &PreparedClusterTemplate) -> Result
     };
     super::ensure_private_dir(&dir)?;
     let path = cluster_db_path(&dir);
-    let new = !path.try_exists()?;
     let mut db = SessionDb::create(&path, "fork_tree")?;
-    if new {
+    if !db.has_cluster_manifest()? {
         db.write_cluster_manifest(manifest)?;
     }
     Ok(dir)
@@ -118,8 +123,17 @@ pub(super) fn decode(
         count > 0
             && meta.statuses.len() == count
             && meta.failed_assertions.len() == count
-            && meta.node_slice_ns.len() == count,
+            && meta.node_slice_ns.len() == count
+            && meta.node_source_roots.len() == count
+            && meta.node_source_inputs.len() == count,
         "warm-root metadata node count mismatch"
+    );
+    ensure!(
+        meta.node_source_roots
+            .iter()
+            .zip(&meta.node_source_inputs)
+            .all(|(r, i)| r.is_some() == i.is_some()),
+        "warm-root VirtioFS source metadata mismatch"
     );
     ensure!(
         blake3::hash(keyframe).to_hex().as_str() == meta.kf_blake3,
@@ -140,17 +154,41 @@ pub(super) fn decode(
     Ok((meta, kf))
 }
 
-pub(crate) fn scan_warm_roots(dir: &Path) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
+#[derive(Debug)]
+pub(crate) struct WarmRootAssets {
+    pub hashes: Vec<[u8; 32]>,
+    pub images: Vec<PathBuf>,
+    pub sources: Vec<falsim_store::Hash>,
+}
+
+pub(crate) fn scan_warm_roots(dir: &Path) -> Result<WarmRootAssets> {
     let mut db = connect(dir, "ro")?;
     let mut hashes = Vec::new();
     let mut images = Vec::new();
+    let mut sources = Vec::new();
     for row in roots::table
         .select((roots::cache_key, roots::observer, roots::keyframe))
         .load_iter::<(String, Vec<u8>, Vec<u8>), _>(&mut db)?
     {
         let (key, observer, keyframe) = row?;
-        let (_, kf) = decode(&key, &observer, &keyframe, None)?;
+        let (meta, kf) = decode(&key, &observer, &keyframe, None)?;
         crate::cluster::collect_keyframe_live_assets(&kf, &mut hashes, &mut images)?;
+        sources.extend(meta.node_source_roots.into_iter().flatten());
+        sources.extend(meta.node_source_inputs.into_iter().flatten());
+        for nk in &kf.nodes {
+            if let Some(root) = nk
+                .keyframe
+                .as_ref()
+                .and_then(|k| k.virtio_state().fs.as_ref())
+                .and_then(|fs| fs.source_root())
+            {
+                sources.push(root);
+            }
+        }
     }
-    Ok((hashes, images))
+    Ok(WarmRootAssets {
+        hashes,
+        images,
+        sources,
+    })
 }

@@ -59,7 +59,7 @@ fn campaign() -> Suite {
             ]},
             "nodes":[
                 {"name":"reader","command":[],"env":["AUDIT_CASE=restart"]},
-                {"name":"peer","env":["TICKING_PEER=1"],"entrypoint":["/app/.falsim-test"],
+                {"name":"peer","env":["TICKING_PEER=1"],"entrypoint":["/.falsim-test"],
                  "command":["--exact","ticking_peer","--ignored","--nocapture","--test-threads=1"]}
             ]
         }))
@@ -298,7 +298,7 @@ async fn single_and_alternatives() -> Result<()> {
 #[ignore = "requires guest images and virtualization"]
 fn verify_audits() -> Result<()> {
     let temp = tempfile::tempdir()?;
-    for (case, reason) in [
+    let cases = [
         ("defect", "cleanup-preserves-live-bytes"),
         ("error", "reader failed"),
         ("combined", "reader failed"),
@@ -310,207 +310,244 @@ fn verify_audits() -> Result<()> {
         ("mixed", "lost committed value"),
         ("invalid", "distinct"),
         ("restart", "restarted-reader"),
-    ] {
-        let output = Command::new(std::env::current_exe()?)
+    ];
+    let exe = std::env::current_exe()?;
+    let workers = if std::env::var_os("FALSIM_BACKEND").is_some() {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4)
+            .min(cases.len())
+    };
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run_case = |case: &str, reason: &str| -> Result<()> {
+        let case_dir = temp.path().join(case);
+        fs::create_dir_all(&case_dir)?;
+        let output = Command::new(&exe)
             .args(["--exact", "compare_cleanup", "--ignored", "--nocapture"])
             .env("AUDIT_CASE", case)
-            .env("TMPDIR", temp.path())
+            .env("TMPDIR", &case_dir)
             .output()?;
-        let stderr = String::from_utf8(output.stderr)?;
-        assert!(!output.status.success(), "{case}: {stderr}");
-        let path = stderr
-            .lines()
-            .find_map(|s| s.strip_prefix("Falsim report: "))
-            .unwrap_or_else(|| panic!("{case}: {stderr}"));
-        let report: Value = serde_json::from_slice(&fs::read(path)?)?;
-        assert_eq!(report["failed"], 1, "{case}: {stderr}");
-        let outcome = &report["outcomes"][0];
-        assert!(
-            outcome["failure_reasons"].to_string().contains(reason),
-            "{case}: {stderr}"
-        );
-        if case == "restart" {
-            assert_eq!(
-                outcome["failure_reasons"].as_array().unwrap().len(),
-                1,
-                "{stderr}"
-            );
-            let calls = &outcome["lineage"][0]["audits"];
-            assert_eq!(calls[0]["variants"][0]["result"]["value"], 1);
-            assert_eq!(calls[1]["variants"][0]["result"]["value"], 2);
-            assert!(
-                calls[1]["at_ns"].as_u64().unwrap() < calls[0]["at_ns"].as_u64().unwrap(),
-                "{calls}"
-            );
-            assert_eq!(
-                report["failure_groups"][0]["verification"]["status"], "verified",
-                "{stderr}"
-            );
-            continue;
-        }
-        assert!(!report["probes"].to_string().contains("audit-only"));
-        assert!(report["probes"].to_string().contains("parent-continued"));
+    let stderr = String::from_utf8(output.stderr)?;
+    assert!(!output.status.success(), "{case}: {stderr}");
+    let path = stderr
+        .lines()
+        .find_map(|s| s.strip_prefix("Falsim report: "))
+        .unwrap_or_else(|| panic!("{case}: {stderr}"));
+    let report: Value = serde_json::from_slice(&fs::read(path)?)?;
+    assert_eq!(report["failed"], 1, "{case}: {stderr}");
+    let outcome = &report["outcomes"][0];
+    assert!(
+        outcome["failure_reasons"].to_string().contains(reason),
+        "{case}: {stderr}"
+    );
+    if case == "restart" {
         assert_eq!(
-            outcome["max_probes"]["__falsim_test/falsim-test/audits::compare_cleanup/completed"],
-            1
+            outcome["failure_reasons"].as_array().unwrap().len(),
+            1,
+            "{stderr}"
         );
-        let original = &outcome["lineage"][0];
-        assert_eq!(original["operations"], json!([7, 42, 9]));
-        if case == "invalid" {
-            let calls = original["audits"].as_array().unwrap();
-            assert_eq!(calls.len(), 1);
-            assert!(calls[0]["rejection"].as_str().unwrap().contains("distinct"));
-            assert_eq!(
-                report["failure_groups"][0]["verification"]["status"], "verified",
-                "{stderr}"
-            );
-            continue;
-        }
-        if case == "combined" {
-            assert_eq!(
-                report["failure_groups"][0]["verification"]["status"], "verified",
-                "{stderr}"
-            );
-            assert!(
-                outcome["failure_reasons"][0]
-                    .as_str()
-                    .unwrap()
-                    .contains("never matched")
-            );
-        }
-        if matches!(case, "assertion" | "panicked" | "mixed") {
-            let failed =
-                &report["minimized_failure"]["outcome"]["lineage"][0]["audits"][0]["variants"][1];
-            assert!(
-                failed["error"].as_str().is_some_and(|e| match case {
-                    "panicked" => e.contains("audit panic"),
-                    "mixed" => e.contains("sanity") && e.contains("lost committed value"),
-                    _ =>
-                        e.contains("reader")
-                            && e.contains("sanity")
-                            && e.contains("child-assertion"),
-                }),
-                "{failed}"
-            );
-            assert!(
-                failed["operations"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!("Cleanup"))
-            );
-        }
-        let variants = &original["audits"][0]["variants"];
-        assert_eq!(variants[0]["operations"], json!(["Noise", "Read", "Noise"]));
-        assert!(variants[0]["elapsed_ns"].as_u64().unwrap() >= 100_000_000);
-        assert!(variants[0]["steps"].as_u64().unwrap() > 0);
-        if case != "defect" {
-            assert!(variants[1]["result"].is_null());
-            assert!(variants[1]["error"].as_str().unwrap().contains(reason));
-            continue;
-        }
+        let calls = &outcome["lineage"][0]["audits"];
+        assert_eq!(calls[0]["variants"][0]["result"]["value"], 1);
+        assert_eq!(calls[1]["variants"][0]["result"]["value"], 2);
+        assert!(
+            calls[1]["at_ns"].as_u64().unwrap() < calls[0]["at_ns"].as_u64().unwrap(),
+            "{calls}"
+        );
         assert_eq!(
             report["failure_groups"][0]["verification"]["status"], "verified",
             "{stderr}"
         );
-        let repro = Path::new(path).with_file_name("repro.json");
-        let mut data: Value = serde_json::from_slice(&fs::read(&repro)?)?;
-        let root = &data["lineage"][0];
-        assert_eq!(root["operations"], json!([42]));
-        let audit = &root["audits"][0];
-        assert_eq!(audit["observation"], "live-bytes");
-        let reduced = audit["variants"].as_array().unwrap();
-        assert_eq!(reduced.len(), 2);
-        assert_eq!(reduced[0]["name"], "immediate");
-        assert_eq!(reduced[0]["operations"], json!(["Read"]));
+        return Ok(());
+    }
+    assert!(!report["probes"].to_string().contains("audit-only"));
+    assert!(report["probes"].to_string().contains("parent-continued"));
+    assert_eq!(
+        outcome["max_probes"]["__falsim_test/falsim-test/audits::compare_cleanup/completed"],
+        1
+    );
+    let original = &outcome["lineage"][0];
+    assert_eq!(original["operations"], json!([7, 42, 9]));
+    if case == "invalid" {
+        let calls = original["audits"].as_array().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert!(calls[0]["rejection"].as_str().unwrap().contains("distinct"));
         assert_eq!(
-            reduced[0]["result"],
-            json!({"evidence":"read","value":[0,42,255]})
+            report["failure_groups"][0]["verification"]["status"], "verified",
+            "{stderr}"
         );
-        assert_eq!(reduced[1]["name"], "after-cleanup");
-        assert_eq!(reduced[1]["operations"], json!(["Cleanup", "Read"]));
+        return Ok(());
+    }
+    if case == "combined" {
         assert_eq!(
-            reduced[1]["result"],
-            json!({"evidence":"collected-and-read","value":null})
+            report["failure_groups"][0]["verification"]["status"], "verified",
+            "{stderr}"
         );
-        if stderr.contains("hotbed falsim replay-repro") {
-            let arch = if cfg!(target_arch = "aarch64") {
-                "arm64"
-            } else {
-                "amd64"
-            };
-            let out = temp.path().join("replay.json");
-            assert!(
-                Command::new("hotbed")
-                    .args(["falsim", "replay-repro", "--arch", arch, "--spec"])
-                    .arg(&repro)
-                    .arg("--report-out")
-                    .arg(&out)
-                    .status()?
-                    .success()
-            );
-            assert_eq!(
-                serde_json::from_slice::<Value>(&fs::read(out)?)?["reproduced"],
-                true
-            );
+        assert!(
+            outcome["failure_reasons"][0]
+                .as_str()
+                .unwrap()
+                .contains("never matched")
+        );
+    }
+    if matches!(case, "assertion" | "panicked" | "mixed") {
+        let failed =
+            &report["minimized_failure"]["outcome"]["lineage"][0]["audits"][0]["variants"][1];
+        assert!(
+            failed["error"].as_str().is_some_and(|e| match case {
+                "panicked" => e.contains("audit panic"),
+                "mixed" => e.contains("sanity") && e.contains("lost committed value"),
+                _ =>
+                    e.contains("reader")
+                        && e.contains("sanity")
+                        && e.contains("child-assertion"),
+            }),
+            "{failed}"
+        );
+        assert!(
+            failed["operations"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("Cleanup"))
+        );
+    }
+    let variants = &original["audits"][0]["variants"];
+    assert_eq!(variants[0]["operations"], json!(["Noise", "Read", "Noise"]));
+    assert!(variants[0]["elapsed_ns"].as_u64().unwrap() >= 100_000_000);
+    assert!(variants[0]["steps"].as_u64().unwrap() > 0);
+    if case != "defect" {
+        assert!(variants[1]["result"].is_null());
+        assert!(variants[1]["error"].as_str().unwrap().contains(reason));
+        return Ok(());
+    }
+    assert_eq!(
+        report["failure_groups"][0]["verification"]["status"], "verified",
+        "{stderr}"
+    );
+    let repro = Path::new(path).with_file_name("repro.json");
+    let mut data: Value = serde_json::from_slice(&fs::read(&repro)?)?;
+    let root = &data["lineage"][0];
+    assert_eq!(root["operations"], json!([42]));
+    let audit = &root["audits"][0];
+    assert_eq!(audit["observation"], "live-bytes");
+    let reduced = audit["variants"].as_array().unwrap();
+    assert_eq!(reduced.len(), 2);
+    assert_eq!(reduced[0]["name"], "immediate");
+    assert_eq!(reduced[0]["operations"], json!(["Read"]));
+    assert_eq!(
+        reduced[0]["result"],
+        json!({"evidence":"read","value":[0,42,255]})
+    );
+    assert_eq!(reduced[1]["name"], "after-cleanup");
+    assert_eq!(reduced[1]["operations"], json!(["Cleanup", "Read"]));
+    assert_eq!(
+        reduced[1]["result"],
+        json!({"evidence":"collected-and-read","value":null})
+    );
+    if stderr.contains("hotbed falsim replay-repro") {
+        let arch = if cfg!(target_arch = "aarch64") {
+            "arm64"
         } else {
-            let replay = |file: &Path| {
-                Command::new(std::env::var_os("FALSIM_BIN").unwrap_or_else(|| "falsim".into()))
-                    .args(["replay-repro", "--json"])
-                    .arg(file)
-                    .output()
-            };
-            let out = replay(&repro)?;
-            assert!(
-                out.status.success(),
-                "{}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let replayed: Value = serde_json::from_slice(&out.stdout)?;
-            assert_eq!(replayed["reproduced"], true);
-            assert!(replayed["failure_reasons"].to_string().contains(reason));
-            let forged = repro.with_file_name("forged-rejection.json");
-            let mut fake = data.clone();
-            let call = &mut fake["lineage"][0]["audits"][0];
-            call["observation"] = json!("rejected");
-            call["rejection"] = json!("invalid audit: unexpected audit");
-            call["variants"] = json!([]);
-            fake["failure_reasons"] = json!(["invalid audit: unexpected audit"]);
-            fs::write(&forged, serde_json::to_vec(&fake)?)?;
-            let rejected = replay(&forged)?;
-            assert!(!rejected.status.success());
-            assert!(
-                String::from_utf8_lossy(&rejected.stderr).contains("cannot replay a rejection")
-            );
-            let altered_time = repro.with_file_name("wrong-time.json");
-            let mut wrong = data.clone();
-            let at = &mut wrong["lineage"][0]["audits"][0]["at_ns"];
-            *at = json!(at.as_u64().unwrap() + 1);
-            fs::write(&altered_time, serde_json::to_vec(&wrong)?)?;
-            let rejected = replay(&altered_time)?;
-            assert!(!rejected.status.success());
-            assert!(String::from_utf8_lossy(&rejected.stderr).contains("audit evidence differs"));
-            let altered_steps = repro.with_file_name("wrong-steps.json");
-            let mut wrong = data.clone();
-            let steps = &mut wrong["lineage"][0]["audits"][0]["variants"][0]["steps"];
-            *steps = json!(steps.as_u64().unwrap() + 1);
-            fs::write(&altered_steps, serde_json::to_vec(&wrong)?)?;
-            let rejected =
-                Command::new(std::env::var_os("FALSIM_BIN").unwrap_or_else(|| "falsim".into()))
-                    .args(["minimize", "-j1", "--max-trials", "1"])
-                    .arg(&altered_steps)
-                    .output()?;
-            assert!(!rejected.status.success());
-            assert!(String::from_utf8_lossy(&rejected.stderr).contains("before minimization"));
-            // Removing cleanup invalidates this witness even if the driver
-            // catches the callback error and finishes normally.
-            data["lineage"][0]["audits"][0]["variants"][1]["operations"] = json!(["Read"]);
-            let altered = repro.with_file_name("skipped-cleanup.json");
-            fs::write(&altered, serde_json::to_vec(&data)?)?;
-            let rejected = replay(&altered)?;
-            assert!(!rejected.status.success());
-            let error = String::from_utf8_lossy(&rejected.stderr);
-            assert!(error.contains("audit evidence differs"), "{error}");
-        }
+            "amd64"
+        };
+        let out = case_dir.join("replay.json");
+        assert!(
+            Command::new("hotbed")
+                .args(["falsim", "replay-repro", "--arch", arch, "--spec"])
+                .arg(&repro)
+                .arg("--report-out")
+                .arg(&out)
+                .status()?
+                .success()
+        );
+        assert_eq!(
+            serde_json::from_slice::<Value>(&fs::read(out)?)?["reproduced"],
+            true
+        );
+    } else {
+        let replay = |file: &Path| {
+            Command::new(std::env::var_os("FALSIM_BIN").unwrap_or_else(|| "falsim".into()))
+                .args(["replay-repro", "--json"])
+                .arg(file)
+                .output()
+        };
+        let out = replay(&repro)?;
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let replayed: Value = serde_json::from_slice(&out.stdout)?;
+        assert_eq!(replayed["reproduced"], true);
+        assert!(replayed["failure_reasons"].to_string().contains(reason));
+        let forged = repro.with_file_name("forged-rejection.json");
+        let mut fake = data.clone();
+        let call = &mut fake["lineage"][0]["audits"][0];
+        call["observation"] = json!("rejected");
+        call["rejection"] = json!("invalid audit: unexpected audit");
+        call["variants"] = json!([]);
+        fake["failure_reasons"] = json!(["invalid audit: unexpected audit"]);
+        fs::write(&forged, serde_json::to_vec(&fake)?)?;
+        let rejected = replay(&forged)?;
+        assert!(!rejected.status.success());
+        assert!(
+            String::from_utf8_lossy(&rejected.stderr).contains("cannot replay a rejection")
+        );
+        let altered_time = repro.with_file_name("wrong-time.json");
+        let mut wrong = data.clone();
+        let at = &mut wrong["lineage"][0]["audits"][0]["at_ns"];
+        *at = json!(at.as_u64().unwrap() + 1);
+        fs::write(&altered_time, serde_json::to_vec(&wrong)?)?;
+        let rejected = replay(&altered_time)?;
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("audit evidence differs"));
+        let altered_steps = repro.with_file_name("wrong-steps.json");
+        let mut wrong = data.clone();
+        let steps = &mut wrong["lineage"][0]["audits"][0]["variants"][0]["steps"];
+        *steps = json!(steps.as_u64().unwrap() + 1);
+        fs::write(&altered_steps, serde_json::to_vec(&wrong)?)?;
+        let rejected =
+            Command::new(std::env::var_os("FALSIM_BIN").unwrap_or_else(|| "falsim".into()))
+                .args(["minimize", "-j1", "--max-trials", "1"])
+                .arg(&altered_steps)
+                .output()?;
+        assert!(!rejected.status.success());
+        assert!(String::from_utf8_lossy(&rejected.stderr).contains("before minimization"));
+        // Removing cleanup invalidates this witness even if the driver
+        // catches the callback error and finishes normally.
+        data["lineage"][0]["audits"][0]["variants"][1]["operations"] = json!(["Read"]);
+        let altered = repro.with_file_name("skipped-cleanup.json");
+        fs::write(&altered, serde_json::to_vec(&data)?)?;
+        let rejected = replay(&altered)?;
+        assert!(!rejected.status.success());
+        let error = String::from_utf8_lossy(&rejected.stderr);
+        assert!(error.contains("audit evidence differs"), "{error}");
     }
     Ok(())
+    };
+    std::thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let run_case = &run_case;
+            let next = &next;
+            handles.push(scope.spawn(move || -> Result<()> {
+                loop {
+                    let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let Some(&(case, reason)) = cases.get(idx) else {
+                        break;
+                    };
+                    run_case(case, reason)?;
+                }
+                Ok(())
+            }));
+        }
+        for handle in handles {
+            match handle.join() {
+                Ok(res) => res?,
+                Err(payload) => std::panic::resume_unwind(payload),
+            }
+        }
+        Ok(())
+    })
 }

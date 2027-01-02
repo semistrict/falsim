@@ -74,7 +74,6 @@ fn uprobe_suite() -> Suite {
 
     let mut suite = Suite::new(spec)
         .test_node("driver")
-        .runtime_dir(cluster::locate_runtime_dir())
         .seed(42)
         .timeout_ms(60_000)
         .wall_timeout_ms(180_000)

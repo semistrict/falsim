@@ -138,7 +138,6 @@ fn etcd_suite(serializable: bool) -> Suite {
 
     Suite::new(cluster::spec(mode))
         .test_node("driver")
-        .runtime_dir(cluster::locate_runtime_dir())
         .seed(42)
         .timeout_ms(60_000)
         .wall_timeout_ms(180_000)

@@ -1095,6 +1095,8 @@ enum WorkerReq {
     SetTransientDiskError(Option<u32>),
     EnableDirtyLog,
     DisableDirtyLog,
+    CommitSourceInputs,
+    VerifyBaseDisk,
     Checkpoint(bool),
     RollbackCheckpoint {
         id: Option<CheckpointId>,
@@ -2359,6 +2361,23 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::CommitSourceInputs => {
+                let res = match machine.as_ref() {
+                    Some(m) => m.commit_source_inputs(),
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
+            WorkerReq::VerifyBaseDisk => {
+                let res = match &disk {
+                    Some(d) => match d.lock() {
+                        Ok(g) => g.verify_base_unchanged(),
+                        Err(_) => Err(anyhow!("virtual disk lock poisoned")),
+                    },
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::Checkpoint(continuation) => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                     let cp_id = match machine.as_mut() {
@@ -2951,6 +2970,8 @@ mod proc_worker {
         SetTransientDiskError(Option<u32>),
         EnableDirtyLog,
         DisableDirtyLog,
+        CommitSourceInputs,
+        VerifyBaseDisk,
         Checkpoint(bool),
         RollbackCheckpoint {
             id: Option<CheckpointId>,
@@ -3395,6 +3416,8 @@ mod proc_worker {
                 WorkerReq::SetTransientDiskError(ppm) => WireReq::SetTransientDiskError(ppm),
                 WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
                 WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
+                WorkerReq::CommitSourceInputs => WireReq::CommitSourceInputs,
+                WorkerReq::VerifyBaseDisk => WireReq::VerifyBaseDisk,
                 WorkerReq::Checkpoint(continuation) => WireReq::Checkpoint(continuation),
                 WorkerReq::RollbackCheckpoint {
                     id,
@@ -4159,6 +4182,23 @@ mod proc_worker {
                 WireReq::DisableDirtyLog => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => m.disable_dirty_log(),
+                        None => Ok(()),
+                    };
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::CommitSourceInputs => {
+                    let res = match if vm_live { machine.as_ref() } else { None } {
+                        Some(m) => m.commit_source_inputs(),
+                        None => Ok(()),
+                    };
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::VerifyBaseDisk => {
+                    let res = match &disk {
+                        Some(d) => match d.lock() {
+                            Ok(g) => g.verify_base_unchanged(),
+                            Err(_) => Err(anyhow!("virtual disk lock poisoned")),
+                        },
                         None => Ok(()),
                     };
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
@@ -8656,16 +8696,7 @@ impl Cluster {
         if self.dirty_log != DirtyLog::On {
             bail!("Cluster::checkpoint requires DirtyLog::On");
         }
-        // Workers are quiescent here. Checkpoint each input head alongside
-        // the writable root already kept in the VirtioFS device state.
-        let mut source_heads = Vec::new();
-        for node in &self.nodes {
-            if let Some(fs) = &node.cfg.config.sources
-                && let Some(id) = fs.branch
-            {
-                source_heads.push((id, fs.inputs()?));
-            }
-        }
+        self.verify_base_disks()?;
         let mut first_err: Option<anyhow::Error> = None;
         let mut any_promotion_poisoned = false;
         let mut dispatched: Vec<usize> = Vec::new();
@@ -8758,6 +8789,25 @@ impl Cluster {
                     }
                     if first_err.is_none() {
                         first_err = Some(e);
+                    }
+                }
+            }
+        }
+        // Workers have flushed VirtioFS inputs during checkpoint capture; now
+        // seal each input head alongside the writable root already kept in the
+        // VirtioFS device state.
+        let mut source_heads = Vec::new();
+        if first_err.is_none() {
+            for node in &self.nodes {
+                if let Some(fs) = &node.cfg.config.sources
+                    && let Some(id) = fs.branch
+                {
+                    match fs.inputs() {
+                        Ok(head) => source_heads.push((id, head)),
+                        Err(e) => {
+                            first_err = Some(e);
+                            break;
+                        }
                     }
                 }
             }
@@ -12956,9 +13006,108 @@ impl Cluster {
         self.run_with_deadline(obs, until_ns, deadline.map(crate::Deadline::At))
     }
 
+    /// Verifies that no node's open read-only base disk image was modified in
+    /// place on disk since it was opened (including crashed nodes whose disk
+    /// still holds the open base).
+    pub fn verify_base_disks(&mut self) -> Result<()> {
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
+            if node.cfg.config.disk_image.is_none() {
+                continue;
+            }
+            match &mut node.backend {
+                NodeBackend::Local(_) => {
+                    if let Some(d) = node.disk.as_ref() {
+                        let g = d.lock().map_err(|_| {
+                            anyhow!("virtual disk lock poisoned on {}", node.cfg.name)
+                        })?;
+                        g.verify_base_unchanged()?;
+                    }
+                }
+                NodeBackend::Worker(w) => w.send(WorkerReq::VerifyBaseDisk).and_then(|()| {
+                    match w.recv() {
+                        Ok(WorkerResp::ResultUnit(r)) => r,
+                        Ok(_) => Err(anyhow!(
+                            "unexpected response to VerifyBaseDisk from node {idx}"
+                        )),
+                        Err(e) => Err(e),
+                    }
+                })?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Commits any buffered VirtioFS input transactions on both local machines
+    /// and out-of-process worker backends (e.g. macOS HVF workers).
+    pub fn commit_source_inputs(&mut self) -> Result<()> {
+        let mut first_err = None;
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
+            if node.cfg.config.sources.is_none() {
+                continue;
+            }
+            let res = match &mut node.backend {
+                NodeBackend::Local(Some(m)) => m.commit_source_inputs(),
+                NodeBackend::Local(None) => Ok(()),
+                NodeBackend::Worker(w) => w.send(WorkerReq::CommitSourceInputs).and_then(|()| {
+                    match w.recv() {
+                        Ok(WorkerResp::ResultUnit(r)) => r,
+                        Ok(_) => Err(anyhow!(
+                            "unexpected response to CommitSourceInputs from node {idx}"
+                        )),
+                        Err(e) => Err(e),
+                    }
+                }),
+            };
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+            if let Some(fs) = &node.cfg.config.sources
+                && let Err(e) = fs.commit_inputs()
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Commits worker inputs and seals every node's observed VirtioFS input root.
+    pub fn source_inputs(&mut self) -> Result<Vec<Option<falsim_store::Hash>>> {
+        self.commit_source_inputs()?;
+        self.nodes
+            .iter()
+            .map(|node| {
+                node.cfg
+                    .config
+                    .sources
+                    .as_ref()
+                    .map(|fs| fs.inputs())
+                    .transpose()
+            })
+            .collect()
+    }
+
     /// A late deadline is shared by scheduled commands with the baseline
     /// that determines their time budget after they have started.
     pub fn run_with_deadline(
+        &mut self,
+        obs: &mut dyn ClusterObserver,
+        until_ns: Option<u64>,
+        limit: Option<crate::Deadline>,
+    ) -> Result<ClusterOutcome> {
+        let res = self.run_with_deadline_inner(obs, until_ns, limit);
+        let commit_res = self.commit_source_inputs();
+        let outcome = res?;
+        commit_res?;
+        Ok(outcome)
+    }
+
+    fn run_with_deadline_inner(
         &mut self,
         obs: &mut dyn ClusterObserver,
         until_ns: Option<u64>,
@@ -15006,6 +15155,44 @@ mod tests {
             buf, [0xBB; 512],
             "failed rewind must not have rewound disk sector 0 back to 0xAA"
         );
+    }
+
+    #[test]
+    fn verify_base_disks_catches_in_place_edit_on_crashed_node() {
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-crashed-base-verify-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let base_path = dir.join("base.img");
+        std::fs::write(&base_path, vec![0x33u8; crate::disk::BLOCK_SIZE]).unwrap();
+
+        let disk = Arc::new(Mutex::new(
+            crate::disk::VirtualDisk::open(crate::disk::DiskOptions {
+                capacity_bytes: 1024 * 1024,
+                base_image: Some(base_path.clone()),
+                expected_base_hash: None,
+                spill_dir: Some(dir.clone()),
+            })
+            .unwrap(),
+        ));
+        // `dummy_local_cluster` models a crashed/down local node (`Local(None)`).
+        let mut cluster = dummy_local_cluster(Some(Arc::clone(&disk)));
+        cluster.nodes[0].cfg.config.disk_image = Some(base_path.clone());
+        cluster.verify_base_disks().unwrap();
+
+        std::fs::write(&base_path, vec![0x44u8; crate::disk::BLOCK_SIZE * 2]).unwrap();
+        let verify_err = cluster
+            .verify_base_disks()
+            .expect_err("crashed node must still verify its open base disk");
+        assert!(verify_err.to_string().contains("base.img"), "{verify_err:#}");
+        let cp_err = cluster
+            .checkpoint()
+            .expect_err("checkpoint must fail when crashed node base disk changed");
+        assert!(cp_err.to_string().contains("base.img"), "{cp_err:#}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Carried coverage from dead boots appears in `probes()` and

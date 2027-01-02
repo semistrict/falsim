@@ -181,6 +181,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
                     source: PathBuf::from("/workspace/src"),
                     target: "/src".into(),
                     read_only: true,
+                    follow_external_symlinks: false,
                 }],
                 files: vec![NodeFileSpec {
                     path: "/etc/app.conf".to_string(),

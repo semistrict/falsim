@@ -136,7 +136,7 @@ fn campaign() -> Suite {
     let spec = serde_json::from_value(json!({
         "name":"handoff",
         "nodes":[
-            {"name":"head","env":["MOCK_HEAD=1"],"entrypoint":["/app/.falsim-test"],"command":[
+            {"name":"head","env":["MOCK_HEAD=1"],"entrypoint":["/.falsim-test"],"command":[
                 "--exact","mock_head","--ignored","--nocapture","--test-threads=1"
             ]},
             {"name":"writer","command":[],"env":[format!("HANDOFF_CASE={mode}")]}

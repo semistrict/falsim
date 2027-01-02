@@ -703,6 +703,38 @@ fn leftovers(home: &Home, used_images: &HashSet<(u64, u64)>) -> Result<Vec<Lefto
         found.push(Leftover { path, bytes });
     }
 
+    // Interrupted `.tmp-<hash>-<pid>-<seq>` staging files in `repro-inputs/`
+    // left behind by dead processes. Frozen content-addressed files themselves
+    // stay until removed manually (referenced by exported `repro.json` files).
+    match fs::read_dir(home.repro_inputs()) {
+        Ok(entries) => {
+            for entry in entries {
+                let entry = entry?;
+                let path = entry.path();
+                if !entry.file_type()?.is_file() {
+                    continue;
+                }
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with(".tmp-") {
+                    continue;
+                }
+                let pid = name
+                    .rsplit('-')
+                    .nth(1)
+                    .and_then(|s| s.parse::<u32>().ok());
+                if pid.is_some_and(alive) {
+                    continue;
+                }
+                let bytes = entry.metadata()?.len();
+                found.push(Leftover { path, bytes });
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).context("scanning repro-inputs directory"),
+    }
+
     // Stale exported snapshot root markers whose target file was deleted, plus
     // interrupted `.tmp-<pid>-*` marker writes left by dead processes (#1013).
     // Any non-NotFound error (such as EACCES on a live snapshot's parent dir)

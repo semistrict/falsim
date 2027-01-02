@@ -92,6 +92,43 @@ function encodePayload(payload: unknown): { body: Buffer; contentType: string } 
   };
 }
 
+function tryDecodeChunkedIncremental(
+  raw: Buffer,
+): { complete: false } | { complete: true; body: Buffer; consumed: number } {
+  const parts: Buffer[] = [];
+  let offset = 0;
+  while (offset < raw.length) {
+    const lineEnd = raw.indexOf("\r\n", offset);
+    if (lineEnd < 0) return { complete: false };
+    const sizeHex = raw.subarray(offset, lineEnd).toString("latin1").split(";", 1)[0].trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeHex)) {
+      throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
+    }
+    const size = Number.parseInt(sizeHex, 16);
+    if (!Number.isSafeInteger(size) || size < 0) {
+      throw new GuestError(`invalid chunk size in HTTP response: ${JSON.stringify(sizeHex)}`);
+    }
+    offset = lineEnd + 2;
+    if (size === 0) {
+      while (true) {
+        const trailerEnd = raw.indexOf("\r\n", offset);
+        if (trailerEnd < 0) return { complete: false };
+        if (trailerEnd === offset) {
+          return { complete: true, body: Buffer.concat(parts), consumed: trailerEnd + 2 };
+        }
+        offset = trailerEnd + 2;
+      }
+    }
+    if (raw.length - offset < size + 2) return { complete: false };
+    if (raw.subarray(offset + size, offset + size + 2).toString("latin1") !== "\r\n") {
+      throw new GuestError("truncated chunk body in HTTP response");
+    }
+    parts.push(raw.subarray(offset, offset + size));
+    offset += size + 2;
+  }
+  return { complete: false };
+}
+
 function decodeChunkedBody(raw: Buffer): Buffer {
   const parts: Buffer[] = [];
   let offset = 0;
@@ -157,6 +194,61 @@ interface RawHttpResponse {
   body: Buffer;
 }
 
+interface PooledSocket {
+  socket: net.Socket;
+  cleanup: () => void;
+}
+
+const httpPool = new Map<string, PooledSocket[]>();
+
+function takePooledSocket(poolKey: string): net.Socket | undefined {
+  const bucket = httpPool.get(poolKey);
+  while (bucket && bucket.length > 0) {
+    const entry = bucket.pop()!;
+    entry.cleanup();
+    if (!entry.socket.destroyed && entry.socket.readable && entry.socket.writable) {
+      entry.socket.ref();
+      return entry.socket;
+    }
+    entry.socket.destroy();
+  }
+  return undefined;
+}
+
+function parkPooledSocket(poolKey: string, socket: net.Socket): void {
+  let list = httpPool.get(poolKey);
+  if (!list) {
+    list = [];
+    httpPool.set(poolKey, list);
+  }
+  if (list.length >= 8) {
+    socket.destroy();
+    return;
+  }
+  const onIdleClose = () => {
+    entry.cleanup();
+    const cur = httpPool.get(poolKey);
+    if (cur) {
+      const idx = cur.indexOf(entry);
+      if (idx >= 0) cur.splice(idx, 1);
+    }
+    socket.destroy();
+  };
+  const entry: PooledSocket = {
+    socket,
+    cleanup: () => {
+      socket.off("error", onIdleClose);
+      socket.off("end", onIdleClose);
+      socket.off("close", onIdleClose);
+    },
+  };
+  socket.on("error", onIdleClose);
+  socket.on("end", onIdleClose);
+  socket.on("close", onIdleClose);
+  socket.unref();
+  list.push(entry);
+}
+
 async function httpRequest(
   baseUrl: string,
   method: string,
@@ -178,21 +270,48 @@ async function httpRequest(
   const body = opts.body ?? Buffer.alloc(0);
   const contentType = opts.contentType ?? "text/plain; charset=utf-8";
   const timeoutMs = opts.timeoutMs === undefined ? 30_000 : opts.timeoutMs;
+  const poolKey = `${host}:${port}`;
 
   return new Promise<RawHttpResponse>((resolve, reject) => {
-    const socket = net.createConnection({ host, port });
-    const chunks: Buffer[] = [];
+    let socket = takePooledSocket(poolKey);
+    const reused = socket !== undefined;
+    if (!socket) {
+      socket = net.createConnection({ host, port });
+      socket.setNoDelay(true);
+    }
+
+    let acc: Buffer = Buffer.alloc(0);
+    let parsedHeader: {
+      status: number;
+      headers: Record<string, string>;
+      bodyOffset: number;
+      contentLength: number | null;
+      chunked: boolean;
+      keepAlive: boolean;
+    } | null = null;
     let settled = false;
     let timer: ReturnType<typeof setTimeout> | null = null;
 
-    const finish = (err: Error | null, res?: RawHttpResponse) => {
+    const detach = () => {
+      socket!.off("connect", onConnect);
+      socket!.off("data", onData);
+      socket!.off("error", onError);
+      socket!.off("end", onEnd);
+    };
+
+    const finish = (err: Error | null, res?: RawHttpResponse, keepSocket = false) => {
       if (settled) return;
       settled = true;
       if (timer !== null) {
         clearTimeout(timer);
         timer = null;
       }
-      socket.destroy();
+      detach();
+      if (!err && keepSocket && !socket!.destroyed && socket!.readable && socket!.writable) {
+        parkPooledSocket(poolKey, socket!);
+      } else {
+        socket!.destroy();
+      }
       if (err) {
         reject(err);
       } else {
@@ -208,46 +327,34 @@ async function httpRequest(
       }, timeoutMs);
     }
 
-    socket.on("connect", () => {
-      const headers = [`${method} ${target} HTTP/1.1`, `Host: ${host}`, "Connection: close"];
+    const sendRequest = () => {
+      const headers = [`${method} ${target} HTTP/1.1`, `Host: ${host}`, "Connection: keep-alive"];
       if (body.length > 0) {
         headers.push(`Content-Type: ${contentType}`);
         headers.push(`Content-Length: ${body.length}`);
       }
       const headBuf = Buffer.from(`${headers.join("\r\n")}\r\n\r\n`, "latin1");
-      socket.write(headBuf);
+      socket!.write(headBuf);
       if (body.length > 0) {
-        socket.write(body);
+        socket!.write(body);
       }
-    });
+    };
 
-    socket.on("data", (chunk: Buffer) => {
-      chunks.push(chunk);
-    });
-
-    socket.on("error", (err) => {
-      finish(new GuestError(`HTTP request to ${baseUrl}${reqPath} failed: ${err.message}`));
-    });
-
-    socket.on("end", () => {
-      const rawResp = Buffer.concat(chunks);
-      const sep = rawResp.indexOf("\r\n\r\n");
-      if (sep < 0) {
-        finish(new GuestError(`malformed HTTP response from ${baseUrl}${reqPath}`));
-        return;
-      }
-      const head = rawResp.subarray(0, sep).toString("latin1");
-      const respBody = rawResp.subarray(sep + 4);
+    const tryParseHeader = () => {
+      if (parsedHeader !== null) return true;
+      const sep = acc.indexOf("\r\n\r\n");
+      if (sep < 0) return false;
+      const head = acc.subarray(0, sep).toString("latin1");
       const lines = head.split("\r\n");
       const statusParts = lines[0].split(" ");
       if (statusParts.length < 2) {
         finish(new GuestError(`invalid HTTP status line: ${lines[0]}`));
-        return;
+        return false;
       }
       const status = Number.parseInt(statusParts[1], 10);
       if (!Number.isFinite(status)) {
         finish(new GuestError(`invalid HTTP status code: ${lines[0]}`));
-        return;
+        return false;
       }
       const respHeaders: Record<string, string> = {};
       for (let i = 1; i < lines.length; i += 1) {
@@ -259,23 +366,16 @@ async function httpRequest(
         }
       }
       const te = (respHeaders["transfer-encoding"] ?? "").trim().toLowerCase();
-      let decodedBody: Buffer;
-      if (te.length > 0) {
-        if (te !== "chunked") {
-          finish(
-            new GuestError(
-              `unsupported Transfer-Encoding ${JSON.stringify(te)} from ${baseUrl}${reqPath}`,
-            ),
-          );
-          return;
-        }
-        try {
-          decodedBody = decodeChunkedBody(respBody);
-        } catch (err) {
-          finish(err instanceof Error ? err : new GuestError(String(err)));
-          return;
-        }
-      } else if ("content-length" in respHeaders) {
+      if (te.length > 0 && te !== "chunked") {
+        finish(
+          new GuestError(
+            `unsupported Transfer-Encoding ${JSON.stringify(te)} from ${baseUrl}${reqPath}`,
+          ),
+        );
+        return false;
+      }
+      let contentLength: number | null = null;
+      if (te.length === 0 && "content-length" in respHeaders) {
         const expected = Number.parseInt(respHeaders["content-length"], 10);
         if (
           !Number.isFinite(expected) ||
@@ -287,12 +387,91 @@ async function httpRequest(
               `invalid Content-Length ${JSON.stringify(respHeaders["content-length"])} from ${baseUrl}${reqPath}`,
             ),
           );
+          return false;
+        }
+        contentLength = expected;
+      }
+      const connTokens = (respHeaders.connection ?? "")
+        .split(",")
+        .map((t) => t.trim().toLowerCase());
+      parsedHeader = {
+        status,
+        headers: respHeaders,
+        bodyOffset: sep + 4,
+        contentLength,
+        chunked: te === "chunked",
+        keepAlive: connTokens.includes("keep-alive"),
+      };
+      return true;
+    };
+
+    const onConnect = () => {
+      sendRequest();
+    };
+
+    const onData = (chunk: Buffer) => {
+      acc = acc.length === 0 ? chunk : Buffer.concat([acc, chunk]);
+      if (!tryParseHeader() || parsedHeader === null) return;
+      if (parsedHeader.chunked) {
+        const rawBody = acc.subarray(parsedHeader.bodyOffset);
+        try {
+          const decoded = tryDecodeChunkedIncremental(rawBody);
+          if (decoded.complete) {
+            const keep = parsedHeader.keepAlive && decoded.consumed === rawBody.length;
+            finish(
+              null,
+              { status: parsedHeader.status, headers: parsedHeader.headers, body: decoded.body },
+              keep,
+            );
+          }
+        } catch (err) {
+          finish(err instanceof Error ? err : new GuestError(String(err)));
+        }
+        return;
+      }
+      if (parsedHeader.contentLength !== null) {
+        const have = acc.length - parsedHeader.bodyOffset;
+        if (have >= parsedHeader.contentLength) {
+          const respBody = acc.subarray(
+            parsedHeader.bodyOffset,
+            parsedHeader.bodyOffset + parsedHeader.contentLength,
+          );
+          const keep = parsedHeader.keepAlive && have === parsedHeader.contentLength;
+          finish(
+            null,
+            { status: parsedHeader.status, headers: parsedHeader.headers, body: respBody },
+            keep,
+          );
+        }
+      }
+    };
+
+    const onError = (err: Error) => {
+      finish(new GuestError(`HTTP request to ${baseUrl}${reqPath} failed: ${err.message}`));
+    };
+
+    const onEnd = () => {
+      if (!tryParseHeader()) {
+        if (!settled) {
+          finish(new GuestError(`malformed HTTP response from ${baseUrl}${reqPath}`));
+        }
+        return;
+      }
+      const hdr = parsedHeader!;
+      const respBody = acc.subarray(hdr.bodyOffset);
+      let decodedBody: Buffer;
+      if (hdr.chunked) {
+        try {
+          decodedBody = decodeChunkedBody(respBody);
+        } catch (err) {
+          finish(err instanceof Error ? err : new GuestError(String(err)));
           return;
         }
-        if (respBody.length !== expected) {
+      } else if (hdr.contentLength !== null) {
+        if (respBody.length !== hdr.contentLength) {
           finish(
             new GuestError(
-              `incomplete HTTP response body from ${baseUrl}${reqPath}: expected ${expected} bytes, got ${respBody.length}`,
+              `incomplete HTTP response body from ${baseUrl}${reqPath}: expected ${hdr.contentLength} bytes, got ${respBody.length}`,
             ),
           );
           return;
@@ -301,8 +480,17 @@ async function httpRequest(
       } else {
         decodedBody = respBody;
       }
-      finish(null, { status, headers: respHeaders, body: decodedBody });
-    });
+      finish(null, { status: hdr.status, headers: hdr.headers, body: decodedBody }, false);
+    };
+
+    socket.on("data", onData);
+    socket.on("error", onError);
+    socket.on("end", onEnd);
+    if (reused) {
+      sendRequest();
+    } else {
+      socket.on("connect", onConnect);
+    }
   });
 }
 

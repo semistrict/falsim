@@ -1109,6 +1109,7 @@ fn build_options(
         parent: None,
         fast_restart: None,
         sched_fuzz_ppm: None,
+        source_mount_overrides: Default::default(),
     })
 }
 
