@@ -174,7 +174,6 @@ fn surgical_wal_fault_suite() -> Suite {
 
     let mut suite = Suite::new(spec)
         .test_node("driver")
-        .runtime_dir(cluster::locate_runtime_dir())
         .seed(7)
         .timeout_ms(60_000)
         .wall_timeout_ms(180_000)
@@ -237,6 +236,7 @@ fn go_runtime_suite() -> Suite {
     });
 
     let explore = Explore::new(2)
+        .from_checkpoint()
         .sample_ms(25)
         .check_coverage(|report| {
             ensure!(
@@ -254,7 +254,6 @@ fn go_runtime_suite() -> Suite {
 
     let mut suite = Suite::new(spec)
         .test_node("driver")
-        .runtime_dir(cluster::locate_runtime_dir())
         .seed(11)
         .timeout_ms(60_000)
         .wall_timeout_ms(180_000)
@@ -270,13 +269,10 @@ fn go_runtime_suite() -> Suite {
 async fn etcd_uprobe_go_runtime_internals() -> Result<()> {
     let client = EtcdClient::new()?;
     let _leader = client
-        .find_leader(
-            &ETCD_NODES,
-            ETCD_NODES.len(),
-            1,
-            Instant::now() + Duration::from_secs(20),
-        )
+        .find_leader(&ETCD_NODES, 2, 1, Instant::now() + Duration::from_secs(30))
         .await?;
+
+    sim::checkpoint_async().await?;
 
     let deadline = Instant::now() + Duration::from_secs(15);
     let rev = client.put(&ETCD_NODES, "rt", "ok", deadline).await?;
