@@ -1088,9 +1088,6 @@ class AutoBinaryReuseTests(unittest.TestCase):
                 p = root / crate
                 p.parent.mkdir(parents=True, exist_ok=True)
                 p.write_text('[package]\nversion = "0.3.0"\n', encoding="utf-8")
-            py = root / "sdk/python/pyproject.toml"
-            py.parent.mkdir(parents=True, exist_ok=True)
-            py.write_text('[project]\nversion = "0.3.0"\n', encoding="utf-8")
             for rel in (
                 "npm/falsim/package.json",
                 "ui/package.json",

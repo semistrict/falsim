@@ -10,7 +10,6 @@ let
       ../../tools/bench.py
       ../../tools/bench_stress.py
       ../../tools/stress
-      ../../sdk/python/falsim
     ];
   };
 in

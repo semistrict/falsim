@@ -11,11 +11,8 @@ x-falsim:
 services:
   storage:
     image: python:3.12-alpine
-    environment:
-      PYTHONPATH: /sdk
     volumes:
       - ./guest:/build:ro
-      - ../../sdk/python/falsim:/sdk/falsim:ro
     x-falsim:
       ip: 10.0.0.1
       role: driver

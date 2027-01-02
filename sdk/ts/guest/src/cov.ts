@@ -3,7 +3,7 @@
  * `/dev/falsim-cov` (or `/falsim/cov` inside nested VMs).
  *
  * Binary layout matches `crates/falsim-vmm/src/coverage.rs` (version 3)
- * and `sdk/python/falsim/cov.py` byte-for-byte.
+ * and `sdk/rust/src/cov.rs` byte-for-byte.
  *
  * Zero third-party runtime dependencies:
  * - On Bun (when `Bun.mmap` is available) or with an explicit in-memory buffer,
@@ -123,7 +123,7 @@ export function bucket(count: number | bigint): number {
 }
 
 /**
- * Deterministic SplitMix64 draw matching C, Rust, Go, and Python SDKs.
+ * Deterministic SplitMix64 draw matching C and Rust SDKs.
  */
 export function buggifyDraw(seed: bigint, hash: bigint, call: bigint): bigint {
   let z = (seed ^ hash ^ ((call * SM_GAMMA) & MASK_64)) & MASK_64;

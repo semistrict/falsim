@@ -20,7 +20,7 @@ import os
 import sys
 import time
 
-from falsim.guest import buggify, state_tag
+from cov_helper import buggify, state_tag
 
 BLOCK_SIZE = 4096
 STORE_PATH = "/data/store.bin"

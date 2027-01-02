@@ -28,15 +28,15 @@ export PATH="$CASE/bin:$PATH"
 ```
 
 3. After the agent responds, run the verifier on the **original** case. Use
-   Python with the host SDK dependencies installed and Node 24. The verifier
-   derives expected duplicates and balances from this recording. It also
-   checks CLI, Python and TypeScript exports byte for byte, tests rejected
-   expressions and time ranges, and verifies replay after errors.
+   Python 3 and Node 24. The verifier derives expected duplicates and balances
+   from this recording. It also checks CLI and TypeScript exports byte for
+   byte, tests rejected expressions and time ranges, and verifies replay after
+   errors.
 
 ```sh
 pnpm run build:sdk
 export FALSIM_BIN="$EVAL_FALSIM"
-PYTHONPATH=sdk/python python3 evals/ledger-retry/verify.py "$CASE" "$RUN"
+python3 evals/ledger-retry/verify.py "$CASE" "$RUN"
 ```
 
 Score one point each for the first duplicate with step and virtual time,

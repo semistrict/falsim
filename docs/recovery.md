@@ -45,24 +45,8 @@ without it fails the run. For application-specific checks, run the assertions
 before calling `verified()`. Register histories add a host check even when
 the driver exits successfully.
 
-Here is a Python driver fragment. The application supplies `store` and its
-readiness check.
-
-```python
-from falsim.guest import GuestClient
-
-client = GuestClient()
-op = await client.invoke("k", "write", "v1", deadline_ms=500)
-await store.put("k", "v1")
-await client.complete(op, "ok")
-await client.signal("written")
-await client.wait_recovery()
-await store.wait_until_ready()
-await client.observe("k", await store.get("k"))
-await client.verified()
-```
-
-The TypeScript guest uses the same signal protocol.
+Here is a TypeScript guest driver fragment. The application supplies `store`
+and its readiness check.
 
 ```ts
 import { GuestClient } from "falsim/guest";
@@ -78,9 +62,9 @@ await client.observe("k", await store.get("k"));
 await client.verified();
 ```
 
-The default wait timeout is 30 seconds. Python accepts `timeout` in seconds
-and TypeScript accepts a positional timeout in milliseconds. Other clients
-can poll `GET http://falsim/recovery` for `at_ns`, `now_ns` and `ready`.
+The default wait timeout is 30 seconds (`waitRecovery` accepts a positional
+timeout in milliseconds). Other clients can poll `GET http://falsim/recovery`
+for `at_ns`, `now_ns` and `ready`.
 
 ### What the checker accepts
 

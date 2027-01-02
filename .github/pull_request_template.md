@@ -20,8 +20,8 @@ Name the interfaces updated and explain any exceptions within each group
 (e.g. Vitest adapter only, or Hotbed explicitly rejects a local path).
 Ship all applicable changes together. Omit this section if no group changes. -->
 
-- Host orchestration (CLI, gRPC, Python and TypeScript host SDKs)
-- Guest orchestration (http://falsim, Python and TypeScript guest SDKs)
+- Host orchestration (CLI, gRPC, TypeScript and Rust host SDKs)
+- Guest orchestration (http://falsim, TypeScript and Rust guest SDKs)
 - Declarative configuration (specs, Compose, SDK loaders and workloads)
 - Execution backends (local and Hotbed)
 - Web UI (affected views)

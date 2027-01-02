@@ -4,22 +4,15 @@
 
 Read [docs/internals/surface-parity.md](docs/internals/surface-parity.md). Identify the groups affected by the change and ship parity within each in the same PR. Explain the scope in the **Surfaces** section of [the PR template](.github/pull_request_template.md).
 
-- Host operations belong to the CLI, gRPC and Python and TypeScript host SDKs. Guest controls belong to `http://falsim` and the Python and TypeScript guest SDKs. Neither group needs a copy of the other's API. Language and framework integrations can stay specific to their ecosystem.
+- Host operations belong to the CLI, gRPC, the TypeScript host SDK, and `falsim-test` in Rust. Guest controls belong to `http://falsim` and the TypeScript and Rust guest SDKs. Neither group needs a copy of the other's API. Language and framework integrations can stay specific to their ecosystem.
 - Check declarative specs and Compose, local and Hotbed execution, existing Web UI views and engine behavior wherever affected. Never silently discard options or fall back to local execution. Preserve determinism and replay across x86_64 KVM, ARM64 KVM and macOS HVF.
-- When changing `cluster.proto`, regenerate the Rust and Python bindings in the same commit. TypeScript loads the proto at runtime. Update affected handwritten clients and types and run `pnpm run build:sdk` to stage the proto for npm.
+- When changing `cluster.proto`, regenerate the Rust bindings in the same commit. TypeScript loads the proto at runtime. Update affected handwritten clients and types and run `pnpm run build:sdk` to stage the proto for npm.
 
 ## File-Path Bulk I/O
 
 Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, large guest file exports) by accepting host file paths and writing directly to disk in `falsim serve`, returning only compact structured metadata over gRPC. Keep gRPC unary payloads small and structured instead of piping bulk blobs.
 
-- **Centralized host path resolution**: Route every host path field in the Python SDK through `_host_path()` (`sdk/python/falsim/cluster.py`), every host path field in the TypeScript SDK through `hostPath()` (`sdk/ts/sdk/src/paths.ts`), and every relative path in `crates/falsim-core/src/cluster_grpc.rs` through the server's `resolve_path` workdir helper; never pass raw `os.fspath` or unnormalized `PathBuf` directly to `std::fs`.
-
-## Python SDK Architecture
-
-- Keep `sdk/python/falsim/` **async-only** (`asyncio` + pure-Python `grpclib`/`protobuf`; keep `falsim.guest` inside cluster VMs pure Python stdlib with zero third-party dependencies).
-- Keep the package modular by concern (`cluster.py`, `node.py`, `grpc_client.py`, `hid.py`, `types.py`, `guest.py`, `_proto/`). Host callers import `from falsim import Cluster`. Guest code inside cluster VMs imports `from falsim.guest import meta, signal, sim`.
-- Keep in-guest locks fork-safe (`os.register_at_fork`) so multithreaded guests that call `fork()` never inherit a locked probe or region mutex.
-- Before finishing any CLI or SDK change, run Clippy as described below and exercise affected methods end-to-end through their actual interfaces. Test local host RPCs against `falsim serve` and guest controls inside a running cluster.
+- **Centralized host path resolution**: Route every host path field in the TypeScript SDK through `hostPath()` (`sdk/ts/sdk/src/paths.ts`) and every relative path in `crates/falsim-core/src/cluster_grpc.rs` through the server's `resolve_path` workdir helper; never pass unnormalized `PathBuf` directly to `std::fs`.
 
 ## TypeScript SDK Architecture
 
@@ -51,7 +44,7 @@ Transfer binary artifacts (screenshots, videos, `.pcap` captures, snapshots, lar
   - Run `cargo clippy --locked --workspace --lib --bins --tests --examples -- -D warnings` on macOS and Linux (`amd64` and `arm64` via `hotbed run --arch <arch>`).
   - When `crates/falsim-init` changes, also check its standalone workspace: `(cd crates/falsim-init && cargo clippy --locked --all-targets -- -D warnings)`.
   - Run `python3 tools/check-prose.py` on all modified and added files (enforced on docs, scripts, Rust comments, Python, and TypeScript).
-  - Run `python3 tools/check-rules.py` to verify mechanical conventions (TS `lowerCamelCase` filenames, no embedded multi-line source strings/heredocs, centralized host path resolution, suppression reasons, and Python dataclass positional-order/kw-only guards).
+  - Run `python3 tools/check-rules.py` to verify mechanical conventions (TS `lowerCamelCase` filenames, no embedded multi-line source strings/heredocs, centralized host path resolution, and suppression reasons).
 - **Linux KVM verification (x86_64 and ARM64, via `hotbed run --arch amd64` and `--arch arm64`)**:
   - Build guest images when kernel patches, guest C code, or `falsim-init` change: `nix build .#kernel -o /work/kernel && nix build .#initrd -o /work/initrd`.
   - Export `FALSIM_INITRD=/work/initrd/initrd` and `FALSIM_KERNEL=/work/kernel/vmlinux` on x86_64 or `/work/kernel/Image` on ARM64 (the kernel output filename differs by architecture).

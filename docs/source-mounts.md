@@ -349,14 +349,15 @@ python3 tools/bench-virtiofs.py target/playwright --pairs 2 --workers 2
 
 ### Measure contention between VM forks
 
-Use the same PostgreSQL image and guest artifacts as above, with Python
-3.11 or newer and the Python SDK dependencies installed. Run on Linux
+Use the same PostgreSQL image and guest artifacts as above, with Node.js and
+the built TypeScript SDK (`pnpm run build:sdk`). Run on Linux
 with room for all the workers in memory. To compare two builds, save the
 previous release binary as `target/pg-baseline` before rebuilding.
 
 ```sh
+pnpm run build:sdk
 export FALSIM_BIN="$PWD/target/release/falsim"
-PYTHONPATH=sdk/python python3 tools/bench-pgbench-parallel.py target/pg-forks --baseline target/pg-baseline --workers 1 8 16 --pairs 3 --modes write
+node tools/bench-pgbench-parallel.mjs target/pg-forks --baseline target/pg-baseline --workers 1 --workers 8 --workers 16 --pairs 3 --modes write
 python3 tools/bench-pgbench-report.py target/pg-forks/samples.jsonl
 ```
 
