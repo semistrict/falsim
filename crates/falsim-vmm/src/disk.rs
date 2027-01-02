@@ -524,42 +524,11 @@ pub(crate) fn try_cow_clone_named(src: &File, dst_dir: &Path, prefix: &str) -> O
     }
 }
 
-/// Copies `src` into a private unlinked `0o600` file in `spill_dir` while
-/// streaming its BLAKE3 content hash and exact byte length in a single pass.
-fn copy_and_hash_to_unlinked(
-    src: &File,
-    display_path: &Path,
-    spill_dir: Option<&Path>,
-) -> Result<(File, u64, [u8; 32])> {
-    let dst = create_unlinked_backing_file(spill_dir)?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = vec![0u8; 1024 * 1024];
-    let mut off = 0u64;
-    loop {
-        let n = src
-            .read_at(&mut buf, off)
-            .with_context(|| format!("reading disk base image {}", display_path.display()))?;
-        if n == 0 {
-            break;
-        }
-        dst.write_all_at(&buf[..n], off).with_context(|| {
-            format!(
-                "sealing private copy of disk base image {} at offset {off}",
-                display_path.display()
-            )
-        })?;
-        hasher.update(&buf[..n]);
-        off = off.saturating_add(n as u64);
-    }
-    Ok((dst, off, *hasher.finalize().as_bytes()))
-}
-
 #[cfg(unix)]
 type BaseFileStamp = (u64, u64, u64, i64, i64, i64, i64);
 
 #[cfg(unix)]
 fn base_file_stamp(meta: &fs::Metadata) -> BaseFileStamp {
-    use std::os::unix::fs::MetadataExt;
     (
         meta.dev(),
         meta.ino(),
@@ -578,7 +547,7 @@ struct BaseDisk {
     len: u64,
     hash: [u8; 32],
     #[cfg(unix)]
-    open_stamp: Option<Mutex<BaseFileStamp>>,
+    open_stamp: Mutex<BaseFileStamp>,
 }
 
 impl BaseDisk {
@@ -595,7 +564,7 @@ impl BaseDisk {
             .with_context(|| format!("stat disk base image {}", canonical.display()))?;
         let len = meta.len();
         #[cfg(unix)]
-        let open_stamp = Some(Mutex::new(base_file_stamp(&meta)));
+        let open_stamp = Mutex::new(base_file_stamp(&meta));
         let hash = hash_open_file(&canonical, &file)?;
 
         if let Some(expected) = expected_hash
@@ -627,8 +596,9 @@ impl BaseDisk {
     /// `mtime`/`ctime` for repeated writes to an already-dirty shared `mmap`.
     fn verify_unchanged(&self) -> Result<()> {
         #[cfg(unix)]
-        if let Some(stamp_mu) = &self.open_stamp {
-            let mut guard = stamp_mu
+        {
+            let mut guard = self
+                .open_stamp
                 .lock()
                 .map_err(|_| anyhow::anyhow!("base disk stamp lock poisoned"))?;
             let expected = *guard;
@@ -665,26 +635,6 @@ impl BaseDisk {
             }
         }
         Ok(())
-    }
-
-    /// Wraps an already-verified private unlinked base descriptor without
-    /// rehashing its contents on import (used when the sender verified the
-    /// sealed base at open time and authenticated its identity inside the
-    /// transfer header, #1139).
-    fn from_verified_unlinked_file(
-        path: PathBuf,
-        file: File,
-        len: u64,
-        hash: [u8; 32],
-    ) -> Arc<Self> {
-        Arc::new(Self {
-            path,
-            file,
-            len,
-            hash,
-            #[cfg(unix)]
-            open_stamp: None,
-        })
     }
 
     fn read_range(&self, byte_off: u64, out: &mut [u8]) -> Result<()> {
@@ -1143,7 +1093,7 @@ fn create_unlinked_backing_file(explicit_dir: Option<&Path>) -> Result<File> {
 }
 
 const DISK_XFER_MAGIC: &[u8; 8] = b"fldxfer\0";
-const DISK_XFER_VERSION: u32 = 3;
+const DISK_XFER_VERSION: u32 = 4;
 /// Hard upper bound on serialized scalar `DiskTransferHeader` size (1 MiB) so a
 /// corrupted length prefix cannot trigger unbounded allocation (#1138). Block
 /// mapping tables are streamed in fixed-size records after the header (#1158).
@@ -1155,34 +1105,10 @@ const XFER_DIRTY_RECORD_BYTES: u64 = 18;
 const XFER_STREAM_CHUNK_RECORDS: usize = 4096;
 
 #[derive(Serialize, Deserialize)]
-enum TransferredBase {
-    None,
-    /// Private `0o600` sibling filename (inside the same directory as the
-    /// transfer file) cloned via O(1) CoW directly from the sender's already-
-    /// sealed `BaseDisk.file`, authenticated by `(dev, ino, len, mtime, ctime)`
-    /// inside the BLAKE3-signed header (and content-hashed when the transfer
-    /// directory is not exclusively private to the current user, #1132, #1139, #1167).
-    ClonedFile {
-        file_name: String,
-        len: u64,
-        dev: u64,
-        ino: u64,
-        mtime: i64,
-        mtime_nsec: i64,
-        ctime: i64,
-        ctime_nsec: i64,
-    },
-    /// Sealed base bytes streamed inline after the transfer header (also used
-    /// for 0-byte bases so zero length is unambiguous, #1073).
-    Embedded { len: u64 },
-}
-
-#[derive(Serialize, Deserialize)]
 struct DiskTransferHeader {
     capacity_bytes: u64,
     base_image: Option<PathBuf>,
     base_image_hash: Option<[u8; 32]>,
-    transferred_base: TransferredBase,
     committed_count: u64,
     dirty_count: u64,
     dirty_sector_count: u64,
@@ -3073,11 +2999,10 @@ impl VirtualDisk {
 
     /// Streams ONLY live overlay blocks and fixed-width mapping tables
     /// (compacted so zero holes or obsolete overwritten guest blocks are
-    /// exported, with inactive partial-dirty sector lanes zeroed, a base
-    /// transfer copied from the verified open descriptor without reopening
-    /// the path, and a trailing BLAKE3 integrity digest) to a private `0600`
-    /// exclusive transfer file in bounded memory (#1015, #1016, #1025, #1071,
-    /// #1072, #1073, #1075, #1158).
+    /// exported, with inactive partial-dirty sector lanes zeroed, base image
+    /// referenced by path and BLAKE3 digest without copying or cloning bytes,
+    /// and a trailing BLAKE3 integrity digest) to a private `0600` exclusive
+    /// transfer file in bounded memory (#1016, #1025, #1071, #1075, #1158).
     pub fn export_transfer_file(&self, path: &Path) -> Result<()> {
         self.verify_base_unchanged()?;
         // Count live committed/dirty mappings and compacted overlay length in
@@ -3111,52 +3036,12 @@ impl VirtualDisk {
             }
         }
 
-        // Transfer from the open `BaseDisk.file` descriptor directly (never
-        // reopening the path): O(1) CoW clone into a sibling `0o600` file when
-        // possible, or inline stream (including 0-byte bases). Re-verify the
-        // open base stamp after cloning so an edit landing between the initial
-        // check and the clone fails closed instead of publishing stale bytes.
-        let mut cloned_base_path: Option<PathBuf> = None;
-        let transferred_base = match &self.base {
-            None => TransferredBase::None,
-            Some(base) if base.len == 0 => TransferredBase::Embedded { len: 0 },
-            Some(base) => {
-                let dst_dir = match path.parent() {
-                    Some(p) if !p.as_os_str().is_empty() => p,
-                    _ => Path::new("."),
-                };
-                if let Some(cloned) = try_cow_clone_named(&base.file, dst_dir, "falsim-xfer")
-                    && let Some(file_name) =
-                        cloned.file_name().and_then(|n| n.to_str()).map(str::to_owned)
-                    && let Ok(meta) = fs::metadata(&cloned)
-                    && meta.len() == base.len
-                {
-                    if let Err(err) = base.verify_unchanged() {
-                        let _ = fs::remove_file(&cloned);
-                        return Err(err);
-                    }
-                    cloned_base_path = Some(cloned);
-                    TransferredBase::ClonedFile {
-                        file_name,
-                        len: base.len,
-                        dev: meta.dev(),
-                        ino: meta.ino(),
-                        mtime: meta.mtime(),
-                        mtime_nsec: meta.mtime_nsec(),
-                        ctime: meta.ctime(),
-                        ctime_nsec: meta.ctime_nsec(),
-                    }
-                } else {
-                    TransferredBase::Embedded { len: base.len }
-                }
-            }
-        };
-
+        // Carry only the base path and expected BLAKE3 hash; the receiver opens
+        // the base image directly without copying or cloning it.
         let header = DiskTransferHeader {
             capacity_bytes: self.capacity_bytes,
             base_image: self.base.as_ref().map(|b| b.path.clone()),
             base_image_hash: self.base.as_ref().map(|b| b.hash),
-            transferred_base,
             committed_count,
             dirty_count,
             dirty_sector_count: self.dirty_sector_count,
@@ -3167,31 +3052,14 @@ impl VirtualDisk {
             disk_mounted: self.disk_mounted,
             transient_io_error_ppm: self.transient_io_error_ppm,
         };
-        let hdr_bytes = match bincode::serialize(&header) {
-            Ok(b) => b,
-            Err(e) => {
-                if let Some(p) = &cloned_base_path {
-                    let _ = fs::remove_file(p);
-                }
-                return Err(e.into());
-            }
-        };
+        let hdr_bytes = bincode::serialize(&header)?;
 
-        let mut out = match OpenOptions::new()
+        let mut out = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(path)
-            .with_context(|| format!("creating private disk transfer file {}", path.display()))
-        {
-            Ok(f) => f,
-            Err(e) => {
-                if let Some(p) = &cloned_base_path {
-                    let _ = fs::remove_file(p);
-                }
-                return Err(e);
-            }
-        };
+            .with_context(|| format!("creating private disk transfer file {}", path.display()))?;
         let write_res: Result<()> = (|| {
             let mut hasher = blake3::Hasher::new();
             let mut write_hashed = |data: &[u8]| -> Result<()> {
@@ -3262,22 +3130,6 @@ impl VirtualDisk {
             }
             debug_assert_eq!(next_compact_slot, compact_log_len);
 
-            if let TransferredBase::Embedded { len } = header.transferred_base
-                && len > 0
-                && let Some(base) = &self.base
-            {
-                let mut buf = vec![0u8; 1024 * 1024];
-                let mut off = 0u64;
-                while off < len {
-                    let chunk = ((len - off) as usize).min(buf.len());
-                    base.file
-                        .read_exact_at(&mut buf[..chunk], off)
-                        .with_context(|| format!("exporting live base descriptor at offset {off}"))?;
-                    write_hashed(&buf[..chunk])?;
-                    off += chunk as u64;
-                }
-            }
-
             // Stream compacted overlay blocks in the exact same committed-then-dirty
             // order used to assign `dst_slot` above.
             let mut batch_buf = Vec::with_capacity(SNAPSHOT_BATCH_BLOCKS * BLOCK_SIZE);
@@ -3323,9 +3175,6 @@ impl VirtualDisk {
         if let Err(e) = write_res {
             drop(out);
             let _ = fs::remove_file(path);
-            if let Some(p) = &cloned_base_path {
-                let _ = fs::remove_file(p);
-            }
             return Err(e);
         }
         Ok(())
@@ -3333,14 +3182,11 @@ impl VirtualDisk {
 
     /// Reconstructs a [`VirtualDisk`] from a compacted transfer file written by
     /// [`VirtualDisk::export_transfer_file`], unlinking `path` immediately on
-    /// open and verifying the streaming BLAKE3 integrity digest over the entire
-    /// header, streamed mapping tables, and payload BEFORE touching any sidecar
-    /// clone (#1020, #1075, #1132, #1138, #1139, #1158, #1167).
+    /// open, verifying the streaming BLAKE3 integrity digest over the entire
+    /// header, streamed mapping tables, and overlay payload, and opening any
+    /// referenced base disk image directly with its expected BLAKE3 digest
+    /// (#1020, #1075, #1138, #1158).
     pub fn import_transfer_file(path: &Path, spill_dir: Option<&Path>) -> Result<VirtualDisk> {
-        let transfer_dir = match path.parent() {
-            Some(p) if !p.as_os_str().is_empty() => p.to_path_buf(),
-            _ => PathBuf::from("."),
-        };
         let mut inp = File::open(path)
             .with_context(|| format!("opening disk transfer file {}", path.display()))?;
         let _ = fs::remove_file(path);
@@ -3426,13 +3272,8 @@ impl VirtualDisk {
             .dirty_count
             .checked_mul(XFER_DIRTY_RECORD_BYTES)
             .context("disk transfer dirty table length overflow")?;
-        let embedded_len = match &hdr.transferred_base {
-            TransferredBase::Embedded { len } => *len,
-            _ => 0,
-        };
         let expected_payload = committed_bytes
             .checked_add(dirty_bytes)
-            .and_then(|n| n.checked_add(embedded_len))
             .and_then(|n| n.checked_add(hdr.log_len))
             .context("disk transfer payload length overflow")?;
         let actual_payload = file_len - ENVELOPE_OVERHEAD - hdr_len_u64;
@@ -3528,30 +3369,6 @@ impl VirtualDisk {
             remaining_dirty -= take as u64;
         }
 
-        // Stream embedded base (if any) into an unlinked file while hashing in
-        // a single pass. Do NOT touch any ClonedFile sidecar until AFTER the
-        // transfer file's BLAKE3 digest passes (#1132).
-        let embedded_base = if let TransferredBase::Embedded { len } = &hdr.transferred_base {
-            let base_file = create_unlinked_backing_file(spill_dir)?;
-            let mut base_hasher = blake3::Hasher::new();
-            let mut buf = vec![0u8; 1024 * 1024];
-            let mut off = 0u64;
-            while off < *len {
-                let chunk = ((*len - off) as usize).min(buf.len());
-                read_hashed(&mut inp, &mut hasher, &mut buf[..chunk])?;
-                base_hasher.update(&buf[..chunk]);
-                base_file
-                    .write_all_at(&buf[..chunk], off)
-                    .with_context(|| {
-                        format!("importing embedded base image at offset {off}")
-                    })?;
-                off += chunk as u64;
-            }
-            Some((base_file, *len, *base_hasher.finalize().as_bytes()))
-        } else {
-            None
-        };
-
         let owner_id = NEXT_DISK_OWNER_ID.fetch_add(1, Ordering::Relaxed);
         let new_backing = BackingFile::create(owner_id, spill_dir)?;
         let mut buf = vec![0u8; 1024 * 1024];
@@ -3567,8 +3384,8 @@ impl VirtualDisk {
         }
 
         // Verify the trailing 32-byte BLAKE3 integrity digest covering the
-        // entire transfer header, streamed tables, and payload BEFORE touching
-        // any ClonedFile sidecar (#1075, #1132), and reject trailing junk.
+        // entire transfer header, streamed tables, and overlay payload, and
+        // reject trailing junk (#1075).
         let mut expected_digest = [0u8; 32];
         inp.read_exact(&mut expected_digest)
             .context("reading disk transfer integrity digest")?;
@@ -3585,122 +3402,13 @@ impl VirtualDisk {
             bail!("disk transfer file contains unexpected trailing bytes");
         }
 
-        let base = match (&hdr.transferred_base, embedded_base) {
-            (TransferredBase::None, _) => None,
-            (
-                TransferredBase::ClonedFile {
-                    file_name,
-                    len,
-                    dev,
-                    ino,
-                    mtime,
-                    mtime_nsec,
-                    ctime,
-                    ctime_nsec,
-                },
-                _,
-            ) => {
-                // Only accept a strict sibling filename inside `transfer_dir`.
-                let valid_sibling = file_name
-                    .strip_prefix("falsim-xfer-")
-                    .and_then(|r| r.strip_suffix(".bin"))
-                    .and_then(|s| s.split_once('-'))
-                    .is_some_and(|(a, b)| {
-                        !a.is_empty()
-                            && !b.is_empty()
-                            && a.bytes().all(|c| c.is_ascii_digit())
-                            && b.bytes().all(|c| c.is_ascii_digit())
-                    });
-                if !valid_sibling {
-                    bail!("disk transfer cloned base filename {file_name:?} is invalid");
-                }
-                let base_xfer = transfer_dir.join(file_name);
-                let base_file = File::open(&base_xfer).with_context(|| {
-                    format!("opening transferred base clone {}", base_xfer.display())
-                })?;
-                let meta = base_file.metadata().with_context(|| {
-                    format!("stat transferred base clone {}", base_xfer.display())
-                })?;
-                // SAFETY: `geteuid` has no preconditions and returns the effective UID.
-                let euid = unsafe { libc::geteuid() };
-                if meta.len() != *len
-                    || meta.dev() != *dev
-                    || meta.ino() != *ino
-                    || meta.mtime() != *mtime
-                    || meta.mtime_nsec() != *mtime_nsec
-                    || meta.ctime() != *ctime
-                    || meta.ctime_nsec() != *ctime_nsec
-                    || meta.nlink() != 1
-                    || meta.uid() != euid
-                    || (meta.mode() & 0o077) != 0
-                {
-                    bail!(
-                        "transferred base clone {} metadata or ownership changed before import",
-                        base_xfer.display()
-                    );
-                }
-                let base_hash = hdr
-                    .base_image_hash
-                    .context("disk transfer cloned base missing base_image_hash")?;
-                // Keep O(1) import inside private `0o700` transfer directories
-                // owned by the current user (`TempDiskTransferFile`). When the
-                // caller chose a non-private directory, seal into a private
-                // unlinked copy while hashing so neither a concurrent handle
-                // nor a failed unlink can mutate guest-visible bytes (#1139,
-                // #1167, #1208).
-                let dir_is_private = fs::metadata(&transfer_dir)
-                    .map(|m| (m.mode() & 0o077) == 0 && m.uid() == euid)
-                    .unwrap_or(false);
-                let adopted_file = if dir_is_private {
-                    let _ = fs::remove_file(&base_xfer);
-                    base_file
-                } else {
-                    let (private_copy, copied_len, actual_hash) =
-                        copy_and_hash_to_unlinked(&base_file, &base_xfer, spill_dir)?;
-                    let _ = fs::remove_file(&base_xfer);
-                    if copied_len != *len || actual_hash != base_hash {
-                        bail!(
-                            "transferred cloned base {} failed content hash verification (expected {}, got {})",
-                            base_xfer.display(),
-                            blake3::Hash::from(base_hash).to_hex(),
-                            blake3::Hash::from(actual_hash).to_hex()
-                        );
-                    }
-                    private_copy
-                };
-                let display_path = hdr
-                    .base_image
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("<transferred-base>"));
-                Some(BaseDisk::from_verified_unlinked_file(
-                    display_path,
-                    adopted_file,
-                    *len,
-                    base_hash,
-                ))
+        let base = match (&hdr.base_image, hdr.base_image_hash) {
+            (None, None) => None,
+            (Some(base_path), Some(expected_hash)) => {
+                Some(BaseDisk::open(base_path, Some(expected_hash), spill_dir)?)
             }
-            (TransferredBase::Embedded { .. }, Some((base_file, len, computed_hash))) => {
-                if let Some(expected) = hdr.base_image_hash
-                    && computed_hash != expected
-                {
-                    bail!(
-                        "transferred embedded base image failed content hash verification (expected {}, got {})",
-                        blake3::Hash::from(expected).to_hex(),
-                        blake3::Hash::from(computed_hash).to_hex()
-                    );
-                }
-                let display_path = hdr
-                    .base_image
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from("<transferred-base>"));
-                Some(BaseDisk::from_verified_unlinked_file(
-                    display_path,
-                    base_file,
-                    len,
-                    computed_hash,
-                ))
-            }
-            (TransferredBase::Embedded { .. }, None) => unreachable!(),
+            (Some(_), None) => bail!("disk transfer header has base_image without base_image_hash"),
+            (None, Some(_)) => bail!("disk transfer header has base_image_hash without base_image"),
         };
         let _ = hdr.dirty_sector_count;
 
@@ -4341,14 +4049,15 @@ mod tests {
     fn export_and_import_transfer_file_preserves_committed_and_dirty() {
         use std::os::unix::fs::PermissionsExt;
 
-        let base_path = std::env::temp_dir().join(format!(
-            "falsim-xfer-base-{}.img",
-            std::process::id()
+        let dir = std::env::temp_dir().join(format!(
+            "falsim-xfer-base-dir-{}-{}",
+            std::process::id(),
+            NEXT_DISK_FILE_ID.fetch_add(1, Ordering::Relaxed)
         ));
-        let renamed_base = std::env::temp_dir().join(format!(
-            "falsim-xfer-base-renamed-{}.img",
-            std::process::id()
-        ));
+        let _ = fs::remove_dir_all(&dir);
+        let xfer_dir = dir.join("xfer");
+        fs::create_dir_all(&xfer_dir).unwrap();
+        let base_path = dir.join("base.img");
         fs::write(&base_path, vec![0x77u8; BLOCK_SIZE * 2]).unwrap();
 
         let mut disk = VirtualDisk::open(DiskOptions {
@@ -4365,15 +4074,18 @@ mod tests {
         assert!(disk.write_sectors(0, &[0x11u8; BLOCK_SIZE], true).unwrap());
         assert!(disk.write_sectors(1, &[0x22u8; SECTOR_SIZE], false).unwrap());
 
-        // Rename the live base file before exporting (#1015).
-        fs::rename(&base_path, &renamed_base).unwrap();
-
-        let xfer = std::env::temp_dir().join(format!("falsim-xfer-{}.bin", std::process::id()));
-        let _ = fs::remove_file(&xfer);
+        let xfer = xfer_dir.join("disk.bin");
         disk.export_transfer_file(&xfer).unwrap();
-        // Verify private 0600 permissions (#1025).
-        let mode = fs::metadata(&xfer).unwrap().permissions().mode() & 0o777;
+        // Verify private 0600 permissions (#1025) and zero base-image sidecar
+        // copies or embedded base bytes.
+        let meta = fs::metadata(&xfer).unwrap();
+        let mode = meta.permissions().mode() & 0o777;
         assert_eq!(mode, 0o600, "transfer file must be mode 0600");
+        assert_eq!(
+            fs::read_dir(&xfer_dir).unwrap().count(),
+            1,
+            "export_transfer_file must not create cloned base sidecar files"
+        );
 
         let mut imported = VirtualDisk::import_transfer_file(&xfer, None).unwrap();
         // Importer must immediately unlink the transfer file (#1020).
@@ -4390,7 +4102,15 @@ mod tests {
         assert!(imported.read_sectors(0, &mut out).unwrap());
         assert_eq!(out, [0x11u8; BLOCK_SIZE]);
 
-        let _ = fs::remove_file(&renamed_base);
+        // Imported disk still detects subsequent in-place base edits.
+        imported.verify_base_unchanged().unwrap();
+        fs::write(&base_path, vec![0x88u8; BLOCK_SIZE * 2]).unwrap();
+        let edit_err = imported
+            .verify_base_unchanged()
+            .expect_err("imported disk must detect subsequent in-place base edits");
+        assert!(edit_err.to_string().contains("base.img"), "{edit_err:#}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -4854,8 +4574,6 @@ mod tests {
                 .as_ref()
                 .unwrap()
                 .open_stamp
-                .as_ref()
-                .unwrap()
                 .lock()
                 .unwrap();
             let current = base_file_stamp(&fs::metadata(&base_path).unwrap());
@@ -4941,7 +4659,8 @@ mod tests {
         assert_eq!(&check[..SECTOR_SIZE], &[0x55u8; SECTOR_SIZE]);
         assert_eq!(&check[SECTOR_SIZE..], &[0x33u8; BLOCK_SIZE - SECTOR_SIZE]);
 
-        // 3. Zero-byte base image renamed before transfer must import cleanly (#1073).
+        // 3. Zero-byte base image transfers directly without copying, and
+        // fails closed if the base image is renamed away or mutated before import.
         let empty_base = dir.join("empty.img");
         fs::write(&empty_base, []).unwrap();
         let empty_disk = VirtualDisk::open(DiskOptions {
@@ -4951,7 +4670,6 @@ mod tests {
             spill_dir: Some(dir.clone()),
         })
         .unwrap();
-        fs::rename(&empty_base, dir.join("empty-renamed.img")).unwrap();
         let xfer_empty = dir.join("xfer-empty-base.bin");
         empty_disk.export_transfer_file(&xfer_empty).unwrap();
         let mut imported_empty =
@@ -4961,14 +4679,22 @@ mod tests {
         assert!(imported_empty.read_sectors(0, &mut z).unwrap());
         assert_eq!(z, [0u8; SECTOR_SIZE]);
 
-        // 4. Corrupting a copy of a base-backed transfer must NOT delete the
-        // genuine CoW sidecar needed by the intact transfer (#1132), and a
-        // huge bogus header length must fail cleanly without OOM (#1138).
+        let xfer_missing_base = dir.join("xfer-missing-base.bin");
+        empty_disk.export_transfer_file(&xfer_missing_base).unwrap();
+        fs::rename(&empty_base, dir.join("empty-renamed.img")).unwrap();
+        assert!(
+            VirtualDisk::import_transfer_file(&xfer_missing_base, Some(&dir)).is_err(),
+            "import must fail closed when base image was renamed away"
+        );
+
+        // 4. Base-backed transfer writes only header+overlay (no base copy or
+        // sidecar), rejects damaged digests and huge bogus header lengths
+        // without OOM (#1138), and rejects a base image mutated before import.
         let live_base = dir.join("live-base.img");
         fs::write(&live_base, vec![0x44u8; BLOCK_SIZE * 4]).unwrap();
         let base_disk = VirtualDisk::open(DiskOptions {
             capacity_bytes: 1024 * 1024,
-            base_image: Some(live_base),
+            base_image: Some(live_base.clone()),
             expected_base_hash: None,
             spill_dir: Some(dir.clone()),
         })
@@ -4976,13 +4702,18 @@ mod tests {
         let xfer_orig = dir.join("xfer-base-orig.bin");
         base_disk.export_transfer_file(&xfer_orig).unwrap();
         let orig_bytes = fs::read(&xfer_orig).unwrap();
+        assert!(
+            orig_bytes.len() < BLOCK_SIZE * 2,
+            "transfer file must not embed base image bytes (got {} bytes)",
+            orig_bytes.len()
+        );
         let mut bad_digest = orig_bytes.clone();
         *bad_digest.last_mut().unwrap() ^= 0x01;
         let xfer_bad_copy = dir.join("xfer-base-bad-digest.bin");
         fs::write(&xfer_bad_copy, &bad_digest).unwrap();
         assert!(
             VirtualDisk::import_transfer_file(&xfer_bad_copy, Some(&dir)).is_err(),
-            "damaged digest copy must fail without deleting genuine sidecar"
+            "damaged digest copy must fail"
         );
         // Huge header length prefix must fail cleanly (#1138).
         let mut huge_hdr = orig_bytes.clone();
@@ -4993,13 +4724,24 @@ mod tests {
             VirtualDisk::import_transfer_file(&xfer_huge, Some(&dir)).is_err(),
             "huge bogus header length must return Err"
         );
-        // Intact original transfer still succeeds with its sidecar intact!
+        // Intact original transfer opens the base directly and verifies its hash.
         let mut imported_base =
             VirtualDisk::import_transfer_file(&xfer_orig, Some(&dir)).unwrap();
         imported_base.assert_invariants();
         let mut b = [0u8; SECTOR_SIZE];
         assert!(imported_base.read_sectors(0, &mut b).unwrap());
         assert_eq!(b, [0x44u8; SECTOR_SIZE]);
+
+        // Mutating the base image before import must fail closed with hash mismatch.
+        let xfer_mutated = dir.join("xfer-base-mutated.bin");
+        fs::write(&xfer_mutated, &orig_bytes).unwrap();
+        fs::write(&live_base, vec![0x55u8; BLOCK_SIZE * 4]).unwrap();
+        let err = VirtualDisk::import_transfer_file(&xfer_mutated, Some(&dir))
+            .expect_err("mutated base image must fail transfer import");
+        assert!(
+            err.to_string().contains("content hash mismatch"),
+            "expected hash mismatch, got: {err:#}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
