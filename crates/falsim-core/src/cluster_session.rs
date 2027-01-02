@@ -7558,8 +7558,7 @@ mod saved_snapshot_tests {
             let gc_err = format!(
                 "{:#}",
                 decode_saved_snapshot_file_live_assets(&retired)
-                    .err()
-                    .expect("retired v16 snapshot must fail GC")
+                    .expect_err("retired v16 snapshot must fail GC")
             );
             assert!(
                 gc_err.contains("cluster keyframe version 16 is not supported (expected 17)"),
