@@ -3144,7 +3144,14 @@ fn blake3_file_hex(path: &Path) -> Result<String> {
     let mut file = fs::File::open(path)
         .with_context(|| format!("opening {} for blake3", path.display()))?;
     let mut hasher = blake3::Hasher::new();
-    std::io::copy(&mut file, &mut hasher)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hasher.finalize().to_hex().to_string())
 }
 
@@ -3155,7 +3162,14 @@ fn blake3_file_matches(path: &Path, expected_hex: &str) -> Result<bool> {
         Err(err) => return Err(err.into()),
     };
     let mut hasher = blake3::Hasher::new();
-    std::io::copy(&mut file, &mut hasher)?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
     Ok(hasher.finalize().to_hex().as_str() == expected_hex)
 }
 

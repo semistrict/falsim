@@ -45,9 +45,9 @@ dbg_macro = "deny"
 todo = "deny"
 unimplemented = "deny"
 
-# Keep crypto hashing and JSON parsing optimized in dev/test builds so
-# VirtioFS checksums, archive digests, and guest control traffic never run
-# scalar opt-level = 0 code.
+# Keep crypto hashing, compression, SQLite, and serialization codecs optimized
+# in dev/test builds so VirtioFS checksums, keyframe zstd/SQLite I/O, and guest
+# control traffic never run scalar opt-level = 0 code.
 [profile.dev.package.blake3]
 opt-level = 3
 
@@ -55,6 +55,30 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.serde_json]
+opt-level = 3
+
+[profile.dev.package.zstd-sys]
+opt-level = 3
+
+[profile.dev.package.zstd-safe]
+opt-level = 3
+
+[profile.dev.package.zstd]
+opt-level = 3
+
+[profile.dev.package.libsqlite3-sys]
+opt-level = 3
+
+[profile.dev.package.miniz_oxide]
+opt-level = 3
+
+[profile.dev.package.flate2]
+opt-level = 3
+
+[profile.dev.package.crc32fast]
+opt-level = 3
+
+[profile.dev.package.bincode]
 opt-level = 3
 
 [profile.release]

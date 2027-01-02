@@ -300,13 +300,13 @@ fn scratch_beside(out: &Path, kind: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The BLAKE3 hash of a file, in hex, hashed on every core: a machine
-/// built for a run hashes each of its store layers, which can be
-/// gigabytes, before every replay, fork and restore.
+/// The BLAKE3 hash of a file, in hex, hashed via SIMD over a single mmap.
+/// Avoids spawning rayon's global thread pool (which otherwise spins on
+/// `sched_yield` across every core on short-lived processes).
 pub fn hash_file(path: &Path) -> Result<String> {
     let mut hasher = blake3::Hasher::new();
     hasher
-        .update_mmap_rayon(path)
+        .update_mmap(path)
         .with_context(|| format!("hashing {}", path.display()))?;
     Ok(hasher.finalize().to_hex().to_string())
 }
