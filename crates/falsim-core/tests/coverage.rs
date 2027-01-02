@@ -1454,6 +1454,8 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
             disk_image: n.disk_image.as_ref().map(|p| p.display().to_string()),
             disk_image_hash: n.disk_image_hash.clone(),
             source_mounts: Vec::new(),
+            source_root: None,
+            source_inputs: None,
         })
         .collect();
     let branch_template = BranchConfig {

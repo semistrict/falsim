@@ -314,6 +314,12 @@ impl ClusterSession {
             }
         }
         if rebind {
+            let old_sources: Vec<_> = prepared
+                .cluster_config
+                .nodes
+                .iter()
+                .map(|n| n.config.sources.clone())
+                .collect();
             let manifest = &mut prepared.manifest;
             prepared.id = compute_cluster_id(
                 &manifest.nodes,
@@ -325,6 +331,11 @@ impl ClusterSession {
             manifest.id = prepared.id.clone();
             prepared.cluster_config =
                 crate::cluster::config_from_recording(&self.home, manifest, &self.tree_dir)?;
+            for (node, old) in prepared.cluster_config.nodes.iter_mut().zip(old_sources) {
+                if let (Some(new_fs), Some(old_fs)) = (&mut node.config.sources, old) {
+                    new_fs.copy_pinned_from(&old_fs);
+                }
+            }
         }
         let mut staged =
             Self::start_prepared(self.home.clone(), prepared, self.keyframes_mode, false)?;

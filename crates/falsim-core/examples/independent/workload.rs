@@ -352,6 +352,7 @@ pub(crate) fn prepare(
             source: fixtures.join("browser.mjs"),
             target: "/build/browser.mjs".into(),
             read_only: true,
+            follow_external_symlinks: false,
         });
     }
     opts.echo = true;

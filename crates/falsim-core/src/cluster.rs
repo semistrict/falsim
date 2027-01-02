@@ -2583,6 +2583,7 @@ fn source_bindings_with_overrides(
             actual_path,
             binding_path,
             read_only: m.read_only,
+            follow_external_symlinks: m.follow_external_symlinks,
             times_override,
         });
     }

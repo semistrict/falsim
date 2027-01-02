@@ -229,12 +229,8 @@ pub(super) fn prepare(
 
     let mut inputs = BTreeMap::new();
     for node in &mut spec.nodes {
-        for src in node
-            .mounts
-            .iter_mut()
-            .map(|m| &mut m.source)
-            .chain(&mut node.disk_image)
-        {
+        for m in &mut node.mounts {
+            let src = &mut m.source;
             if src
                 .to_str()
                 .is_some_and(|s| s.starts_with("cladefs-snap://fsnap-"))
@@ -251,12 +247,34 @@ pub(super) fn prepare(
                 }
             };
             src.clone_from(resolved);
+            if !remote {
+                m.follow_external_symlinks = true;
+            }
+        }
+        if let Some(src) = &mut node.disk_image {
+            if src
+                .to_str()
+                .is_some_and(|s| s.starts_with("cladefs-snap://fsnap-"))
+            {
+                ensure!(remote, "Hotbed snapshots require FALSIM_BACKEND=hotbed");
+            } else {
+                let original = base.join(&*src);
+                let resolved = match inputs.entry(original) {
+                    std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                    std::collections::btree_map::Entry::Vacant(e) => {
+                        let path = resolve(e.key())?;
+                        e.insert(path)
+                    }
+                };
+                src.clone_from(resolved);
+            }
         }
         if let Some(source) = &runtime_mount {
             node.mounts.push(SourceMount {
                 source: source.clone(),
                 target: "/app".into(),
                 read_only: true,
+                follow_external_symlinks: !remote,
             });
         }
         if let Some((driver_node, source)) = &driver_mount
@@ -266,6 +284,7 @@ pub(super) fn prepare(
                 source: source.clone(),
                 target: driver::PROGRAM.into(),
                 read_only: true,
+                follow_external_symlinks: false,
             });
         }
     }

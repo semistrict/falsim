@@ -1111,6 +1111,7 @@ enum WorkerReq {
     SetTransientDiskError(Option<u32>),
     EnableDirtyLog,
     DisableDirtyLog,
+    CommitSourceInputs,
     Checkpoint(bool),
     RollbackCheckpoint {
         id: Option<CheckpointId>,
@@ -2375,6 +2376,13 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::CommitSourceInputs => {
+                let res = match machine.as_ref() {
+                    Some(m) => m.commit_source_inputs(),
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::Checkpoint(continuation) => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                     let cp_id = match machine.as_mut() {
@@ -2967,6 +2975,7 @@ mod proc_worker {
         SetTransientDiskError(Option<u32>),
         EnableDirtyLog,
         DisableDirtyLog,
+        CommitSourceInputs,
         Checkpoint(bool),
         RollbackCheckpoint {
             id: Option<CheckpointId>,
@@ -3411,6 +3420,7 @@ mod proc_worker {
                 WorkerReq::SetTransientDiskError(ppm) => WireReq::SetTransientDiskError(ppm),
                 WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
                 WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
+                WorkerReq::CommitSourceInputs => WireReq::CommitSourceInputs,
                 WorkerReq::Checkpoint(continuation) => WireReq::Checkpoint(continuation),
                 WorkerReq::RollbackCheckpoint {
                     id,
@@ -4175,6 +4185,13 @@ mod proc_worker {
                 WireReq::DisableDirtyLog => {
                     let res = match if vm_live { machine.as_mut() } else { None } {
                         Some(m) => m.disable_dirty_log(),
+                        None => Ok(()),
+                    };
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::CommitSourceInputs => {
+                    let res = match if vm_live { machine.as_ref() } else { None } {
+                        Some(m) => m.commit_source_inputs(),
                         None => Ok(()),
                     };
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
@@ -13030,6 +13047,61 @@ impl Cluster {
         self.run_with_deadline(obs, until_ns, deadline.map(crate::Deadline::At))
     }
 
+    /// Commits any buffered VirtioFS input transactions on both local machines
+    /// and out-of-process worker backends (e.g. macOS HVF workers).
+    pub fn commit_source_inputs(&mut self) -> Result<()> {
+        let mut first_err = None;
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
+            if node.cfg.config.sources.is_none() {
+                continue;
+            }
+            let res = match &mut node.backend {
+                NodeBackend::Local(Some(m)) => m.commit_source_inputs(),
+                NodeBackend::Local(None) => Ok(()),
+                NodeBackend::Worker(w) => w.send(WorkerReq::CommitSourceInputs).and_then(|()| {
+                    match w.recv() {
+                        Ok(WorkerResp::ResultUnit(r)) => r,
+                        Ok(_) => Err(anyhow!(
+                            "unexpected response to CommitSourceInputs from node {idx}"
+                        )),
+                        Err(e) => Err(e),
+                    }
+                }),
+            };
+            if let Err(e) = res
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+            if let Some(fs) = &node.cfg.config.sources
+                && let Err(e) = fs.commit_inputs()
+                && first_err.is_none()
+            {
+                first_err = Some(e);
+            }
+        }
+        if let Some(e) = first_err {
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    /// Commits worker inputs and seals every node's observed VirtioFS input root.
+    pub fn source_inputs(&mut self) -> Result<Vec<Option<falsim_store::Hash>>> {
+        self.commit_source_inputs()?;
+        self.nodes
+            .iter()
+            .map(|node| {
+                node.cfg
+                    .config
+                    .sources
+                    .as_ref()
+                    .map(|fs| fs.inputs())
+                    .transpose()
+            })
+            .collect()
+    }
+
     /// A late deadline is shared by scheduled commands with the baseline
     /// that determines their time budget after they have started.
     pub fn run_with_deadline(
@@ -13039,19 +13111,9 @@ impl Cluster {
         limit: Option<crate::Deadline>,
     ) -> Result<ClusterOutcome> {
         let res = self.run_with_deadline_inner(obs, until_ns, limit);
-        let mut commit_err = None;
-        for node in &self.nodes {
-            if let Some(fs) = &node.cfg.config.sources
-                && let Err(e) = fs.commit_inputs()
-                && commit_err.is_none()
-            {
-                commit_err = Some(e);
-            }
-        }
+        let commit_res = self.commit_source_inputs();
         let outcome = res?;
-        if let Some(e) = commit_err {
-            return Err(e);
-        }
+        commit_res?;
         Ok(outcome)
     }
 

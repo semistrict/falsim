@@ -4168,7 +4168,8 @@ impl ClusterSession {
         )
     }
 
-    fn source_inputs(&self) -> Result<Vec<Option<falsim_store::Hash>>> {
+    fn source_inputs(&mut self) -> Result<Vec<Option<falsim_store::Hash>>> {
+        self.cluster.commit_source_inputs()?;
         self.prepared
             .cluster_config
             .nodes
@@ -4204,7 +4205,7 @@ impl ClusterSession {
         manifest
     }
 
-    fn capture_branch_state(&self) -> Result<SessionBranchState> {
+    fn capture_branch_state(&mut self) -> Result<SessionBranchState> {
         self.capture_branch_state_with_keyframes(
             self.keyframes.clone(),
             self.callback_keyframe.clone(),
@@ -4212,12 +4213,13 @@ impl ClusterSession {
     }
 
     fn capture_branch_state_with_keyframes(
-        &self,
+        &mut self,
         keyframes: Vec<ClusterKeyframe>,
         callback_keyframe: Option<ClusterKeyframe>,
     ) -> Result<SessionBranchState> {
+        let source_inputs = self.source_inputs()?;
         Ok(SessionBranchState {
-            source_inputs: self.source_inputs()?,
+            source_inputs,
             keyframes,
             callback_keyframe,
             node_encoders: self.cluster.node_encoders(),
@@ -4899,7 +4901,8 @@ impl ClusterSession {
         let network_json = serde_json::to_value(&net_cfg)?;
 
         let stop_when = parse_stop_when(Some(&self.prepared.manifest.stop_when), false)?;
-        let mut manifest = self.manifest_with_inputs(&self.source_inputs()?);
+        let source_inputs = self.source_inputs()?;
+        let mut manifest = self.manifest_with_inputs(&source_inputs);
         let id = if (prepared_run
             || (self.prepared.manifest.nodes.len() == 1
                 && self.prepared.manifest.nodes[0].command.is_some()))

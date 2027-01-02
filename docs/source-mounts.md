@@ -178,14 +178,23 @@ the persistent warm-root cache when nodes have source mounts. Source files
 use ordinary FUSE reads. Only the coverage device supports DAX.
 
 Sources must be existing regular files or directories. Falsim preserves
-symlinks inside directories for the guest to resolve. It rejects a symlink
-as the source itself. Falsim checks for unsupported special files,
+symlinks inside directories for the guest to resolve by default. Setting
+`follow_external_symlinks: true` on a mount (used by `falsim-test` local
+mounts for trees such as Bazel runfiles) materializes symlinks whose targets
+escape the mount root as regular files or directories, falling back to raw
+symlinks if a target is dangling or forms a directory cycle. It rejects a
+symlink as the source itself. Falsim checks for unsupported special files,
 non-UTF-8 names and paths deeper than 128 levels on demand. Inode numbers
 use 62 bits so guest directory cookies fit in signed offsets. Deleted
 inodes remain available to open handles and can still consume storage.
 Guest targets must be absolute, have no symlink components and avoid
 `/dev`, `/proc` and `/sys`.
 Keep source targets, inline files and persistent disk mounts separate.
+When a failing run exports a `repro.json`, Falsim freezes read-only
+regular-file mounts under `$FALSIM_HOME/repro-inputs/<blake3>` (reported by
+`falsim doctor`; `falsim gc` sweeps interrupted temporary files there, and
+unused frozen copies can be removed manually when old reproducers are no
+longer needed).
 
 ## Reusing startup before a fork
 

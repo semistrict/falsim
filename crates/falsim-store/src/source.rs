@@ -282,16 +282,23 @@ impl Objects {
                 Ok(v)
             }
             Err(e) => {
-                if let Ok(tx) = store.conn.unchecked_transaction() {
+                let rollback = (|| -> Result<()> {
+                    let tx = store.conn.unchecked_transaction()?;
                     for (id, old) in previous.into_iter().rev() {
-                        let _ = tx.execute(
+                        tx.execute(
                             "UPDATE source_heads SET root=?, epoch=? WHERE id=?",
                             params![old.root, old.epoch, id],
-                        );
+                        )?;
                     }
-                    let _ = tx.commit();
+                    tx.commit()?;
+                    Ok(())
+                })();
+                match rollback {
+                    Ok(()) => Err(e),
+                    Err(rb_err) => Err(e.context(format!(
+                        "VirtioFS head rollback failed after restore error: {rb_err:#}"
+                    ))),
                 }
-                Err(e)
             }
         }
     }

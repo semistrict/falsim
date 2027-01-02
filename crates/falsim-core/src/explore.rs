@@ -11305,6 +11305,8 @@ pub struct ReproducerNodeInput {
     pub disk_image_hash: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_mounts: Vec<ReproducerSourceMount>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_checks: Vec<falsim_vmm::source_fs::ObservedInput>,
 }
 
 impl ReproducerNodeInput {
@@ -11320,6 +11322,7 @@ impl ReproducerNodeInput {
                 disk_image: n.disk_image.as_ref().map(|p| p.display().to_string()),
                 disk_image_hash: n.disk_image_hash.clone(),
                 source_mounts: Vec::new(),
+                source_checks: Vec::new(),
             })
             .collect()
     }
@@ -11327,10 +11330,22 @@ impl ReproducerNodeInput {
     pub(crate) fn from_template_frozen(
         home: &Home,
         template: &PreparedClusterTemplate,
+        recorded_source_inputs: Option<&[Option<falsim_store::Hash>]>,
     ) -> Result<Vec<Self>> {
         let mut inputs = Self::from_manifest(template.base_manifest());
         let frozen_per_node = template.freeze_source_mounts(&home.repro_inputs())?;
-        for (inp, frozen) in inputs.iter_mut().zip(frozen_per_node) {
+        let dir = crate::cluster_session::recording_dir(home)?;
+        let db = cluster_db_path(&dir);
+        for (idx, ((inp, frozen), node)) in inputs
+            .iter_mut()
+            .zip(frozen_per_node)
+            .zip(template.base_manifest().nodes.iter())
+            .enumerate()
+        {
+            let skip_mounts: BTreeSet<u64> = frozen
+                .iter()
+                .map(|(_, f)| (f.mount_index + 1) as u64)
+                .collect();
             inp.source_mounts = frozen
                 .into_iter()
                 .map(|(target, f)| ReproducerSourceMount {
@@ -11341,6 +11356,21 @@ impl ReproducerNodeInput {
                     times: Some(f.times),
                 })
                 .collect();
+            if let Some(sources) = &node.spec.job.sources
+                && sources.mounts.len() > skip_mounts.len()
+            {
+                let input_hash = recorded_source_inputs
+                    .and_then(|s| s.get(idx))
+                    .and_then(|h| *h)
+                    .or(node.source_inputs)
+                    .unwrap_or(sources.root);
+                let recorded = falsim_vmm::source_fs::SourceConfig::recorded(
+                    db.clone(),
+                    sources.root,
+                )
+                .with_inputs(input_hash);
+                inp.source_checks = recorded.export_observed_inputs(&skip_mounts)?;
+            }
         }
         Ok(inputs)
     }
@@ -11758,6 +11788,14 @@ fn prepare_verified_reproducer_template(
                     );
                 }
             }
+        }
+        // Verify directory mounts (mounts not covered by regular-file BLAKE3
+        // hashes above) using the self-contained host checks exported with the
+        // reproducer so editing or removing files inside `runtime_dir` fails closed.
+        for check in &expected.source_checks {
+            check
+                .verify()
+                .with_context(|| format!("reproducer node {:?}", node_spec.name))?;
         }
         if let Some(raw_root) = &node_spec.root
             && !falsim_vmm::ro_block::is_root_uri(raw_root)
@@ -14776,9 +14814,12 @@ pub fn explore_cluster_spec(
         }
     }
     let completion_ms = completion_started.elapsed().as_millis() as u64;
-    let witness = grouped.first().map(|(_, o)| o).filter(|o| !o.budget_cutoff);
-    let minimized_failure = if do_minimize {
-        if let Some(fail) = witness {
+    let witness = grouped
+        .first()
+        .map(|(_, o)| o.clone())
+        .filter(|o| !o.budget_cutoff);
+    let mut minimized_failure = if do_minimize {
+        if let Some(fail) = witness.as_ref() {
             let min_started = if minimize_only {
                 completion_started
             } else {
@@ -14822,50 +14863,6 @@ pub fn explore_cluster_spec(
                 }
                 None
             };
-            let reproducer_path = if let Some(out_path) = opts.minimize_out.as_ref() {
-                let canonical_spec_dir =
-                    std::fs::canonicalize(spec_dir).unwrap_or_else(|_| spec_dir.to_path_buf());
-                let repro = MinimizedReproducer {
-                    mode: opts.mode,
-                    interventions: min_outcome.interventions.clone(),
-                    format_version: MINIMIZED_REPRODUCER_VERSION,
-                    name: spec.name.clone(),
-                    spec: spec.clone(),
-                    spec_dir: canonical_spec_dir.display().to_string(),
-                    spec_source: spec_source.to_string(),
-                    warm_ms: effective_warm_ms,
-                    warm_until_signal: opts.warm_until_signal.clone(),
-                    quiesce_ms: opts.quiesce_ms,
-                    edge_pause_ppm: opts.edge_pause_ppm,
-                    edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
-                    sched_fuzz_ppm: effective_sched_fuzz_ppm,
-                    root_ns: pool.root_ns(),
-                    seed: opts.seed,
-                    epoch: template.base_manifest().epoch,
-                    cpu: opts.cpu,
-                    clock: opts.clock,
-                    fast_restart: template
-                        .base_manifest()
-                        .nodes
-                        .iter()
-                        .any(|n| n.fast_restart),
-                    mem_mib_override: opts.mem_mib_override,
-                    cores_override: opts.cores_override,
-                    max_virtual_ms_override: opts.max_virtual_ms_override,
-                    wall_timeout_ms: opts.wall_timeout.map(|d| d.as_millis() as u64),
-                    base_cluster_id: template.base_id().as_str().to_string(),
-                    node_inputs: ReproducerNodeInput::from_template_frozen(home, &template)?,
-                    branch_template: branch_template.clone(),
-                    lineage: min_outcome.lineage.clone(),
-                    stop: min_outcome.stop,
-                    failure_reasons: min_outcome.failure_reasons.clone(),
-                    divergence: divergence.clone(),
-                };
-                write_reproducer_atomic(out_path, &repro)?;
-                Some(out_path.display().to_string())
-            } else {
-                None
-            };
             Some(MinimizedFailure {
                 original_steps: orig_steps,
                 minimized_steps: min_outcome.lineage.len(),
@@ -14880,7 +14877,7 @@ pub fn explore_cluster_spec(
                 elapsed_ms: min_started.elapsed().as_millis() as u64,
                 outcome: min_outcome,
                 divergence,
-                reproducer_path,
+                reproducer_path: None,
             })
         } else {
             None
@@ -14888,9 +14885,132 @@ pub fn explore_cluster_spec(
     } else {
         None
     };
+    let min_root_ns = pool.root_ns();
+    drop(pool);
+
+    let total_branches = found.outcomes.len();
+    let passed = found.outcomes.iter().filter(|o| o.passed).count();
+    let errors = found.outcomes.iter().filter(|o| o.error.is_some()).count();
+    let avg_rewind_ms = if total_branches > 0 {
+        found.outcomes.iter().map(|o| o.rewind_us).sum::<u64>() as f64
+            / total_branches as f64
+            / 1000.0
+    } else {
+        0.0
+    };
+    let avg_branch_ms = if total_branches > 0 {
+        found.outcomes.iter().map(|o| o.wall_ms).sum::<u64>() as f64 / total_branches as f64
+    } else {
+        0.0
+    };
+    let branches_per_sec = if elapsed.as_secs_f64() > 0.0 {
+        total_branches as f64 / elapsed.as_secs_f64()
+    } else {
+        0.0
+    };
+
+    let record_started = Instant::now();
+    let mut recorded_source_inputs: Option<Vec<Option<falsim_store::Hash>>> = None;
+    verification::record_groups(
+        home,
+        &mut grouped,
+        record_limit,
+        minimized_failure.as_ref().map(|m| &m.outcome),
+        |target| {
+            let run = record_failing_lineage(
+                home,
+                opts.mode,
+                &template,
+                &branch_template,
+                opts.seed,
+                actual_root_ns,
+                opts.warm_until_signal.as_deref(),
+                opts.quiesce_ms,
+                opts.edge_pause_ppm,
+                opts.edge_pause_mode.is_adaptive(),
+                opts.wall_timeout,
+                target,
+            )?;
+            if recorded_source_inputs.is_none()
+                && let Some(r) = &run
+            {
+                recorded_source_inputs =
+                    Some(r.manifest.nodes.iter().map(|n| n.source_inputs).collect());
+            }
+            Ok(run)
+        },
+    );
+    let record_ms = if record_limit > 0 && !grouped.is_empty() {
+        completion_ms + record_started.elapsed().as_millis() as u64
+    } else {
+        0
+    };
+
+    let frozen_node_inputs = if (opts.minimize_out.is_some() && minimized_failure.is_some())
+        || (opts.repro_out.is_some()
+            && (minimized_failure.is_some() || witness.is_some()))
+    {
+        Some(ReproducerNodeInput::from_template_frozen(
+            home,
+            &template,
+            recorded_source_inputs.as_deref(),
+        )?)
+    } else {
+        None
+    };
+
+    if let (Some(out_path), Some(min_fail), Some(node_inputs)) = (
+        opts.minimize_out.as_ref(),
+        minimized_failure.as_mut(),
+        frozen_node_inputs.as_ref(),
+    ) {
+        let canonical_spec_dir =
+            std::fs::canonicalize(spec_dir).unwrap_or_else(|_| spec_dir.to_path_buf());
+        let repro = MinimizedReproducer {
+            mode: opts.mode,
+            interventions: min_fail.outcome.interventions.clone(),
+            format_version: MINIMIZED_REPRODUCER_VERSION,
+            name: spec.name.clone(),
+            spec: spec.clone(),
+            spec_dir: canonical_spec_dir.display().to_string(),
+            spec_source: spec_source.to_string(),
+            warm_ms: effective_warm_ms,
+            warm_until_signal: opts.warm_until_signal.clone(),
+            quiesce_ms: opts.quiesce_ms,
+            edge_pause_ppm: opts.edge_pause_ppm,
+            edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
+            sched_fuzz_ppm: effective_sched_fuzz_ppm,
+            root_ns: min_root_ns,
+            seed: opts.seed,
+            epoch: template.base_manifest().epoch,
+            cpu: opts.cpu,
+            clock: opts.clock,
+            fast_restart: template
+                .base_manifest()
+                .nodes
+                .iter()
+                .any(|n| n.fast_restart),
+            mem_mib_override: opts.mem_mib_override,
+            cores_override: opts.cores_override,
+            max_virtual_ms_override: opts.max_virtual_ms_override,
+            wall_timeout_ms: opts.wall_timeout.map(|d| d.as_millis() as u64),
+            base_cluster_id: template.base_id().as_str().to_string(),
+            node_inputs: node_inputs.clone(),
+            branch_template: branch_template.clone(),
+            lineage: min_fail.outcome.lineage.clone(),
+            stop: min_fail.outcome.stop,
+            failure_reasons: min_fail.outcome.failure_reasons.clone(),
+            divergence: min_fail.divergence.clone(),
+        };
+        write_reproducer_atomic(out_path, &repro)?;
+        min_fail.reproducer_path = Some(out_path.display().to_string());
+    }
     let exported_reproducer_path = if let Some(out_path) = opts.repro_out.as_ref() {
-        let target_outcome = minimized_failure.as_ref().map(|m| &m.outcome).or(witness);
-        if let Some(target) = target_outcome {
+        let target_outcome = minimized_failure
+            .as_ref()
+            .map(|m| &m.outcome)
+            .or(witness.as_ref());
+        if let (Some(target), Some(node_inputs)) = (target_outcome, frozen_node_inputs) {
             let canonical_spec_dir =
                 std::fs::canonicalize(spec_dir).unwrap_or_else(|_| spec_dir.to_path_buf());
             let repro = MinimizedReproducer {
@@ -14922,7 +15042,7 @@ pub fn explore_cluster_spec(
                 max_virtual_ms_override: opts.max_virtual_ms_override,
                 wall_timeout_ms: opts.wall_timeout.map(|d| d.as_millis() as u64),
                 base_cluster_id: template.base_id().as_str().to_string(),
-                node_inputs: ReproducerNodeInput::from_template_frozen(home, &template)?,
+                node_inputs,
                 branch_template: branch_template.clone(),
                 lineage: target.lineage.clone(),
                 stop: target.stop,
@@ -14938,57 +15058,6 @@ pub fn explore_cluster_spec(
         minimized_failure
             .as_ref()
             .and_then(|m| m.reproducer_path.clone())
-    };
-    drop(pool);
-
-    let total_branches = found.outcomes.len();
-    let passed = found.outcomes.iter().filter(|o| o.passed).count();
-    let errors = found.outcomes.iter().filter(|o| o.error.is_some()).count();
-    let avg_rewind_ms = if total_branches > 0 {
-        found.outcomes.iter().map(|o| o.rewind_us).sum::<u64>() as f64
-            / total_branches as f64
-            / 1000.0
-    } else {
-        0.0
-    };
-    let avg_branch_ms = if total_branches > 0 {
-        found.outcomes.iter().map(|o| o.wall_ms).sum::<u64>() as f64 / total_branches as f64
-    } else {
-        0.0
-    };
-    let branches_per_sec = if elapsed.as_secs_f64() > 0.0 {
-        total_branches as f64 / elapsed.as_secs_f64()
-    } else {
-        0.0
-    };
-
-    let record_started = Instant::now();
-    verification::record_groups(
-        home,
-        &mut grouped,
-        record_limit,
-        minimized_failure.as_ref().map(|m| &m.outcome),
-        |target| {
-            record_failing_lineage(
-                home,
-                opts.mode,
-                &template,
-                &branch_template,
-                opts.seed,
-                actual_root_ns,
-                opts.warm_until_signal.as_deref(),
-                opts.quiesce_ms,
-                opts.edge_pause_ppm,
-                opts.edge_pause_mode.is_adaptive(),
-                opts.wall_timeout,
-                target,
-            )
-        },
-    );
-    let record_ms = if record_limit > 0 && !grouped.is_empty() {
-        completion_ms + record_started.elapsed().as_millis() as u64
-    } else {
-        0
     };
     let minimize_ms = minimized_failure
         .as_ref()

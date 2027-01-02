@@ -2530,6 +2530,13 @@ impl Machine {
         &self.config
     }
 
+    pub fn commit_source_inputs(&self) -> Result<()> {
+        if let Some(vfs) = &self.virtio_fs {
+            vfs.commit_inputs()?;
+        }
+        Ok(())
+    }
+
     /// The number of pages in the VM's allocated RAM.
     pub fn ram_pages(&self) -> usize {
         self.dev.ram.len() / PAGE_SIZE

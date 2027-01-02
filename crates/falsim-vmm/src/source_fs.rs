@@ -66,15 +66,19 @@ pub struct SourceBinding {
     /// file was rebuilt or removed.
     pub binding_path: Option<PathBuf>,
     pub read_only: bool,
+    /// When true, symlinks whose targets escape the mount root are materialized
+    /// as regular files or directories (falling back to raw symlinks on cycles
+    /// or dangling targets).
+    pub follow_external_symlinks: bool,
     /// Optional preserved `[atime_s, atime_ns, mtime_s, mtime_ns, ctime_s, ctime_ns]`
     /// for a frozen regular-file mount so guest `stat()` stays identical across
     /// reproducer fallbacks.
     pub times_override: Option<[i64; 6]>,
 }
 
-/// Content-addressed copy of a mounted read-only regular file frozen on
-/// reproducer export so `replay-repro` reproduces even after rebuild or
-/// deletion of the original binary.
+/// Content-addressed copy of a mounted regular file frozen on reproducer
+/// export so `replay-repro` reproduces even after rebuild or deletion of the
+/// original binary.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FrozenSourceFile {
     pub mount_index: usize,
@@ -82,6 +86,139 @@ pub struct FrozenSourceFile {
     pub blake3_hash: String,
     pub pinned_path: PathBuf,
     pub times: [i64; 6],
+}
+
+/// Self-contained host-input check exported into `repro.json` so
+/// `replay-repro` fails closed when a directory mount changes or disappears
+/// without relying on the original explore session's `clusters.db`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ObservedInput {
+    pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link_path: Option<String>,
+    pub kind: ObservedInputKind,
+}
+
+/// Expected host state for an [`ObservedInput`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ObservedInputKind {
+    File {
+        blake3: String,
+    },
+    StatFile {
+        len: u64,
+    },
+    Dir {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entries: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        missing: Vec<String>,
+    },
+    Link {
+        target: String,
+    },
+}
+
+impl ObservedInput {
+    /// Verifies this recorded host input against the current host filesystem.
+    pub fn verify(&self) -> Result<()> {
+        let path = Path::new(&self.path);
+        if let Some(lp) = &self.link_path {
+            let resolved = fs::canonicalize(lp).with_context(|| {
+                format!("reproducer external symlink {lp:?} missing or broken since export")
+            })?;
+            ensure!(
+                resolved == path,
+                "reproducer external symlink {lp:?} changed target since export (expected {:?}, got {:?})",
+                self.path,
+                resolved
+            );
+        }
+        match &self.kind {
+            ObservedInputKind::File { blake3: expected } => {
+                let actual = blake3_file_hex(path).with_context(|| {
+                    format!(
+                        "reproducer source file {:?} missing or unreadable since export",
+                        self.path
+                    )
+                })?;
+                ensure!(
+                    actual == *expected,
+                    "reproducer source file {:?} changed since export (expected blake3 {expected}, got {actual})",
+                    self.path
+                );
+            }
+            ObservedInputKind::StatFile { len } => {
+                let meta = fs::symlink_metadata(path).with_context(|| {
+                    format!("reproducer source file {:?} missing since export", self.path)
+                })?;
+                ensure!(
+                    meta.is_file() && meta.len() == *len,
+                    "reproducer source file {:?} changed since export",
+                    self.path
+                );
+            }
+            ObservedInputKind::Dir { entries, missing } => {
+                let meta = fs::metadata(path).with_context(|| {
+                    format!(
+                        "reproducer source directory {:?} missing since export",
+                        self.path
+                    )
+                })?;
+                ensure!(
+                    meta.is_dir(),
+                    "reproducer source directory {:?} is no longer a directory",
+                    self.path
+                );
+                for name in missing {
+                    let child = path.join(name);
+                    ensure!(
+                        fs::symlink_metadata(&child).is_err(),
+                        "reproducer source directory {:?} gained previously absent entry {:?}",
+                        self.path,
+                        name
+                    );
+                }
+                if let Some(expected) = entries {
+                    let actual = sorted_dir_names(path)?;
+                    ensure!(
+                        actual == *expected,
+                        "reproducer source directory {:?} listing changed since export",
+                        self.path
+                    );
+                }
+            }
+            ObservedInputKind::Link { target } => {
+                let actual = fs::read_link(path).with_context(|| {
+                    format!("reproducer symlink {:?} missing since export", self.path)
+                })?;
+                ensure!(
+                    actual.to_string_lossy() == *target,
+                    "reproducer symlink {:?} changed target since export",
+                    self.path
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn sorted_dir_names(path: &Path) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    for entry in fs::read_dir(path)
+        .with_context(|| format!("reading source directory {}", path.display()))?
+    {
+        let entry = entry?;
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if matches!(name.as_ref(), "." | ".." | ".falsim") {
+            continue;
+        }
+        names.push(name.into_owned());
+    }
+    names.sort();
+    Ok(names)
 }
 
 static NEXT_FREEZE_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -188,6 +325,16 @@ impl Observations {
         }
         Ok(())
     }
+
+    fn commit_local_input(&mut self) -> Result<()> {
+        if let Some(shared) = self.local_input.as_mut()
+            && shared.dirty
+        {
+            shared.layer.commit_and_begin()?;
+            shared.dirty = false;
+        }
+        Ok(())
+    }
 }
 
 impl Clone for RequestStore {
@@ -213,6 +360,12 @@ pub struct SourceConfig {
     block_cache: Arc<BlockCache>,
     #[serde(skip)]
     pinned_files: Arc<BTreeMap<u64, PinnedMountFile>>,
+    /// Serialized `(dev, ino, len, mtime, mtime_nsec)` content fingerprints for
+    /// read-only regular-file mounts so deserialized workers (macOS HVF /
+    /// multi-worker explore) and rebound startup configs fail closed if the
+    /// host binary is swapped or overwritten mid-campaign.
+    #[serde(default)]
+    pinned_file_stamps: BTreeMap<u64, Hash>,
 }
 
 #[derive(Debug)]
@@ -407,6 +560,12 @@ struct Origin {
     relative: String,
     // Only the input tree holds the stat fingerprint of a captured file.
     captured: Option<Hash>,
+    // Stored per-branch in `source_inodes.target` (unused for REG/DIR):
+    // - on a mount root (`input == mount + 2`): `Some(b"follow")` when external
+    //   symlink materialization is enabled on that mount;
+    // - on a discovered child (`input != mount + 2`): `Some(canonical_host_path)`
+    //   when materialized via an external symlink.
+    external_target: Option<Vec<u8>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,6 +850,7 @@ struct HostCursor {
     mount_root: Option<PathBuf>,
     dir_relative: String,
     parent_external: bool,
+    follow_external: bool,
     stream: at::Dir,
     sorted: Option<std::vec::IntoIter<(String, u32)>>,
     pending: Option<(String, u32)>,
@@ -703,6 +863,10 @@ thread_local! {
 }
 
 impl HostCursor {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "HostCursor needs mount policy and external-symlink context to classify d_type consistently"
+    )]
     fn open(
         id: u64,
         file: fs::File,
@@ -710,6 +874,7 @@ impl HostCursor {
         mount_root: Option<PathBuf>,
         dir_relative: String,
         parent_external: bool,
+        follow_external: bool,
         pinned: bool,
     ) -> Result<Self> {
         #[cfg(test)]
@@ -723,6 +888,7 @@ impl HostCursor {
             mount_root,
             dir_relative,
             parent_external,
+            follow_external,
             sorted: None,
             pending: None,
             after: String::new(),
@@ -757,7 +923,7 @@ impl HostCursor {
                     host_mode(meta.st_mode) & 0o170000
                 }
             };
-            if mode == LINK {
+            if mode == LINK && self.follow_external {
                 let link_bytes = at::readlinkat(&self.file, name, Vec::new())?.into_bytes();
                 let link_os = std::ffi::OsStr::from_bytes(&link_bytes);
                 let check_rel = if self.parent_external || self.dir_relative.is_empty() {
@@ -765,10 +931,14 @@ impl HostCursor {
                 } else {
                     PathBuf::from(format!("{}/{name}", self.dir_relative))
                 };
-                if !is_internal_link(Path::new(link_os), &check_rel) {
-                    let (_, target_meta) =
-                        resolve_external_symlink(&self.dir_path, self.mount_root.as_deref(), name)?;
-                    mode = target_meta.mode() & 0o170000;
+                if !is_internal_link(Path::new(link_os), &check_rel)
+                    && let Ok((_, target_meta)) =
+                        resolve_external_symlink(&self.dir_path, self.mount_root.as_deref(), name)
+                {
+                    let target_kind = target_meta.mode() & 0o170000;
+                    if matches!(target_kind, DIR | REG) {
+                        mode = target_kind;
+                    }
                 }
             }
             return Ok(Some((name.to_owned(), mode >> 12)));
@@ -882,6 +1052,23 @@ fn mount_root_mode(meta: &fs::Metadata, ro: bool, pinned: Option<&str>) -> u32 {
     raw & if ro { 0o170555 } else { 0o170777 }
 }
 
+const FOLLOW_EXTERNAL_MARKER: &[u8] = b"follow";
+
+fn is_external_node(node: &Inode) -> bool {
+    node.origin
+        .as_ref()
+        .is_some_and(|o| o.input != node.mount + 2 && o.external_target.is_some())
+}
+
+fn mount_follows_external(db: &Layer, mount: u64) -> Result<bool> {
+    let root = read_inode(db, mount + 2)?;
+    Ok(root
+        .origin
+        .as_ref()
+        .and_then(|o| o.external_target.as_deref())
+        == Some(FOLLOW_EXTERNAL_MARKER))
+}
+
 #[allow(
     clippy::too_many_arguments,
     reason = "host_child takes mount context, parent path, and listing metadata to materialize external symlinks uniformly"
@@ -890,13 +1077,14 @@ fn host_child(
     path: &Path,
     mount_root: Option<&Path>,
     parent_external: bool,
+    follow_external: bool,
     name: &str,
     origin: &Origin,
     source: &Inode,
     id: u64,
     listed: Option<u32>,
     pinned: bool,
-) -> Result<Option<(Inode, Option<PathBuf>)>> {
+) -> Result<Option<Inode>> {
     let fd =
         open_file(path).with_context(|| format!("opening source directory {}", path.display()))?;
     let Some(meta) = child_stat(&fd, name)? else {
@@ -926,7 +1114,32 @@ fn host_child(
         } else {
             Path::new(&relative)
         };
-        if is_internal_link(Path::new(link_os), check_rel) {
+        let resolved_external = if follow_external && !is_internal_link(Path::new(link_os), check_rel)
+        {
+            resolve_external_symlink(path, mount_root, name)
+                .ok()
+                .filter(|(_, m)| matches!(m.mode() & 0o170000, DIR | REG))
+        } else {
+            None
+        };
+        if let Some((resolved, target_meta)) = resolved_external {
+            let mode = target_meta.mode() & mask;
+            ensure!(
+                listed.is_none_or(|kind| kind == mode >> 12),
+                "previously listed source changed type: {name}"
+            );
+            let data = match mode & 0o170000 {
+                DIR => Data::Directory(Directory::default()),
+                REG => input_data(target_meta.len(), true)?,
+                _ => unreachable!(),
+            };
+            let times = if pinned {
+                Times::default()
+            } else {
+                Times::host(&target_meta)
+            };
+            (mode, times, data, Some(resolved))
+        } else {
             let mode = host_mode(meta.st_mode) & mask;
             ensure!(
                 listed.is_none_or(|kind| kind == mode >> 12),
@@ -938,29 +1151,6 @@ fn host_child(
                 Times::child(&meta)
             };
             (mode, times, Data::Link(link), None)
-        } else {
-            // Materialize external symlinks (such as Bazel runfiles trees)
-            // uniformly in source_fs while guarding against directory cycles.
-            let (resolved, target_meta) = resolve_external_symlink(path, mount_root, name)?;
-            let mode = target_meta.mode() & mask;
-            ensure!(
-                listed.is_none_or(|kind| kind == mode >> 12),
-                "previously listed source changed type: {name}"
-            );
-            let data = match mode & 0o170000 {
-                DIR => Data::Directory(Directory::default()),
-                REG => input_data(target_meta.len(), true)?,
-                _ => anyhow::bail!(
-                    "unsupported external symlink target at {}",
-                    resolved.display()
-                ),
-            };
-            let times = if pinned {
-                Times::default()
-            } else {
-                Times::host(&target_meta)
-            };
-            (mode, times, data, Some(resolved))
         }
     } else {
         let mode = host_mode(meta.st_mode) & mask;
@@ -990,6 +1180,7 @@ fn host_child(
             input: id,
             relative,
             captured: None,
+            external_target: external_path.map(|p| p.into_os_string().into_vec()),
         }),
         mode,
         data,
@@ -998,7 +1189,7 @@ fn host_child(
         uid: source.uid,
         gid: source.gid,
     };
-    Ok(Some((child, external_path)))
+    Ok(Some(child))
 }
 
 impl Inode {
@@ -1046,6 +1237,7 @@ impl SourceConfig {
                 actual_path: path.clone(),
                 binding_path: None,
                 read_only: *ro,
+                follow_external_symlinks: false,
                 times_override: None,
             })
             .collect();
@@ -1064,6 +1256,7 @@ impl SourceConfig {
         let mut entries = BTreeMap::new();
         let mut bindings = blake3::Hasher::new();
         let mut pinned_files = BTreeMap::new();
+        let mut pinned_file_stamps = BTreeMap::new();
         let digests = pinned_source_digests()?;
         for (index, mount) in mounts.iter().enumerate() {
             let path = &mount.actual_path;
@@ -1091,6 +1284,9 @@ impl SourceConfig {
             } else {
                 bindings.update(blake3::hash(binding_canon.as_os_str().as_bytes()).as_bytes());
             }
+            if mount.follow_external_symlinks && meta.is_dir() {
+                bindings.update(b"falsim-follow-external-symlinks-v1\0");
+            }
             paths.push((id, actual_canon.as_os_str().as_bytes().to_vec()));
             entries.insert(format!("src{index}"), id);
             let effective_meta = if ro && meta.is_file() {
@@ -1116,6 +1312,7 @@ impl SourceConfig {
                 let content_fingerprint = content_stamp(&fd_meta);
                 let len = fd_meta.len();
                 let mode = fd_meta.mode();
+                pinned_file_stamps.insert(id, content_fingerprint);
                 pinned_files.insert(
                     id,
                     PinnedMountFile {
@@ -1144,6 +1341,8 @@ impl SourceConfig {
                         input: id,
                         relative: String::new(),
                         captured: None,
+                        external_target: (mount.follow_external_symlinks && effective_meta.is_dir())
+                            .then(|| FOLLOW_EXTERNAL_MARKER.to_vec()),
                     }),
                     mount: index as u64 + 1,
                     read_only: ro,
@@ -1185,50 +1384,93 @@ impl SourceConfig {
         objects.register(&root, &paths)?;
         let mut config = Self::recorded(database, root);
         config.pinned_files = Arc::new(pinned_files);
+        config.pinned_file_stamps = pinned_file_stamps;
         config.start_branch()?;
         Ok(config)
     }
 
-    /// Freezes every pinned read-only regular-file mount into content-addressed
-    /// copies under `dest_dir` by reading from the open mount FD captured at
-    /// `prepare` time. Fails closed if the underlying inode was mutated in place.
+    /// Freezes every mounted regular file (`ro` from its pinned open FD, `rw`
+    /// from its registered mount path) into content-addressed copies under
+    /// `dest_dir`. Fails closed if a pinned inode was mutated in place.
     pub fn freeze_regular_mounts(&self, dest_dir: &Path) -> Result<Vec<FrozenSourceFile>> {
-        if self.pinned_files.is_empty() {
-            return Ok(Vec::new());
-        }
-        fs::create_dir_all(dest_dir)
-            .with_context(|| format!("creating {}", dest_dir.display()))?;
-        let mut out = Vec::with_capacity(self.pinned_files.len());
+        let boot = Layer::child(&self.database, self.root, true)?;
+        let catalog = Objects::open(&self.database, false)?;
+        let mut out = Vec::new();
         let mut buf = vec![0u8; 256 * 1024];
-        for (&id, pinned) in self.pinned_files.iter() {
+        for id in 3..boot.state.next {
+            let owned_rw;
+            let (binding_path, file_ref, expected_content_stamp, len, mode, times): (
+                PathBuf,
+                &fs::File,
+                Option<Hash>,
+                u64,
+                u32,
+                Times,
+            ) = if let Some(pinned) = self.pinned_files.get(&id) {
+                (
+                    pinned.binding_path.clone(),
+                    &pinned.file,
+                    Some(pinned.content_fingerprint),
+                    pinned.len,
+                    pinned.mode,
+                    pinned.times,
+                )
+            } else {
+                let inode = read_inode(&boot, id)?;
+                if !matches!(inode.data, Data::File(_)) {
+                    continue;
+                }
+                let path = self.mount_root_path(&catalog, inode.mount)?;
+                owned_rw = open_file(&path)
+                    .with_context(|| format!("opening mounted source {}", path.display()))?;
+                let meta = owned_rw.metadata()?;
+                ensure!(meta.is_file(), "expected regular file at {}", path.display());
+                let pinned = pinned_mount_digest(&catalog, &self.root, inode.mount)?.is_some();
+                let times = if pinned {
+                    Times::default()
+                } else {
+                    Times::host(&meta)
+                };
+                (
+                    path,
+                    &owned_rw,
+                    Some(content_stamp(&meta)),
+                    meta.len(),
+                    meta.mode(),
+                    times,
+                )
+            };
+            fs::create_dir_all(dest_dir)
+                .with_context(|| format!("creating {}", dest_dir.display()))?;
             let mut hasher = blake3::Hasher::new();
             let mut off = 0u64;
-            while off < pinned.len {
-                let want = (pinned.len - off).min(buf.len() as u64) as usize;
-                pinned
-                    .file
+            while off < len {
+                let want = (len - off).min(buf.len() as u64) as usize;
+                file_ref
                     .read_exact_at(&mut buf[..want], off)
                     .with_context(|| {
-                        format!("hashing mounted source {}", pinned.binding_path.display())
+                        format!("hashing mounted source {}", binding_path.display())
                     })?;
                 hasher.update(&buf[..want]);
                 off += want as u64;
             }
-            ensure!(
-                content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
-                "mounted source file changed during run: {}",
-                pinned.binding_path.display()
-            );
+            if let Some(expected) = expected_content_stamp {
+                ensure!(
+                    content_stamp(&file_ref.metadata()?) == expected,
+                    "mounted source file changed during run: {}",
+                    binding_path.display()
+                );
+            }
             let hash = hasher.finalize().to_hex().to_string();
             let dest_path = dest_dir.join(&hash);
             let already_valid = dest_path
                 .metadata()
                 .ok()
-                .is_some_and(|m| m.is_file() && m.len() == pinned.len)
+                .is_some_and(|m| m.is_file() && m.len() == len)
                 && blake3_file_matches(&dest_path, &hash)?;
             if !already_valid {
                 let tmp = if let Some(cloned) =
-                    crate::disk::try_cow_clone_named(&pinned.file, dest_dir, &format!(".tmp-{hash}"))
+                    crate::disk::try_cow_clone_named(file_ref, dest_dir, &format!(".tmp-{hash}"))
                 {
                     cloned
                 } else {
@@ -1245,9 +1487,9 @@ impl SourceConfig {
                             .open(&tmp_path)
                             .with_context(|| format!("creating {}", tmp_path.display()))?;
                         let mut copy_off = 0u64;
-                        while copy_off < pinned.len {
-                            let want = (pinned.len - copy_off).min(buf.len() as u64) as usize;
-                            pinned.file.read_exact_at(&mut buf[..want], copy_off)?;
+                        while copy_off < len {
+                            let want = (len - copy_off).min(buf.len() as u64) as usize;
+                            file_ref.read_exact_at(&mut buf[..want], copy_off)?;
                             dst.write_all(&buf[..want])?;
                             copy_off += want as u64;
                         }
@@ -1260,30 +1502,31 @@ impl SourceConfig {
                     }
                     tmp_path
                 };
-                ensure!(
-                    content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
-                    "mounted source file changed while freezing: {}",
-                    pinned.binding_path.display()
-                );
-                let perms = fs::Permissions::from_mode(pinned.mode & 0o777);
+                if let Some(expected) = expected_content_stamp
+                    && content_stamp(&file_ref.metadata()?) != expected
+                {
+                    let _ = fs::remove_file(&tmp);
+                    anyhow::bail!(
+                        "mounted source file changed while freezing: {}",
+                        binding_path.display()
+                    );
+                }
+                let perms = fs::Permissions::from_mode(mode & 0o777);
                 if let Err(err) = fs::set_permissions(&tmp, perms)
                     .and_then(|()| fs::rename(&tmp, &dest_path))
                 {
                     let _ = fs::remove_file(&tmp);
                     return Err(err).with_context(|| {
-                        format!(
-                            "installing frozen source mount {}",
-                            dest_path.display()
-                        )
+                        format!("installing frozen source mount {}", dest_path.display())
                     });
                 }
             }
             out.push(FrozenSourceFile {
                 mount_index: (id - 3) as usize,
-                canonical_source: pinned.binding_path.clone(),
+                canonical_source: binding_path,
                 blake3_hash: hash,
                 pinned_path: dest_path,
-                times: pinned.times.to_raw(),
+                times: times.to_raw(),
             });
         }
         Ok(out)
@@ -1300,7 +1543,16 @@ impl SourceConfig {
             requests: RequestStore::default(),
             block_cache: Arc::new(BlockCache::new()),
             pinned_files: Arc::new(BTreeMap::new()),
+            pinned_file_stamps: BTreeMap::new(),
         }
+    }
+
+    /// Preserves pinned read-only file descriptors and content stamps when
+    /// rebinding a live prepared `SourceConfig` (for example on a startup-cache
+    /// hit via `config_from_recording`).
+    pub fn copy_pinned_from(&mut self, other: &Self) {
+        self.pinned_files = other.pinned_files.clone();
+        self.pinned_file_stamps = other.pinned_file_stamps.clone();
     }
 
     pub fn with_inputs(mut self, inputs: Hash) -> Self {
@@ -1360,6 +1612,15 @@ impl SourceConfig {
                 shared.layer.commit_and_begin()?;
                 shared.dirty = false;
             }
+        } else {
+            let mut guard = self
+                .requests
+                .0
+                .lock()
+                .map_err(|_| anyhow::anyhow!("VirtioFS connection poisoned"))?;
+            if let Some(device) = guard.as_mut() {
+                device.observations.commit_local_input()?;
+            }
         }
         Ok(())
     }
@@ -1408,6 +1669,65 @@ impl SourceConfig {
         self.matches_inputs(&catalog, self.inputs)
     }
 
+    /// Exports self-contained host checks for every recorded input on mounts
+    /// NOT listed in `skip_mounts` (1-indexed mount numbers already verified
+    /// by regular-file BLAKE3 hashes).
+    pub fn export_observed_inputs(&self, skip_mounts: &BTreeSet<u64>) -> Result<Vec<ObservedInput>> {
+        let catalog = Objects::open(&self.database, false)?;
+        let store = Layer::child(&self.database, self.inputs, true)?;
+        let mut checks = Vec::new();
+        for id in 1..store.state.next {
+            if id == 2 {
+                continue;
+            }
+            let node = read_inode(&store, id)?;
+            if id == ROOT || skip_mounts.contains(&node.mount) {
+                continue;
+            }
+            let origin = node.origin.as_ref().context("missing input origin")?;
+            let path = self.input_path(&catalog, &node)?;
+            let link_path = if is_external_node(&node) {
+                let mount_root = self.mount_root_path(&catalog, node.mount)?;
+                Some(mount_root.join(&origin.relative).display().to_string())
+            } else {
+                None
+            };
+            let kind = match node.data {
+                Data::Directory(dir) => {
+                    let entries = if dir.listing.count > 0 {
+                        Some(sorted_dir_names(&path)?)
+                    } else {
+                        None
+                    };
+                    let mut missing = Vec::new();
+                    let mut after = String::new();
+                    while let Some((name, child)) = dir.next_entry(&store, &after)? {
+                        if child.is_none() {
+                            missing.push(name.clone());
+                        }
+                        after = name;
+                    }
+                    ObservedInputKind::Dir { entries, missing }
+                }
+                Data::File(file) if file.observed => ObservedInputKind::File {
+                    blake3: blake3_file_hex(&path)?,
+                },
+                Data::File(file) => ObservedInputKind::StatFile {
+                    len: file.len as u64,
+                },
+                Data::Link(target) => ObservedInputKind::Link {
+                    target: String::from_utf8_lossy(&target).into_owned(),
+                },
+            };
+            checks.push(ObservedInput {
+                path: path.display().to_string(),
+                link_path,
+                kind,
+            });
+        }
+        Ok(checks)
+    }
+
     fn matches_inputs(&self, catalog: &Objects, inputs: Hash) -> Result<bool> {
         let store = Layer::child(&self.database, inputs, true)?;
         let digests = pinned_source_digests()?;
@@ -1421,8 +1741,7 @@ impl SourceConfig {
             }
             let origin = node.origin.as_ref().context("missing input origin")?;
             let path = self.input_path(catalog, &node)?;
-            let is_external =
-                origin.input != node.mount + 2 && catalog.path(&self.root, origin.input)?.is_some();
+            let is_external = is_external_node(&node);
             if is_external {
                 let mount_root = self.mount_root_path(catalog, node.mount)?;
                 let mount_entry = mount_root.join(&origin.relative);
@@ -1461,12 +1780,14 @@ impl SourceConfig {
             match node.data {
                 Data::Directory(dir) => {
                     let mount_root = self.mount_root_path(catalog, node.mount).ok();
+                    let follow_external = mount_follows_external(&store, node.mount)?;
                     if !dir.listing.matches(
                         &store,
                         &path,
                         mount_root,
                         origin.relative.clone(),
                         is_external,
+                        follow_external,
                         pinned.is_some(),
                     )? {
                         return Ok(false);
@@ -1504,8 +1825,10 @@ impl SourceConfig {
 
     fn input_path(&self, store: &Objects, node: &Inode) -> Result<PathBuf> {
         let origin = node.origin.as_ref().context("missing input origin")?;
-        if let Some(exact) = store.path(&self.root, origin.input)? {
-            return Ok(PathBuf::from(std::ffi::OsString::from_vec(exact)));
+        if origin.input != node.mount + 2
+            && let Some(ext) = &origin.external_target
+        {
+            return Ok(PathBuf::from(std::ffi::OsString::from_vec(ext.clone())));
         }
         ensure!(
             valid_relative(&origin.relative),
@@ -1570,7 +1893,7 @@ impl SourceConfig {
                         ensure!(recorded == id, "VirtioFS prefix lookup order changed");
                         let mut child = read_inode(parent, recorded)?;
                         child.metadata_only()?;
-                        Some((child, None))
+                        Some(child)
                     } else {
                         ensure!(
                             original.missing.contains(name),
@@ -1581,14 +1904,15 @@ impl SourceConfig {
                 } else {
                     let path = self.input_path(catalog, &source)?;
                     let mount_root = self.mount_root_path(catalog, source.mount).ok();
-                    let parent_external = origin.input != source.mount + 2
-                        && catalog.path(&self.root, origin.input)?.is_some();
+                    let parent_external = is_external_node(&source);
+                    let follow_external = mount_follows_external(inputs, source.mount)?;
                     let pinned =
                         pinned_mount_digest(catalog, &self.root, source.mount)?.is_some();
                     host_child(
                         &path,
                         mount_root.as_deref(),
                         parent_external,
+                        follow_external,
                         name,
                         origin,
                         &source,
@@ -1600,16 +1924,12 @@ impl SourceConfig {
                 let Data::Directory(saved) = &mut source.data else {
                     unreachable!()
                 };
-                let Some((child, external_path)) = child else {
+                let Some(child) = child else {
                     saved.missing.insert(name.to_owned());
                     save(inputs, id, Changes::from([(origin.input, source)]), &[])?;
                     shared.dirty = true;
                     return Ok(None);
                 };
-                if let Some(resolved) = external_path {
-                    Objects::open(&self.database, true)?
-                        .register(&self.root, &[(id, resolved.into_os_string().into_vec())])?;
-                }
                 saved.entries.insert(name.to_owned(), id);
                 save(
                     inputs,
@@ -1709,8 +2029,8 @@ impl SourceConfig {
                     } else {
                         let path = self.input_path(catalog, &source)?;
                         let mount_root = self.mount_root_path(catalog, source.mount).ok();
-                        let parent_external = origin.input != source.mount + 2
-                            && catalog.path(&self.root, origin.input)?.is_some();
+                        let parent_external = is_external_node(&source);
+                        let follow_external = mount_follows_external(&shared.layer, source.mount)?;
                         let file = open_file(&path)?;
                         let fingerprint = stamp(&file.metadata()?);
                         let cached = shared
@@ -1730,6 +2050,7 @@ impl SourceConfig {
                                 mount_root,
                                 origin.relative.clone(),
                                 parent_external,
+                                follow_external,
                                 pinned,
                             )?,
                         };
@@ -1852,6 +2173,15 @@ impl SourceConfig {
                         "expected regular file at {}",
                         path.display()
                     );
+                    if origin.relative.is_empty()
+                        && let Some(&expected_stamp) = self.pinned_file_stamps.get(&origin.input)
+                    {
+                        ensure!(
+                            content_stamp(&meta) == expected_stamp,
+                            "mounted source file changed during run: {}",
+                            path.display()
+                        );
+                    }
                     let pinned =
                         pinned_mount_digest(catalog, &self.root, input.mount)?.is_some();
                     let times = if pinned {
@@ -2008,6 +2338,13 @@ impl SourceConfig {
                         "expected regular source file at {}",
                         path.display()
                     );
+                    if let Some(&expected_stamp) = self.pinned_file_stamps.get(&id) {
+                        ensure!(
+                            content_stamp(&meta) == expected_stamp,
+                            "mounted source file changed during run: {}",
+                            path.display()
+                        );
+                    }
                     let fingerprint = stamp(&meta);
                     (host, fingerprint, false)
                 };
@@ -2022,7 +2359,13 @@ impl SourceConfig {
                             )
                         })?;
                 }
-                if !was_cached_pinned {
+                if let Some(&expected_stamp) = self.pinned_file_stamps.get(&id) {
+                    ensure!(
+                        content_stamp(&host.metadata()?) == expected_stamp,
+                        "mounted source file changed during run: {}",
+                        path.display()
+                    );
+                } else if !was_cached_pinned {
                     ensure!(
                         stamp(&host.metadata()?) == fingerprint,
                         "source changed during read: {}",
@@ -2635,6 +2978,14 @@ impl SourceConfig {
     }
 }
 
+fn blake3_file_hex(path: &Path) -> Result<String> {
+    let mut file = fs::File::open(path)
+        .with_context(|| format!("opening {} for blake3", path.display()))?;
+    let mut hasher = blake3::Hasher::new();
+    std::io::copy(&mut file, &mut hasher)?;
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
 fn blake3_file_matches(path: &Path, expected_hex: &str) -> Result<bool> {
     let mut file = match fs::File::open(path) {
         Ok(f) => f,
@@ -2973,10 +3324,67 @@ mod tests {
         symlink(outside.join("nested"), mount.join("extdir"))?;
         symlink("tool", mount.join("bin/alias"))?;
         symlink(&mount, mount.join("cycle"))?;
+        symlink(outside.join("dangling"), mount.join("broken"))?;
+        fs::write(mount.join("plain"), b"PLAINPLA")?;
+        symlink(outside.join("other"), mount.join("ext2"))?;
 
         let db = init_source_db(&dir)?;
-        let cfg = SourceConfig::prepare(db.clone(), &[(mount.clone(), true)], 0, 0)?;
+        // Default (`follow_external_symlinks = false`) preserves external symlinks as raw links.
+        let default_cfg = SourceConfig::prepare(db.clone(), &[(mount.clone(), true)], 0, 0)?;
+        let mut droot = default_cfg.root;
+        let dbin = lookup(&default_cfg, &mut droot, 3, "bin")?;
+        let dtool = lookup(&default_cfg, &mut droot, dbin, "tool")?;
+        let mut d_readlink = vec![0; 40];
+        d_readlink[4..8].copy_from_slice(&5u32.to_le_bytes());
+        d_readlink[16..24].copy_from_slice(&dtool.to_le_bytes());
+        let dresp = default_cfg
+            .request(&mut droot, &d_readlink, Timestamp::default())?
+            .unwrap();
+        assert_eq!(&dresp[4..8], &[0; 4]);
+        assert_eq!(&dresp[16..], outside.join("tool").as_os_str().as_bytes());
+        drop(default_cfg);
+
+        // Opt-in (`follow_external_symlinks = true`) produces a distinct boot root and
+        // materializes valid external symlinks while falling back on cycles and dangling links.
+        let cfg = SourceConfig::prepare_with_bindings(
+            db.clone(),
+            &[SourceBinding {
+                actual_path: mount.clone(),
+                binding_path: None,
+                read_only: true,
+                follow_external_symlinks: true,
+                times_override: None,
+            }],
+            0,
+            0,
+        )?;
         let mut root = cfg.root;
+
+        // Listing a directory with dangling and cyclic links succeeds without error.
+        let mut readdir_req = vec![0; 80];
+        readdir_req[4..8].copy_from_slice(&28u32.to_le_bytes());
+        readdir_req[16..24].copy_from_slice(&3u64.to_le_bytes());
+        readdir_req[48..56].copy_from_slice(&0u64.to_le_bytes());
+        readdir_req[56..60].copy_from_slice(&4096u32.to_le_bytes());
+        let list_resp = cfg
+            .request(&mut root, &readdir_req, Timestamp::default())?
+            .unwrap();
+        assert_eq!(&list_resp[4..8], &[0; 4]);
+
+        // Sibling branch isolation: Branch A looks up `ext2` first, Sibling B looks up
+        // `plain` first and MUST still read `PLAINPLA` (never colliding on inode id).
+        let mut sib_a = SourceConfig::recorded(db.clone(), cfg.root);
+        sib_a.start_branch()?;
+        let mut ra = sib_a.root;
+        let a_ext = lookup(&sib_a, &mut ra, 3, "ext2")?;
+        assert_eq!(read_inode_bytes(&sib_a, &mut ra, a_ext, 0, 32)?, b"replacement");
+
+        let mut sib_b = SourceConfig::recorded(db.clone(), cfg.root);
+        sib_b.start_branch()?;
+        let mut rb = sib_b.root;
+        let b_plain = lookup(&sib_b, &mut rb, 3, "plain")?;
+        assert_eq!(read_inode_bytes(&sib_b, &mut rb, b_plain, 0, 32)?, b"PLAINPLA");
+        drop((sib_a, sib_b));
 
         // Lookup external file symlink -> materialized regular executable file.
         let bin = lookup(&cfg, &mut root, 3, "bin")?;
@@ -3005,22 +3413,26 @@ mod tests {
             b"payload-bytes"
         );
 
-        // Directory symlink cycle is rejected.
-        let mut cycle_req = vec![0; 40];
-        cycle_req[4..8].copy_from_slice(&1u32.to_le_bytes());
-        cycle_req[16..24].copy_from_slice(&3u64.to_le_bytes());
-        cycle_req.extend_from_slice(b"cycle\0");
-        assert!(cfg.request(&mut root, &cycle_req, Timestamp::default()).is_err());
+        // Directory symlink cycle and dangling symlink fall back cleanly to raw symlinks.
+        let cycle = lookup(&cfg, &mut root, 3, "cycle")?;
+        let mut cycle_rl = vec![0; 40];
+        cycle_rl[4..8].copy_from_slice(&5u32.to_le_bytes());
+        cycle_rl[16..24].copy_from_slice(&cycle.to_le_bytes());
+        let cycle_resp = cfg
+            .request(&mut root, &cycle_rl, Timestamp::default())?
+            .unwrap();
+        assert_eq!(&cycle_resp[4..8], &[0; 4]);
+        assert_eq!(&cycle_resp[16..], mount.as_os_str().as_bytes());
 
-        // Offline replay serves materialized bytes even after host targets vanish.
+        // Offline replay serves materialized bytes even after host targets vanish,
+        // and deleting the target causes matches_snapshot to return Ok(false) (never Err).
         let inputs = cfg.inputs()?;
         assert!(cfg.matches_snapshot(cfg.root, inputs)?);
-        // Retargeting the external symlink invalidates freshness.
         fs::remove_file(mount.join("bin/tool"))?;
         symlink(outside.join("other"), mount.join("bin/tool"))?;
         assert!(!cfg.matches_snapshot(cfg.root, inputs)?);
-
         fs::remove_dir_all(&outside)?;
+        assert!(!cfg.matches_snapshot(cfg.root, inputs)?);
         let replay = SourceConfig::recorded(db, cfg.root).with_inputs(inputs);
         let mut rroot = replay.root;
         let rbin = lookup(&replay, &mut rroot, 3, "bin")?;
@@ -3265,6 +3677,96 @@ mod tests {
 
         drop((owner, worker, live));
         Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn serialized_worker_commits_local_inputs_and_enforces_pinned_stamp() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-worker-ipc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        let bin = dir.join("worker-bin");
+        let mut orig = vec![b'A'; EXTENT_PAGE * 2];
+        orig[EXTENT_PAGE..].fill(b'B');
+        fs::write(&bin, &orig)?;
+
+        let db = init_source_db(&dir)?;
+        let coordinator = SourceConfig::prepare(db.clone(), &[(bin.clone(), true)], 0, 0)?;
+
+        // Simulate out-of-process worker IPC (`owner` and `pinned_files` skipped).
+        let wire = bincode::serialize(&coordinator)?;
+        let worker: SourceConfig = bincode::deserialize(&wire)?;
+        let mut wroot = worker.root;
+        assert_eq!(io(&worker, &mut wroot, 0, 4, None)?, b"AAAA");
+
+        // Worker commits `local_input` so coordinator's `inputs()` sees the read.
+        worker.commit_inputs()?;
+        let sealed = coordinator.inputs()?;
+        assert_ne!(sealed, coordinator.root, "worker reads must be visible after commit_inputs");
+        let replay = SourceConfig::recorded(db.clone(), coordinator.root).with_inputs(sealed);
+        let mut rroot = replay.root;
+        assert_eq!(io(&replay, &mut rroot, 0, 4, None)?, b"AAAA");
+
+        // Swapping the host binary via rename MUST fail closed on the serialized
+        // worker instead of mixing old page 0 with new page 1.
+        let tmp = dir.join("worker-bin.new");
+        fs::write(&tmp, vec![b'X'; EXTENT_PAGE * 2])?;
+        fs::rename(&tmp, &bin)?;
+        let err = io(&worker, &mut wroot, EXTENT_PAGE as u64, 4, None)
+            .expect_err("deserialized worker must fail closed when pinned binary is swapped");
+        assert!(
+            format!("{err:#}").contains("changed during run"),
+            "unexpected error: {err:#}"
+        );
+
+        drop((coordinator, worker, replay));
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn export_observed_inputs_verifies_dir_mount_independently_of_db() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-observed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mount_dir = dir.join("runtime");
+        fs::create_dir_all(&mount_dir)?;
+        let cfg_file = mount_dir.join("app.conf");
+        fs::write(&cfg_file, b"v1")?;
+
+        let db = init_source_db(&dir)?;
+        let source = SourceConfig::prepare(db.clone(), &[(mount_dir.clone(), true)], 0, 0)?;
+        let mut root = source.root;
+        let child_id = lookup(&source, &mut root, 3, "app.conf")?;
+        let mut req = vec![0u8; 80];
+        req[4] = 15; // FUSE_READ
+        req[16..24].copy_from_slice(&child_id.to_le_bytes());
+        req[56..60].copy_from_slice(&2u32.to_le_bytes());
+        let resp = source.request(&mut root, &req, Timestamp::default())?.unwrap();
+        assert_eq!(&resp[4..8], &[0; 4]);
+        assert_eq!(&resp[16..], b"v1");
+        let sealed = source.inputs()?;
+        let recorded = SourceConfig::recorded(db.clone(), source.root).with_inputs(sealed);
+        let checks = recorded.export_observed_inputs(&BTreeSet::new())?;
+        assert!(!checks.is_empty());
+
+        // Delete the SQLite DB to prove verification is completely self-contained.
+        drop((source, recorded));
+        let _ = fs::remove_file(&db);
+
+        for check in &checks {
+            check.verify()?;
+        }
+
+        // Editing the observed file inside the directory mount must fail closed.
+        fs::write(&cfg_file, b"v2")?;
+        assert!(checks.iter().any(|c| c.verify().is_err()));
+
         fs::remove_dir_all(dir)?;
         Ok(())
     }

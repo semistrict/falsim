@@ -10,11 +10,17 @@ const INODE_FIELDS: &str = "inode,mount,read_only,mode,uid,gid,atime,atime_ns,mt
 impl Inode {
     pub(super) fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let mode: u32 = row.get(3)?;
+        let external_target = if (mode & 0o170000) == LINK {
+            None
+        } else {
+            row.get(18)?
+        };
         let origin = if let Some(input) = row.get(12)? {
             Some(Origin {
                 input,
                 relative: row.get(13)?,
                 captured: row.get(14)?,
+                external_target,
             })
         } else {
             None
@@ -133,7 +139,10 @@ impl Inode {
                     }
                 }
             }
-            Data::Link(bytes) => target = Some(bytes),
+            Data::Link(bytes) => target = Some(bytes.as_slice()),
+        }
+        if target.is_none() {
+            target = origin.and_then(|o| o.external_target.as_deref());
         }
         sql.prepare_cached(
             "INSERT OR REPLACE INTO source_inodes VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
@@ -259,6 +268,10 @@ impl Listing {
         }
         anyhow::bail!("missing source listing")
     }
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Listing::matches needs mount context and symlink policy to mirror HostCursor::open"
+    )]
     pub(super) fn matches(
         &self,
         db: &Layer,
@@ -266,6 +279,7 @@ impl Listing {
         mount_root: Option<PathBuf>,
         dir_relative: String,
         parent_external: bool,
+        follow_external: bool,
         pinned: bool,
     ) -> Result<bool> {
         if self.count == 0 && !self.eof {
@@ -278,6 +292,7 @@ impl Listing {
             mount_root,
             dir_relative,
             parent_external,
+            follow_external,
             pinned,
         )?;
         for cookie in 1..=self.count {
