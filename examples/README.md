@@ -122,6 +122,34 @@ $ node npm/falsim/bin/falsim.js run examples/ping-pong/index.ts
 the static site and client script separately. [Direct I/O](ebpf-direct-io/compose.yaml)
 mounts both the Python worker and the guest SDK.
 
+## etcd-rust
+
+The [3-node etcd example](etcd-rust/README.md) tests an unmodified `etcd`
+v3.5.21 Raft cluster (pinned by multi-arch OCI digest) on crash-consistent ext4
+disks from one Rust test file. It combines typed `sim::operations`, a tiny
+HTTP/1.1 proxy holding committed write replies at `sim::response_point`,
+explicit recovery branching with `sim::explore_alternatives`, disposable
+compact/defrag/restart checks with `sim::audit_map`, and streaming temporal
+properties with `GuestMonitor`. Run `cargo test --locked -- --test-threads=1`
+from `examples/etcd-rust` to run both the passing linearizable suite and the
+failing `serializable: true` stale-read case with `replay-repro` verification.
+
+## ltl-recovery-rust
+
+The [guest-side LTL recovery example](ltl-recovery-rust/README.md) shows
+`falsim_test::ltl::GuestMonitor` capturing a write identifier in a Rust closure,
+opening a bounded 300 ms recovery obligation before `sim::fork_map` and
+`sim::operations`, and minimizing and replaying a recovery violation. Run
+`cargo test --test recovery` from `examples/ltl-recovery-rust`.
+
+## todomvc-bombadil
+
+The [TodoMVC Bombadil example](todomvc-bombadil/README.md) runs
+[Bombadil](https://github.com/antithesishq/bombadil) and Chromium against
+`tastejs/todomvc` on a two-VM cluster, checking 15 LTL properties with
+`libvoidstar.so` browser JS coverage and deterministic replay. Run
+`falsim run examples/todomvc-bombadil/compose.yaml`.
+
 ## structured-operations-rust
 
 The [replicated credit journal](structured-operations-rust/README.md) shows
