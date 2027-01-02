@@ -225,9 +225,7 @@ pub struct CompiledEbpfObject {
     pub path: String,
     #[serde(with = "base64_bytes")]
     pub elf: Vec<u8>,
-    /// Optional process basenames tracked by TGID inside `falsim-init`. Omitted
-    /// when empty so legacy manifests and run IDs stay byte-for-byte identical.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// Optional process basenames tracked by TGID inside `falsim-init`.
     pub track_procs: Vec<String>,
 }
 
@@ -407,11 +405,11 @@ mod tests {
         let parsed: Vec<EbpfSpec> = serde_json::from_str(&json).expect("deserialize");
         assert_eq!(parsed, specs);
 
-        // Legacy Object JSON without track_procs must still deserialize cleanly.
-        let legacy: EbpfSpec =
-            serde_json::from_str(r#"{"kind":"object","bytes":"f0VMRg=="}"#).expect("legacy object");
+        // Declarative Object JSON without optional track_procs deserializes cleanly.
+        let obj: EbpfSpec =
+            serde_json::from_str(r#"{"kind":"object","bytes":"f0VMRg=="}"#).expect("object spec");
         assert_eq!(
-            legacy,
+            obj,
             EbpfSpec::Object {
                 name: None,
                 track_procs: Vec::new(),
@@ -419,16 +417,14 @@ mod tests {
             }
         );
 
-        // CompiledEbpfObject omits empty track_procs to preserve legacy run IDs.
-        let legacy_obj = CompiledEbpfObject {
+        let compiled = CompiledEbpfObject {
             name: "n".into(),
             path: "/falsim/ebpf/0.bpf.o".into(),
             elf: b"\x7fELF".to_vec(),
             track_procs: Vec::new(),
         };
-        let obj_json = serde_json::to_string(&legacy_obj).expect("serialize compiled");
-        assert!(!obj_json.contains("track_procs"), "{obj_json}");
+        let obj_json = serde_json::to_string(&compiled).expect("serialize compiled");
         let round: CompiledEbpfObject = serde_json::from_str(&obj_json).expect("deserialize");
-        assert_eq!(round, legacy_obj);
+        assert_eq!(round, compiled);
     }
 }

@@ -2541,7 +2541,7 @@ impl ClusterSession {
                 if cb.cluster_ns != ns {
                     cb.cluster_ns = ns;
                     cb.switch = self.cluster.switch_snapshot();
-                    cb.switch_config = Some(self.cluster.switch_config().clone());
+                    cb.switch_config = self.cluster.switch_config().clone();
                 }
                 if let Some(last) = self.keyframes.last_mut()
                     && last.cluster_step == step
@@ -2579,7 +2579,7 @@ impl ClusterSession {
                 // own cloned `self.keyframes`).
                 last.cluster_ns = ns;
                 last.switch = self.cluster.switch_snapshot();
-                last.switch_config = Some(self.cluster.switch_config().clone());
+                last.switch_config = self.cluster.switch_config().clone();
             }
             return Ok(());
         }
@@ -3950,7 +3950,7 @@ impl ClusterSession {
             if cb.cluster_ns != ns {
                 cb.cluster_ns = ns;
                 cb.switch = self.cluster.switch_snapshot();
-                cb.switch_config = Some(self.cluster.switch_config().clone());
+                cb.switch_config = self.cluster.switch_config().clone();
             }
             cb.clone()
         } else if self.callback_keyframe.is_none()
@@ -3961,7 +3961,7 @@ impl ClusterSession {
             if tail.cluster_ns != ns {
                 tail.cluster_ns = ns;
                 tail.switch = self.cluster.switch_snapshot();
-                tail.switch_config = Some(self.cluster.switch_config().clone());
+                tail.switch_config = self.cluster.switch_config().clone();
             }
             compact_cluster_keyframe(prefix, tail)
         } else {
@@ -4439,12 +4439,7 @@ impl ClusterSession {
                         .iter()
                         .take_while(|f| f.at_step.is_some_and(|s| s < out_ckf.cluster_step))
                         .count();
-                    let mut sc = out_ckf
-                        .switch_config
-                        .clone()
-                        .unwrap_or_else(|| net_cfg.clone());
-                    sc.faults = net_cfg.faults.clone();
-                    out_ckf.switch_config = Some(sc);
+                    out_ckf.switch_config.faults = net_cfg.faults.clone();
                     encoded_kfs.push((
                         out_ckf.cluster_ns,
                         out_ckf.cluster_step,
@@ -5059,7 +5054,7 @@ mod saved_snapshot_tests {
             step_base: 0,
             exited: false,
             paused: false,
-            clock_drift_ppm: None,
+            clock_drift_ppm: 0,
             reset_switches_next: false,
             reset_io_next: false,
             disk: None,
@@ -5069,15 +5064,19 @@ mod saved_snapshot_tests {
     }
 
     fn sample_cluster_keyframe(nodes: Vec<ClusterNodeKeyframe>) -> ClusterKeyframe {
+        let n = nodes.len();
         ClusterKeyframe {
             cluster_step: 1,
             cluster_ns: 10,
             parent: None,
             switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes,
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: n,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default(); n],
+            node_base_seeds: vec![0; n],
             dynamic_faults: Vec::new(),
         }
     }
@@ -5094,7 +5093,7 @@ mod saved_snapshot_tests {
             parent: None,
             switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
             nodes: Vec::new(),
-            switch_config: None,
+            switch_config: NetSwitchConfig::default(),
             node_schedules: Vec::new(),
             node_base_seeds: Vec::new(),
             dynamic_faults: Vec::new(),
@@ -5506,7 +5505,7 @@ mod saved_snapshot_tests {
                 idle: false,
                 net_rx_pending: false,
                 paused: false,
-                clock_drift_ppm: None,
+                clock_drift_ppm: 0,
                 reset_switches_next: false,
                 reset_io_next: false,
                 disk: None,
@@ -5515,15 +5514,19 @@ mod saved_snapshot_tests {
             }
         };
         let mk_ckf = |cluster_step: u64, parent: Option<u64>, nodes: Vec<ClusterNodeKeyframe>| {
+            let n = nodes.len();
             ClusterKeyframe {
                 cluster_step,
                 cluster_ns: cluster_step * 100,
                 parent,
                 switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
                 nodes,
-                switch_config: None,
-                node_schedules: Vec::new(),
-                node_base_seeds: Vec::new(),
+                switch_config: NetSwitchConfig {
+                    node_count: n,
+                    ..NetSwitchConfig::default()
+                },
+                node_schedules: vec![Default::default(); n],
+                node_base_seeds: vec![0; n],
                 dynamic_faults: Vec::new(),
             }
         };

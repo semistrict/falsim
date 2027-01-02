@@ -327,14 +327,6 @@ pub const DEFAULT_NEMESIS_MAX_DISK_ERROR_NS: u64 = 500_000_000;
 /// and `disk_error_io_ppm == 0` (500,000 ppm = 50%).
 pub const DEFAULT_NEMESIS_DISK_ERROR_IO_PPM: u32 = 500_000;
 
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
-}
-
-fn is_zero_u64(v: &u64) -> bool {
-    *v == 0
-}
-
 /// Schedule-seed-driven nemesis configuration for `falsim check`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NemesisConfig {
@@ -351,7 +343,7 @@ pub struct NemesisConfig {
     /// Probability (ppm) on a tick to permanently replace an eligible node
     /// (kills if running, wipes persistent disk, increments incarnation, and
     /// boots a fresh replacement).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub replace_prob_ppm: u32,
     /// Maximum number of simultaneously crashed nodes.
     pub max_crashed: usize,
@@ -367,43 +359,43 @@ pub struct NemesisConfig {
     pub pause_prob_ppm: u32,
     /// Probability (ppm) on a tick (when no partition is active) to inject a
     /// one-way asymmetric or bridge partition across eligible nodes.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub asymmetric_partition_prob_ppm: u32,
     /// Probability (ppm) on a tick to inject a forward clock jump on an
     /// eligible live node (`FaultKind::StepClock`).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub clock_step_prob_ppm: u32,
     /// Upper bound in nanoseconds for nemesis clock steps (`0` uses
     /// [`DEFAULT_NEMESIS_MAX_CLOCK_STEP_NS`]).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_clock_step_ns: u64,
     /// Probability (ppm) on a tick to change an eligible live node's clock
     /// drift (`FaultKind::SetClockDrift`).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub clock_drift_prob_ppm: u32,
     /// Upper bound in ppm for nemesis clock drift magnitude (`0` uses
     /// [`DEFAULT_NEMESIS_MAX_CLOCK_DRIFT_PPM`]).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub max_clock_drift_ppm: u32,
     /// Probability (ppm) on a tick to stall an eligible live node's virtual
     /// disk (`FaultKind::StallDisk`).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_stall_prob_ppm: u32,
     /// Upper bound in nanoseconds for nemesis disk stalls (`0` uses
     /// [`DEFAULT_NEMESIS_MAX_DISK_STALL_NS`]).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_disk_stall_ns: u64,
     /// Probability (ppm) on a tick to inject a bounded transient disk error
     /// burst (`FaultKind::SetDiskError`) on an eligible live node.
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_error_prob_ppm: u32,
     /// Upper bound in nanoseconds for nemesis transient disk error bursts
     /// (`0` uses [`DEFAULT_NEMESIS_MAX_DISK_ERROR_NS`]).
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_disk_error_ns: u64,
     /// Transient `io_error_ppm` intensity injected during a nemesis disk error
     /// burst (`0` uses [`DEFAULT_NEMESIS_DISK_ERROR_IO_PPM`]).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_error_io_ppm: u32,
 }
 
@@ -450,19 +442,15 @@ pub struct NetSwitchConfig {
     pub buggify_enabled: bool,
     /// Host-controlled deterministic `libvoidstar.so` edge-pause probability
     /// in parts per million (`0..=1_000_000`, `0` disables).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub edge_pause_ppm: u32,
     /// When `true`, `libvoidstar.so` uses adaptive rare-edge decay
     /// (`HDR_EDGE_PAUSE_MODE = 1`) instead of uniform edge pausing.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default)]
     pub edge_pause_adaptive: bool,
     /// Deterministic guest kernel scheduler and wakeup-order perturbation rate
     /// in parts per million (`0..=1_000_000`, `0` disables).
-    #[serde(
-        default,
-        skip_serializing_if = "is_zero_u32",
-        deserialize_with = "deserialize_sched_fuzz_ppm"
-    )]
+    #[serde(default, deserialize_with = "deserialize_sched_fuzz_ppm")]
     pub sched_fuzz_ppm: u32,
 }
 

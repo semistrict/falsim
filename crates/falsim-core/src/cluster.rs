@@ -399,11 +399,8 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     let mut out = CKF_MAGIC.to_vec();
     out.extend_from_slice(&CKF_VERSION.to_le_bytes());
     out.extend_from_slice(&bincode::serialize(ckf)?);
-    let switch_cfg_json: Option<String> = ckf
-        .switch_config
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let switch_cfg_json = serde_json::to_string(&ckf.switch_config)
+        .context("encoding switch_config for cluster keyframe")?;
     out.extend_from_slice(&bincode::serialize(&switch_cfg_json)?);
     let dynamic_faults_json = serde_json::to_string(&ckf.dynamic_faults)
         .context("encoding dynamic_faults for cluster keyframe")?;
@@ -451,13 +448,10 @@ pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
     }
     let mut rest = &bytes[header_len..];
     let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-    let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
+    let switch_cfg_json: String = bincode::deserialize_from(&mut rest)?;
     let dynamic_faults_json: String = bincode_deserialize_exact(rest)?;
-    ckf.switch_config = switch_cfg_json
-        .map(|json| {
-            serde_json::from_str(&json).context("decoding switch_config from cluster keyframe")
-        })
-        .transpose()?;
+    ckf.switch_config = serde_json::from_str(&switch_cfg_json)
+        .context("decoding switch_config from cluster keyframe")?;
     ckf.dynamic_faults = serde_json::from_str(&dynamic_faults_json)
         .context("decoding dynamic_faults from cluster keyframe")?;
     validate_keyframe(&ckf)?;
@@ -477,50 +471,49 @@ pub(crate) fn hydrate_node_monitor_idle(ckf: &mut ClusterKeyframe) {
 /// Single authoritative read-only validator for [`ClusterKeyframe`], shared by
 /// keyframe/snapshot restore and `falsim gc`.
 pub(crate) fn validate_keyframe(ckf: &ClusterKeyframe) -> Result<()> {
-    if let Some(sc) = &ckf.switch_config {
-        if sc.node_count != ckf.nodes.len() {
+    let sc = &ckf.switch_config;
+    if sc.node_count != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe switch_config has {} nodes, keyframe has {}",
+            sc.node_count,
+            ckf.nodes.len()
+        );
+    }
+    for link in &sc.links {
+        if link.from >= sc.node_count || link.to >= sc.node_count {
             bail!(
-                "cluster keyframe switch_config has {} nodes, keyframe has {}",
-                sc.node_count,
-                ckf.nodes.len()
+                "cluster keyframe switch_config link ({}, {}) out of range for {} nodes",
+                link.from,
+                link.to,
+                sc.node_count
             );
         }
-        for link in &sc.links {
-            if link.from >= sc.node_count || link.to >= sc.node_count {
+    }
+    if let Some(nem) = &sc.nemesis {
+        for &n in &nem.eligible_nodes {
+            if n >= sc.node_count {
                 bail!(
-                    "cluster keyframe switch_config link ({}, {}) out of range for {} nodes",
-                    link.from,
-                    link.to,
+                    "cluster keyframe switch_config nemesis eligible node {n} out of range for {} nodes",
                     sc.node_count
                 );
             }
         }
-        if let Some(nem) = &sc.nemesis {
-            for &n in &nem.eligible_nodes {
-                if n >= sc.node_count {
-                    bail!(
-                        "cluster keyframe switch_config nemesis eligible node {n} out of range for {} nodes",
-                        sc.node_count
-                    );
-                }
-            }
-        }
-        for f in &sc.faults {
-            if let FaultKind::ApplyBranch { branch } = &f.kind {
-                branch
-                    .validate_no_nested_apply_branch()
-                    .map_err(|msg| anyhow::anyhow!("cluster keyframe switch_config: {msg}"))?;
-            }
+    }
+    for f in &sc.faults {
+        if let FaultKind::ApplyBranch { branch } = &f.kind {
+            branch
+                .validate_no_nested_apply_branch()
+                .map_err(|msg| anyhow::anyhow!("cluster keyframe switch_config: {msg}"))?;
         }
     }
-    if !ckf.node_schedules.is_empty() && ckf.node_schedules.len() != ckf.nodes.len() {
+    if ckf.node_schedules.len() != ckf.nodes.len() {
         bail!(
             "cluster keyframe has {} node_schedules, expected {}",
             ckf.node_schedules.len(),
             ckf.nodes.len()
         );
     }
-    if !ckf.node_base_seeds.is_empty() && ckf.node_base_seeds.len() != ckf.nodes.len() {
+    if ckf.node_base_seeds.len() != ckf.nodes.len() {
         bail!(
             "cluster keyframe has {} node_base_seeds, expected {}",
             ckf.node_base_seeds.len(),
@@ -5070,22 +5063,22 @@ fn compare_cluster_keyframe(
             "virtual switch state differs at keyframe ({at})"
         )));
     }
-    if recorded.switch_config.is_some() && recorded.switch_config != actual.switch_config {
+    if recorded.switch_config != actual.switch_config {
         return Ok(Some(format!(
             "virtual switch config differs at keyframe ({at})"
         )));
     }
-    if !recorded.node_schedules.is_empty() && recorded.node_schedules != actual.node_schedules {
+    if recorded.node_schedules != actual.node_schedules {
         return Ok(Some(format!(
             "cluster node schedules differ at keyframe ({at})"
         )));
     }
-    if !recorded.node_base_seeds.is_empty() && recorded.node_base_seeds != actual.node_base_seeds {
+    if recorded.node_base_seeds != actual.node_base_seeds {
         return Ok(Some(format!(
             "cluster node base seeds differ at keyframe ({at})"
         )));
     }
-    if !recorded.dynamic_faults.is_empty() && recorded.dynamic_faults != actual.dynamic_faults {
+    if recorded.dynamic_faults != actual.dynamic_faults {
         return Ok(Some(format!(
             "cluster dynamic faults differ at keyframe ({at})"
         )));
@@ -8328,16 +8321,19 @@ mod keyframe_file_tests {
                 step_base: 3,
                 exited: false,
                 paused: false,
-                clock_drift_ppm: None,
+                clock_drift_ppm: 0,
                 reset_switches_next: false,
                 reset_io_next: false,
                 disk: None,
                 pending_rx: Vec::new(),
                 coverage_carry: carry,
             }],
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: 1,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default()],
+            node_base_seeds: vec![0],
             dynamic_faults: Vec::new(),
         }
     }
@@ -8392,10 +8388,10 @@ mod keyframe_file_tests {
             buggify_enabled: true,
             ..NetSwitchConfig::default()
         };
-        kf.switch_config = Some(switch_cfg.clone());
+        kf.switch_config = switch_cfg.clone();
         let bytes = encode_keyframe(&kf).expect("encode keyframe");
         let back = decode_keyframe(&bytes).expect("decode keyframe");
-        assert_eq!(back.switch_config.as_ref(), Some(&switch_cfg));
+        assert_eq!(back.switch_config, switch_cfg);
         decode_keyframe_live_assets(&bytes).expect("gc accepts valid keyframe");
 
         let mut device_kf = keyframe(None);
@@ -8468,7 +8464,7 @@ mod keyframe_file_tests {
                 }),
             },
         });
-        branch_kf.switch_config = Some(sc);
+        branch_kf.switch_config = sc;
         let branch_bytes = encode_keyframe(&branch_kf).expect("encode branch");
         let back_branch = decode_keyframe(&branch_bytes).expect("decode branch");
         assert_eq!(back_branch.node_schedules, vec![sched]);
@@ -8476,7 +8472,8 @@ mod keyframe_file_tests {
         assert_eq!(back_branch.dynamic_faults, vec![(500_000, FaultKind::Heal)]);
         decode_keyframe_live_assets(&branch_bytes).expect("gc accepts branch state");
 
-        // Restore-vs-GC rejection parity on malformed branch state and nested ApplyBranch.
+        // Restore-vs-GC rejection parity on malformed branch state, missing per-node
+        // schedules/seeds, and nested ApplyBranch.
         let mut trailing = branch_bytes.clone();
         trailing.push(0);
         assert!(decode_keyframe(&trailing).is_err());
@@ -8486,11 +8483,27 @@ mod keyframe_file_tests {
         assert!(decode_keyframe(truncated).is_err());
         assert!(decode_keyframe_live_assets(truncated).is_err());
 
-        let mut mismatched = branch_kf.clone();
-        mismatched.node_schedules.push(Default::default());
-        let bad_branch = encode_keyframe(&mismatched).unwrap();
-        assert!(decode_keyframe(&bad_branch).is_err());
-        assert!(decode_keyframe_live_assets(&bad_branch).is_err());
+        for bad_kf in [
+            {
+                let mut m = branch_kf.clone();
+                m.node_schedules.push(Default::default());
+                m
+            },
+            {
+                let mut m = branch_kf.clone();
+                m.node_schedules.clear();
+                m
+            },
+            {
+                let mut m = branch_kf.clone();
+                m.node_base_seeds.clear();
+                m
+            },
+        ] {
+            let bad_branch = encode_keyframe(&bad_kf).unwrap();
+            assert!(decode_keyframe(&bad_branch).is_err());
+            assert!(decode_keyframe_live_assets(&bad_branch).is_err());
+        }
 
         // The keyframe preserves valid x86 nested KVM state and rejects malformed payloads in restore and GC.
         let mut svm_blob = vec![0u8; falsim_vmm::X86_NESTED_STATE_HDR_LEN];
@@ -8695,7 +8708,7 @@ mod keyframe_file_tests {
 
         // Mismatched node_count in switch_config fails both restore and GC.
         let mut bad = kf.clone();
-        bad.switch_config.as_mut().unwrap().node_count = 3;
+        bad.switch_config.node_count = 3;
         let bad_bytes = encode_keyframe(&bad).expect("encode bad");
         assert!(decode_keyframe(&bad_bytes).is_err());
         assert!(decode_keyframe_live_assets(&bad_bytes).is_err());
@@ -8704,8 +8717,6 @@ mod keyframe_file_tests {
         let mut bad_nem = kf;
         bad_nem
             .switch_config
-            .as_mut()
-            .unwrap()
             .nemesis
             .as_mut()
             .unwrap()
@@ -9361,7 +9372,7 @@ mod keyframe_file_tests {
                 step_base: 0,
                 exited: false,
                 paused: false,
-                clock_drift_ppm: None,
+                clock_drift_ppm: 0,
                 reset_switches_next: false,
                 reset_io_next: false,
                 disk: disk_hash.map(|h| DiskSnapshot {
@@ -9396,9 +9407,12 @@ mod keyframe_file_tests {
                 make_node(5, None, 1, vec![(1, h_a), (2, h_b)], Some(h_a)),
                 make_node(3, None, 1, vec![(4, h_b)], None),
             ],
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: 2,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default(); 2],
+            node_base_seeds: vec![0; 2],
             dynamic_faults: Vec::new(),
         };
         let rec_kf1 = ClusterKeyframe {
@@ -9411,9 +9425,12 @@ mod keyframe_file_tests {
                 // Node 1 rebooted (boot_count=2) with a fresh full keyframe.
                 make_node(1, None, 2, vec![(7, h_a)], None),
             ],
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: 2,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default(); 2],
+            node_base_seeds: vec![0; 2],
             dynamic_faults: Vec::new(),
         };
 
@@ -9430,6 +9447,24 @@ mod keyframe_file_tests {
         assert_eq!(
             compare_cluster_keyframe(&names, &rec_kf0, &rec_kf0, &rec_mem, &act_mem).unwrap(),
             None
+        );
+
+        // An unexpected dynamic fault introduced during replay must fail even
+        // when the recording had an empty dynamic_faults list.
+        let mut extra_fault_kf = rec_kf0.clone();
+        extra_fault_kf.dynamic_faults.push((600_000, FaultKind::Heal));
+        let fault_diff = compare_cluster_keyframe(
+            &names,
+            &rec_kf0,
+            &extra_fault_kf,
+            &rec_mem,
+            &act_mem,
+        )
+        .unwrap()
+        .expect("empty vs nonempty dynamic_faults must diff");
+        assert!(
+            fault_diff.contains("cluster dynamic faults differ"),
+            "{fault_diff}"
         );
 
         apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &no_excl, &rec_kf1)
@@ -10022,12 +10057,7 @@ mod keyframe_file_tests {
         let p_swapped = prepare_cluster(&home, &guest, &s_swapped, &dir, "{}", &opts).unwrap();
         let p_replace = prepare_cluster(&home, &guest, &s_replace, &dir, "{}", &opts).unwrap();
 
-        let net_same_str = p_same.manifest.network_json.to_string();
         let net_rep_str = p_replace.manifest.network_json.to_string();
-        assert!(
-            !net_same_str.contains("replace_prob_ppm"),
-            "replace_prob_ppm == 0 must be omitted from network_json to preserve legacy cluster IDs: {net_same_str}"
-        );
         assert!(net_rep_str.contains("\"replace_prob_ppm\":50000"));
         assert_ne!(p_same.manifest.id, p_replace.manifest.id, "replace_prob_ppm > 0 must change cluster ID");
         assert_ne!(p_same.manifest.id, p_mixed.manifest.id, "mixed per-node roots must change cluster ID");

@@ -34,7 +34,7 @@ def _minimal_cluster_manifest(
     name: str,
     created: int,
     verdict: object = None,
-    version: int = 1,
+    version: int = 2,
 ) -> dict:
     if verdict is None:
         verdict = {"state": "passed"}
@@ -89,11 +89,7 @@ def _minimal_cluster_manifest(
                 "disk_image_hash": None,
                 "disk_mount": None,
                 "nested_kvm": False,
-                "x86_nested_kvm": False,
                 "coverage": False,
-                "virtio_devices": False,
-                "virtio_devices_v2": False,
-                "fast_cluster_exits": False,
                 "spec": {
                     "kernel": "/dev/null",
                     "initrd": "/dev/null",
@@ -175,7 +171,7 @@ class ClusterPruneSdkTest(unittest.TestCase):
                 clusters_dir.mkdir(parents=True, exist_ok=True)
                 now = int(time.time())
 
-                def write_cluster(cid: str, name: str, created: int, verdict=None, version=1) -> Path:
+                def write_cluster(cid: str, name: str, created: int, verdict=None, version=2) -> Path:
                     cdir = clusters_dir / cid
                     cdir.mkdir(parents=True, exist_ok=True)
                     manifest = _minimal_cluster_manifest(cid, name, created, verdict, version)

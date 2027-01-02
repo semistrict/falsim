@@ -263,7 +263,7 @@ pub struct NemesisSpecFile {
     /// Probability (ppm) on a tick to permanently replace an eligible node
     /// (kills it if running, wipes its persistent disk, increments its
     /// incarnation, and boots a fresh replacement).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub replace_prob_ppm: u32,
     #[serde(default = "default_max_crashed")]
     pub max_crashed: usize,
@@ -271,25 +271,25 @@ pub struct NemesisSpecFile {
     pub clog_prob_ppm: u32,
     #[serde(default)]
     pub pause_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub asymmetric_partition_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub clock_step_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_clock_step_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub clock_drift_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub max_clock_drift_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_stall_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_disk_stall_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_error_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_disk_error_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_error_io_ppm: u32,
     #[serde(default)]
     pub protect_nodes: Vec<String>,

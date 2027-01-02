@@ -3249,7 +3249,7 @@ mod tests {
             eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
             return;
         }
-        let mut cfg = test_config();
+        let cfg = test_config();
         {
             let m = Machine::create(&cfg, DirtyLog::Off).unwrap();
             crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + 0x20000, 0).unwrap();
@@ -3324,7 +3324,7 @@ mod tests {
         struct NullObs;
         impl Observer for NullObs {}
 
-        let mut cfg = test_config();
+        let cfg = test_config();
         // Raw AArch64 tight infinite loop: `b .` (0x1400_0000), zero VM exits.
         let loop_gpa = RAM_BASE + 0x2_0000;
         let loop_insn = 0x1400_0000u32.to_le_bytes();

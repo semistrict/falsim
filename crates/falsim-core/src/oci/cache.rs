@@ -133,8 +133,21 @@ pub(super) fn begin(home: &Home) -> Result<File> {
     lock.lock_shared()?;
     let mut db = falsim_store::connect_sqlite(&db_path(home), "rwc")?;
     db.immediate_transaction::<_, anyhow::Error, _>(|db| {
-        db.run_pending_migrations(MIGRATIONS)
-            .map_err(|e| anyhow!("migrating OCI catalog: {e}"))?;
+        #[derive(diesel::QueryableByName)]
+        struct TableCount {
+            #[diesel(sql_type = diesel::sql_types::BigInt)]
+            cnt: i64,
+        }
+        let existing = diesel::sql_query(
+            "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table'",
+        )
+        .get_result::<TableCount>(db)
+        .map_err(|e| anyhow!("inspecting OCI catalog schema: {e}"))?
+        .cnt;
+        if existing == 0 {
+            db.run_pending_migrations(MIGRATIONS)
+                .map_err(|e| anyhow!("migrating OCI catalog: {e}"))?;
+        }
         verify_schema(db)
     })?;
     Ok(lock)

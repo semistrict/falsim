@@ -1559,16 +1559,19 @@ mod tests {
                 step_base: 0,
                 exited: false,
                 paused: false,
-                clock_drift_ppm: None,
+                clock_drift_ppm: 0,
                 reset_switches_next: false,
                 reset_io_next: false,
                 disk: None,
                 pending_rx: Vec::new(),
                 coverage_carry: None,
             }],
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: 1,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default()],
+            node_base_seeds: vec![0],
             dynamic_faults: Vec::new(),
         };
         let encoded_cluster_ckf = crate::cluster::encode_keyframe(&cluster_ckf).unwrap();
@@ -1627,7 +1630,7 @@ mod tests {
                 step_base: 0,
                 exited: false,
                 paused: false,
-                clock_drift_ppm: None,
+                clock_drift_ppm: 0,
                 reset_switches_next: false,
                 reset_io_next: false,
                 disk: Some(DiskSnapshot {
@@ -1645,9 +1648,12 @@ mod tests {
                 pending_rx: Vec::new(),
                 coverage_carry: None,
             }],
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: 1,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default()],
+            node_base_seeds: vec![0],
             dynamic_faults: Vec::new(),
         };
         let exported_manifest = crate::cluster_session::test_cluster_manifest(&["db"]);
@@ -1879,16 +1885,19 @@ mod tests {
                     step_base: 0,
                     exited: false,
                     paused: false,
-                    clock_drift_ppm: None,
+                    clock_drift_ppm: 0,
                     reset_switches_next: false,
                     reset_io_next: false,
                     disk: None,
                     pending_rx: Vec::new(),
                     coverage_carry: None,
                 }],
-                switch_config: None,
-                node_schedules: Vec::new(),
-                node_base_seeds: Vec::new(),
+                switch_config: NetSwitchConfig {
+                    node_count: 1,
+                    ..NetSwitchConfig::default()
+                },
+                node_schedules: vec![Default::default()],
+                node_base_seeds: vec![0],
                 dynamic_faults: Vec::new(),
             };
             let encoded = crate::cluster::encode_keyframe(&ckf).unwrap();

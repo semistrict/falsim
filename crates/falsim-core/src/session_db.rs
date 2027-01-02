@@ -690,9 +690,44 @@ impl SessionDb {
         let mut conn = connect_sqlite(path, "rwc")?;
         conn.batch_execute("PRAGMA journal_mode=WAL;")?;
         conn.immediate_transaction::<_, anyhow::Error, _>(|conn| {
-            for source in [MIGRATIONS, falsim_store::MIGRATIONS] {
-                conn.run_pending_migrations(source)
-                    .map_err(|e| anyhow!("running migrations on {}: {e}", path.display()))?;
+            #[derive(diesel::QueryableByName)]
+            struct TableCount {
+                #[diesel(sql_type = diesel::sql_types::BigInt)]
+                cnt: i64,
+            }
+            let existing = diesel::sql_query(
+                "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table'",
+            )
+            .get_result::<TableCount>(conn)
+            .with_context(|| format!("inspecting sqlite schema in {}", path.display()))?
+            .cnt;
+            if existing == 0 {
+                for source in [MIGRATIONS, falsim_store::MIGRATIONS] {
+                    conn.run_pending_migrations(source)
+                        .map_err(|e| anyhow!("running migrations on {}: {e}", path.display()))?;
+                }
+            } else {
+                // `Store::open` may initialize only chunk-store migrations on a
+                // fresh sibling SQLite file before `SessionDb::create` runs.
+                // Bootstrap `SessionDb` migrations in that exact case, and fail
+                // closed on any partially migrated or older `SessionDb` schema.
+                use schema::__diesel_schema_migrations::dsl as mig;
+                let mut applied: Vec<String> = mig::__diesel_schema_migrations
+                    .select(mig::version)
+                    .load(conn)
+                    .with_context(|| format!("reading migrations from {}", path.display()))?;
+                applied.sort();
+                let mut store_only: Vec<String> =
+                    MigrationSource::<Sqlite>::migrations(&falsim_store::MIGRATIONS)
+                        .map_err(|e| anyhow!("loading chunk migrations: {e}"))?
+                        .into_iter()
+                        .map(|m| m.name().version().to_string())
+                        .collect();
+                store_only.sort();
+                if applied == store_only {
+                    conn.run_pending_migrations(MIGRATIONS)
+                        .map_err(|e| anyhow!("running migrations on {}: {e}", path.display()))?;
+                }
             }
             verify_applied_migrations(conn, path)
         })?;
@@ -1859,6 +1894,23 @@ mod tests {
         }
         let err = SessionDb::open_readonly(&db_path).unwrap_err();
         assert!(err.downcast_ref::<NewerFormatVersionError>().is_some());
+
+        // Older partial migration sets must be rejected by SessionDb::create
+        // rather than silently upgraded in place.
+        let older_db_path = tmp.join("older.sqlite");
+        {
+            let _ = SessionDb::create(&older_db_path, "cluster").unwrap();
+            use schema::__diesel_schema_migrations::dsl as mig;
+            let mut conn = connect_sqlite(&older_db_path, "rw").unwrap();
+            diesel::delete(mig::__diesel_schema_migrations.filter(mig::version.eq("0005")))
+                .execute(&mut conn)
+                .unwrap();
+        }
+        assert!(
+            SessionDb::create(&older_db_path, "cluster").is_err(),
+            "SessionDb::create must fail closed on older schemas instead of upgrading"
+        );
+        assert!(SessionDb::open_readwrite(&older_db_path).is_err());
 
         let _ = fs::remove_dir_all(&tmp);
     }
