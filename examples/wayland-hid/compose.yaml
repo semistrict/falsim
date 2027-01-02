@@ -59,7 +59,6 @@ services:
       UMAMI_URL: http://app:3000
     volumes:
       - ./login.py:/build/login.py:ro
-      - ../../sdk/python/falsim:/build/falsim:ro
       - ./desktop_start.sh:/build/desktop_start.sh:ro
       - ./cdp_relay.py:/build/cdp_relay.py:ro
       - ./labwc-rc.xml:/build/labwc-rc.xml:ro

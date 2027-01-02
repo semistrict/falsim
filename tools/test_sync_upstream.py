@@ -32,10 +32,6 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             "crates/rewind/src/main.rs": "crates/falsim/src/main.rs",
             "crates/rewind-init/src/main.rs": "crates/falsim-init/src/main.rs",
             "proto/rewind/cluster/v1/cluster.proto": "proto/falsim/cluster/v1/cluster.proto",
-            "sdk/python/rewind/cluster.py": "sdk/python/falsim/cluster.py",
-            "sdk/python/rewind_sdk/__init__.py": "sdk/python/falsim_sdk/__init__.py",
-            "sdk/go/rewind.go": "sdk/go/falsim.go",
-            "sdk/java/dev/rewindvm/sdk/Rewind.java": "sdk/java/dev/falsim/sdk/Falsim.java",
             "guest/linux/arm64/rewind.c": "guest/linux/arm64/falsim.c",
             "guest/linux/rewind-arm64.patch": "guest/linux/falsim-arm64.patch",
             "nix/rewind.nix": "nix/falsim.nix",
@@ -57,6 +53,10 @@ class SyncUpstreamUnitTest(unittest.TestCase):
             "docs/img/screenshot.png",
             "tools/md2html.py",
             ".github/workflows/pages.yml",
+            "sdk/python/rewind/cluster.py",
+            "sdk/go/rewind.go",
+            "sdk/java/dev/rewindvm/sdk/Rewind.java",
+            "sdk/sh/rewind.sh",
         ):
             self.assertTrue(
                 sync_upstream.is_excluded_path(blocked, include_packaging=False),

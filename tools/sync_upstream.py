@@ -58,6 +58,10 @@ EXCLUDED_PREFIXES: tuple[str, ...] = (
     "docs/img/",
     "docs/notes/",
     "docs/templates/",
+    "sdk/python/",
+    "sdk/go/",
+    "sdk/java/",
+    "sdk/sh/",
 )
 
 EXCLUDED_EXACT: frozenset[str] = frozenset(
@@ -98,10 +102,6 @@ PACKAGING_PROTECTED: frozenset[str] = frozenset(
         "crates/rewind-init/Cargo.lock",
         "crates/falsim-init/Cargo.lock",
         "fuzz/Cargo.lock",
-        "sdk/python/rewind/_proto/cluster_pb2.py",
-        "sdk/python/rewind/_proto/cluster_grpc.py",
-        "sdk/python/falsim/_proto/cluster_pb2.py",
-        "sdk/python/falsim/_proto/cluster_grpc.py",
     }
 )
 
@@ -122,9 +122,6 @@ PATH_PREFIX_MAP: tuple[tuple[str, str], ...] = (
     ("crates/rewind-init/", "crates/falsim-init/"),
     ("crates/rewind/", "crates/falsim/"),
     ("proto/rewind/", "proto/falsim/"),
-    ("sdk/python/rewind_sdk/", "sdk/python/falsim_sdk/"),
-    ("sdk/python/rewind/", "sdk/python/falsim/"),
-    ("sdk/java/dev/rewindvm/sdk/", "sdk/java/dev/falsim/sdk/"),
     ("examples/bank-java/dev/rewindvm/sdk/", "examples/bank-java/dev/falsim/sdk/"),
     ("examples/cluster/nested_rewind/", "examples/cluster/nested_falsim/"),
 )
@@ -140,10 +137,6 @@ PATH_EXACT_MAP: dict[str, str] = {
     "sdk/c/rewind.h": "sdk/c/falsim.h",
     "sdk/c/rewind-cov.c": "sdk/c/falsim-cov.c",
     "sdk/c/rewind-cov.ld": "sdk/c/falsim-cov.ld",
-    "sdk/go/rewind.go": "sdk/go/falsim.go",
-    "sdk/sh/rewind.sh": "sdk/sh/falsim.sh",
-    "sdk/java/dev/rewindvm/sdk/Rewind.java": "sdk/java/dev/falsim/sdk/Falsim.java",
-    "sdk/java/dev/rewindvm/sdk/RewindExtension.java": "sdk/java/dev/falsim/sdk/FalsimExtension.java",
     "examples/bank/rewind.h": "examples/bank/falsim.h",
     "examples/counter/rewind.h": "examples/counter/falsim.h",
     "examples/bank-java/dev/rewindvm/sdk/Rewind.java": "examples/bank-java/dev/falsim/sdk/Falsim.java",
@@ -1078,8 +1071,8 @@ def main(argv: list[str]) -> int:
     print(f"\nSynced {len(applicable)} commit(s) into Falsim.")
     if any(p.startswith("proto/") for p in all_paths):
         print(
-            "Note: proto/ changed. Regenerate sdk/python/falsim/_proto/ and "
-            "crates/falsim-core/src/cluster_proto.rs."
+            "Note: proto/ changed. Regenerate crates/falsim-core/src/cluster_proto.rs "
+            "and run pnpm run build:sdk."
         )
     if any(p.endswith("Cargo.toml") for p in all_paths):
         print(

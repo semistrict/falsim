@@ -72,7 +72,6 @@ NATIVE_PATH_PREFIXES = (
     "guest/",
     "proto/",
     "sdk/c/",
-    "sdk/sh/",
     "nix/",
 )
 VERSION_BUMP_CARGO_TOMLS = frozenset(

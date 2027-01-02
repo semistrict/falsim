@@ -63,14 +63,11 @@ SIZES = {
 
 
 def spec(mode, size, width, nodes, seed, dirty_mib, image, window):
-    sdk = HERE.parent / "sdk/python/falsim"
-
     def guest(name, script, *args):
         files = [{"path": "/build/" + script, "contents": (HERE / "stress" / script).read_text()}]
         if name == "driver":
-            files.extend(
-                {"path": "/build/falsim/" + module, "contents": (sdk / module).read_text()}
-                for module in ("__init__.py", "ebpf.py", "guest.py", "types.py", "cov.py")
+            files.append(
+                {"path": "/build/control.py", "contents": (HERE / "stress" / "control.py").read_text()}
             )
         return {
             "name": name,

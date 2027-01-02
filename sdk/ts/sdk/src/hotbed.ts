@@ -1,6 +1,6 @@
 /**
  * Async HTTP NDJSON backend for Hotbed's L0 bare-metal Falsim bridge.
- * Parity with `crates/falsim-core/src/hotbed_backend.rs` and `sdk/python/falsim/hotbed.py`.
+ * Parity with `crates/falsim-core/src/hotbed_backend.rs` and `crates/falsim-test/src/hotbed.rs`.
  */
 
 import { parseReportJson } from "./reportJson.js";

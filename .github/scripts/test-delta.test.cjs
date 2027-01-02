@@ -13,10 +13,10 @@ describe("test-delta", () => {
       "+fn checks_foo() {}",
       "+#[tokio::test]",
       "+async fn checks_bar() {}",
-      "diff --git a/sdk/python/tests/test_new_parity.py b/sdk/python/tests/test_new_parity.py",
+      "diff --git a/tools/test_new_parity.py b/tools/test_new_parity.py",
       "new file mode 100644",
       "--- /dev/null",
-      "+++ b/sdk/python/tests/test_new_parity.py",
+      "+++ b/tools/test_new_parity.py",
       "@@ -0,0 +1,4 @@",
       "+def test_one():",
       "+    assert True",
@@ -35,7 +35,7 @@ describe("test-delta", () => {
     assert.deepEqual(delta.kinds, { rust: 2, python: 2, ts: 1, go: 0 });
     assert.equal(delta.net, 5);
     assert.equal(delta.netLines, 5);
-    assert.deepEqual(delta.newTestFiles, ["sdk/python/tests/test_new_parity.py"]);
+    assert.deepEqual(delta.newTestFiles, ["tools/test_new_parity.py"]);
 
     const body = render(delta);
     assert.ok(body && body.startsWith(MARKER));

@@ -1,13 +1,10 @@
 """Check the same two stopped process observations through CLI and host SDKs."""
 
 import argparse
-import asyncio
 import json
 import os
 from pathlib import Path
 import subprocess
-
-from falsim import Cluster
 
 CASES = {
     "go": ("main.Balance", "main.credit"),
@@ -16,7 +13,7 @@ CASES = {
 }
 
 
-async def verify(case, run):
+def verify(case, run):
     cli = os.environ.get("FALSIM_BIN", "falsim")
     expr, function = CASES[case.name]
     timeline = case / "events.jsonl"
@@ -59,11 +56,6 @@ async def verify(case, run):
     assert result.returncode and b"missing" in result.stderr.lower(), result
     assert output.read_bytes() == reference
 
-    async with Cluster(dedicated=True) as cluster:
-        other = case / "python.jsonl"
-        assert await cluster.trace(other, cluster=run, plan=plan) == summary
-        assert other.read_bytes() == reference
-        assert (await cluster.replay(run))["identical"]
     ts = Path(__file__).parent.parent / "ledger-retry" / "verify.mjs"
     other = case / "typescript.jsonl"
     assert json.loads(subprocess.check_output(["node", ts, run, plan, other])) == summary
@@ -76,4 +68,4 @@ if __name__ == "__main__":
     parser.add_argument("case", type=Path)
     parser.add_argument("run")
     options = parser.parse_args()
-    asyncio.run(verify(options.case, options.run))
+    verify(options.case, options.run)

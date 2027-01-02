@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Set release versions across VERSION/Cargo/Python and npm/UI/TypeScript manifests.
+"""Set release versions across VERSION/Cargo and npm/UI/TypeScript manifests.
 
-Versions for the Rust crates (VERSION + Cargo + Python SDK) and the npm package
+Versions for the Rust crates (VERSION + Cargo) and the npm package
 (npm/falsim + ui + sdk/ts) are decoupled:
-  - tools/set-version <version>         Bump both Rust/Python and npm/TS manifests.
+  - tools/set-version <version>         Bump both Rust and npm/TS manifests.
   - tools/set-version --npm <version>   Bump only npm/TS manifests (reuses previous
                                         native binaries when tagging v<version>).
-  - tools/set-version --rust <version>  Bump only VERSION, Cargo, and Python SDK.
+  - tools/set-version --rust <version>  Bump only VERSION and Cargo manifests.
 """
 
 from __future__ import annotations
@@ -72,11 +72,6 @@ def update_rust_manifests(root: pathlib.Path, version: str, *, run_cargo: bool =
         r'^version = "[^"]+"',
         f'version = "{version}"',
     )
-    replace_once(
-        root / "sdk" / "python" / "pyproject.toml",
-        r'^version = "[^"]+"',
-        f'version = "{version}"',
-    )
 
     for crate_toml in sorted((root / "crates").glob("*/Cargo.toml")):
         text = crate_toml.read_text(encoding="utf-8")
@@ -112,7 +107,7 @@ def main(argv: list[str] | None = None) -> None:
     scope.add_argument(
         "--rust",
         action="store_true",
-        help="Bump only VERSION, Cargo manifests/lockfiles, and sdk/python (leaves npm/TS untouched)",
+        help="Bump only VERSION and Cargo manifests/lockfiles (leaves npm/TS untouched)",
     )
     parser.add_argument("--root", default="", help=argparse.SUPPRESS)
     parser.add_argument("--no-cargo", action="store_true", help=argparse.SUPPRESS)
@@ -129,7 +124,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.rust:
         update_rust_manifests(root, version, run_cargo=not args.no_cargo)
-        print(f"Updated Rust/Python version to {version} (tag with v{version} to publish)")
+        print(f"Updated Rust version to {version} (tag with v{version} to publish)")
         return
 
     update_rust_manifests(root, version, run_cargo=not args.no_cargo)

@@ -13663,7 +13663,7 @@ impl SancovFilter {
 /// is specified.
 pub const DEFAULT_EXPLORE_BRANCHES: usize = 32;
 
-/// Resolves the effective branch cap shared across CLI, gRPC, and Python SDK.
+/// Resolves the effective branch cap shared across CLI and gRPC callers.
 ///
 /// When `branches` is explicitly specified, it is always honored (clamped to
 /// `>= 1`). When `branches` is omitted (`None`) and `time_budget` is set, the
@@ -13956,12 +13956,12 @@ pub struct ExploreReport {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub strict_properties: bool,
     /// True when `strict_properties` is enabled and `unmet_properties` is
-    /// non-empty; shared authority across CLI, gRPC, and Python SDK.
+    /// non-empty; shared authority across CLI and gRPC callers.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub properties_failed: bool,
     /// Campaign-level verdict (`"passed"`, `"failed"`, or `"error"`), taking
-    /// both branch failures and `properties_failed` into account so CLI, gRPC,
-    /// and Python SDK callers share one authoritative outcome.
+    /// both branch failures and `properties_failed` into account so CLI and
+    /// gRPC callers share one authoritative outcome.
     #[serde(default)]
     pub verdict: String,
     /// Cumulative deterministic `libvoidstar.so` edge pauses injected across

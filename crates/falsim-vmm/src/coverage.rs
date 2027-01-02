@@ -15,7 +15,7 @@
 //! # Layout
 //!
 //! All integers are little-endian. The layout is the guest SDKs' ABI
-//! (`sdk/c/falsim.h`, `sdk/rust`, `sdk/python/falsim/guest.py`); a change
+//! (`sdk/c/falsim.h`, `sdk/rust`, `sdk/ts/guest`); a change
 //! bumps [`VERSION`].
 //!
 //! | Offset    | Size       | What                                            |
@@ -2067,7 +2067,7 @@ mod tests {
     use super::*;
 
     /// A guest SDK's view of the region, written the way the C, Rust and
-    /// Python SDKs write it, so the parser is tested against the layout
+    /// TypeScript SDKs write it, so the parser is tested against the layout
     /// they share.
     struct Guest(Vec<u8>);
 
@@ -2360,7 +2360,7 @@ mod tests {
                 })
                 .count()
         };
-        // The Python SDK's draw gives the same counts (sdk/python/falsim/cov.py).
+        // The TypeScript guest SDK's draw gives the same counts (sdk/ts/guest/src/cov.ts).
         assert_eq!(active(7), 1006);
         assert_eq!(active(8), 1002);
     }

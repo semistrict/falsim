@@ -13,8 +13,8 @@ when useful. Keep existing shortcuts consistent with the underlying operation.
 ### Host orchestration
 
 Programmatic host operations such as replay and recording inspection belong
-in the CLI (`crates/falsim/src/cmd/`), the [cluster gRPC service](../../proto/falsim/cluster/v1/cluster.proto)
-and the Python and TypeScript host SDKs (`sdk/python/falsim/` and `sdk/ts/sdk/`).
+in the CLI (`crates/falsim/src/cmd/`), the [cluster gRPC service](../../proto/falsim/cluster/v1/cluster.proto),
+the TypeScript host SDK (`sdk/ts/sdk/`), and `crates/falsim-test/`.
 Keep the server in `crates/falsim-core/src/cluster_grpc.rs` and the affected
 `Cluster` and `NodeHandle` methods in sync.
 
@@ -26,7 +26,7 @@ host SDKs without a CLI command. A host operation needs no guest equivalent.
 
 Tests inside the VM control the simulation through `http://falsim`. Keep
 the [guest control handler](../../crates/falsim-core/src/guest_control.rs),
-[Python guest SDK](../../sdk/python/falsim/guest.py) and
+[Rust guest SDK](../../sdk/rust/src/sim.rs), and
 [TypeScript guest SDK](../../sdk/ts/guest/src/control.ts) in sync for shared
 operations such as `sim.network` and `sim.fork`. Keep host paths private.
 
@@ -37,7 +37,7 @@ partition API. If a change also alters a scheduled fault or recorded event,
 follow the rules for those consumers too.
 
 Language and framework integrations can stay in their ecosystem. A Vitest
-adapter needs no Python counterpart, and a pytest fixture needs no TypeScript
+adapter needs no Rust counterpart, and `#[falsim_test::test]` needs no TypeScript
 counterpart. This exception covers the adapter only. Apply the relevant
 groups to any shared operation it introduces. For guest instrumentation,
 check the [language libraries](../../sdk/README.md) that implement the
@@ -57,9 +57,9 @@ consume them. A live operation alone needs no spec field.
 
 For operations offered locally and on Hotbed, preserve the same options and
 results through each supported entry point. Check the Rust CLI and
-`crates/falsim-core/src/hotbed_backend.rs`, Python `hotbed.py` and
-`Cluster.to_explore_request()`, and TypeScript `hotbed.ts` and
-`Cluster.toExploreRequest()`. The Hotbed bridge accepts declarative run
+`crates/falsim-core/src/hotbed_backend.rs`, `crates/falsim-test/src/hotbed.rs`,
+and TypeScript `hotbed.ts` and `Cluster.toExploreRequest()`. The Hotbed bridge
+accepts declarative run
 and exploration requests. It does not need a remote implementation of
 local session controls such as stepping, checkpointing or inspection tunnels.
 
@@ -91,10 +91,9 @@ repeated runs and `replay(machine="every")`.
 ## Changing the cluster proto
 
 For any edit to `proto/falsim/cluster/v1/cluster.proto`, run
-`PATH=/work/protobuf/bin:$PATH cargo run --locked --manifest-path tools/protobuf/Cargo.toml`
-from the repository root on Hotbed. Commit the regenerated Rust server
-(`crates/falsim-core/src/cluster_proto.rs`) and Python bindings
-(`sdk/python/falsim/_proto/`) with the proto change.
+`cargo run --locked --manifest-path tools/protobuf/Cargo.toml`
+from the repository root. Commit the regenerated Rust server
+(`crates/falsim-core/src/cluster_proto.rs`) with the proto change.
 
 The TypeScript SDK and Web UI load the proto at runtime. Update affected
 handwritten methods, types and client mappings. Run `pnpm run build:sdk`
@@ -105,13 +104,12 @@ to stage the SDK and proto under `npm/falsim/` for packaging.
 - [Rust tests](../../crates/falsim-core/src/surface_parity_tests.rs) check
   start and exploration parameter decoding, Compose conversion and Hotbed
   request serialization.
-- [Python tests](../../sdk/python/tests/test_surface_parity.py) compare
-  protobuf descriptors, SDK references and selected Rust and Python types,
-  and exercise spec round trips.
-- [TypeScript tests](../../sdk/ts/sdk/test/sdk.test.ts) cover selected wire
-  types, SDK calls and Hotbed requests. The [Python guest tests](../../sdk/python/tests/test_guest.py)
-  and [TypeScript guest tests](../../sdk/ts/guest/test/guest.test.ts)
-  exercise guest clients.
+- [TypeScript parity tests](../../sdk/ts/sdk/test/surfaceParity.test.ts) check
+  protobuf wiring and Rust struct field parity, and
+  [TypeScript SDK tests](../../sdk/ts/sdk/test/sdk.test.ts) cover wire types,
+  SDK calls and Hotbed requests. The
+  [TypeScript guest tests](../../sdk/ts/guest/test/guest.test.ts) exercise
+  guest clients.
 
 These checks cover specific paths. Exercise affected operations end-to-end,
 including rejection of unsupported inputs. Follow the [repository verification
