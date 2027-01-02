@@ -53,6 +53,9 @@ impl Pages for StorePages<'_> {
     fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
         self.0.get(hash, out)
     }
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        self.0.get_many(requests)
+    }
     fn store_path(&self) -> Option<&Path> {
         Some(self.0.path())
     }
@@ -68,6 +71,9 @@ impl Pages for ReadPages<'_> {
     }
     fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
         self.0.get(hash, out)
+    }
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        self.0.get_many(requests)
     }
     fn store_path(&self) -> Option<&Path> {
         Some(self.0.path())

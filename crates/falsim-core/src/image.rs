@@ -11,7 +11,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
@@ -300,15 +300,36 @@ fn scratch_beside(out: &Path, kind: &str) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// The BLAKE3 hash of a file, in hex, hashed on every core: a machine
-/// built for a run hashes each of its store layers, which can be
-/// gigabytes, before every replay, fork and restore.
-pub fn hash_file(path: &Path) -> Result<String> {
+/// Streams `path` into `hasher` using a 256 KiB buffer without `mmap` or
+/// rayon threads, avoiding both `sched_yield` storms on short-lived processes
+/// and `SIGBUS` if an external host file is truncated concurrently.
+pub(crate) fn update_hasher_from_file(hasher: &mut blake3::Hasher, path: &Path) -> Result<()> {
+    let mut file =
+        fs::File::open(path).with_context(|| format!("opening {} for hashing", path.display()))?;
+    let mut buf = vec![0u8; 256 * 1024];
+    loop {
+        let n = file
+            .read(&mut buf)
+            .with_context(|| format!("hashing {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(())
+}
+
+/// The BLAKE3 digest of a file, computed via single-threaded buffered streaming
+/// so mutable external files never trigger `SIGBUS` on concurrent truncation.
+pub fn hash_file_bytes(path: &Path) -> Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
-    hasher
-        .update_mmap_rayon(path)
-        .with_context(|| format!("hashing {}", path.display()))?;
-    Ok(hasher.finalize().to_hex().to_string())
+    update_hasher_from_file(&mut hasher, path)?;
+    Ok(*hasher.finalize().as_bytes())
+}
+
+/// The BLAKE3 hash of a file, in hex.
+pub fn hash_file(path: &Path) -> Result<String> {
+    Ok(blake3::Hash::from(hash_file_bytes(path)?).to_hex().to_string())
 }
 
 /// The context BLAKE3 derives a directory's key under, so that a tree's
@@ -408,9 +429,7 @@ fn hash_tree(
         // A file's bytes, after its length, so the field ends where the
         // next path starts.
         hasher.update(&meta.len().to_le_bytes());
-        hasher
-            .update_mmap(&path)
-            .with_context(|| format!("hashing {}", path.display()))?;
+        update_hasher_from_file(hasher, &path)?;
     }
     Ok(())
 }

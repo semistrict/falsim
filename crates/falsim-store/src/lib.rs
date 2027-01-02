@@ -116,10 +116,11 @@ const PAGES_PER_WRITER: usize = 64;
 const PAGES_PER_WRITER: usize = 2;
 const MAX_PAGE_WRITERS: usize = 8;
 
-/// Bound each batch to about 32 MiB of uncompressed VM pages. Each batch
-/// publishes its chunk locations and syncs the pack once.
+/// Bound each batch to about 128 MiB of uncompressed VM pages (~20–30 MiB
+/// compressed in RAM) so a single node's full keyframe publishes and syncs in
+/// one transaction instead of multiple sequential sync round-trips.
 #[cfg(not(test))]
-const COMPRESS_BATCH: usize = 8192;
+const COMPRESS_BATCH: usize = 32768;
 #[cfg(test)]
 const COMPRESS_BATCH: usize = 8;
 
@@ -305,6 +306,28 @@ impl Store {
         *hash == ZERO_PAGE || self.location(hash).ok().flatten().is_some()
     }
 
+    /// Returns `true` if every hash in `hashes` is either `ZERO_PAGE` or
+    /// present in this store, acquiring the index lock once (refreshing at
+    /// most once on the first miss).
+    pub fn contains_all<'a>(&self, hashes: impl IntoIterator<Item = &'a Hash>) -> Result<bool> {
+        let mut index = self.index();
+        let mut refreshed = false;
+        for hash in hashes {
+            if *hash == ZERO_PAGE || index.pages.contains_key(hash) {
+                continue;
+            }
+            if !refreshed {
+                index.refresh_from(&self.layout.db)?;
+                refreshed = true;
+                if index.pages.contains_key(hash) {
+                    continue;
+                }
+            }
+            return Ok(false);
+        }
+        Ok(true)
+    }
+
     fn location(&self, hash: &Hash) -> Result<Option<Location>> {
         let mut index = self.index();
         if let Some(loc) = index.pages.get(hash) {
@@ -355,6 +378,9 @@ impl Store {
 
     pub fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<Hash>> {
         let hashes = Self::hash_all(pages);
+        if pages.len() >= 64 {
+            self.refresh()?;
+        }
         let mut fresh = Vec::new();
         {
             let index = self.index();
@@ -518,6 +544,162 @@ impl Store {
             );
         }
         Ok(())
+    }
+
+    /// Batch-reads `requests` in ascending pack-file order with coalesced
+    /// positional reads across worker threads. Acquires the index and pack
+    /// reader locks once for the entire batch rather than once per page.
+    pub fn get_many(&self, requests: &mut [(&Hash, &mut [u8])]) -> Result<()> {
+        const MAX_PAGE_READERS: usize = 8;
+        const PAGES_PER_READER: usize = 4096;
+        const COALESCE_MAX_BYTES: usize = 512 * 1024;
+        const COALESCE_MAX_GAP: u64 = 64 * 1024;
+
+        if requests.is_empty() {
+            return Ok(());
+        }
+
+        let mut jobs: Vec<(Location, &Hash, &mut [u8])> = Vec::with_capacity(requests.len());
+        {
+            let mut index = self.index();
+            let mut refreshed = false;
+            for (hash, out) in requests.iter_mut() {
+                if **hash == ZERO_PAGE {
+                    out.fill(0);
+                    continue;
+                }
+                let loc = match index.pages.get(*hash).copied() {
+                    Some(loc) => loc,
+                    None => {
+                        if !refreshed {
+                            index.refresh_from(&self.layout.db)?;
+                            refreshed = true;
+                        }
+                        index
+                            .pages
+                            .get(*hash)
+                            .copied()
+                            .with_context(|| format!("page {} is not in the store", hex(hash)))?
+                    }
+                };
+                if loc.raw != out.len() {
+                    bail!(
+                        "page {} is {} bytes, expected {}",
+                        hex(hash),
+                        loc.raw,
+                        out.len()
+                    );
+                }
+                jobs.push((loc, *hash, *out));
+            }
+        }
+        if jobs.is_empty() {
+            return Ok(());
+        }
+
+        jobs.sort_unstable_by_key(|(loc, _, _)| (loc.pack, loc.offset));
+
+        // Open/fetch every referenced pack reader once outside the hot loop.
+        let mut pack_files: HashMap<u32, Arc<File>> = HashMap::new();
+        {
+            let mut readers = self.readers.lock().expect("pack readers poisoned");
+            for (loc, _, _) in &jobs {
+                if let std::collections::hash_map::Entry::Vacant(e) = pack_files.entry(loc.pack) {
+                    let reader = match readers.entry(loc.pack) {
+                        std::collections::hash_map::Entry::Occupied(o) => Arc::clone(o.get()),
+                        std::collections::hash_map::Entry::Vacant(v) => {
+                            let file = Arc::new(File::open(self.layout.pack(loc.pack))?);
+                            Arc::clone(v.insert(file))
+                        }
+                    };
+                    e.insert(reader);
+                }
+            }
+        }
+
+        let threads = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .min(MAX_PAGE_READERS)
+            .min(jobs.len().div_ceil(PAGES_PER_READER))
+            .max(1);
+
+        let decode_chunk = |chunk: &mut [(Location, &Hash, &mut [u8])]| -> Result<()> {
+            let mut decompressor = zstd::bulk::Decompressor::new()?;
+            let mut io_buf: Vec<u8> = Vec::new();
+            let mut i = 0usize;
+            while i < chunk.len() {
+                let pack = chunk[i].0.pack;
+                let run_start = chunk[i].0.offset;
+                let mut run_end = run_start
+                    .checked_add(u64::from(chunk[i].0.len))
+                    .context("pack offset overflow")?;
+                let mut j = i + 1;
+                while j < chunk.len() && chunk[j].0.pack == pack {
+                    let next_off = chunk[j].0.offset;
+                    let next_end = next_off
+                        .checked_add(u64::from(chunk[j].0.len))
+                        .context("pack offset overflow")?;
+                    let merged_end = run_end.max(next_end);
+                    if next_off > run_end.saturating_add(COALESCE_MAX_GAP)
+                        || (merged_end - run_start) as usize > COALESCE_MAX_BYTES
+                    {
+                        break;
+                    }
+                    run_end = merged_end;
+                    j += 1;
+                }
+
+                let span = (run_end - run_start) as usize;
+                io_buf.resize(span, 0);
+                let file = &pack_files[&pack];
+                file.read_exact_at(&mut io_buf, run_start)?;
+
+                let mut prev: Option<(u64, u32)> = None;
+                let mut prev_out_idx: usize = 0;
+                for idx in i..j {
+                    let (loc, hash, _) = &chunk[idx];
+                    let loc = *loc;
+                    let hash = *hash;
+                    if prev == Some((loc.offset, loc.len)) {
+                        // Copy directly from the already-verified sibling buffer.
+                        let (left, right) = chunk.split_at_mut(idx);
+                        right[0].2.copy_from_slice(left[prev_out_idx].2);
+                        continue;
+                    }
+                    let rel = (loc.offset - run_start) as usize;
+                    let compressed = &io_buf[rel..rel + loc.len as usize];
+                    let out = &mut *chunk[idx].2;
+                    let n = decompressor
+                        .decompress_to_buffer(compressed, out)
+                        .with_context(|| {
+                            format!(
+                                "page {} in the store is damaged: compressed frame could not be decoded",
+                                hex(hash)
+                            )
+                        })?;
+                    if n != out.len() {
+                        bail!("page {} is {n} bytes, expected {}", hex(hash), out.len());
+                    }
+                    if Self::hash(out) != *hash {
+                        bail!(
+                            "page {} in the store is damaged: its bytes are another page's",
+                            hex(hash)
+                        );
+                    }
+                    prev = Some((loc.offset, loc.len));
+                    prev_out_idx = idx;
+                }
+                i = j;
+            }
+            Ok(())
+        };
+
+        if threads == 1 {
+            decode_chunk(&mut jobs)
+        } else {
+            let share = jobs.len().div_ceil(threads).max(1);
+            at_once(jobs.chunks_mut(share), decode_chunk)
+        }
     }
 
     /// Every published batch is durable already. Synchronize the directory

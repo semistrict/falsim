@@ -540,6 +540,9 @@ impl Pages for StoreRefPages<'_> {
     fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
         self.0.get(hash, out)
     }
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        self.0.get_many(requests)
+    }
     fn store_path(&self) -> Option<&Path> {
         Some(self.0.path())
     }
@@ -554,8 +557,25 @@ impl Pages for StoreMutPages<'_> {
     fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
         self.0.get(hash, out)
     }
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        self.0.get_many(requests)
+    }
     fn store_path(&self) -> Option<&Path> {
         Some(self.0.path())
+    }
+}
+
+struct HashOnlyPages;
+
+impl Pages for HashOnlyPages {
+    fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+        Ok(falsim_store::Store::hash_all(pages))
+    }
+    fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
+        bail!("hash-only worker pages cannot read pages")
+    }
+    fn hash_only(&self) -> bool {
+        true
     }
 }
 
@@ -1064,6 +1084,9 @@ enum WorkerReq {
         parent: Option<u64>,
         store_path: PathBuf,
     },
+    KeyframeHashOnly {
+        parent: Option<u64>,
+    },
     PrepareKeyframe {
         parent: Option<u64>,
     },
@@ -1140,6 +1163,13 @@ enum WorkerReq {
     RamHash,
     #[cfg(not(target_os = "macos"))]
     TakeMachine,
+    #[cfg(not(target_os = "macos"))]
+    RestoreTaken {
+        machine: Box<Machine>,
+        disk_checkpoints: BTreeMap<u64, DiskCheckpoint>,
+        active_tpl: Option<ActiveTemplateMeta>,
+        vm_gen: u64,
+    },
     #[cfg(not(target_os = "macos"))]
     PrewarmRestartTemplate {
         template_config: Box<Config>,
@@ -2213,10 +2243,21 @@ fn worker_loop(
                             store_cache.open(&store_path).and_then(|store| {
                                 let mut sp = StoreMutPages(store);
                                 let kf = m.stage_keyframe(&mut sp, parent)?;
-                                sp.0.sync()?;
                                 Ok(Some(kf))
                             })
                         })
+                    }
+                    None => Ok(None),
+                };
+                WorkerResp::Keyframe(Box::new(res))
+            }
+            WorkerReq::KeyframeHashOnly { parent } => {
+                let res = match machine.as_mut() {
+                    Some(m) => {
+                        let mut hp = HashOnlyPages;
+                        m.enable_dirty_log()
+                            .and_then(|()| m.stage_keyframe(&mut hp, parent))
+                            .map(Some)
                     }
                     None => Ok(None),
                 };
@@ -2683,6 +2724,30 @@ fn worker_loop(
                 });
                 WorkerResp::Machine(taken)
             }
+            WorkerReq::RestoreTaken {
+                machine: m,
+                disk_checkpoints: cps,
+                active_tpl,
+                vm_gen,
+            } => {
+                if let Ok(mut g) = shared_intr.lock() {
+                    g.set_interrupter(Some(m.interrupter()));
+                }
+                disk_checkpoints = cps;
+                current_vm_gen = vm_gen;
+                if let Some(meta) = active_tpl {
+                    restart_template = RestartTemplate::Ready {
+                        cp: meta.cp,
+                        template_now: meta.template_now,
+                        disk_cap: meta.disk_cap,
+                        sched_fuzz_ppm: meta.sched_fuzz_ppm,
+                        parked: None,
+                        active_vm_gen: Some(vm_gen),
+                    };
+                }
+                machine = Some(*m);
+                WorkerResp::Unit
+            }
             WorkerReq::Crash => {
                 let res = (|| -> Result<(u64, Option<crate::disk::PowerLossOutcome>)> {
                     let power_loss = if let Some(d) = &disk {
@@ -2939,6 +3004,9 @@ mod proc_worker {
         KeyframeDirect {
             parent: Option<u64>,
             store_path: PathBuf,
+        },
+        KeyframeHashOnly {
+            parent: Option<u64>,
         },
         PrepareKeyframe {
             parent: Option<u64>,
@@ -3387,6 +3455,7 @@ mod proc_worker {
                 WorkerReq::KeyframeDirect { parent, store_path } => {
                     WireReq::KeyframeDirect { parent, store_path }
                 }
+                WorkerReq::KeyframeHashOnly { parent } => WireReq::KeyframeHashOnly { parent },
                 WorkerReq::PrepareKeyframe { parent } => WireReq::PrepareKeyframe { parent },
                 WorkerReq::CommitPreparedKeyframe(p) => WireReq::CommitPreparedKeyframe(p),
                 WorkerReq::SnapshotNonDestructive => WireReq::SnapshotNonDestructive,
@@ -4000,10 +4069,21 @@ mod proc_worker {
                             store_cache.open(&store_path).and_then(|store| {
                                 let mut sp = StoreMutPages(store);
                                 let kf = m.stage_keyframe(&mut sp, parent)?;
-                                sp.0.sync()?;
                                 Ok(Some(IpcKeyframe::pack(kf)))
                             })
                         }),
+                        None => Ok(None),
+                    };
+                    WireResp::Keyframe(Box::new(res.map_err(|e| format!("{e:#}"))))
+                }
+                WireReq::KeyframeHashOnly { parent } => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => {
+                            let mut hp = HashOnlyPages;
+                            m.enable_dirty_log()
+                                .and_then(|()| m.stage_keyframe(&mut hp, parent))
+                                .map(|kf| Some(IpcKeyframe::pack(kf)))
+                        }
                         None => Ok(None),
                     };
                     WireResp::Keyframe(Box::new(res.map_err(|e| format!("{e:#}"))))
@@ -7539,6 +7619,9 @@ pub struct Cluster {
     /// Set when a catastrophic mid-commit error leaves sibling VMs potentially
     /// desynchronized; every subsequent mutating/execution operation fails closed.
     poisoned: Option<String>,
+    /// Persistent watchdog thread lazily initialized on the first deadline-bounded
+    /// `Cluster::run()` call and reused across slices to avoid per-slice thread spawns.
+    watchdog: Option<Arc<crate::watchdog::ReusableWatchdog>>,
 }
 
 /// An invalid guest request can be answered without failing the worker.
@@ -8166,6 +8249,7 @@ impl Cluster {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
+            watchdog: None,
         };
         cluster.push_buggify()?;
         cluster.push_edge_pause_ppm()?;
@@ -8375,6 +8459,7 @@ impl Cluster {
                 checkpoints: BTreeMap::new(),
                 next_checkpoint_id: 0,
                 poisoned: None,
+                watchdog: None,
             };
             return Ok(cluster);
         }
@@ -8415,7 +8500,11 @@ impl Cluster {
             Ok(Some(m))
         };
 
-        let machines: Vec<Option<Machine>> = if parallel_workers {
+        let restore_parallel = parallel_workers
+            || (cfg!(not(target_os = "macos"))
+                && config.nodes.len() > 1
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1));
+        let machines: Vec<Option<Machine>> = if restore_parallel {
             std::thread::scope(|s| {
                 let handles: Vec<_> = (0..config.nodes.len())
                     .map(|idx| s.spawn(move || restore_one(idx)))
@@ -8546,6 +8635,7 @@ impl Cluster {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
+            watchdog: None,
         };
         Ok(cluster)
     }
@@ -11452,6 +11542,245 @@ impl Cluster {
         Ok(stats)
     }
 
+    /// Transitions a parallel Linux cluster back to inline sequential execution
+    /// (`NodeBackend::Local`) using stage-then-commit handoff: all workers are
+    /// preflighted and transferred into a staged buffer (with rollback on any
+    /// worker error) before mutating live node state or dropping worker threads.
+    /// No-op on macOS or when any node is crashed, rebooted, or checkpointed.
+    pub fn into_sequential(&mut self) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        #[cfg(target_os = "macos")]
+        {
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !self.config.parallel
+                || !self.checkpoints.is_empty()
+                || self
+                    .nodes
+                    .iter()
+                    .any(|n| n.meta.is_none() || n.boot_count > 1)
+            {
+                return Ok(());
+            }
+            let worker_indices: Vec<usize> = self
+                .nodes
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, n)| matches!(n.backend, NodeBackend::Worker(_)).then_some(idx))
+                .collect();
+            if worker_indices.is_empty() {
+                self.config.parallel = false;
+                return Ok(());
+            }
+
+            // Phase 1: preflight dirty-log promotion on every worker before
+            // taking any machine so a promotion error rolls back any newly
+            // promoted siblings and leaves every worker live in parallel mode.
+            let mut promoted_workers: Vec<usize> = Vec::new();
+            if self.dirty_log == DirtyLog::On {
+                let mut sent = Vec::with_capacity(worker_indices.len());
+                let mut first_err: Option<anyhow::Error> = None;
+                let mut must_poison = false;
+                for &idx in &worker_indices {
+                    if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                        match w.send(WorkerReq::EnableDirtyLog) {
+                            Ok(()) => sent.push(idx),
+                            Err(e) => {
+                                must_poison = true;
+                                if first_err.is_none() {
+                                    first_err = Some(e);
+                                }
+                                break;
+                            }
+                        }
+                    }
+                }
+                for idx in sent {
+                    if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                        let res = match w.recv() {
+                            Ok(WorkerResp::ResultBool(Ok(promoted))) => {
+                                if promoted {
+                                    promoted_workers.push(idx);
+                                }
+                                Ok(())
+                            }
+                            Ok(WorkerResp::ResultBool(Err(e))) => Err(e).with_context(|| {
+                                format!(
+                                    "enabling dirty logging on node {} before sequential handoff",
+                                    self.nodes[idx].cfg.name
+                                )
+                            }),
+                            Ok(_) => {
+                                must_poison = true;
+                                Err(anyhow!(
+                                    "unexpected response to EnableDirtyLog from node {}",
+                                    self.nodes[idx].cfg.name
+                                ))
+                            }
+                            Err(e) => {
+                                must_poison = true;
+                                Err(e)
+                            }
+                        };
+                        if let Err(e) = res {
+                            if format!("{e:#}")
+                                .contains(crate::checkpoint::DIRTY_LOG_ROLLBACK_FAILED_MARKER)
+                            {
+                                must_poison = true;
+                            }
+                            if first_err.is_none() {
+                                first_err = Some(e);
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = first_err {
+                    for &idx in promoted_workers.iter().rev() {
+                        if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                            let rb = w.send(WorkerReq::DisableDirtyLog).and_then(|()| {
+                                match w.recv()? {
+                                    WorkerResp::ResultUnit(r) => r,
+                                    _ => Err(anyhow!(
+                                        "unexpected response to DisableDirtyLog from node {}",
+                                        self.nodes[idx].cfg.name
+                                    )),
+                                }
+                            });
+                            if rb.is_err() {
+                                must_poison = true;
+                            }
+                        }
+                    }
+                    if must_poison {
+                        let msg = format!(
+                            "cluster node poisoned during sequential handoff dirty-log promotion: {err:#}"
+                        );
+                        self.poisoned = Some(msg.clone());
+                        return Err(err.context(msg));
+                    }
+                    return Err(err);
+                }
+            }
+
+            // Phase 2: stage every machine transfer without mutating live node
+            // fields or dropping any worker. A failure on any live worker
+            // contradicts live metadata or indicates a broken worker channel,
+            // so roll back already-taken workers and newly promoted dirty logs
+            // and poison the cluster fail-closed.
+            type StagedSequentialNode = (
+                usize,
+                Machine,
+                BTreeMap<u64, DiskCheckpoint>,
+                Option<ActiveTemplateMeta>,
+            );
+            let mut staged: Vec<StagedSequentialNode> = Vec::with_capacity(worker_indices.len());
+            let mut take_err: Option<anyhow::Error> = None;
+            for &idx in &worker_indices {
+                let res = if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                    w.send(WorkerReq::TakeMachine).and_then(|()| match w.recv()? {
+                        WorkerResp::Machine(Some(boxed)) => Ok(*boxed),
+                        WorkerResp::Machine(None) => Err(anyhow!(
+                            "node {} is crashed during sequential handoff",
+                            self.nodes[idx].cfg.name
+                        )),
+                        _ => Err(anyhow!(
+                            "unexpected response to TakeMachine from node {}",
+                            self.nodes[idx].cfg.name
+                        )),
+                    })
+                } else {
+                    continue;
+                };
+                match res {
+                    Ok((m, cps, active_tpl)) => staged.push((idx, m, cps, active_tpl)),
+                    Err(e) => {
+                        take_err = Some(e);
+                        break;
+                    }
+                }
+            }
+            if let Some(err) = take_err {
+                let mut rb_err: Option<anyhow::Error> = None;
+                for (idx, m, cps, active_tpl) in staged.into_iter().rev() {
+                    let vm_gen = self.nodes[idx].vm_gen;
+                    if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                        let rb = w
+                            .send(WorkerReq::RestoreTaken {
+                                machine: Box::new(m),
+                                disk_checkpoints: cps,
+                                active_tpl,
+                                vm_gen,
+                            })
+                            .and_then(|()| match w.recv()? {
+                                WorkerResp::Unit => Ok(()),
+                                _ => Err(anyhow!(
+                                    "unexpected response to RestoreTaken from node {}",
+                                    self.nodes[idx].cfg.name
+                                )),
+                            });
+                        if let Err(e) = rb
+                            && rb_err.is_none()
+                        {
+                            rb_err = Some(e);
+                        }
+                    }
+                }
+                for &idx in promoted_workers.iter().rev() {
+                    if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
+                        let rb = w.send(WorkerReq::DisableDirtyLog).and_then(|()| {
+                            match w.recv()? {
+                                WorkerResp::ResultUnit(r) => r,
+                                _ => Err(anyhow!(
+                                    "unexpected response to DisableDirtyLog from node {}",
+                                    self.nodes[idx].cfg.name
+                                )),
+                            }
+                        });
+                        if let Err(e) = rb
+                            && rb_err.is_none()
+                        {
+                            rb_err = Some(e);
+                        }
+                    }
+                }
+                let msg = match rb_err {
+                    Some(rb) => format!(
+                        "sequential handoff failed and rollback failed ({err:#}): {rb:#}"
+                    ),
+                    None => format!(
+                        "sequential handoff failed on live worker and poisoned cluster: {err:#}"
+                    ),
+                };
+                self.poisoned = Some(msg.clone());
+                return Err(err.context(msg));
+            }
+
+            // Phase 3: infallible commit across all staged nodes.
+            for (idx, m, cps, active_tpl) in staged {
+                let node = &mut self.nodes[idx];
+                node.disk = m.disk();
+                node.disk_checkpoints = cps;
+                if let Some(meta) = active_tpl {
+                    node.restart_template = RestartTemplate::Ready {
+                        cp: meta.cp,
+                        template_now: meta.template_now,
+                        disk_cap: meta.disk_cap,
+                        sched_fuzz_ppm: meta.sched_fuzz_ppm,
+                        parked: None,
+                        active_vm_gen: Some(node.vm_gen),
+                    };
+                }
+                node.meta = Some(NodeMeta::from_machine(&m));
+                // Drops the previous `NodeWorker`, sending `Shutdown` and joining its thread.
+                node.backend = NodeBackend::Local(Some(Box::new(m)));
+            }
+            self.config.parallel = false;
+            Ok(())
+        }
+    }
+
     /// Captures a synchronized keyframe of the entire cluster (every live node
     /// and the virtual switch). In parallel mode, workers capture dirty pages
     /// and VM state concurrently; when `pages` is backed by a `falsim-store`
@@ -11490,7 +11819,7 @@ impl Cluster {
         // Dispatch workers first so they execute in parallel with any local
         // nodes, and drain EVERY dispatched worker reply unconditionally on
         // error so worker IPC channels stay synchronized (#1164).
-        let direct_store = store_path.is_some();
+        let direct_kf = store_path.is_some() || pages.hash_only();
         for (idx, node) in self.nodes.iter().enumerate() {
             if let NodeBackend::Worker(w) = &node.backend {
                 let np = node_parents.get(idx).copied().flatten();
@@ -11499,6 +11828,7 @@ impl Cluster {
                         parent: np,
                         store_path: path.clone(),
                     },
+                    None if pages.hash_only() => WorkerReq::KeyframeHashOnly { parent: np },
                     None => WorkerReq::PrepareKeyframe { parent: np },
                 };
                 match w.send(req) {
@@ -11543,7 +11873,7 @@ impl Cluster {
         }
         for idx in worker_indices {
             if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                let reply_res: Result<()> = if direct_store {
+                let reply_res: Result<()> = if direct_kf {
                     match w.recv() {
                         Err(e) => Err(e),
                         Ok(WorkerResp::Keyframe(res)) => match *res {
@@ -13117,18 +13447,18 @@ impl Cluster {
         let mut net_events = Vec::new();
         let n = self.nodes.len();
 
-        // Start a single watchdog thread for the entire `Cluster::run()` call
-        // instead of spawning and joining a new OS thread on every local node
-        // slice (#100k+ thread spawns/branch in `explore`).
+        // Reuse one persistent watchdog thread per `Cluster` across all
+        // `Cluster::run()` calls instead of spawning and joining a new OS
+        // thread on every sampled slice.
         struct RunWatchdogGuard {
-            watchdog: Option<crate::watchdog::Watchdog>,
+            watchdog: Arc<crate::watchdog::ReusableWatchdog>,
             interrupters: Arc<Mutex<Vec<Interrupter>>>,
             expired: Arc<std::sync::atomic::AtomicBool>,
             vm_gens: Vec<u64>,
         }
         impl Drop for RunWatchdogGuard {
             fn drop(&mut self) {
-                drop(self.watchdog.take());
+                self.watchdog.disarm();
                 if let Ok(list) = self.interrupters.lock() {
                     for intr in list.iter() {
                         intr.clear();
@@ -13148,13 +13478,13 @@ impl Cluster {
         let mut run_watchdog = limit.clone().map(|d| {
             let vm_gens: Vec<u64> = self.nodes.iter().map(|node| node.vm_gen).collect();
             let interrupters = Arc::new(Mutex::new(collect_local_interrupters(&self.nodes)));
-            let watchdog = crate::watchdog::Watchdog::start_with_interrupters(
-                d,
-                interrupters.clone(),
+            let watchdog = Arc::clone(
+                self.watchdog
+                    .get_or_insert_with(|| Arc::new(crate::watchdog::ReusableWatchdog::new())),
             );
-            let expired = watchdog.expired();
+            let expired = watchdog.arm(d, interrupters.clone());
             RunWatchdogGuard {
-                watchdog: Some(watchdog),
+                watchdog,
                 interrupters,
                 expired,
                 vm_gens,
@@ -14918,6 +15248,7 @@ mod tests {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
+            watchdog: None,
         }
     }
 
@@ -15270,6 +15601,7 @@ mod tests {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
+            watchdog: None,
         }
     }
 
@@ -17265,5 +17597,129 @@ mod tests {
         assert_eq!(cluster.nodes[0].boot_count, 3);
         assert_eq!(cluster.nodes[0].incarnation, 1);
         assert_eq!(cluster.nodes[0].step_base, 77);
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn into_sequential_preserves_parallel_workers_on_dirty_log_promotion_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let n0_taken = Arc::new(AtomicBool::new(false));
+        let n0_taken_c = Arc::clone(&n0_taken);
+        let n0_rolled_back = Arc::new(AtomicBool::new(false));
+        let n0_rolled_back_c = Arc::clone(&n0_rolled_back);
+        let w0 = NodeWorker::mock_for_test("n0", move |req| match req {
+            WorkerReq::EnableDirtyLog => Some(WorkerResp::ResultBool(Ok(true))),
+            WorkerReq::DisableDirtyLog => {
+                n0_rolled_back_c.store(true, Ordering::SeqCst);
+                Some(WorkerResp::ResultUnit(Ok(())))
+            }
+            WorkerReq::TakeMachine => {
+                n0_taken_c.store(true, Ordering::SeqCst);
+                Some(WorkerResp::Machine(None))
+            }
+            WorkerReq::RamHash => Some(WorkerResp::RamHash(Some([7u8; 32]))),
+            _ => Some(WorkerResp::Unit),
+        });
+        let w1 = NodeWorker::mock_for_test("n1", |req| match req {
+            WorkerReq::EnableDirtyLog => {
+                Some(WorkerResp::ResultBool(Err(anyhow!("injected n1 promotion error"))))
+            }
+            _ => Some(WorkerResp::Unit),
+        });
+
+        let live_meta = || NodeMeta {
+            step: 0,
+            now: 0,
+            is_idle: false,
+            net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: false,
+        };
+        let mut n0 = dummy_live_node(0, "n0", NodeBackend::Worker(w0));
+        n0.meta = Some(live_meta());
+        let mut n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        n1.meta = Some(live_meta());
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+        cluster.config.parallel = true;
+        cluster.dirty_log = DirtyLog::On;
+
+        let err = cluster
+            .into_sequential()
+            .expect_err("n1 dirty-log promotion error must abort handoff");
+        assert!(format!("{err:#}").contains("injected n1 promotion error"));
+        assert!(
+            n0_rolled_back.load(Ordering::SeqCst),
+            "n0 must roll back EnableDirtyLog via DisableDirtyLog when n1 fails"
+        );
+        assert!(
+            !n0_taken.load(Ordering::SeqCst),
+            "n0 must not receive TakeMachine when n1 preflight fails"
+        );
+        assert!(cluster.config.parallel);
+        assert!(cluster.poisoned.is_none());
+        assert!(matches!(cluster.nodes[0].backend, NodeBackend::Worker(_)));
+        assert!(matches!(cluster.nodes[1].backend, NodeBackend::Worker(_)));
+        assert!(cluster.nodes[0].meta.is_some());
+        // Verify n0 remains usable in parallel worker mode after rejection.
+        if let NodeBackend::Worker(w) = &cluster.nodes[0].backend {
+            w.send(WorkerReq::RamHash).unwrap();
+            assert!(matches!(w.recv().unwrap(), WorkerResp::RamHash(Some(_))));
+        }
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn into_sequential_poisons_cluster_on_take_machine_failure() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let n0_disabled = Arc::new(AtomicBool::new(false));
+        let n0_disabled_c = Arc::clone(&n0_disabled);
+        let w0 = NodeWorker::mock_for_test("n0", move |req| match req {
+            WorkerReq::EnableDirtyLog => Some(WorkerResp::ResultBool(Ok(true))),
+            WorkerReq::TakeMachine => Some(WorkerResp::Machine(None)),
+            WorkerReq::DisableDirtyLog => {
+                n0_disabled_c.store(true, Ordering::SeqCst);
+                Some(WorkerResp::ResultUnit(Ok(())))
+            }
+            _ => Some(WorkerResp::Unit),
+        });
+        let w1 = NodeWorker::mock_for_test("n1", |req| match req {
+            WorkerReq::EnableDirtyLog => Some(WorkerResp::ResultBool(Ok(false))),
+            _ => Some(WorkerResp::Unit),
+        });
+
+        let live_meta = || NodeMeta {
+            step: 0,
+            now: 0,
+            is_idle: false,
+            net_rx_pending: false,
+            net_rx_ready: false,
+            net_accepts_tso4: false,
+            timer_deadline: None,
+            stopped: None,
+            can_restore_in_place: false,
+        };
+        let mut n0 = dummy_live_node(0, "n0", NodeBackend::Worker(w0));
+        n0.meta = Some(live_meta());
+        let mut n1 = dummy_live_node(1, "n1", NodeBackend::Worker(w1));
+        n1.meta = Some(live_meta());
+        let mut cluster = dummy_two_node_cluster(n0, n1);
+        cluster.config.parallel = true;
+        cluster.dirty_log = DirtyLog::On;
+
+        let err = cluster
+            .into_sequential()
+            .expect_err("TakeMachine failure on a live worker must fail closed");
+        assert!(format!("{err:#}").contains("poisoned"));
+        assert!(cluster.poisoned.is_some());
+        assert!(
+            n0_disabled.load(Ordering::SeqCst),
+            "promoted worker must roll back dirty log on TakeMachine failure"
+        );
+        assert!(cluster.ensure_not_poisoned().is_err());
     }
 }

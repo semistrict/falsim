@@ -7,7 +7,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -176,6 +176,146 @@ impl Drop for Watchdog {
     }
 }
 
+struct ArmedJob {
+    target: Target,
+    deadline: Deadline,
+    expired: Arc<AtomicBool>,
+    interrupters: Arc<Mutex<Vec<crate::Interrupter>>>,
+}
+
+struct ReusableState {
+    job: Option<ArmedJob>,
+    shutdown: bool,
+}
+
+/// Persistent watchdog thread reused across repeated [`crate::cluster::Cluster::run`]
+/// calls so sampled exploration loops do not spawn and join hundreds of OS
+/// threads per run.
+pub(crate) struct ReusableWatchdog {
+    shared: Arc<(Mutex<ReusableState>, Condvar)>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl ReusableWatchdog {
+    pub(crate) fn new() -> Self {
+        install_signal_handler();
+        let shared = Arc::new((
+            Mutex::new(ReusableState {
+                job: None,
+                shutdown: false,
+            }),
+            Condvar::new(),
+        ));
+        let worker_shared = Arc::clone(&shared);
+        let thread = std::thread::Builder::new()
+            .name("falsim-watchdog".into())
+            .spawn(move || Self::worker_loop(&worker_shared))
+            .expect("spawning reusable watchdog thread");
+        Self {
+            shared,
+            thread: Some(thread),
+        }
+    }
+
+    fn worker_loop(shared: &(Mutex<ReusableState>, Condvar)) {
+        let (lock, cvar) = shared;
+        let mut state = lock.lock().expect("reusable watchdog lock poisoned");
+        loop {
+            while state.job.is_none() && !state.shutdown {
+                state = cvar.wait(state).expect("reusable watchdog wait poisoned");
+            }
+            if state.shutdown {
+                return;
+            }
+            let wait = match state.job.as_ref().and_then(|j| j.deadline.when()) {
+                Some(at) => {
+                    let now = Instant::now();
+                    if at <= now {
+                        Duration::ZERO
+                    } else {
+                        at - now
+                    }
+                }
+                None => UNSET_POLL,
+            };
+            if !wait.is_zero() {
+                let (guard, _) = cvar
+                    .wait_timeout(state, wait)
+                    .expect("reusable watchdog wait_timeout poisoned");
+                state = guard;
+                continue;
+            }
+            let Some(job) = state.job.as_ref() else {
+                continue;
+            };
+            // Re-check deadline after waking in case the job was replaced.
+            if job.deadline.when().is_none_or(|at| at > Instant::now()) {
+                continue;
+            }
+            // Hold `state` across the non-blocking signal delivery so `disarm()`
+            // is guaranteed to never observe a signal after returning.
+            job.expired.store(true, Ordering::Release);
+            if let Ok(list) = job.interrupters.lock() {
+                for intr in list.iter() {
+                    intr.interrupt();
+                }
+            }
+            job.target.signal();
+            let (guard, _) = cvar
+                .wait_timeout(state, RESIGNAL)
+                .expect("reusable watchdog resignal wait poisoned");
+            state = guard;
+        }
+    }
+
+    /// Arms the watchdog for the calling thread until `deadline`, returning a
+    /// flag that transitions to `true` once the deadline expires. Call
+    /// [`Self::disarm`] before the calling thread exits or drops the guard.
+    pub(crate) fn arm(
+        &self,
+        deadline: Deadline,
+        interrupters: Arc<Mutex<Vec<crate::Interrupter>>>,
+    ) -> Arc<AtomicBool> {
+        let expired = Arc::new(AtomicBool::new(false));
+        // SAFETY: pthread_self has no preconditions; the caller disarms before
+        // returning from the guarded scope.
+        let target = Target(unsafe { libc::pthread_self() });
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().expect("reusable watchdog lock poisoned");
+        state.job = Some(ArmedJob {
+            target,
+            deadline,
+            expired: Arc::clone(&expired),
+            interrupters,
+        });
+        cvar.notify_one();
+        expired
+    }
+
+    /// Disarms the currently active deadline synchronously; no further signals
+    /// can be delivered after this returns.
+    pub(crate) fn disarm(&self) {
+        let (lock, cvar) = &*self.shared;
+        let mut state = lock.lock().expect("reusable watchdog lock poisoned");
+        state.job = None;
+        cvar.notify_one();
+    }
+}
+
+impl Drop for ReusableWatchdog {
+    fn drop(&mut self) {
+        let (lock, cvar) = &*self.shared;
+        if let Ok(mut state) = lock.lock() {
+            state.job = None;
+            state.shutdown = true;
+            cvar.notify_one();
+        }
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // A thread blocked in pause(), as the vCPU thread is in KVM_RUN, sees
@@ -234,5 +374,36 @@ mod tests {
         let woke = blocked.join().unwrap();
         assert!(woke >= from + LIMIT);
         assert!(woke < from + LIMIT + Duration::from_secs(60));
+    }
+
+    #[test]
+    fn reusable_watchdog_arms_disarms_and_fires_across_cycles() {
+        let wd = Arc::new(ReusableWatchdog::new());
+        let empty = Arc::new(Mutex::new(Vec::new()));
+
+        // Cycle 1: arm with a future deadline and disarm early; must not fire.
+        let expired1 = wd.arm(
+            Deadline::At(Instant::now() + Duration::from_secs(5)),
+            empty.clone(),
+        );
+        assert!(!expired1.load(Ordering::Acquire));
+        wd.disarm();
+        assert!(!expired1.load(Ordering::Acquire));
+
+        // Cycle 2: arm on another thread with a short deadline; must wake it.
+        let wd2 = wd.clone();
+        let blocked = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_millis(80);
+            let expired = wd2.arm(Deadline::At(deadline), empty);
+            while !expired.load(Ordering::Acquire) {
+                // SAFETY: pause has no preconditions; the watchdog signal wakes it.
+                unsafe { libc::pause() };
+            }
+            wd2.disarm();
+            (deadline, Instant::now())
+        });
+        let (deadline, woke) = blocked.join().unwrap();
+        assert!(woke >= deadline);
+        assert!(woke < deadline + Duration::from_secs(30));
     }
 }

@@ -1246,6 +1246,12 @@ enum ExploreReq {
         /// sibling workers and future exploration runs.
         #[serde(default)]
         save_warm_root: Option<(PathBuf, String)>,
+        /// Optional host CPU to pin this worker thread to after warm boot or
+        /// warm-root restore finishes, so startup compression and
+        /// decompression can use all available CPUs while steady-state branch
+        /// execution keeps per-worker core locality.
+        #[serde(default)]
+        pin_cpu: Option<usize>,
     },
     /// Rewinds to the root and runs `steps`, each a branch (JSON) applied at
     /// its virtual time, reading coverage every `sample_ns`.
@@ -3072,7 +3078,10 @@ struct WarmCluster {
     parked: Vec<alternatives::Parked>,
     unfinished: alternatives::Observed,
     cluster: Cluster,
-    root: ClusterCheckpointId,
+    root: Option<ClusterCheckpointId>,
+    /// True before the first branch mutates `self.cluster`, allowing the first
+    /// run to start directly at the root state without a redundant rewind.
+    at_root: bool,
     root_ns: u64,
     /// Monotonic VM generation per node at `self.root` so `keep_fork` skips
     /// fork-checkpoint caching whenever any node has rebooted since the root.
@@ -3501,12 +3510,23 @@ impl WarmCluster {
                         self.forks.rewind_hit(i, |cp| cluster.rewind(cp))?;
                     (stats, observer, sampler, resume_idx)
                 }
-                None => (
-                    self.cluster.rewind(self.root)?,
-                    self.root_observer.clone_for_branch(),
-                    Sampler::new(self.edge_buckets, self.edge_node_mask.clone()),
-                    0,
-                ),
+                None => {
+                    let stats = if self.at_root {
+                        self.at_root = false;
+                        falsim_vmm::cluster::RewindStats::default()
+                    } else {
+                        let root = self
+                            .root
+                            .context("cannot rewind one-shot WarmCluster without a root checkpoint")?;
+                        self.cluster.rewind(root)?
+                    };
+                    (
+                        stats,
+                        self.root_observer.clone_for_branch(),
+                        Sampler::new(self.edge_buckets, self.edge_node_mask.clone()),
+                        0,
+                    )
+                }
             }
         };
         // Rewind off the old leaf before releasing it. Keep the handle until
@@ -3640,7 +3660,8 @@ impl WarmCluster {
                     break;
                 }
             }
-            if capture_trace_from_ns.is_none()
+            if self.root.is_some()
+                && capture_trace_from_ns.is_none()
                 && step_idx >= 1
                 && trial.observed.reusable_prefix()
                 && observer.audits.calls.is_empty()
@@ -4170,20 +4191,8 @@ fn prepare_warm_root_cache_key(
 }
 
 fn hash_file_once(path: &Path) -> Result<[u8; 32]> {
-    let mut file = std::fs::File::open(path)
-        .with_context(|| format!("opening {} for warm-root digest check", path.display()))?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buf = [0u8; 64 * 1024];
-    loop {
-        let n = file
-            .read(&mut buf)
-            .with_context(|| format!("reading {} for warm-root digest check", path.display()))?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-    }
-    Ok(*hasher.finalize().as_bytes())
+    crate::image::hash_file_bytes(path)
+        .with_context(|| format!("hashing {} for warm-root digest check", path.display()))
 }
 
 fn hash_file_cached(
@@ -4447,6 +4456,18 @@ impl falsim_vmm::snapshot::Pages for TrackingReadPages<'_> {
         }
     }
 
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        match self.store.get_many(requests) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if !is_transient_host_io_error(&e) {
+                    self.store_failed.store(true, Ordering::Relaxed);
+                }
+                Err(e)
+            }
+        }
+    }
+
     fn store_path(&self) -> Option<&Path> {
         Some(self.store.path())
     }
@@ -4457,11 +4478,31 @@ impl falsim_vmm::snapshot::Pages for TrackingReadPages<'_> {
 /// distinguishing cache integrity failures from host/hypervisor runtime errors
 /// (#3023, #3035, #3037).
 fn load_warm_root(
+    config: ClusterConfig,
+    entry_dir: &Path,
+    expected_key: &str,
+    edge_buckets: EdgeBuckets,
+    edge_node_mask: Vec<bool>,
+) -> std::result::Result<(WarmCluster, u64), WarmRootLoadError> {
+    load_warm_root_with_mode(
+        config,
+        entry_dir,
+        expected_key,
+        edge_buckets,
+        edge_node_mask,
+        DirtyLog::On,
+        true,
+    )
+}
+
+fn load_warm_root_with_mode(
     mut config: ClusterConfig,
     entry_dir: &Path,
     expected_key: &str,
     edge_buckets: EdgeBuckets,
     edge_node_mask: Vec<bool>,
+    dirty_log: DirtyLog,
+    take_root_checkpoint: bool,
 ) -> std::result::Result<(WarmCluster, u64), WarmRootLoadError> {
     let boot_started = Instant::now();
     let stop_when = config.stop_when;
@@ -4543,16 +4584,18 @@ fn load_warm_root(
     let store = falsim_store::Store::open(&cluster_chunks_dir(entry_dir))
         .context("opening warm-root page store")
         .map_err(classify_cache_io_err)?;
-    for nk in &kf.nodes {
-        if let Some(k) = nk.keyframe.as_ref() {
-            for (_, hash) in &k.pages {
-                if *hash != falsim_vmm::snapshot::ZERO_PAGE && !store.contains(hash) {
-                    return Err(WarmRootLoadError::Corrupt(anyhow!(
-                        "warm-root page store missing keyframe page"
-                    )));
-                }
-            }
-        }
+    let all_present = store
+        .contains_all(
+            kf.nodes
+                .iter()
+                .filter_map(|nk| nk.keyframe.as_ref())
+                .flat_map(|k| k.pages.iter().map(|(_, hash)| hash)),
+        )
+        .map_err(classify_cache_io_err)?;
+    if !all_present {
+        return Err(WarmRootLoadError::Corrupt(anyhow!(
+            "warm-root page store missing keyframe page"
+        )));
     }
 
     let store_failed = AtomicBool::new(false);
@@ -4560,7 +4603,7 @@ fn load_warm_root(
         store: &store,
         store_failed: &store_failed,
     };
-    let mut cluster = match Cluster::restore(config, &[kf], &pages, &[], DirtyLog::On)
+    let mut cluster = match Cluster::restore(config, &[kf], &pages, &[], dirty_log)
         .context("restoring cluster from warm-root snapshot")
     {
         Ok(c) => c,
@@ -4579,7 +4622,11 @@ fn load_warm_root(
     drop(store);
 
     cluster.enable_switch_coverage();
-    let root = cluster.checkpoint().map_err(WarmRootLoadError::Runtime)?;
+    let root = if take_root_checkpoint {
+        Some(cluster.checkpoint().map_err(WarmRootLoadError::Runtime)?)
+    } else {
+        None
+    };
     let root_ns = cluster.cluster_ns();
     if root_ns != meta.root_ns {
         return Err(WarmRootLoadError::Corrupt(anyhow!(
@@ -4621,6 +4668,7 @@ fn load_warm_root(
         WarmCluster {
             cluster,
             root,
+            at_root: true,
             root_ns,
             root_vm_gens,
             root_observer,
@@ -4657,7 +4705,7 @@ impl WarmCluster {
         reason = "warm boot accepts cluster config, signal, coverage mask, warm cache, and LTL properties"
     )]
     fn boot(
-        mut config: ClusterConfig,
+        config: ClusterConfig,
         root_until_ns: u64,
         warm_until_signal: Option<&str>,
         edge_buckets: EdgeBuckets,
@@ -4666,9 +4714,51 @@ impl WarmCluster {
         save_warm_root_target: Option<(&Path, &str)>,
         ltl: Vec<falsim_trace::ltl::LtlProperty>,
     ) -> Result<(WarmCluster, u64)> {
+        Self::boot_with_mode(
+            config,
+            root_until_ns,
+            warm_until_signal,
+            edge_buckets,
+            edge_node_mask,
+            warm_root,
+            save_warm_root_target,
+            ltl,
+            true,
+            true,
+        )
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal warm boot helper threading dirty-log and root-checkpoint mode"
+    )]
+    fn boot_with_mode(
+        mut config: ClusterConfig,
+        root_until_ns: u64,
+        warm_until_signal: Option<&str>,
+        edge_buckets: EdgeBuckets,
+        edge_node_mask: Vec<bool>,
+        warm_root: Option<(&Path, &str)>,
+        save_warm_root_target: Option<(&Path, &str)>,
+        ltl: Vec<falsim_trace::ltl::LtlProperty>,
+        enable_dirty_log: bool,
+        take_root_checkpoint: bool,
+    ) -> Result<(WarmCluster, u64)> {
         if let Some((dir, expected_key)) = warm_root {
-            return load_warm_root(config, dir, expected_key, edge_buckets, edge_node_mask)
-                .map_err(WarmRootLoadError::into_anyhow);
+            return load_warm_root_with_mode(
+                config,
+                dir,
+                expected_key,
+                edge_buckets,
+                edge_node_mask,
+                if enable_dirty_log {
+                    DirtyLog::On
+                } else {
+                    DirtyLog::Off
+                },
+                take_root_checkpoint,
+            )
+            .map_err(WarmRootLoadError::into_anyhow);
         }
         crate::cluster_session::branch_sources(&mut config)?;
         let node_source_roots: Vec<Option<falsim_store::Hash>> = config
@@ -4684,6 +4774,18 @@ impl WarmCluster {
             .collect();
         let node_names: Vec<String> = node_meta.iter().map(|(n, _)| n.clone()).collect();
         let boot_started = Instant::now();
+        // On Linux, cold-boot multi-node clusters in parallel across per-node
+        // worker threads so kernel + service startup and warm-root keyframe
+        // compression run concurrently across cores, then hand the live
+        // machines back to inline sequential mode before taking the in-RAM
+        // root checkpoint when the caller asked for sequential execution.
+        let restore_sequential_after_boot = cfg!(not(target_os = "macos"))
+            && !config.parallel
+            && config.nodes.len() > 1
+            && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1);
+        if restore_sequential_after_boot {
+            config.parallel = true;
+        }
         // Boot in huge-page DirtyLog::Off mode to avoid 4 KiB NPT page-fault
         // storms during kernel + service startup, enabling dirty logging only
         // once the warm root is reached.
@@ -4735,7 +4837,9 @@ impl WarmCluster {
         cluster.enable_switch_coverage();
         cluster.clear_syscall_coverage()?;
         let always_sample = should_always_sample(cluster.cluster_ns(), &cluster.coverage()?);
-        cluster.enable_dirty_log()?;
+        if enable_dirty_log || save_warm_root_target.is_some() || take_root_checkpoint {
+            cluster.enable_dirty_log()?;
+        }
         if let Some((parent, key)) = save_warm_root_target {
             // Best-effort cache publication keyed by the configured inputs.
             let _ = save_warm_root(
@@ -4747,7 +4851,14 @@ impl WarmCluster {
                 key,
             );
         }
-        let root = cluster.checkpoint()?;
+        if restore_sequential_after_boot {
+            cluster.into_sequential()?;
+        }
+        let root = if take_root_checkpoint {
+            Some(cluster.checkpoint()?)
+        } else {
+            None
+        };
         let root_ns = cluster.cluster_ns();
         let root_vm_gens = cluster.node_vm_gens();
         let root_edge_pauses = cluster.total_edge_pauses().unwrap_or(0);
@@ -4768,6 +4879,7 @@ impl WarmCluster {
             WarmCluster {
                 cluster,
                 root,
+                at_root: true,
                 root_ns,
                 root_vm_gens,
                 root_observer,
@@ -4853,6 +4965,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
         edge_node_mask,
         warm_root,
         save_warm_root,
+        pin_cpu,
     }) = read_frame::<_, ExploreReq>(&mut stdin)?
     else {
         return Ok(());
@@ -4869,8 +4982,8 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             max_virtual_ns,
             stop_at_step,
             slice_ns,
-            // Always sequential inside a worker process, so workers never
-            // oversubscribe cores.
+            // Always sequential inside a worker process after cold boot, so
+            // workers never oversubscribe cores or pay per-slice IPC overhead.
             parallel: false,
         };
         if let Some((dir, expected_key)) = warm_root.as_ref() {
@@ -4909,6 +5022,9 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             return Ok(());
         }
     };
+    if let Some(cpu) = pin_cpu {
+        falsim_vmm::affinity::pin_current_thread(cpu);
+    }
     write_frame(
         &mut stdout,
         &ExploreResp::Ready {
@@ -5075,9 +5191,6 @@ impl WorkerHandle {
                  or set `FALSIM_EXPLORE_WORKER_BIN`)"
             )));
         }
-        if let Some(cpu) = pin_cpu {
-            falsim_vmm::affinity::pin_current_thread(cpu);
-        }
         let mut child = Command::new(exe)
             .args(["_explore-worker"])
             .env(WORKER_ACTIVE_ENV, "1")
@@ -5132,6 +5245,7 @@ impl WorkerHandle {
                 edge_node_mask,
                 warm_root,
                 save_warm_root,
+                pin_cpu,
             },
         )
         .map_err(WorkerInitError::Fatal)?;
@@ -10145,6 +10259,300 @@ impl<'a> Search<'a> {
     }
 }
 
+struct SearchPoolState<'a> {
+    search: Search<'a>,
+    /// True while the initial guided discovery run (branch 0) is in flight.
+    /// Cleared unconditionally as soon as branch 0 finishes (pass, fail,
+    /// branch error, budget cutoff, transport error, or worker exit).
+    discovery_in_flight: bool,
+    /// Count of in-flight `job.resume` alternative continuation runs.
+    alternatives_in_flight: usize,
+}
+
+struct WorkerGuard<'a, 'b> {
+    wid: usize,
+    state: &'b Mutex<SearchPoolState<'a>>,
+    cvar: &'b std::sync::Condvar,
+}
+
+impl Drop for WorkerGuard<'_, '_> {
+    fn drop(&mut self) {
+        let mut guard = self
+            .state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.search.alternatives.abandon_worker(self.wid);
+        if std::thread::panicking() {
+            guard.search.failed = true;
+            guard.search.dispatched = usize::MAX;
+        }
+        self.cvar.notify_all();
+    }
+}
+
+struct JobGuard<'a, 'b> {
+    is_discovery: bool,
+    is_resume: bool,
+    active: bool,
+    state: &'b Mutex<SearchPoolState<'a>>,
+    cvar: &'b std::sync::Condvar,
+}
+
+impl JobGuard<'_, '_> {
+    fn finish(&mut self, state: &mut SearchPoolState<'_>) {
+        if self.active {
+            if self.is_discovery {
+                state.discovery_in_flight = false;
+            }
+            if self.is_resume {
+                state.alternatives_in_flight = state.alternatives_in_flight.saturating_sub(1);
+            }
+            self.active = false;
+        }
+    }
+}
+
+impl Drop for JobGuard<'_, '_> {
+    fn drop(&mut self) {
+        if self.active {
+            let mut guard = self
+                .state
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            self.finish(&mut guard);
+            self.cvar.notify_all();
+        }
+    }
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "internal search coordinator shared by ExplorePool::search and unit tests"
+)]
+fn run_search_with_workers<W: Send>(
+    workers: &mut [W],
+    search_state: Search<'_>,
+    cfg: &SearchConfig,
+    budget_deadline_mono_ns: Option<u64>,
+    captured_inputs: &mut HashMap<Vec<LineageStep>, Vec<Option<falsim_store::Hash>>>,
+    mut on_outcome: impl FnMut(&BranchOutcome),
+    run_one: impl Fn(
+        &mut W,
+        &[(u64, BranchConfig)],
+        ChoicePlan,
+        bool,
+    ) -> Result<std::result::Result<RunResult, String>>
+    + Sync,
+) -> Result<SearchResult> {
+    let search = Mutex::new(SearchPoolState {
+        search: search_state,
+        discovery_in_flight: false,
+        alternatives_in_flight: 0,
+    });
+    let search_cvar = std::sync::Condvar::new();
+    let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
+    let mut first_err: Option<anyhow::Error> = None;
+    let captured_lock = Mutex::new(captured_inputs);
+    let run_one = &run_one;
+    std::thread::scope(|s| {
+        for (wid, worker) in workers.iter_mut().enumerate() {
+            let tx = tx.clone();
+            let search = &search;
+            let search_cvar = &search_cvar;
+            let captured_lock = &captured_lock;
+            s.spawn(move || {
+                let _worker_guard = WorkerGuard {
+                    wid,
+                    state: search,
+                    cvar: search_cvar,
+                };
+                let mut burst: Option<Burst> = None;
+                loop {
+                    let (job, steps, sancov_seen, is_discovery) = {
+                        let mut guard = search.lock().expect("explore search lock");
+                        loop {
+                            if budget_deadline_mono_ns
+                                .is_some_and(|dl| falsim_vmm::monotonic_now_ns() >= dl)
+                            {
+                                break;
+                            }
+                            if guard.search.out_of_budget() {
+                                break;
+                            }
+                            // In guided mode, let the initial discovery run
+                            // finish before sibling workers claim remaining
+                            // branch slots so `explore_alternatives` menus
+                            // are never starved on small branch budgets, and
+                            // pause non-owning siblings while a
+                            // stop-on-failure alternative menu is draining.
+                            let wait_for_discovery =
+                                cfg.mode == ExploreMode::Guided && guard.discovery_in_flight;
+                            let wait_for_alternatives = cfg.mode == ExploreMode::Guided
+                                && cfg.stop_on_failure
+                                && !guard.search.alternatives.has_pending_for(wid)
+                                && (guard.search.alternatives.reserved() > 0
+                                    || guard.alternatives_in_flight > 0);
+                            if !wait_for_discovery && !wait_for_alternatives {
+                                break;
+                            }
+                            if let Some(dl) = budget_deadline_mono_ns {
+                                let now = falsim_vmm::monotonic_now_ns();
+                                if now >= dl {
+                                    break;
+                                }
+                                let (next_guard, _) = search_cvar
+                                    .wait_timeout(guard, Duration::from_nanos(dl - now))
+                                    .expect("explore search cvar");
+                                guard = next_guard;
+                            } else {
+                                guard = search_cvar.wait(guard).expect("explore search cvar");
+                            }
+                        }
+                        if budget_deadline_mono_ns
+                            .is_some_and(|dl| falsim_vmm::monotonic_now_ns() >= dl)
+                        {
+                            break;
+                        }
+                        let is_discovery =
+                            cfg.mode == ExploreMode::Guided && guard.search.dispatched == 0;
+                        let Some(job) =
+                            guard
+                                .search
+                                .next_job_in_burst(wid, &mut burst, FORK_BURST)
+                        else {
+                            break;
+                        };
+                        if is_discovery {
+                            guard.discovery_in_flight = true;
+                        }
+                        if job.resume {
+                            guard.alternatives_in_flight += 1;
+                        }
+                        let steps = guard.search.steps(&job.lineage);
+                        let sancov_seen = guard.search.sancov.sancov_modules > 0
+                            || guard.search.saw_state_slots;
+                        (job, steps, sancov_seen, is_discovery)
+                    };
+                    let mut job_guard = JobGuard {
+                        is_discovery,
+                        is_resume: job.resume,
+                        active: true,
+                        state: search,
+                        cvar: search_cvar,
+                    };
+                    if budget_deadline_mono_ns
+                        .is_some_and(|dl| falsim_vmm::monotonic_now_ns() >= dl)
+                    {
+                        break;
+                    }
+                    let mode = if job.resume {
+                        ChoiceMode::Resume
+                    } else if job.is_seed {
+                        ChoiceMode::Seed
+                    } else if cfg.mode == ExploreMode::Guided {
+                        ChoiceMode::Guided
+                    } else {
+                        ChoiceMode::Off
+                    };
+                    let mut run_out = run_one(
+                        worker,
+                        &steps,
+                        ChoicePlan::new(mode, &job.lineage),
+                        sancov_seen,
+                    );
+                    // A trial interrupted because the overall `time_budget`
+                    // elapsed (not the per-branch `wall_timeout`) should
+                    // not record a synthetic `TimedOut` failure, but must
+                    // still preserve any independent guest failure (failed
+                    // assertion or nonzero exit) observed before the cutoff.
+                    let mut stop_after_budget = false;
+                    if let Ok(Ok(ref mut r)) = run_out
+                        && r.outcome.budget_cutoff
+                    {
+                        stop_after_budget = true;
+                        let mut guard = search.lock().expect("explore search lock");
+                        guard
+                            .search
+                            .interrupted_audits
+                            .extend(r.alternatives.interrupted_audit.take());
+                        guard.search.interrupted_interventions.extend(
+                            r.outcome
+                                .interventions
+                                .iter()
+                                .filter(|g| g.decision.is_none())
+                                .cloned(),
+                        );
+                        if discard_budget_only_timeout(&mut r.outcome) {
+                            guard.search.note_undecided(&r.coverage.properties);
+                            guard.search.alternatives.observe(
+                                wid,
+                                &job.lineage,
+                                &r.alternatives,
+                                None,
+                            );
+                            job_guard.finish(&mut guard);
+                            search_cvar.notify_all();
+                            break;
+                        }
+                    }
+                    let res = run_out.map(|r| {
+                        let mut guard = search.lock().expect("explore search lock");
+                        let outcome = match r {
+                            Ok(mut r) => {
+                                let inputs = std::mem::take(&mut r.source_inputs);
+                                let outcome = guard.search.take_on(wid, job, r);
+                                if !outcome.passed
+                                    && !inputs.is_empty()
+                                    && let Ok(mut map) = captured_lock.lock()
+                                {
+                                    map.insert(outcome.lineage.clone(), inputs);
+                                }
+                                outcome
+                            }
+                            Err(e) => guard.search.take_error(job, e),
+                        };
+                        job_guard.finish(&mut guard);
+                        search_cvar.notify_all();
+                        outcome
+                    });
+                    if res.is_err() {
+                        let mut guard = search.lock().expect("explore search lock");
+                        guard.search.failed = true;
+                        guard.search.dispatched = usize::MAX;
+                        job_guard.finish(&mut guard);
+                        search_cvar.notify_all();
+                    }
+                    let failed = res.is_err();
+                    if tx.send(res).is_err() || failed || stop_after_budget {
+                        break;
+                    }
+                }
+            });
+        }
+        drop(tx);
+        for msg in rx {
+            match msg {
+                Ok(o) => on_outcome(&o),
+                Err(e) => {
+                    let mut guard = search.lock().expect("explore search lock");
+                    guard.search.failed = true;
+                    guard.search.dispatched = usize::MAX;
+                    search_cvar.notify_all();
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+    });
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(search
+        .into_inner()
+        .map_err(|_| anyhow!("explore search lock poisoned"))?
+        .search
+        .finish())
+}
+
 /// Pool of warm, isolated OS worker processes that each boot a cluster root
 /// once and run lineages from it.
 struct EphemeralWarmDir(PathBuf);
@@ -10627,7 +11035,7 @@ impl ExplorePool {
     pub fn search(
         &mut self,
         cfg: &SearchConfig,
-        mut on_outcome: impl FnMut(&BranchOutcome),
+        on_outcome: impl FnMut(&BranchOutcome),
     ) -> Result<SearchResult> {
         self.mode = cfg.mode;
         let first_wave = self.workers.len();
@@ -10661,140 +11069,34 @@ impl ExplorePool {
                 .saturating_add(b.as_nanos().min(u128::from(u64::MAX)) as u64)
         });
         let wall_timeout_ms = cfg.wall_timeout.map(|d| (d.as_millis() as u64).max(1));
-        let search = Mutex::new(search_state);
         let sample_ns = match cfg.mode {
             ExploreMode::Guided => cfg.sample_ns,
             ExploreMode::Flat => None,
         };
-        let (tx, rx) = mpsc::channel::<Result<BranchOutcome>>();
-        let mut first_err: Option<anyhow::Error> = None;
         let mut captured_inputs = std::mem::take(&mut self.failure_source_inputs);
-        let captured_lock = Mutex::new(&mut captured_inputs);
-        std::thread::scope(|s| {
-            for (wid, worker) in self.workers.iter_mut().enumerate() {
-                let tx = tx.clone();
-                let search = &search;
-                let captured_lock = &captured_lock;
-                s.spawn(move || {
-                    let mut burst: Option<Burst> = None;
-                    loop {
-                        let (job, steps, sancov_seen) = {
-                            let mut st = search.lock().expect("explore search lock");
-                            if budget_deadline_mono_ns
-                                .is_some_and(|dl| falsim_vmm::monotonic_now_ns() >= dl)
-                            {
-                                break;
-                            }
-                            let Some(job) = st.next_job_in_burst(wid, &mut burst, FORK_BURST)
-                            else {
-                                break;
-                            };
-                            let steps = st.steps(&job.lineage);
-                            let sancov_seen = st.sancov.sancov_modules > 0 || st.saw_state_slots;
-                            (job, steps, sancov_seen)
-                        };
-                        if budget_deadline_mono_ns
-                            .is_some_and(|dl| falsim_vmm::monotonic_now_ns() >= dl)
-                        {
-                            break;
-                        }
-                        let mode = if job.resume {
-                            ChoiceMode::Resume
-                        } else if job.is_seed {
-                            ChoiceMode::Seed
-                        } else if cfg.mode == ExploreMode::Guided {
-                            ChoiceMode::Guided
-                        } else {
-                            ChoiceMode::Off
-                        };
-                        let mut run_out = worker.run_with_budget(
-                            &steps,
-                            ChoicePlan::new(mode, &job.lineage),
-                            sample_ns,
-                            sancov_seen,
-                            wall_timeout_ms,
-                            budget_deadline_mono_ns,
-                            None,
-                            &cfg.trigger_probes,
-                            trigger_window,
-                        );
-                        // A trial interrupted because the overall `time_budget`
-                        // elapsed (not the per-branch `wall_timeout`) should
-                        // not record a synthetic `TimedOut` failure, but must
-                        // still preserve any independent guest failure (failed
-                        // assertion or nonzero exit) observed before the cutoff.
-                        let mut stop_after_budget = false;
-                        if let Ok(Ok(ref mut r)) = run_out
-                            && r.outcome.budget_cutoff
-                        {
-                            stop_after_budget = true;
-                            let mut state = search.lock().expect("explore search lock");
-                            state
-                                .interrupted_audits
-                                .extend(r.alternatives.interrupted_audit.take());
-                            state.interrupted_interventions.extend(
-                                r.outcome
-                                    .interventions
-                                    .iter()
-                                    .filter(|g| g.decision.is_none())
-                                    .cloned(),
-                            );
-                            if discard_budget_only_timeout(&mut r.outcome) {
-                                state.note_undecided(&r.coverage.properties);
-                                state.alternatives.observe(
-                                    wid,
-                                    &job.lineage,
-                                    &r.alternatives,
-                                    None,
-                                );
-                                break;
-                            }
-                        }
-                        let res = run_out.map(|r| {
-                            let mut st = search.lock().expect("explore search lock");
-                            match r {
-                                Ok(mut r) => {
-                                    let inputs = std::mem::take(&mut r.source_inputs);
-                                    let outcome = st.take_on(wid, job, r);
-                                    if !outcome.passed
-                                        && !inputs.is_empty()
-                                        && let Ok(mut map) = captured_lock.lock()
-                                    {
-                                        map.insert(outcome.lineage.clone(), inputs);
-                                    }
-                                    outcome
-                                }
-                                Err(e) => st.take_error(job, e),
-                            }
-                        });
-                        let failed = res.is_err();
-                        if tx.send(res).is_err() || failed || stop_after_budget {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(tx);
-            for msg in rx {
-                match msg {
-                    Ok(o) => on_outcome(&o),
-                    Err(e) => {
-                        let mut st = search.lock().expect("explore search lock");
-                        st.failed = true;
-                        st.dispatched = usize::MAX;
-                        first_err.get_or_insert(e);
-                    }
-                }
-            }
-        });
+        let result = run_search_with_workers(
+            &mut self.workers,
+            search_state,
+            cfg,
+            budget_deadline_mono_ns,
+            &mut captured_inputs,
+            on_outcome,
+            |worker, steps, plan, sancov_seen| {
+                worker.run_with_budget(
+                    steps,
+                    plan,
+                    sample_ns,
+                    sancov_seen,
+                    wall_timeout_ms,
+                    budget_deadline_mono_ns,
+                    None,
+                    &cfg.trigger_probes,
+                    trigger_window,
+                )
+            },
+        );
         self.failure_source_inputs = captured_inputs;
-        if let Some(e) = first_err {
-            return Err(e);
-        }
-        Ok(search
-            .into_inner()
-            .map_err(|_| anyhow!("explore search lock poisoned"))?
-            .finish())
+        result
     }
 
     /// Evaluates a batch of candidate multi-step lineages across the warm worker
@@ -11063,21 +11365,76 @@ impl ExplorePool {
         }
         let root_ns = self.root_ns();
         let candidates = select_passing_sibling_candidates(&fail.lineage, outcomes, root_ns);
+        let timeout_ms = wall_timeout.map(|d| d.as_millis() as u64);
+        let replay_mode = self.mode.controls(ChoiceMode::Replay);
         for (passing_lineage, fork_at_ns) in candidates {
-            let Ok(pass_run) =
-                self.run_traced_lineage(&passing_lineage, fork_at_ns, template, wall_timeout)?
-            else {
+            let (pass_res, fail_res) = if self.workers.len() >= 2 {
+                let pass_steps: Vec<(u64, BranchConfig)> = passing_lineage
+                    .iter()
+                    .map(|st| (st.from_ns, lineage_step_branch(template, st)))
+                    .collect();
+                let fail_steps: Vec<(u64, BranchConfig)> = fail
+                    .lineage
+                    .iter()
+                    .map(|st| (st.from_ns, lineage_step_branch(template, st)))
+                    .collect();
+                let pass_plan = ChoicePlan::new(replay_mode, &passing_lineage);
+                let fail_plan = ChoicePlan::new(replay_mode, &fail.lineage);
+                let (w0, rest) = self.workers.split_at_mut(1);
+                let w1 = &mut rest[0];
+                let (mut p_res, mut f_res) = std::thread::scope(|s| {
+                    let h0 = s.spawn(|| {
+                        w0[0].run_with_trace(
+                            &pass_steps,
+                            pass_plan,
+                            None,
+                            false,
+                            timeout_ms,
+                            Some(fork_at_ns),
+                        )
+                    });
+                    let h1 = s.spawn(|| {
+                        w1.run_with_trace(
+                            &fail_steps,
+                            fail_plan,
+                            None,
+                            false,
+                            timeout_ms,
+                            Some(fork_at_ns),
+                        )
+                    });
+                    (
+                        h0.join().expect("divergence pass replay panicked"),
+                        h1.join().expect("divergence fail replay panicked"),
+                    )
+                });
+                if let Ok(Ok(run)) = &mut p_res {
+                    apply_executed_lineage(&mut run.outcome, &passing_lineage, run.executed_steps);
+                }
+                if let Ok(Ok(run)) = &mut f_res {
+                    apply_executed_lineage(&mut run.outcome, &fail.lineage, run.executed_steps);
+                }
+                (p_res?, f_res?)
+            } else {
+                let p = self.run_traced_lineage(
+                    &passing_lineage,
+                    fork_at_ns,
+                    template,
+                    wall_timeout,
+                )?;
+                let Ok(pass_run) = p else {
+                    continue;
+                };
+                if !pass_run.outcome.passed {
+                    continue;
+                }
+                let f = self.run_traced_lineage(&fail.lineage, fork_at_ns, template, wall_timeout)?;
+                (Ok(pass_run), f)
+            };
+            let (Ok(pass_run), Ok(fail_run)) = (pass_res, fail_res) else {
                 continue;
             };
-            if !pass_run.outcome.passed {
-                continue;
-            }
-            let Ok(fail_run) =
-                self.run_traced_lineage(&fail.lineage, fork_at_ns, template, wall_timeout)?
-            else {
-                continue;
-            };
-            if !outcome_matches_failure(&fail_run.outcome, fail) {
+            if !pass_run.outcome.passed || !outcome_matches_failure(&fail_run.outcome, fail) {
                 continue;
             }
             let (Some(pass_trace), Some(fail_trace)) = (pass_run.trace, fail_run.trace) else {
@@ -11661,10 +12018,7 @@ fn hash_regular_file_blake3(path: &Path) -> Result<Option<String>> {
     if !meta.is_file() {
         return Ok(None);
     }
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = blake3::Hasher::new();
-    std::io::copy(&mut file, &mut hasher)?;
-    Ok(Some(hasher.finalize().to_hex().to_string()))
+    Ok(Some(crate::image::hash_file(path)?))
 }
 
 /// Validates and prepares a [`MinimizedReproducer`]'s pinned cluster template,
@@ -11853,8 +12207,9 @@ fn prepare_verified_reproducer_template(
             template.base_id().as_str()
         );
     }
+    let parallel = cfg!(not(target_os = "macos")) && template.base_manifest().nodes.len() > 1;
     let mut base_cfg =
-        template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, false);
+        template.materialize_config(repro.seed, 0, 0..u64::MAX, false, false, parallel);
     base_cfg.network.edge_pause_ppm = repro.edge_pause_ppm;
     base_cfg.network.edge_pause_adaptive = repro.edge_pause_adaptive;
     let has_warm_prefix = repro.warm_until_signal.is_some() || repro.warm_ms > 0;
@@ -11907,6 +12262,12 @@ fn boot_or_load_repro_warm(
         .iter()
         .any(|n| n.config.cpu == CpuModel::Host)
         || falsim_vmm::host_cpu_fingerprint().is_ok();
+    let needs_dirty_log = !audit::path(&repro.lineage).is_empty();
+    let dirty_log = if needs_dirty_log {
+        DirtyLog::On
+    } else {
+        DirtyLog::Off
+    };
     if !used_frozen_override
         && can_key_host_cpu
         && (boot_until_ns > 0 || repro.warm_until_signal.is_some())
@@ -11930,18 +12291,20 @@ fn boot_or_load_repro_warm(
                 .ok()
                 .flatten()
                 .is_some()
-            && let Ok((warm, step)) = load_warm_root(
+            && let Ok((warm, step)) = load_warm_root_with_mode(
                 keyed_cfg,
                 &warm_dir,
                 &key,
                 EdgeBuckets::default(),
                 Vec::new(),
+                dirty_log,
+                false,
             )
         {
             return Ok((warm, step));
         }
     }
-    WarmCluster::boot(
+    WarmCluster::boot_with_mode(
         base_cfg,
         boot_until_ns,
         repro.warm_until_signal.as_deref(),
@@ -11950,6 +12313,8 @@ fn boot_or_load_repro_warm(
         None,
         None,
         Vec::new(),
+        needs_dirty_log,
+        false,
     )
 }
 
@@ -14474,7 +14839,8 @@ fn record_failing_lineage(
     wall_timeout: Option<Duration>,
     fail: &BranchOutcome,
 ) -> Result<Option<ClusterRun>> {
-    let mut base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, false)?;
+    let parallel = cfg!(not(target_os = "macos")) && template.base_manifest().nodes.len() > 1;
+    let mut base_prep = template.materialize(seed, 0, 0..u64::MAX, false, false, parallel)?;
     base_prep.manifest.explore_branch = Some(falsim_trace::cluster::ExploreBranchMeta {
         seed: fail.seed,
         schedule: fail.schedule,
@@ -16093,6 +16459,7 @@ mod tests {
                     edge_node_mask: mask.clone(),
                     warm_root: None,
                     save_warm_root: None,
+                    pin_cpu: None,
                 },
             )
             .expect("writing init frame");
@@ -24299,5 +24666,230 @@ mod tests {
                 hashes: vec![10, 50]
             })
         );
+    }
+
+    #[test]
+    fn guided_search_discovery_branch_error_runs_sibling_alternative() {
+        // Reproduces the `worker_error_preserves_sibling` scenario: branch 0
+        // discovers a 2-choice alternative menu and returns a branch error
+        // without incrementing `completed_runs`; the owning worker must still
+        // proceed immediately to run the sibling alternative without blocking.
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 2;
+        let search_state = Search::new(&cfg, 0, 2, 1);
+        let mut workers = vec![0usize, 1usize];
+        let mut captured = HashMap::new();
+        let calls = AtomicUsize::new(0);
+        let res = run_search_with_workers(
+            &mut workers,
+            search_state,
+            &cfg,
+            None,
+            &mut captured,
+            |_| {},
+            |_wid, _steps, plan, _| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let mut r = result(&[(feature(1), 10)], 100);
+                if n == 0 {
+                    r.outcome.error = Some("broken menu after choice".into());
+                    r.alternatives.choices.push(Choice {
+                        node: 0,
+                        at_ns: 20,
+                        index: 0,
+                        value: serde_json::json!(true).into(),
+                        menu_hash: "a".repeat(64),
+                        checkpoint: "b".repeat(64),
+                    });
+                    r.alternatives.menus.push((
+                        0,
+                        vec![
+                            serde_json::json!(true).into(),
+                            serde_json::json!(false).into(),
+                        ],
+                    ));
+                } else {
+                    assert!(matches!(plan.mode, ChoiceMode::Resume));
+                    r.alternatives.choices.push(Choice {
+                        node: 0,
+                        at_ns: 20,
+                        index: 1,
+                        value: serde_json::json!(false).into(),
+                        menu_hash: "a".repeat(64),
+                        checkpoint: "b".repeat(64),
+                    });
+                }
+                Ok(Ok(r))
+            },
+        )
+        .expect("branch error should not abort search");
+        assert_eq!(res.outcomes.len(), 2);
+        assert_eq!(res.alternatives.len(), 1);
+        assert_eq!(res.alternatives[0].missing, vec![0]);
+        assert_eq!(res.alternatives[0].choices[1].passed, 1);
+    }
+
+    #[test]
+    fn guided_search_owner_transport_error_wakes_waiting_sibling_workers() {
+        // Multi-worker regression: worker 0 discovers a 3-choice alternative
+        // menu, then fails with a transport error while still owning pending
+        // alternatives. Waiting sibling workers must wake and exit cleanly
+        // rather than deadlocking on `search_cvar`.
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 6;
+        cfg.stop_on_failure = true;
+        let search_state = Search::new(&cfg, 0, 3, 1);
+        let mut workers = vec![0usize, 1usize, 2usize];
+        let mut captured = HashMap::new();
+        let owner_calls = AtomicUsize::new(0);
+        let err = run_search_with_workers(
+            &mut workers,
+            search_state,
+            &cfg,
+            None,
+            &mut captured,
+            |_| {},
+            |_wid, _steps, _plan, _| {
+                let n = owner_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Let sibling workers enter the cvar wait before returning.
+                    std::thread::sleep(Duration::from_millis(20));
+                    let mut r = result(&[(feature(1), 10)], 100);
+                    r.alternatives.choices.push(Choice {
+                        node: 0,
+                        at_ns: 20,
+                        index: 0,
+                        value: serde_json::json!("a").into(),
+                        menu_hash: "a".repeat(64),
+                        checkpoint: "c".repeat(64),
+                    });
+                    r.alternatives.menus.push((
+                        0,
+                        vec![
+                            serde_json::json!("a").into(),
+                            serde_json::json!("b").into(),
+                            serde_json::json!("c").into(),
+                        ],
+                    ));
+                    Ok(Ok(r))
+                } else {
+                    Err(anyhow!("simulated worker pipe EOF while owning alternatives"))
+                }
+            },
+        )
+        .expect_err("transport error must surface");
+        assert!(err.to_string().contains("simulated worker pipe EOF"), "{err:#}");
+    }
+
+    #[test]
+    fn guided_search_owner_budget_cutoff_abandons_pending_and_wakes_siblings() {
+        // Multi-worker regression: worker 0 discovers pending alternatives and
+        // then exits its loop on a budget cutoff while still owning pending
+        // alternatives. Waiting sibling workers must wake and exit cleanly.
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 6;
+        cfg.stop_on_failure = true;
+        let search_state = Search::new(&cfg, 0, 2, 1);
+        let mut workers = vec![0usize, 1usize];
+        let mut captured = HashMap::new();
+        let calls = AtomicUsize::new(0);
+        let res = run_search_with_workers(
+            &mut workers,
+            search_state,
+            &cfg,
+            None,
+            &mut captured,
+            |_| {},
+            |_wid, _steps, _plan, _| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    let mut r = result(&[(feature(1), 10)], 100);
+                    r.outcome.budget_cutoff = true;
+                    r.outcome.stop = ClusterStop::TimedOut;
+                    r.outcome.passed = false;
+                    r.outcome.failure_reasons = vec!["timed out".into()];
+                    r.alternatives.choices.push(Choice {
+                        node: 0,
+                        at_ns: 20,
+                        index: 0,
+                        value: serde_json::json!("a").into(),
+                        menu_hash: "a".repeat(64),
+                        checkpoint: "d".repeat(64),
+                    });
+                    r.alternatives.menus.push((
+                        0,
+                        vec![
+                            serde_json::json!("a").into(),
+                            serde_json::json!("b").into(),
+                        ],
+                    ));
+                    Ok(Ok(r))
+                } else {
+                    Ok(Ok(result(&[(feature(2), 10)], 100)))
+                }
+            },
+        )
+        .expect("budget cutoff must complete cleanly without deadlock");
+        assert_eq!(res.alternatives.len(), 1);
+    }
+
+    #[test]
+    fn guided_search_stop_on_failure_alternatives_do_not_race_siblings() {
+        // Multi-worker regression: with 3 workers and `stop_on_failure = true`,
+        // siblings wait while worker 0 drains its alternative menu; when choice
+        // 1 fails, siblings exit without launching speculative branches.
+        let mut cfg = config(ExploreMode::Guided);
+        cfg.max_branches = 6;
+        cfg.stop_on_failure = true;
+        let search_state = Search::new(&cfg, 0, 3, 1);
+        let mut workers = vec![0usize, 1usize, 2usize];
+        let mut captured = HashMap::new();
+        let calls = AtomicUsize::new(0);
+        let res = run_search_with_workers(
+            &mut workers,
+            search_state,
+            &cfg,
+            None,
+            &mut captured,
+            |_| {},
+            |_wid, _steps, plan, _| {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                let mut r = result(&[(feature(1), 10)], 100);
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(15));
+                    r.alternatives.choices.push(Choice {
+                        node: 0,
+                        at_ns: 20,
+                        index: 0,
+                        value: serde_json::json!("pass").into(),
+                        menu_hash: "a".repeat(64),
+                        checkpoint: "e".repeat(64),
+                    });
+                    r.alternatives.menus.push((
+                        0,
+                        vec![
+                            serde_json::json!("pass").into(),
+                            serde_json::json!("fail").into(),
+                        ],
+                    ));
+                } else {
+                    assert!(matches!(plan.mode, ChoiceMode::Resume));
+                    r.outcome.passed = false;
+                    r.outcome.failure_reasons = vec!["stale read".into()];
+                    r.alternatives.choices.push(Choice {
+                        node: 0,
+                        at_ns: 20,
+                        index: 1,
+                        value: serde_json::json!("fail").into(),
+                        menu_hash: "a".repeat(64),
+                        checkpoint: "e".repeat(64),
+                    });
+                }
+                Ok(Ok(r))
+            },
+        )
+        .expect("search should complete cleanly");
+        assert_eq!(res.outcomes.len(), 2);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 }

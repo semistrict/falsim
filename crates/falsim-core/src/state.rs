@@ -37,6 +37,9 @@ impl Pages for HashPages {
     fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
         bail!("a replay's captured pages are hashes only")
     }
+    fn hash_only(&self) -> bool {
+        true
+    }
 }
 
 /// A page store that hashes, and keeps the contents of the pages whose hashes

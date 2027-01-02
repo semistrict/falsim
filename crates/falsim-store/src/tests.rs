@@ -818,3 +818,60 @@ fn damaged_catalog_blocks_inspection_recovery_and_gc() {
         fs::remove_dir_all(dir).unwrap();
     }
 }
+
+#[test]
+fn get_many_and_contains_all_match_get_across_packs_duplicates_and_corruption() -> Result<()> {
+    let dir = tmp("get-many");
+    let mut store = Store::open(&dir)?;
+    let pages: Vec<Vec<u8>> = (1..=40u8).map(page).collect();
+    let hashes = store.put_all(&slices(&pages))?;
+    drop(store);
+
+    let store = Store::open(&dir)?;
+    let mut check_hashes = vec![ZERO_PAGE];
+    check_hashes.extend_from_slice(&hashes);
+    assert!(store.contains_all(&check_hashes)?);
+    let missing = Store::hash(&page(255));
+    assert!(!store.contains_all([&hashes[0], &missing])?);
+
+    // Batch read with ZERO_PAGE, duplicates, and reverse order across packs.
+    let mut out_zero = vec![0xAAu8; PAGE];
+    let mut out_first_a = vec![0u8; PAGE];
+    let mut out_first_b = vec![0u8; PAGE];
+    let mut out_last = vec![0u8; PAGE];
+    let mut out_mid = vec![0u8; PAGE];
+    {
+        let mut reqs: Vec<(&Hash, &mut [u8])> = vec![
+            (&hashes[39], &mut out_last),
+            (&ZERO_PAGE, &mut out_zero),
+            (&hashes[0], &mut out_first_a),
+            (&hashes[17], &mut out_mid),
+            (&hashes[0], &mut out_first_b),
+        ];
+        store.get_many(&mut reqs)?;
+    }
+    assert_eq!(out_zero, vec![0u8; PAGE]);
+    assert_eq!(out_first_a, pages[0]);
+    assert_eq!(out_first_b, pages[0]);
+    assert_eq!(out_mid, pages[17]);
+    assert_eq!(out_last, pages[39]);
+
+    // Missing hash fails closed.
+    let mut out_missing = vec![0u8; PAGE];
+    assert!(store.get_many(&mut [(&missing, &mut out_missing)]).is_err());
+
+    // 1-byte pack corruption fails closed in `get_many` just like `get`.
+    let loc = store.location(&hashes[5])?.unwrap();
+    let pack_path = store.layout.pack(loc.pack);
+    let mut pack_bytes = fs::read(&pack_path)?;
+    pack_bytes[loc.offset as usize + (loc.len as usize / 2)] ^= 0xff;
+    fs::write(&pack_path, &pack_bytes)?;
+    let mut out_corrupt = vec![0u8; PAGE];
+    let err = store
+        .get_many(&mut [(&hashes[0], &mut out_first_a), (&hashes[5], &mut out_corrupt)])
+        .unwrap_err();
+    assert!(err.to_string().contains("damaged"), "{err:#}");
+
+    fs::remove_dir_all(dir)?;
+    Ok(())
+}
