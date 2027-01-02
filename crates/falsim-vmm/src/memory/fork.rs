@@ -37,8 +37,16 @@ impl Pages for ForkPages<'_> {
         self.pages.get(hash, out)
     }
 
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        self.pages.get_many(requests)
+    }
+
     fn store_path(&self) -> Option<&std::path::Path> {
         self.pages.store_path()
+    }
+
+    fn hash_only(&self) -> bool {
+        self.pages.hash_only()
     }
 
     fn fork_images(&self) -> Option<&ForkImages> {
@@ -113,18 +121,28 @@ impl RamImage {
             for part in restored.chunks(restored.len().div_ceil(threads).max(1)) {
                 let file = &file;
                 readers.push(scope.spawn(move || -> Result<()> {
-                    let mut buf = vec![0; 64 * PAGE_SIZE];
-                    for batch in part.chunks(64) {
+                    let mut buf = vec![0; 256 * PAGE_SIZE];
+                    for batch in part.chunks(256) {
+                        let bytes = &mut buf[..batch.len() * PAGE_SIZE];
+                        {
+                            let (chunks, _) = bytes.as_chunks_mut::<PAGE_SIZE>();
+                            let mut reqs: Vec<(&[u8; 32], &mut [u8])> = batch
+                                .iter()
+                                .zip(chunks.iter_mut())
+                                .map(|((_, hash), out)| (*hash, out.as_mut_slice()))
+                                .collect();
+                            pages.get_many(&mut reqs)?;
+                        }
+                        let mut offset_in_buf = 0usize;
                         for run in batch.chunk_by(|a, b| a.0.checked_add(1) == Some(b.0)) {
                             let start = run[0].0 as usize * PAGE_SIZE;
-                            let bytes = &mut buf[..run.len() * PAGE_SIZE];
-                            ensure!(start + bytes.len() <= len, "fork page outside RAM");
-                            for ((_, hash), out) in
-                                run.iter().zip(bytes.as_chunks_mut::<PAGE_SIZE>().0)
-                            {
-                                pages.get(hash, out)?;
-                            }
-                            file.write_all_at(bytes, start as u64)?;
+                            let run_len = run.len() * PAGE_SIZE;
+                            ensure!(start + run_len <= len, "fork page outside RAM");
+                            file.write_all_at(
+                                &bytes[offset_in_buf..offset_in_buf + run_len],
+                                start as u64,
+                            )?;
+                            offset_in_buf += run_len;
                         }
                     }
                     Ok(())
@@ -189,11 +207,25 @@ pub trait Pages {
     fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>>;
     /// Reads the page with this hash into `out`.
     fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()>;
+    /// Reads a batch of `(hash, out)` pages. Store-backed implementations
+    /// override this to coalesce sequential pack I/O and avoid per-page locking.
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        for (hash, out) in requests.iter_mut() {
+            self.get(hash, out)?;
+        }
+        Ok(())
+    }
     /// Optional path to a `falsim-store` directory backing these pages.
     /// Cluster workers can open it directly in parallel instead of copying raw
     /// page bytes across IPC channels.
     fn store_path(&self) -> Option<&std::path::Path> {
         None
+    }
+    /// True when `put_all` only hashes pages with `falsim_store::Store::hash_all`
+    /// without persisting page bytes. Cluster workers can then hash guest RAM
+    /// in place instead of copying raw pages across IPC channels.
+    fn hash_only(&self) -> bool {
+        false
     }
     fn fork_images(&self) -> Option<&ForkImages> {
         None

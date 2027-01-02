@@ -2824,6 +2824,30 @@ impl VirtualDisk {
             Ok(())
         };
 
+        let mut pending_hashes: Vec<[u8; 32]> = Vec::with_capacity(SNAPSHOT_BATCH_BLOCKS);
+        let flush_read_and_write_committed = |blks: &mut Vec<u64>,
+                                              hashes: &mut Vec<[u8; 32]>,
+                                              buf: &mut Vec<u8>,
+                                              backing: &File,
+                                              log_len: &mut u64,
+                                              committed: &mut BlockMap|
+         -> Result<()> {
+            if blks.is_empty() {
+                return Ok(());
+            }
+            buf.resize(blks.len() * BLOCK_SIZE, 0);
+            {
+                let (chunks, _) = buf.as_chunks_mut::<BLOCK_SIZE>();
+                let mut reqs: Vec<(&[u8; 32], &mut [u8])> = hashes
+                    .iter()
+                    .zip(chunks.iter_mut().map(|c| c.as_mut_slice()))
+                    .collect();
+                pages.get_many(&mut reqs)?;
+            }
+            hashes.clear();
+            flush_write_committed(blks, buf, backing, log_len, committed)
+        };
+
         for &(blk_idx, hash) in &snap.committed_hashes {
             if hash == ZERO_PAGE {
                 let entry = if base.is_some() {
@@ -2834,13 +2858,12 @@ impl VirtualDisk {
                 new_committed.set(blk_idx, entry);
                 continue;
             }
-            let start = io_buf.len();
-            io_buf.resize(start + BLOCK_SIZE, 0);
-            pages.get(&hash, &mut io_buf[start..start + BLOCK_SIZE])?;
             pending_blks.push(blk_idx);
+            pending_hashes.push(hash);
             if pending_blks.len() >= SNAPSHOT_BATCH_BLOCKS {
-                flush_write_committed(
+                flush_read_and_write_committed(
                     &mut pending_blks,
+                    &mut pending_hashes,
                     &mut io_buf,
                     &new_backing.file,
                     &mut new_log_len,
@@ -2848,8 +2871,9 @@ impl VirtualDisk {
                 )?;
             }
         }
-        flush_write_committed(
+        flush_read_and_write_committed(
             &mut pending_blks,
+            &mut pending_hashes,
             &mut io_buf,
             &new_backing.file,
             &mut new_log_len,
@@ -2857,7 +2881,9 @@ impl VirtualDisk {
         )?;
 
         let mut pending_dirty: Vec<(u64, u8)> = Vec::with_capacity(SNAPSHOT_BATCH_BLOCKS);
+        let mut pending_dirty_hashes: Vec<[u8; 32]> = Vec::with_capacity(SNAPSHOT_BATCH_BLOCKS);
         let flush_write_dirty = |blks: &mut Vec<(u64, u8)>,
+                                 hashes: &mut Vec<[u8; 32]>,
                                  buf: &mut Vec<u8>,
                                  backing: &File,
                                  log_len: &mut u64,
@@ -2867,6 +2893,16 @@ impl VirtualDisk {
             if blks.is_empty() {
                 return Ok(());
             }
+            buf.resize(blks.len() * BLOCK_SIZE, 0);
+            {
+                let (chunks, _) = buf.as_chunks_mut::<BLOCK_SIZE>();
+                let mut reqs: Vec<(&[u8; 32], &mut [u8])> = hashes
+                    .iter()
+                    .zip(chunks.iter_mut().map(|c| c.as_mut_slice()))
+                    .collect();
+                pages.get_many(&mut reqs)?;
+            }
+            hashes.clear();
             let base_off = *log_len;
             backing
                 .write_all_at(buf, base_off)
@@ -2893,15 +2929,12 @@ impl VirtualDisk {
                 new_dirty_sector_count += SECTORS_PER_BLOCK;
                 continue;
             }
-            let start = io_buf.len();
-            io_buf.resize(start + BLOCK_SIZE, 0);
-            if hash != ZERO_PAGE {
-                pages.get(&hash, &mut io_buf[start..start + BLOCK_SIZE])?;
-            }
             pending_dirty.push((blk_idx, mask));
+            pending_dirty_hashes.push(hash);
             if pending_dirty.len() >= SNAPSHOT_BATCH_BLOCKS {
                 flush_write_dirty(
                     &mut pending_dirty,
+                    &mut pending_dirty_hashes,
                     &mut io_buf,
                     &new_backing.file,
                     &mut new_log_len,
@@ -2912,6 +2945,7 @@ impl VirtualDisk {
         }
         flush_write_dirty(
             &mut pending_dirty,
+            &mut pending_dirty_hashes,
             &mut io_buf,
             &new_backing.file,
             &mut new_log_len,

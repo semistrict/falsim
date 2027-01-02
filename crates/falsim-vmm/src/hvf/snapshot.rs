@@ -209,9 +209,6 @@ pub(crate) fn final_pages<'a>(
     Ok(map.into_iter().collect())
 }
 
-const MAX_PAGE_READERS: usize = 16;
-const PAGES_PER_READER: usize = 4096;
-
 pub(crate) fn read_pages(
     ram: &mut [u8],
     restored: &[(u32, &[u8; 32])],
@@ -220,46 +217,16 @@ pub(crate) fn read_pages(
     if restored.is_empty() {
         return Ok(());
     }
-    let threads = std::thread::available_parallelism()
-        .map_or(1, |n| n.get())
-        .min(MAX_PAGE_READERS)
-        .min(restored.len().div_ceil(PAGES_PER_READER))
-        .max(1);
-    if threads == 1 {
-        for &(page, hash) in restored {
-            let start = page as usize * PAGE_SIZE;
-            pages.get(hash, &mut ram[start..start + PAGE_SIZE])?;
-        }
-        return Ok(());
-    }
-
     let mut slots: Vec<Option<&mut [u8]>> = ram.chunks_mut(PAGE_SIZE).map(Some).collect();
-    let mut work = Vec::with_capacity(restored.len());
+    let mut work: Vec<(&[u8; 32], &mut [u8])> = Vec::with_capacity(restored.len());
     for &(index, hash) in restored {
         let slot = slots
             .get_mut(index as usize)
             .and_then(Option::take)
             .with_context(|| format!("page {index} is restored twice or past the memory"))?;
-        work.push((slot, hash));
+        work.push((hash, slot));
     }
-    let share = work.len().div_ceil(threads).max(1);
-    std::thread::scope(|scope| {
-        let readers: Vec<_> = work
-            .chunks_mut(share)
-            .map(|part| {
-                scope.spawn(move || -> Result<()> {
-                    for (out, hash) in part.iter_mut() {
-                        pages.get(hash, out)?;
-                    }
-                    Ok(())
-                })
-            })
-            .collect();
-        for reader in readers {
-            reader.join().expect("a page reader panicked")?;
-        }
-        Ok(())
-    })
+    pages.get_many(&mut work)
 }
 
 /// CPU, device, and copied dirty guest memory pages captured from a live

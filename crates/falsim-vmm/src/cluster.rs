@@ -540,6 +540,9 @@ impl Pages for StoreRefPages<'_> {
     fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
         self.0.get(hash, out)
     }
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        self.0.get_many(requests)
+    }
     fn store_path(&self) -> Option<&Path> {
         Some(self.0.path())
     }
@@ -554,8 +557,25 @@ impl Pages for StoreMutPages<'_> {
     fn get(&self, hash: &[u8; 32], out: &mut [u8]) -> Result<()> {
         self.0.get(hash, out)
     }
+    fn get_many(&self, requests: &mut [(&[u8; 32], &mut [u8])]) -> Result<()> {
+        self.0.get_many(requests)
+    }
     fn store_path(&self) -> Option<&Path> {
         Some(self.0.path())
+    }
+}
+
+struct HashOnlyPages;
+
+impl Pages for HashOnlyPages {
+    fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
+        Ok(falsim_store::Store::hash_all(pages))
+    }
+    fn get(&self, _hash: &[u8; 32], _out: &mut [u8]) -> Result<()> {
+        bail!("hash-only worker pages cannot read pages")
+    }
+    fn hash_only(&self) -> bool {
+        true
     }
 }
 
@@ -1063,6 +1083,9 @@ enum WorkerReq {
     KeyframeDirect {
         parent: Option<u64>,
         store_path: PathBuf,
+    },
+    KeyframeHashOnly {
+        parent: Option<u64>,
     },
     PrepareKeyframe {
         parent: Option<u64>,
@@ -2213,10 +2236,21 @@ fn worker_loop(
                             store_cache.open(&store_path).and_then(|store| {
                                 let mut sp = StoreMutPages(store);
                                 let kf = m.stage_keyframe(&mut sp, parent)?;
-                                sp.0.sync()?;
                                 Ok(Some(kf))
                             })
                         })
+                    }
+                    None => Ok(None),
+                };
+                WorkerResp::Keyframe(Box::new(res))
+            }
+            WorkerReq::KeyframeHashOnly { parent } => {
+                let res = match machine.as_mut() {
+                    Some(m) => {
+                        let mut hp = HashOnlyPages;
+                        m.enable_dirty_log()
+                            .and_then(|()| m.stage_keyframe(&mut hp, parent))
+                            .map(Some)
                     }
                     None => Ok(None),
                 };
@@ -2940,6 +2974,9 @@ mod proc_worker {
             parent: Option<u64>,
             store_path: PathBuf,
         },
+        KeyframeHashOnly {
+            parent: Option<u64>,
+        },
         PrepareKeyframe {
             parent: Option<u64>,
         },
@@ -3387,6 +3424,7 @@ mod proc_worker {
                 WorkerReq::KeyframeDirect { parent, store_path } => {
                     WireReq::KeyframeDirect { parent, store_path }
                 }
+                WorkerReq::KeyframeHashOnly { parent } => WireReq::KeyframeHashOnly { parent },
                 WorkerReq::PrepareKeyframe { parent } => WireReq::PrepareKeyframe { parent },
                 WorkerReq::CommitPreparedKeyframe(p) => WireReq::CommitPreparedKeyframe(p),
                 WorkerReq::SnapshotNonDestructive => WireReq::SnapshotNonDestructive,
@@ -4000,10 +4038,21 @@ mod proc_worker {
                             store_cache.open(&store_path).and_then(|store| {
                                 let mut sp = StoreMutPages(store);
                                 let kf = m.stage_keyframe(&mut sp, parent)?;
-                                sp.0.sync()?;
                                 Ok(Some(IpcKeyframe::pack(kf)))
                             })
                         }),
+                        None => Ok(None),
+                    };
+                    WireResp::Keyframe(Box::new(res.map_err(|e| format!("{e:#}"))))
+                }
+                WireReq::KeyframeHashOnly { parent } => {
+                    let res = match if vm_live { machine.as_mut() } else { None } {
+                        Some(m) => {
+                            let mut hp = HashOnlyPages;
+                            m.enable_dirty_log()
+                                .and_then(|()| m.stage_keyframe(&mut hp, parent))
+                                .map(|kf| Some(IpcKeyframe::pack(kf)))
+                        }
                         None => Ok(None),
                     };
                     WireResp::Keyframe(Box::new(res.map_err(|e| format!("{e:#}"))))
@@ -7539,6 +7588,9 @@ pub struct Cluster {
     /// Set when a catastrophic mid-commit error leaves sibling VMs potentially
     /// desynchronized; every subsequent mutating/execution operation fails closed.
     poisoned: Option<String>,
+    /// Persistent watchdog thread lazily initialized on the first deadline-bounded
+    /// `Cluster::run()` call and reused across slices to avoid per-slice thread spawns.
+    watchdog: Option<Arc<crate::watchdog::ReusableWatchdog>>,
 }
 
 /// An invalid guest request can be answered without failing the worker.
@@ -8166,6 +8218,7 @@ impl Cluster {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
+            watchdog: None,
         };
         cluster.push_buggify()?;
         cluster.push_edge_pause_ppm()?;
@@ -8375,6 +8428,7 @@ impl Cluster {
                 checkpoints: BTreeMap::new(),
                 next_checkpoint_id: 0,
                 poisoned: None,
+                watchdog: None,
             };
             return Ok(cluster);
         }
@@ -8415,7 +8469,11 @@ impl Cluster {
             Ok(Some(m))
         };
 
-        let machines: Vec<Option<Machine>> = if parallel_workers {
+        let restore_parallel = parallel_workers
+            || (cfg!(not(target_os = "macos"))
+                && config.nodes.len() > 1
+                && std::thread::available_parallelism().is_ok_and(|n| n.get() > 1));
+        let machines: Vec<Option<Machine>> = if restore_parallel {
             std::thread::scope(|s| {
                 let handles: Vec<_> = (0..config.nodes.len())
                     .map(|idx| s.spawn(move || restore_one(idx)))
@@ -8546,6 +8604,7 @@ impl Cluster {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
+            watchdog: None,
         };
         Ok(cluster)
     }
@@ -11452,6 +11511,52 @@ impl Cluster {
         Ok(stats)
     }
 
+    /// Transitions a parallel Linux cluster back to inline sequential execution
+    /// (`NodeBackend::Local`) by moving each live node's `Machine` out of its
+    /// worker thread and shutting the worker down. Used after parallel cold
+    /// warm-up so multi-worker explore pools do not oversubscribe host CPUs.
+    /// No-op on macOS or when any node is crashed, rebooted, or checkpointed.
+    pub fn into_sequential(&mut self) -> Result<()> {
+        self.ensure_not_poisoned()?;
+        #[cfg(target_os = "macos")]
+        {
+            Ok(())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            if !self.config.parallel
+                || !self.checkpoints.is_empty()
+                || self
+                    .nodes
+                    .iter()
+                    .any(|n| n.meta.is_none() || n.boot_count > 1)
+            {
+                return Ok(());
+            }
+            for node in &mut self.nodes {
+                if !matches!(node.backend, NodeBackend::Worker(_)) {
+                    continue;
+                }
+                let (m, active_tpl) = node.take_machine(self.dirty_log)?;
+                if let Some(meta) = active_tpl {
+                    node.restart_template = RestartTemplate::Ready {
+                        cp: meta.cp,
+                        template_now: meta.template_now,
+                        disk_cap: meta.disk_cap,
+                        sched_fuzz_ppm: meta.sched_fuzz_ppm,
+                        parked: None,
+                        active_vm_gen: Some(node.vm_gen),
+                    };
+                }
+                node.meta = Some(NodeMeta::from_machine(&m));
+                // Drops the previous `NodeWorker`, sending `Shutdown` and joining its thread.
+                node.backend = NodeBackend::Local(Some(Box::new(m)));
+            }
+            self.config.parallel = false;
+            Ok(())
+        }
+    }
+
     /// Captures a synchronized keyframe of the entire cluster (every live node
     /// and the virtual switch). In parallel mode, workers capture dirty pages
     /// and VM state concurrently; when `pages` is backed by a `falsim-store`
@@ -11490,7 +11595,7 @@ impl Cluster {
         // Dispatch workers first so they execute in parallel with any local
         // nodes, and drain EVERY dispatched worker reply unconditionally on
         // error so worker IPC channels stay synchronized (#1164).
-        let direct_store = store_path.is_some();
+        let direct_kf = store_path.is_some() || pages.hash_only();
         for (idx, node) in self.nodes.iter().enumerate() {
             if let NodeBackend::Worker(w) = &node.backend {
                 let np = node_parents.get(idx).copied().flatten();
@@ -11499,6 +11604,7 @@ impl Cluster {
                         parent: np,
                         store_path: path.clone(),
                     },
+                    None if pages.hash_only() => WorkerReq::KeyframeHashOnly { parent: np },
                     None => WorkerReq::PrepareKeyframe { parent: np },
                 };
                 match w.send(req) {
@@ -11543,7 +11649,7 @@ impl Cluster {
         }
         for idx in worker_indices {
             if let NodeBackend::Worker(w) = &self.nodes[idx].backend {
-                let reply_res: Result<()> = if direct_store {
+                let reply_res: Result<()> = if direct_kf {
                     match w.recv() {
                         Err(e) => Err(e),
                         Ok(WorkerResp::Keyframe(res)) => match *res {
@@ -13117,18 +13223,18 @@ impl Cluster {
         let mut net_events = Vec::new();
         let n = self.nodes.len();
 
-        // Start a single watchdog thread for the entire `Cluster::run()` call
-        // instead of spawning and joining a new OS thread on every local node
-        // slice (#100k+ thread spawns/branch in `explore`).
+        // Reuse one persistent watchdog thread per `Cluster` across all
+        // `Cluster::run()` calls instead of spawning and joining a new OS
+        // thread on every sampled slice.
         struct RunWatchdogGuard {
-            watchdog: Option<crate::watchdog::Watchdog>,
+            watchdog: Arc<crate::watchdog::ReusableWatchdog>,
             interrupters: Arc<Mutex<Vec<Interrupter>>>,
             expired: Arc<std::sync::atomic::AtomicBool>,
             vm_gens: Vec<u64>,
         }
         impl Drop for RunWatchdogGuard {
             fn drop(&mut self) {
-                drop(self.watchdog.take());
+                self.watchdog.disarm();
                 if let Ok(list) = self.interrupters.lock() {
                     for intr in list.iter() {
                         intr.clear();
@@ -13148,13 +13254,13 @@ impl Cluster {
         let mut run_watchdog = limit.clone().map(|d| {
             let vm_gens: Vec<u64> = self.nodes.iter().map(|node| node.vm_gen).collect();
             let interrupters = Arc::new(Mutex::new(collect_local_interrupters(&self.nodes)));
-            let watchdog = crate::watchdog::Watchdog::start_with_interrupters(
-                d,
-                interrupters.clone(),
+            let watchdog = Arc::clone(
+                self.watchdog
+                    .get_or_insert_with(|| Arc::new(crate::watchdog::ReusableWatchdog::new())),
             );
-            let expired = watchdog.expired();
+            let expired = watchdog.arm(d, interrupters.clone());
             RunWatchdogGuard {
-                watchdog: Some(watchdog),
+                watchdog,
                 interrupters,
                 expired,
                 vm_gens,
@@ -14918,6 +15024,7 @@ mod tests {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
+            watchdog: None,
         }
     }
 
@@ -15270,6 +15377,7 @@ mod tests {
             checkpoints: BTreeMap::new(),
             next_checkpoint_id: 0,
             poisoned: None,
+            watchdog: None,
         }
     }
 
