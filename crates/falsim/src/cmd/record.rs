@@ -3379,7 +3379,6 @@ fn execute(
             falsim_vmm::Preemption::AtExits
         },
         extras: falsim_vmm::extras_for(cpu)?,
-        virtio_devices: true,
         cmdline: format!("{BASE_CMDLINE} {}", machine.kernel_args)
             .trim()
             .to_string(),

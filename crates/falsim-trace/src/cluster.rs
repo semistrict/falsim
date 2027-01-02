@@ -44,8 +44,9 @@ pub const CLUSTER_KEYFRAMES_DIR: &str = "keyframes";
 /// Extension for cluster keyframe files.
 pub const CLUSTER_KEYFRAME_EXT: &str = "ckf";
 
-/// Version of the cluster manifest format.
-pub const CLUSTER_MANIFEST_VERSION: u32 = 1;
+/// Version of the cluster manifest format. Storage formats are unstable and
+/// only exact-version manifests are accepted.
+pub const CLUSTER_MANIFEST_VERSION: u32 = 2;
 
 /// The Rust test driver parks here with its seed sequences until a branch
 /// supplies its operations. This uses the existing guest barrier protocol.
@@ -262,7 +263,7 @@ pub struct NemesisSpecFile {
     /// Probability (ppm) on a tick to permanently replace an eligible node
     /// (kills it if running, wipes its persistent disk, increments its
     /// incarnation, and boots a fresh replacement).
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub replace_prob_ppm: u32,
     #[serde(default = "default_max_crashed")]
     pub max_crashed: usize,
@@ -270,25 +271,25 @@ pub struct NemesisSpecFile {
     pub clog_prob_ppm: u32,
     #[serde(default)]
     pub pause_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub asymmetric_partition_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub clock_step_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_clock_step_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub clock_drift_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub max_clock_drift_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_stall_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_disk_stall_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_error_prob_ppm: u32,
-    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    #[serde(default)]
     pub max_disk_error_ms: u64,
-    #[serde(default, skip_serializing_if = "is_zero_u32")]
+    #[serde(default)]
     pub disk_error_io_ppm: u32,
     #[serde(default)]
     pub protect_nodes: Vec<String>,
@@ -570,44 +571,11 @@ pub struct ClusterNodeManifest {
     pub disk_mount: Option<String>,
     #[serde(default)]
     pub nested_kvm: bool,
-    /// Whether x86_64 nested KVM (VMX/SVM + `kvm_nested_state`) is enabled for
-    /// this node. False for legacy x86_64 manifests recorded before x86_64
-    /// nested KVM existed (where `nested_kvm` was ignored) and for non-x86_64
-    /// recordings.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub x86_nested_kvm: bool,
-    /// The physical address bits a fixed CPU model shows an `x86_nested_kvm`
-    /// node. None with the host's CPU, which shows its own, and for nodes
-    /// recorded when they saw as few as any other node.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub x86_nested_phys_bits: Option<u8>,
-    /// Whether the node has a coverage region (`/dev/falsim-cov`). False for
-    /// nodes recorded before it existed.
+    /// Whether the node has a coverage region (`/dev/falsim-cov`).
     #[serde(default)]
     pub coverage: bool,
-    /// Whether the node exposes standard VirtIO-MMIO devices (`virtio-fs`,
-    /// `virtio-net`, `virtio-gpu`, `virtio-input`) and uses
-    /// 2 MiB DAX coverage alignment. False for legacy pre-VirtIO recordings.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub virtio_devices: bool,
-    /// Whether the node also exposes v2 VirtIO-MMIO devices (`virtio-blk`,
-    /// `virtio-console`, `virtio-rng`). False for legacy and v1-VirtIO recordings.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub virtio_devices_v2: bool,
-    /// Whether the monitor negotiates cluster exits-clock fast-path hints
-    /// (`clock_stride` and buffered `FALSIM_IO_SWITCH`) during `PORT_SETUP`.
-    /// False for legacy recordings so replay never perturbs reserved shared bytes.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub fast_cluster_exits: bool,
-    /// Whether `virtio-net` and `virtio-blk` advertise fast-path offloads and
-    /// ring features (`EVENT_IDX`, `INDIRECT_DESC`, `CSUM`/`GUEST_CSUM`,
-    /// `HOST_TSO4`/`GUEST_TSO4`, `MRG_RXBUF`). False for legacy recordings so
-    /// replayed guests negotiate the exact feature bits they were recorded with.
-    #[serde(default, skip_serializing_if = "is_false")]
-    pub virtio_fast_path: bool,
     /// Whether `FaultKind::Restart` reuses a per-node post-boot pre-mount
-    /// checkpoint instead of cold-booting Linux from entry point 0. False for
-    /// legacy recordings so replayed clusters keep cold-boot restarts.
+    /// checkpoint instead of cold-booting Linux from entry point 0.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fast_restart: bool,
     /// Whether this node's read-only root filesystem is attached via the

@@ -25,7 +25,7 @@ use falsim_trace::schedule::StallMax;
 use falsim_trace::stop::Stop as TraceStop;
 use falsim_trace::verdict::{FailedAssertion, Reason, Verdict};
 use falsim_trace::{Event, EventKind, Trace};
-use falsim_vmm::coverage::{Coverage, LegacyCoverageV11};
+use falsim_vmm::coverage::Coverage;
 use falsim_vmm::cluster::{
     Cluster, ClusterConfig, ClusterKeyframe, ClusterNodeConfig, ClusterObserver, ClusterStop,
     DEFAULT_SLICE_NS, NodeRole, StopWhen,
@@ -55,20 +55,9 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 
 /// Magic header for `.ckf` cluster keyframe files.
 const CKF_MAGIC: &[u8; 8] = b"flckeyf\0";
-const CKF_VERSION_V3: u32 = 3;
-const CKF_VERSION_V4: u32 = 4;
-const CKF_VERSION_V7: u32 = 7;
-const CKF_VERSION_V8: u32 = 8;
-/// The layout after the header. 3: pre-CoW-disk keyframe bincode. 4: CoW-disk
-/// keyframe bincode, before coverage. 7: CoW-disk keyframe bincode followed by
-/// each node's coverage carried from earlier boots in the v3 coverage layout
-/// (edges, exact probe counts, bucket-crossing events). 8: v7 followed by
-/// optional JSON-encoded effective [`falsim_vmm::net::NetSwitchConfig`] so
-/// active branch network settings survive snapshot/keyframe round-trips.
-/// Version 17 stores device, branch, nested, root disk, incarnation and
-/// disk fault state. Versions 9 through 16 used a retired device layout.
-const CKF_VERSION_V17: u32 = 17;
-const CKF_VERSION: u32 = 18;
+/// Current `.ckf` cluster keyframe format version. Storage formats are unstable
+/// and only exact-version keyframes are accepted.
+pub(crate) const CKF_VERSION: u32 = 19;
 
 /// Error returned when a persisted cluster manifest, keyframe, or saved
 /// snapshot carries a format version newer than this build supports.
@@ -141,424 +130,6 @@ pub(crate) fn parse_cluster_manifest(bytes: &[u8]) -> Result<ClusterManifest> {
     let manifest: ClusterManifest = serde_json::from_slice(bytes)?;
     check_cluster_manifest_version(manifest.version)?;
     Ok(manifest)
-}
-
-/// VirtIO devices for each node with a live VM.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClusterVirtioExtension {
-    pub(crate) node_virtio: Vec<Option<falsim_vmm::virtio_mmio::VirtioDevicesSnapshot>>,
-}
-
-pub(crate) fn extract_virtio_ext(ckf: &ClusterKeyframe) -> ClusterVirtioExtension {
-    ClusterVirtioExtension {
-        node_virtio: ckf
-            .nodes
-            .iter()
-            .map(|n| n.keyframe.as_ref().map(|kf| kf.virtio_state().clone()))
-            .collect(),
-    }
-}
-
-pub(crate) fn restore_virtio_ext(
-    ckf: &mut ClusterKeyframe,
-    ext: ClusterVirtioExtension,
-) -> Result<()> {
-    if ext.node_virtio.len() != ckf.nodes.len() {
-        bail!(
-            "cluster keyframe VirtIO extension has {} nodes, expected {}",
-            ext.node_virtio.len(),
-            ckf.nodes.len()
-        );
-    }
-    for (i, (node, virtio)) in ckf.nodes.iter_mut().zip(ext.node_virtio).enumerate() {
-        match (node.keyframe.as_mut(), virtio) {
-            (Some(kf), Some(v)) => {
-                v.validate()
-                    .with_context(|| format!("cluster keyframe node {i} invalid VirtIO state"))?;
-                kf.set_virtio_state(v);
-            }
-            (None, None) => {}
-            _ => bail!("cluster keyframe node {i} VirtIO extension presence mismatch"),
-        }
-    }
-    Ok(())
-}
-
-/// Out-of-band branch execution state appended in `.ckf` v11 and saved cluster
-/// snapshot v11 so `branch_in_place` schedules, reboot base seeds, and pending
-/// delayed dynamic faults survive keyframe and snapshot restores without
-/// altering v3..v10 bincode layouts.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClusterBranchExtension {
-    pub(crate) node_schedules: Vec<falsim_trace::schedule::Schedule>,
-    pub(crate) node_base_seeds: Vec<u64>,
-    /// JSON-encoded `Vec<(u64, FaultKind)>` (`FaultKind` uses tagged serde).
-    pub(crate) dynamic_faults_json: String,
-}
-
-pub(crate) fn extract_branch_ext(ckf: &ClusterKeyframe) -> Result<ClusterBranchExtension> {
-    let dynamic_faults_json = serde_json::to_string(&ckf.dynamic_faults)
-        .context("encoding dynamic_faults for cluster keyframe")?;
-    Ok(ClusterBranchExtension {
-        node_schedules: ckf.node_schedules.clone(),
-        node_base_seeds: ckf.node_base_seeds.clone(),
-        dynamic_faults_json,
-    })
-}
-
-pub(crate) fn restore_branch_ext(
-    ckf: &mut ClusterKeyframe,
-    ext: ClusterBranchExtension,
-) -> Result<()> {
-    if !ext.node_schedules.is_empty() && ext.node_schedules.len() != ckf.nodes.len() {
-        bail!(
-            "cluster keyframe branch extension has {} node_schedules, expected {}",
-            ext.node_schedules.len(),
-            ckf.nodes.len()
-        );
-    }
-    if !ext.node_base_seeds.is_empty() && ext.node_base_seeds.len() != ckf.nodes.len() {
-        bail!(
-            "cluster keyframe branch extension has {} node_base_seeds, expected {}",
-            ext.node_base_seeds.len(),
-            ckf.nodes.len()
-        );
-    }
-    let dynamic_faults: Vec<(u64, FaultKind)> =
-        serde_json::from_str(&ext.dynamic_faults_json)
-            .context("decoding dynamic_faults from cluster keyframe")?;
-    for (_, kind) in &dynamic_faults {
-        if matches!(kind, FaultKind::ApplyBranch { .. }) {
-            bail!("cluster keyframe dynamic_faults may not contain nested ApplyBranch");
-        }
-    }
-    ckf.node_schedules = ext.node_schedules;
-    ckf.node_base_seeds = ext.node_base_seeds;
-    ckf.dynamic_faults = dynamic_faults;
-    Ok(())
-}
-
-/// Out-of-band per-node x86_64 `kvm_nested_state` bytes appended in `.ckf` v13
-/// and saved cluster snapshot v13 so v3..v12 files keep their exact layouts.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClusterNestedStateExtension {
-    pub(crate) node_nested_state: Vec<Option<Vec<u8>>>,
-}
-
-pub(crate) fn extract_nested_state_ext(ckf: &ClusterKeyframe) -> ClusterNestedStateExtension {
-    ClusterNestedStateExtension {
-        node_nested_state: ckf
-            .nodes
-            .iter()
-            .map(|n| {
-                n.keyframe
-                    .as_ref()
-                    .and_then(|kf| kf.nested_state().map(ToOwned::to_owned))
-            })
-            .collect(),
-    }
-}
-
-pub(crate) fn restore_nested_state_ext(
-    ckf: &mut ClusterKeyframe,
-    ext: ClusterNestedStateExtension,
-) -> Result<()> {
-    if ext.node_nested_state.len() != ckf.nodes.len() {
-        bail!(
-            "cluster keyframe nested-state extension has {} nodes, expected {}",
-            ext.node_nested_state.len(),
-            ckf.nodes.len()
-        );
-    }
-    for (i, (node, nested)) in ckf
-        .nodes
-        .iter_mut()
-        .zip(ext.node_nested_state)
-        .enumerate()
-    {
-        match (node.keyframe.as_mut(), nested) {
-            (Some(kf), Some(bytes)) => {
-                falsim_vmm::validate_x86_nested_state(&bytes).with_context(|| {
-                    format!("cluster keyframe node {i} invalid x86 nested KVM state")
-                })?;
-                kf.set_nested_state(Some(bytes));
-            }
-            (Some(kf), None) => kf.set_nested_state(None),
-            (None, None) => {}
-            (None, Some(_)) => {
-                bail!(
-                    "cluster keyframe node {i} carries x86 nested KVM state without a VM keyframe"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Out-of-band read-only root `virtio-blk` snapshots appended in `.ckf` v14
-/// and saved cluster snapshot v14 so v3..v13 files keep their exact bincode layout.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClusterRootBlkExtension {
-    pub(crate) node_root_blk: Vec<Option<falsim_vmm::virtio_blk::VirtioBlkSnapshot>>,
-}
-
-pub(crate) fn extract_root_blk_ext(ckf: &ClusterKeyframe) -> ClusterRootBlkExtension {
-    ClusterRootBlkExtension {
-        node_root_blk: ckf
-            .nodes
-            .iter()
-            .map(|n| {
-                n.keyframe
-                    .as_ref()
-                    .and_then(|kf| kf.virtio_state().root_blk.clone())
-            })
-            .collect(),
-    }
-}
-
-pub(crate) fn restore_root_blk_ext(
-    ckf: &mut ClusterKeyframe,
-    ext: ClusterRootBlkExtension,
-) -> Result<()> {
-    if ext.node_root_blk.len() != ckf.nodes.len() {
-        bail!(
-            "cluster keyframe root-blk extension has {} nodes, expected {}",
-            ext.node_root_blk.len(),
-            ckf.nodes.len()
-        );
-    }
-    for (i, (node, root_blk)) in ckf
-        .nodes
-        .iter_mut()
-        .zip(ext.node_root_blk)
-        .enumerate()
-    {
-        match (node.keyframe.as_mut(), root_blk) {
-            (Some(kf), Some(snap)) => {
-                snap.validate().with_context(|| {
-                    format!("cluster keyframe node {i} invalid virtio-root-blk state")
-                })?;
-                let mut virtio = kf.virtio_state().clone();
-                virtio.root_blk = Some(snap);
-                kf.set_virtio_state(virtio);
-            }
-            (Some(kf), None) => {
-                let mut virtio = kf.virtio_state().clone();
-                virtio.root_blk = None;
-                kf.set_virtio_state(virtio);
-            }
-            (None, None) => {}
-            (None, Some(_)) => {
-                bail!(
-                    "cluster keyframe node {i} carries virtio-root-blk state without a VM keyframe"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Out-of-band per-node permanent replacement incarnation counters appended in
-/// `.ckf` v15 and saved cluster snapshot v15 so v3..v14 files keep their exact
-/// bincode layout.
-#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClusterIncarnationExtension {
-    pub(crate) node_incarnations: Vec<u32>,
-}
-
-pub(crate) fn extract_incarnation_ext(ckf: &ClusterKeyframe) -> ClusterIncarnationExtension {
-    ClusterIncarnationExtension {
-        node_incarnations: ckf.nodes.iter().map(|n| n.incarnation).collect(),
-    }
-}
-
-pub(crate) fn restore_incarnation_ext(
-    ckf: &mut ClusterKeyframe,
-    ext: ClusterIncarnationExtension,
-) -> Result<()> {
-    if ext.node_incarnations.len() != ckf.nodes.len() {
-        bail!(
-            "cluster keyframe incarnation extension has {} nodes, expected {}",
-            ext.node_incarnations.len(),
-            ckf.nodes.len()
-        );
-    }
-    for (i, (node, inc)) in ckf
-        .nodes
-        .iter_mut()
-        .zip(ext.node_incarnations)
-        .enumerate()
-    {
-        if inc >= node.boot_count {
-            bail!(
-                "cluster keyframe node {i} has impossible incarnation {inc} for boot_count {}",
-                node.boot_count
-            );
-        }
-        node.incarnation = inc;
-        ckf.switch.control.set_node_incarnation(i, inc);
-    }
-    Ok(())
-}
-
-/// Out-of-band per-node disk fault arming/stall state persisted in `.ckf` v16
-/// and saved cluster snapshot v16 so v3..v15 bincode streams stay untouched.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct NodeDiskFaultExtension {
-    pub(crate) arm_after_mount: bool,
-    pub(crate) fail_writes_only: bool,
-    pub(crate) disk_mounted: bool,
-    pub(crate) transient_io_error_ppm: Option<u32>,
-    pub(crate) blk_stalled: bool,
-}
-
-/// Out-of-band keep-alive control-plane connection IDs persisted in `.ckf` v18
-/// so parked barriers and multi-segment keep-alive replies survive saved
-/// keyframes and snapshots without modifying the v3..v17 `ControlConn` bincode.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClusterKeepAliveExtension {
-    pub(crate) keep_alive_conns: std::collections::BTreeSet<u64>,
-}
-
-pub(crate) fn extract_keep_alive_ext(ckf: &ClusterKeyframe) -> ClusterKeepAliveExtension {
-    ClusterKeepAliveExtension {
-        keep_alive_conns: ckf.switch.control.keep_alive_conns().clone(),
-    }
-}
-
-pub(crate) fn restore_keep_alive_ext(
-    ckf: &mut ClusterKeyframe,
-    ext: ClusterKeepAliveExtension,
-) -> Result<()> {
-    for &conn_id in &ext.keep_alive_conns {
-        if !ckf.switch.control.has_conn_id(conn_id) {
-            bail!(
-                "cluster keyframe keep-alive extension references unknown control connection {conn_id}"
-            );
-        }
-    }
-    ckf.switch.control.set_keep_alive_conns(ext.keep_alive_conns);
-    Ok(())
-}
-
-/// Out-of-band switch + per-node disk stall / transient disk error / arming
-/// state persisted in `.ckf` v16 and saved cluster snapshot v16.
-#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct ClusterDiskFaultExtension {
-    pub(crate) stalled_disks: BTreeMap<usize, u64>,
-    pub(crate) disk_errors: BTreeMap<usize, (u32, u64)>,
-    pub(crate) nodes: Vec<NodeDiskFaultExtension>,
-}
-
-pub(crate) fn extract_disk_fault_ext(ckf: &ClusterKeyframe) -> ClusterDiskFaultExtension {
-    ClusterDiskFaultExtension {
-        stalled_disks: ckf.switch.stalled_disks.clone(),
-        disk_errors: ckf.switch.disk_errors.clone(),
-        nodes: ckf
-            .nodes
-            .iter()
-            .map(|n| {
-                let (arm_after_mount, fail_writes_only, disk_mounted, transient_io_error_ppm) =
-                    match &n.disk {
-                        Some(d) => (
-                            d.faults.arm_after_mount,
-                            d.faults.fail_writes_only,
-                            d.disk_mounted,
-                            d.transient_io_error_ppm,
-                        ),
-                        None => (false, false, false, None),
-                    };
-                let blk_stalled = n
-                    .keyframe
-                    .as_ref()
-                    .and_then(|kf| kf.virtio_state().blk.as_ref())
-                    .is_some_and(|b| b.stalled);
-                NodeDiskFaultExtension {
-                    arm_after_mount,
-                    fail_writes_only,
-                    disk_mounted,
-                    transient_io_error_ppm,
-                    blk_stalled,
-                }
-            })
-            .collect(),
-    }
-}
-
-pub(crate) fn restore_disk_fault_ext(
-    ckf: &mut ClusterKeyframe,
-    ext: ClusterDiskFaultExtension,
-) -> Result<()> {
-    let n = ckf.nodes.len();
-    if ext.nodes.len() != n {
-        bail!(
-            "cluster keyframe disk-fault extension has {} nodes, expected {n}",
-            ext.nodes.len()
-        );
-    }
-    for &node_idx in ext.stalled_disks.keys() {
-        if node_idx >= n {
-            bail!(
-                "cluster keyframe disk-fault extension stalled_disks node {node_idx} out of range for {n} nodes"
-            );
-        }
-    }
-    for (&node_idx, &(ppm, _)) in &ext.disk_errors {
-        if node_idx >= n {
-            bail!(
-                "cluster keyframe disk-fault extension disk_errors node {node_idx} out of range for {n} nodes"
-            );
-        }
-        if ppm > 1_000_000 {
-            bail!(
-                "cluster keyframe disk-fault extension disk_errors ppm {ppm} for node {node_idx} exceeds 1_000_000"
-            );
-        }
-    }
-    for (i, (node, next)) in ckf.nodes.iter_mut().zip(ext.nodes).enumerate() {
-        if let Some(ppm) = next.transient_io_error_ppm
-            && ppm > 1_000_000
-        {
-            bail!(
-                "cluster keyframe node {i} transient_io_error_ppm {ppm} exceeds 1_000_000"
-            );
-        }
-        match &mut node.disk {
-            Some(d) => {
-                d.faults.arm_after_mount = next.arm_after_mount;
-                d.faults.fail_writes_only = next.fail_writes_only;
-                d.disk_mounted = next.disk_mounted;
-                d.transient_io_error_ppm = next.transient_io_error_ppm;
-            }
-            None => {
-                if next.arm_after_mount
-                    || next.fail_writes_only
-                    || next.disk_mounted
-                    || next.transient_io_error_ppm.is_some()
-                {
-                    bail!(
-                        "cluster keyframe node {i} carries disk-fault state without a disk snapshot"
-                    );
-                }
-            }
-        }
-        if next.blk_stalled {
-            let Some(kf) = node.keyframe.as_mut() else {
-                bail!("cluster keyframe node {i} marks virtio-blk stalled on a crashed node");
-            };
-            let mut virtio = kf.virtio_state().clone();
-            let Some(blk) = virtio.blk.as_mut() else {
-                bail!("cluster keyframe node {i} marks virtio-blk stalled without a virtio-blk snapshot");
-            };
-            blk.stalled = true;
-            kf.set_virtio_state(virtio);
-        }
-    }
-    ckf.switch.stalled_disks = ext.stalled_disks;
-    ckf.switch.disk_errors = ext.disk_errors;
-    ckf.has_disk_fault_ext = true;
-    validate_disk_fault_consistency(ckf)?;
-    Ok(())
 }
 
 /// Enforces bidirectional agreement between switch-level disk fault timers
@@ -844,70 +415,13 @@ pub fn encode_keyframe(ckf: &ClusterKeyframe) -> Result<Vec<u8>> {
     let mut out = CKF_MAGIC.to_vec();
     out.extend_from_slice(&CKF_VERSION.to_le_bytes());
     out.extend_from_slice(&bincode::serialize(ckf)?);
-    out.extend_from_slice(&bincode::serialize(&keyframe_carries(ckf))?);
-    let switch_cfg_json: Option<String> = ckf
-        .switch_config
-        .as_ref()
-        .map(serde_json::to_string)
-        .transpose()?;
+    let switch_cfg_json = serde_json::to_string(&ckf.switch_config)
+        .context("encoding switch_config for cluster keyframe")?;
     out.extend_from_slice(&bincode::serialize(&switch_cfg_json)?);
-    out.extend_from_slice(&bincode::serialize(&extract_virtio_ext(ckf))?);
-    out.extend_from_slice(&bincode::serialize(&extract_branch_ext(ckf)?)?);
-    out.extend_from_slice(&bincode::serialize(&extract_nested_state_ext(ckf))?);
-    out.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(ckf))?);
-    out.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(ckf))?);
-    out.extend_from_slice(&bincode::serialize(&extract_disk_fault_ext(ckf))?);
-    out.extend_from_slice(&bincode::serialize(&extract_keep_alive_ext(ckf))?);
+    let dynamic_faults_json = serde_json::to_string(&ckf.dynamic_faults)
+        .context("encoding dynamic_faults for cluster keyframe")?;
+    out.extend_from_slice(&bincode::serialize(&dynamic_faults_json)?);
     Ok(out)
-}
-
-/// Each node's coverage carried from its earlier boots, which a keyframe's
-/// own bincode leaves out (see [`ClusterNodeKeyframe::coverage_carry`]).
-pub(crate) fn keyframe_carries(ckf: &ClusterKeyframe) -> Vec<Option<Box<Coverage>>> {
-    ckf.nodes.iter().map(|n| n.coverage_carry.clone()).collect()
-}
-
-/// Converts pre-v12 positional bincode crash carries into [`Coverage`].
-pub(crate) fn convert_legacy_carries(
-    carries: Vec<Option<Box<LegacyCoverageV11>>>,
-) -> Vec<Option<Box<Coverage>>> {
-    carries
-        .into_iter()
-        .map(|c| c.map(|old| Box::new(Coverage::from(*old))))
-        .collect()
-}
-
-/// Puts `carries` back into `ckf`'s nodes.
-pub(crate) fn restore_carries(
-    ckf: &mut ClusterKeyframe,
-    carries: Vec<Option<Box<Coverage>>>,
-) -> Result<()> {
-    if carries.len() != ckf.nodes.len() {
-        bail!(
-            "cluster keyframe carries coverage for {} nodes, has {}",
-            carries.len(),
-            ckf.nodes.len()
-        );
-    }
-    for (node, carry) in ckf.nodes.iter_mut().zip(carries) {
-        node.coverage_carry = carry;
-    }
-    Ok(())
-}
-
-/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes (supports v7, v4, and diskless v3).
-pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
-    decode_keyframe_inner(bytes, None)
-}
-
-/// Decodes a [`ClusterKeyframe`] from `.ckf` bytes, migrating any legacy v3
-/// inline disk blocks into `store` when present.
-#[cfg(test)]
-pub(crate) fn decode_keyframe_with_store(
-    bytes: &[u8],
-    store: &mut Store,
-) -> Result<ClusterKeyframe> {
-    decode_keyframe_inner(bytes, Some(store))
 }
 
 /// Deserializes a bincode payload and requires complete consumption of `slice`
@@ -925,14 +439,9 @@ pub(crate) fn bincode_deserialize_exact<T: serde::de::DeserializeOwned>(slice: &
     Ok(val)
 }
 
-enum DecodedKeyframeFile {
-    Current(Box<ClusterKeyframe>),
-    LegacyV3(Box<LegacyClusterKeyframeV3>),
-}
-
 /// Single authoritative decoder/validator shared by both keyframe restore and
 /// `falsim gc` live-asset scanning.
-fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
+pub fn decode_keyframe(bytes: &[u8]) -> Result<ClusterKeyframe> {
     let header_len = CKF_MAGIC.len() + 4;
     if bytes.len() < header_len || &bytes[..CKF_MAGIC.len()] != CKF_MAGIC {
         bail!("not a valid cluster keyframe file");
@@ -942,97 +451,31 @@ fn parse_keyframe_file(bytes: &[u8]) -> Result<DecodedKeyframeFile> {
             .try_into()
             .expect("four bytes"),
     );
-    match version {
-        CKF_VERSION | CKF_VERSION_V17 => {
-            let mut rest = &bytes[header_len..];
-            let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let carries: Vec<Option<Box<Coverage>>> = bincode::deserialize_from(&mut rest)?;
-            let switch_cfg_json: Option<String> = bincode::deserialize_from(&mut rest)?;
-            let virtio_ext: ClusterVirtioExtension = bincode::deserialize_from(&mut rest)?;
-            let branch_ext: ClusterBranchExtension = bincode::deserialize_from(&mut rest)?;
-            let nested_ext: ClusterNestedStateExtension =
-                bincode::deserialize_from(&mut rest)?;
-            let root_blk_ext: ClusterRootBlkExtension = bincode::deserialize_from(&mut rest)?;
-            let inc_ext: ClusterIncarnationExtension = bincode::deserialize_from(&mut rest)?;
-            let disk_fault_ext: ClusterDiskFaultExtension = if version == CKF_VERSION {
-                bincode::deserialize_from(&mut rest)?
-            } else {
-                bincode_deserialize_exact(rest)?
-            };
-            let keep_alive_ext = if version == CKF_VERSION {
-                Some(bincode_deserialize_exact::<ClusterKeepAliveExtension>(rest)?)
-            } else {
-                None
-            };
-            ckf.switch_config = switch_cfg_json
-                .map(|json| {
-                    serde_json::from_str(&json)
-                        .context("decoding switch_config from cluster keyframe")
-                })
-                .transpose()?;
-            restore_carries(&mut ckf, carries)?;
-            restore_virtio_ext(&mut ckf, virtio_ext)?;
-            restore_branch_ext(&mut ckf, branch_ext)?;
-            restore_nested_state_ext(&mut ckf, nested_ext)?;
-            restore_root_blk_ext(&mut ckf, root_blk_ext)?;
-            restore_incarnation_ext(&mut ckf, inc_ext)?;
-            restore_disk_fault_ext(&mut ckf, disk_fault_ext)?;
-            if let Some(ka) = keep_alive_ext {
-                restore_keep_alive_ext(&mut ckf, ka)?;
-            }
-            validate_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
-        }
-        CKF_VERSION_V8 => {
-            let mut rest = &bytes[header_len..];
-            let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let legacy_carries: Vec<Option<Box<LegacyCoverageV11>>> =
-                bincode::deserialize_from(&mut rest)?;
-            let carries = convert_legacy_carries(legacy_carries);
-            let switch_cfg_json: Option<String> = bincode_deserialize_exact(rest)?;
-            ckf.switch_config = switch_cfg_json
-                .map(|json| {
-                    serde_json::from_str(&json)
-                        .context("decoding switch_config from cluster keyframe")
-                })
-                .transpose()?;
-            restore_carries(&mut ckf, carries)?;
-            validate_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
-        }
-        CKF_VERSION_V7 => {
-            let mut rest = &bytes[header_len..];
-            let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
-            let legacy_carries: Vec<Option<Box<LegacyCoverageV11>>> =
-                bincode_deserialize_exact(rest)?;
-            let carries = convert_legacy_carries(legacy_carries);
-            restore_carries(&mut ckf, carries)?;
-            validate_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
-        }
-        CKF_VERSION_V4 => {
-            let ckf: ClusterKeyframe = bincode_deserialize_exact(&bytes[header_len..])?;
-            validate_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::Current(Box::new(ckf)))
-        }
-        CKF_VERSION_V3 => {
-            let ckf: LegacyClusterKeyframeV3 = bincode_deserialize_exact(&bytes[header_len..])?;
-            validate_v3_keyframe(&ckf)?;
-            Ok(DecodedKeyframeFile::LegacyV3(Box::new(ckf)))
-        }
-        v if v > CKF_VERSION => Err(NewerFormatVersionError {
+    if version > CKF_VERSION {
+        return Err(NewerFormatVersionError {
             kind: "cluster keyframe",
-            found: v,
+            found: version,
             max_supported: CKF_VERSION,
         }
-        .into()),
-        _ => bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})"),
+        .into());
     }
+    if version != CKF_VERSION {
+        bail!("cluster keyframe version {version} is not supported (expected {CKF_VERSION})");
+    }
+    let mut rest = &bytes[header_len..];
+    let mut ckf: ClusterKeyframe = bincode::deserialize_from(&mut rest)?;
+    let switch_cfg_json: String = bincode::deserialize_from(&mut rest)?;
+    let dynamic_faults_json: String = bincode_deserialize_exact(rest)?;
+    ckf.switch_config = serde_json::from_str(&switch_cfg_json)
+        .context("decoding switch_config from cluster keyframe")?;
+    ckf.dynamic_faults = serde_json::from_str(&dynamic_faults_json)
+        .context("decoding dynamic_faults from cluster keyframe")?;
+    validate_keyframe(&ckf)?;
+    hydrate_node_monitor_idle(&mut ckf);
+    Ok(ckf)
 }
 
-/// Restores each node keyframe's skipped `monitor_idle` flag from the
-/// authoritative `ClusterNodeKeyframe::idle` field stored in every `.ckf` and
-/// saved cluster snapshot version.
+/// Restores each node keyframe's `monitor_idle` flag from `ClusterNodeKeyframe::idle`.
 pub(crate) fn hydrate_node_monitor_idle(ckf: &mut ClusterKeyframe) {
     for node in &mut ckf.nodes {
         if let Some(kf) = node.keyframe.as_mut() {
@@ -1041,129 +484,52 @@ pub(crate) fn hydrate_node_monitor_idle(ckf: &mut ClusterKeyframe) {
     }
 }
 
-fn decode_keyframe_inner(
-    bytes: &[u8],
-    store: Option<&mut Store>,
-) -> Result<ClusterKeyframe> {
-    let mut ckf = match parse_keyframe_file(bytes)? {
-        DecodedKeyframeFile::Current(ckf) => *ckf,
-        DecodedKeyframeFile::LegacyV3(legacy) => convert_v3_keyframe(*legacy, store)?,
-    };
-    hydrate_node_monitor_idle(&mut ckf);
-    Ok(ckf)
-}
-
-/// Legacy v3 `DiskStats` layout (without `backing_file_bytes`) for decoding
-/// pre-v4 `.ckf` and saved snapshot files.
-#[derive(serde::Deserialize)]
-#[cfg_attr(test, derive(Clone, Default, serde::Serialize))]
-pub(crate) struct LegacyDiskStatsV3 {
-    pub(crate) capacity_bytes: u64,
-    pub(crate) reads: u64,
-    pub(crate) writes: u64,
-    pub(crate) fua_writes: u64,
-    pub(crate) flushes: u64,
-    pub(crate) bytes_read: u64,
-    pub(crate) bytes_written: u64,
-    pub(crate) committed_blocks: u64,
-    pub(crate) dirty_sectors: u64,
-    pub(crate) dirty_dropped_on_crash: u64,
-    pub(crate) power_losses: u64,
-    pub(crate) partial_flushed_on_crash: u64,
-    pub(crate) torn_sectors_on_crash: u64,
-    pub(crate) io_errors_injected: u64,
-    pub(crate) total_delay_ns: u64,
-}
-
-#[derive(serde::Deserialize)]
-#[cfg_attr(test, derive(Clone, serde::Serialize))]
-pub(crate) struct LegacyDiskSnapshotV3 {
-    pub(crate) capacity_bytes: u64,
-    pub(crate) committed: Vec<(u64, Vec<u8>)>,
-    pub(crate) dirty: Vec<(u64, Vec<u8>)>,
-    pub(crate) stats: LegacyDiskStatsV3,
-    #[serde(with = "falsim_vmm::disk::disk_fault_v14")]
-    pub(crate) faults: falsim_vmm::disk::DiskFaultConfig,
-    pub(crate) rng_state: u64,
-}
-
-#[derive(serde::Deserialize)]
-#[cfg_attr(test, derive(Clone, serde::Serialize))]
-pub(crate) struct LegacyClusterNodeKeyframeV3 {
-    pub(crate) keyframe: Option<falsim_vmm::snapshot::Keyframe>,
-    pub(crate) idle: bool,
-    pub(crate) net_rx_pending: bool,
-    pub(crate) cluster_ns: u64,
-    pub(crate) boot_cluster_ns: u64,
-    pub(crate) local_base_ns: u64,
-    pub(crate) boot_count: u32,
-    pub(crate) step_base: u64,
-    pub(crate) exited: bool,
-    pub(crate) paused: bool,
-    pub(crate) clock_drift_ppm: Option<i32>,
-    pub(crate) reset_switches_next: bool,
-    pub(crate) reset_io_next: bool,
-    pub(crate) disk: Option<LegacyDiskSnapshotV3>,
-    pub(crate) pending_rx: Vec<falsim_vmm::net::InFlightFrame>,
-}
-
-#[derive(serde::Deserialize)]
-#[cfg_attr(test, derive(Clone, serde::Serialize))]
-pub(crate) struct LegacyClusterKeyframeV3 {
-    pub(crate) cluster_step: u64,
-    pub(crate) cluster_ns: u64,
-    pub(crate) parent: Option<u64>,
-    pub(crate) switch: falsim_vmm::net::NetSwitchState,
-    pub(crate) nodes: Vec<LegacyClusterNodeKeyframeV3>,
-}
-
-/// Single authoritative read-only validator for current (v4/v7/v8) cluster
-/// keyframes, shared by keyframe/snapshot restore and `falsim gc`.
+/// Single authoritative read-only validator for [`ClusterKeyframe`], shared by
+/// keyframe/snapshot restore and `falsim gc`.
 pub(crate) fn validate_keyframe(ckf: &ClusterKeyframe) -> Result<()> {
-    if let Some(sc) = &ckf.switch_config {
-        if sc.node_count != ckf.nodes.len() {
+    let sc = &ckf.switch_config;
+    if sc.node_count != ckf.nodes.len() {
+        bail!(
+            "cluster keyframe switch_config has {} nodes, keyframe has {}",
+            sc.node_count,
+            ckf.nodes.len()
+        );
+    }
+    for link in &sc.links {
+        if link.from >= sc.node_count || link.to >= sc.node_count {
             bail!(
-                "cluster keyframe switch_config has {} nodes, keyframe has {}",
-                sc.node_count,
-                ckf.nodes.len()
+                "cluster keyframe switch_config link ({}, {}) out of range for {} nodes",
+                link.from,
+                link.to,
+                sc.node_count
             );
         }
-        for link in &sc.links {
-            if link.from >= sc.node_count || link.to >= sc.node_count {
+    }
+    if let Some(nem) = &sc.nemesis {
+        for &n in &nem.eligible_nodes {
+            if n >= sc.node_count {
                 bail!(
-                    "cluster keyframe switch_config link ({}, {}) out of range for {} nodes",
-                    link.from,
-                    link.to,
+                    "cluster keyframe switch_config nemesis eligible node {n} out of range for {} nodes",
                     sc.node_count
                 );
             }
         }
-        if let Some(nem) = &sc.nemesis {
-            for &n in &nem.eligible_nodes {
-                if n >= sc.node_count {
-                    bail!(
-                        "cluster keyframe switch_config nemesis eligible node {n} out of range for {} nodes",
-                        sc.node_count
-                    );
-                }
-            }
-        }
-        for f in &sc.faults {
-            if let FaultKind::ApplyBranch { branch } = &f.kind {
-                branch
-                    .validate_no_nested_apply_branch()
-                    .map_err(|msg| anyhow::anyhow!("cluster keyframe switch_config: {msg}"))?;
-            }
+    }
+    for f in &sc.faults {
+        if let FaultKind::ApplyBranch { branch } = &f.kind {
+            branch
+                .validate_no_nested_apply_branch()
+                .map_err(|msg| anyhow::anyhow!("cluster keyframe switch_config: {msg}"))?;
         }
     }
-    if !ckf.node_schedules.is_empty() && ckf.node_schedules.len() != ckf.nodes.len() {
+    if ckf.node_schedules.len() != ckf.nodes.len() {
         bail!(
             "cluster keyframe has {} node_schedules, expected {}",
             ckf.node_schedules.len(),
             ckf.nodes.len()
         );
     }
-    if !ckf.node_base_seeds.is_empty() && ckf.node_base_seeds.len() != ckf.nodes.len() {
+    if ckf.node_base_seeds.len() != ckf.nodes.len() {
         bail!(
             "cluster keyframe has {} node_base_seeds, expected {}",
             ckf.node_base_seeds.len(),
@@ -1175,191 +541,56 @@ pub(crate) fn validate_keyframe(ckf: &ClusterKeyframe) -> Result<()> {
             bail!("cluster keyframe dynamic_faults may not contain nested ApplyBranch");
         }
     }
-    for node in &ckf.nodes {
+    for &node_idx in ckf.switch.control.node_incarnations().keys() {
+        if node_idx >= ckf.nodes.len() {
+            bail!(
+                "cluster keyframe control plane incarnation node {node_idx} out of range for {} nodes",
+                ckf.nodes.len()
+            );
+        }
+    }
+    for (i, node) in ckf.nodes.iter().enumerate() {
+        if node.incarnation >= node.boot_count {
+            bail!(
+                "cluster keyframe node {i} has impossible incarnation {} for boot_count {}",
+                node.incarnation,
+                node.boot_count
+            );
+        }
+        let ctrl_inc = ckf
+            .switch
+            .control
+            .node_incarnations()
+            .get(&i)
+            .copied()
+            .unwrap_or(0);
+        if ctrl_inc != node.incarnation {
+            bail!(
+                "cluster keyframe node {i} incarnation ({}) disagrees with control plane ({ctrl_inc})",
+                node.incarnation
+            );
+        }
+        if let Some(kf) = &node.keyframe {
+            kf.virtio_state()
+                .validate()
+                .with_context(|| format!("cluster keyframe node {i} invalid VirtIO state"))?;
+            if let Some(ns) = kf.nested_state() {
+                falsim_vmm::validate_x86_nested_state(ns).with_context(|| {
+                    format!("cluster keyframe node {i} invalid x86 nested KVM state")
+                })?;
+            }
+        }
         if let Some(disk) = &node.disk {
             disk.validate_structure()?;
+            if let Some(ppm) = disk.transient_io_error_ppm
+                && ppm > 1_000_000
+            {
+                bail!("cluster keyframe node {i} transient_io_error_ppm {ppm} exceeds 1_000_000");
+            }
         }
     }
     validate_disk_fault_consistency(ckf)?;
     Ok(())
-}
-
-/// Single authoritative read-only validator for legacy v3 cluster keyframes,
-/// shared by keyframe/snapshot restore and `falsim gc` (#1356).
-///
-/// Enforces every inline disk block and sector invariant required by
-/// [`convert_v3_keyframe`] before returning a decoded v3 keyframe.
-pub(crate) fn validate_v3_keyframe(ckf: &LegacyClusterKeyframeV3) -> Result<()> {
-    for ln in &ckf.nodes {
-        let Some(ld) = &ln.disk else {
-            continue;
-        };
-        let cap_blocks = ld
-            .capacity_bytes
-            .div_ceil(falsim_vmm::disk::BLOCK_SIZE as u64);
-        let cap_sectors = ld
-            .capacity_bytes
-            .div_ceil(falsim_vmm::disk::SECTOR_SIZE as u64);
-        let mut seen_committed: HashSet<u64> = HashSet::with_capacity(ld.committed.len());
-        for (blk_idx, bytes) in &ld.committed {
-            if bytes.len() != falsim_vmm::disk::BLOCK_SIZE {
-                bail!(
-                    "v3 disk snapshot committed block {blk_idx} has invalid length {} (expected {})",
-                    bytes.len(),
-                    falsim_vmm::disk::BLOCK_SIZE
-                );
-            }
-            if *blk_idx >= cap_blocks {
-                bail!(
-                    "v3 disk snapshot committed block {blk_idx} exceeds capacity ({cap_blocks} blocks)"
-                );
-            }
-            if !seen_committed.insert(*blk_idx) {
-                bail!("v3 disk snapshot contains duplicate committed block {blk_idx}");
-            }
-        }
-        let mut seen_dirty: HashSet<u64> = HashSet::with_capacity(ld.dirty.len());
-        for (sec_idx, sec_bytes) in &ld.dirty {
-            if sec_bytes.len() != falsim_vmm::disk::SECTOR_SIZE {
-                bail!(
-                    "v3 disk snapshot dirty sector {sec_idx} has invalid length {} (expected {})",
-                    sec_bytes.len(),
-                    falsim_vmm::disk::SECTOR_SIZE
-                );
-            }
-            if *sec_idx >= cap_sectors {
-                bail!(
-                    "v3 disk snapshot dirty sector {sec_idx} exceeds capacity ({cap_sectors} sectors)"
-                );
-            }
-            if !seen_dirty.insert(*sec_idx) {
-                bail!("v3 disk snapshot contains duplicate dirty sector {sec_idx}");
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn convert_v3_keyframe(
-    legacy: LegacyClusterKeyframeV3,
-    mut store: Option<&mut Store>,
-) -> Result<ClusterKeyframe> {
-    validate_v3_keyframe(&legacy)?;
-    let mut nodes = Vec::with_capacity(legacy.nodes.len());
-    let mut wrote_pages = false;
-    for ln in legacy.nodes {
-        let disk = match ln.disk {
-            None => None,
-            Some(ld) => {
-                let mut committed_hashes = Vec::with_capacity(ld.committed.len());
-                for (blk_idx, bytes) in ld.committed {
-                    if bytes.iter().all(|&b| b == 0) {
-                        committed_hashes.push((blk_idx, falsim_vmm::snapshot::ZERO_PAGE));
-                    } else {
-                        let s = store.as_deref_mut().context(
-                            "migrating v3 inline disk blocks requires an open page store",
-                        )?;
-                        let h = s.put(&bytes)?;
-                        wrote_pages = true;
-                        committed_hashes.push((blk_idx, h));
-                    }
-                }
-                committed_hashes.sort_unstable_by_key(|&(blk, _)| blk);
-
-                // In v3, `dirty` stored `(sector_idx, 512B)` entries; coalesce by 4 KiB block.
-                let mut dirty_blocks: BTreeMap<u64, (u8, [u8; falsim_vmm::disk::BLOCK_SIZE])> =
-                    BTreeMap::new();
-                for (sec_idx, sec_bytes) in ld.dirty {
-                    let blk_idx = sec_idx / 8;
-                    let sub = (sec_idx % 8) as usize;
-                    let entry = dirty_blocks
-                        .entry(blk_idx)
-                        .or_insert_with(|| (0, [0u8; falsim_vmm::disk::BLOCK_SIZE]));
-                    entry.0 |= 1u8 << sub;
-                    let off = sub * falsim_vmm::disk::SECTOR_SIZE;
-                    entry.1[off..off + falsim_vmm::disk::SECTOR_SIZE].copy_from_slice(&sec_bytes);
-                }
-                let mut dirty_hashes = Vec::with_capacity(dirty_blocks.len());
-                for (blk_idx, (mask, block)) in dirty_blocks {
-                    if mask == 0xFF && block.iter().all(|&b| b == 0) {
-                        dirty_hashes.push((blk_idx, 0xFF, falsim_vmm::snapshot::ZERO_PAGE));
-                    } else {
-                        let s = store.as_deref_mut().context(
-                            "migrating v3 inline dirty disk blocks requires an open page store",
-                        )?;
-                        let h = s.put(&block)?;
-                        wrote_pages = true;
-                        dirty_hashes.push((blk_idx, mask, h));
-                    }
-                }
-                Some(falsim_vmm::disk::DiskSnapshot {
-                    capacity_bytes: ld.capacity_bytes,
-                    base_image: None,
-                    base_image_hash: None,
-                    committed_hashes,
-                    dirty_hashes,
-                    stats: falsim_vmm::disk::DiskStats {
-                        capacity_bytes: ld.stats.capacity_bytes,
-                        reads: ld.stats.reads,
-                        writes: ld.stats.writes,
-                        fua_writes: ld.stats.fua_writes,
-                        flushes: ld.stats.flushes,
-                        bytes_read: ld.stats.bytes_read,
-                        bytes_written: ld.stats.bytes_written,
-                        committed_blocks: ld.stats.committed_blocks,
-                        dirty_sectors: ld.stats.dirty_sectors,
-                        dirty_dropped_on_crash: ld.stats.dirty_dropped_on_crash,
-                        power_losses: ld.stats.power_losses,
-                        partial_flushed_on_crash: ld.stats.partial_flushed_on_crash,
-                        torn_sectors_on_crash: ld.stats.torn_sectors_on_crash,
-                        io_errors_injected: ld.stats.io_errors_injected,
-                        total_delay_ns: ld.stats.total_delay_ns,
-                        backing_file_bytes: 0,
-                    },
-                    faults: ld.faults,
-                    rng_state: ld.rng_state,
-                    disk_mounted: false,
-                    transient_io_error_ppm: None,
-                })
-            }
-        };
-        nodes.push(falsim_vmm::cluster::ClusterNodeKeyframe {
-            keyframe: ln.keyframe,
-            idle: ln.idle,
-            net_rx_pending: ln.net_rx_pending,
-            cluster_ns: ln.cluster_ns,
-            boot_cluster_ns: ln.boot_cluster_ns,
-            local_base_ns: ln.local_base_ns,
-            boot_count: ln.boot_count,
-            incarnation: 0,
-            step_base: ln.step_base,
-            exited: ln.exited,
-            paused: ln.paused,
-            clock_drift_ppm: ln.clock_drift_ppm,
-            reset_switches_next: ln.reset_switches_next,
-            reset_io_next: ln.reset_io_next,
-            disk,
-            pending_rx: ln.pending_rx,
-            coverage_carry: None,
-        });
-    }
-    if wrote_pages
-        && let Some(s) = store
-    {
-        s.sync()?;
-    }
-    Ok(ClusterKeyframe {
-        cluster_step: legacy.cluster_step,
-        cluster_ns: legacy.cluster_ns,
-        parent: legacy.parent,
-        switch: legacy.switch,
-        nodes,
-        switch_config: None,
-        node_schedules: Vec::new(),
-        node_base_seeds: Vec::new(),
-        dynamic_faults: Vec::new(),
-        has_disk_fault_ext: false,
-    })
 }
 
 /// Single authoritative validator for the `(disk_image, disk_image_hash)` pair
@@ -1540,8 +771,7 @@ pub(crate) fn validate_cluster_keyframe_ram(
 }
 
 /// Validates that every live keyframe's VirtIO v2 device set agrees with the
-/// node's boot manifest (`virtio_devices && virtio_devices_v2` and disk
-/// attachment), shared by restore and `falsim gc`.
+/// node's boot manifest, shared by restore and `falsim gc`.
 pub(crate) fn validate_cluster_keyframe_virtio(
     kfs: &[ClusterKeyframe],
     manifest: &ClusterManifest,
@@ -1551,14 +781,8 @@ pub(crate) fn validate_cluster_keyframe_virtio(
             let Some(vkf) = node_kf.keyframe.as_ref() else {
                 continue;
             };
-            if node_m.x86_nested_kvm && !node_m.nested_kvm {
-                bail!(
-                    "cluster keyframe {kf_idx} node {node_idx} ({:?}) manifest enables \
-                     x86_nested_kvm without nested_kvm",
-                    node_m.name
-                );
-            }
-            match (node_m.x86_nested_kvm, vkf.nested_state()) {
+            let expect_x86_nested = cfg!(target_arch = "x86_64") && node_m.nested_kvm;
+            match (expect_x86_nested, vkf.nested_state()) {
                 (true, Some(ns)) => {
                     falsim_vmm::validate_x86_nested_state(ns).with_context(|| {
                         format!(
@@ -1570,14 +794,14 @@ pub(crate) fn validate_cluster_keyframe_virtio(
                 (true, None) => {
                     bail!(
                         "cluster keyframe {kf_idx} node {node_idx} ({:?}) is missing required \
-                         x86 nested KVM state for an x86_nested_kvm node",
+                         x86 nested KVM state for a nested_kvm node",
                         node_m.name
                     );
                 }
                 (false, Some(_)) => {
                     bail!(
                         "cluster keyframe {kf_idx} node {node_idx} ({:?}) contains x86 nested KVM \
-                         state while manifest disables x86_nested_kvm",
+                         state while manifest disables nested_kvm",
                         node_m.name
                     );
                 }
@@ -1591,29 +815,16 @@ pub(crate) fn validate_cluster_keyframe_virtio(
                     "cluster keyframe {kf_idx} node {node_idx} source mounts disagree with manifest"
                 );
             }
-            v.validate_features(node_m.virtio_fast_path)
-                .with_context(|| {
-                    format!(
-                        "cluster keyframe {kf_idx} node {node_idx} ({:?}) VirtIO features \
-                         disagree with manifest virtio_fast_path={}",
-                        node_m.name, node_m.virtio_fast_path
-                    )
-                })?;
-            let v2_expected = node_m.virtio_devices && node_m.virtio_devices_v2;
-            if !v2_expected {
-                if v.has_v2_devices() {
-                    bail!(
-                        "cluster keyframe {kf_idx} node {node_idx} ({:?}) contains v2 VirtIO \
-                         device state while manifest disables virtio_devices_v2",
-                        node_m.name
-                    );
-                }
-                continue;
-            }
+            v.validate_features().with_context(|| {
+                format!(
+                    "cluster keyframe {kf_idx} node {node_idx} ({:?}) invalid VirtIO features",
+                    node_m.name
+                )
+            })?;
             if v.console.is_none() || v.rng.is_none() {
                 bail!(
                     "cluster keyframe {kf_idx} node {node_idx} ({:?}) is missing required \
-                     virtio-console/virtio-rng state for a virtio_devices_v2 node",
+                     virtio-console/virtio-rng state",
                     node_m.name
                 );
             }
@@ -1638,21 +849,6 @@ pub(crate) fn validate_cluster_keyframe_virtio(
         }
     }
     Ok(())
-}
-
-/// Validates per-boot RAM keyframe chains and page bounds for legacy v3
-/// cluster keyframes against `manifest` (#1422).
-#[cfg(test)]
-pub(crate) fn validate_v3_cluster_keyframe_ram(
-    kfs: &[LegacyClusterKeyframeV3],
-    manifest: &ClusterManifest,
-) -> Result<()> {
-    validate_node_ram_chains(
-        kfs,
-        manifest,
-        |kf| kf.nodes.len(),
-        |kf, idx| (kf.nodes[idx].boot_count, kf.nodes[idx].keyframe.as_ref()),
-    )
 }
 
 pub(crate) struct ClusterAssets {
@@ -1740,7 +936,7 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         .map(crate::session_db::snap_stream_id)
         .collect();
     let rows = db.load_all_snapshots_by_kind(crate::session_db::SNAPSHOT_KIND_KEYFRAME)?;
-    let mut grouped: BTreeMap<Option<String>, Vec<DecodedKeyframeFile>> = BTreeMap::new();
+    let mut grouped: BTreeMap<Option<String>, Vec<ClusterKeyframe>> = BTreeMap::new();
     for row in &rows {
         if row
             .run_id
@@ -1749,7 +945,7 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
         {
             continue;
         }
-        let kf = parse_keyframe_file(&row.payload).with_context(|| {
+        let kf = decode_keyframe(&row.payload).with_context(|| {
             format!(
                 "decoding recorded cluster keyframe snap_id={} in {} (repair or remove the cluster before running gc)",
                 row.snap_id,
@@ -1769,18 +965,8 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
             validate_node_ram_chains(
                 decoded,
                 manifest,
-                |kf| match kf {
-                    DecodedKeyframeFile::Current(c) => c.nodes.len(),
-                    DecodedKeyframeFile::LegacyV3(c) => c.nodes.len(),
-                },
-                |kf, idx| match kf {
-                    DecodedKeyframeFile::Current(c) => {
-                        (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
-                    }
-                    DecodedKeyframeFile::LegacyV3(c) => {
-                        (c.nodes[idx].boot_count, c.nodes[idx].keyframe.as_ref())
-                    }
-                },
+                |kf| kf.nodes.len(),
+                |kf, idx| (kf.nodes[idx].boot_count, kf.nodes[idx].keyframe.as_ref()),
             )
             .with_context(|| {
                 format!(
@@ -1790,22 +976,15 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
             })?;
         }
         for kf in decoded {
-            match kf {
-                DecodedKeyframeFile::Current(c) => {
-                    walk_sources(&db_path, manifest, std::slice::from_ref(c), None, &mut mark)?;
-                    validate_cluster_keyframe_virtio(std::slice::from_ref(c), manifest)
-                        .with_context(|| {
-                            format!(
-                                "validating recorded cluster VirtIO topology in {} (repair or remove the cluster before running gc)",
-                                db_path.display()
-                            )
-                        })?;
-                    collect_keyframe_live_assets(c, &mut local_hashes, &mut images)?;
-                }
-                DecodedKeyframeFile::LegacyV3(c) => {
-                    collect_v3_keyframe_live_assets(c, &mut local_hashes);
-                }
-            }
+            walk_sources(&db_path, manifest, std::slice::from_ref(kf), None, &mut mark)?;
+            validate_cluster_keyframe_virtio(std::slice::from_ref(kf), manifest)
+                .with_context(|| {
+                    format!(
+                        "validating recorded cluster VirtIO topology in {} (repair or remove the cluster before running gc)",
+                        db_path.display()
+                    )
+                })?;
+            collect_keyframe_live_assets(kf, &mut local_hashes, &mut images)?;
         }
     }
     let warm = crate::explore::scan_warm_roots(dir)?;
@@ -1925,40 +1104,16 @@ pub(crate) fn collect_keyframe_live_assets(
     Ok(())
 }
 
-/// Collects every non-zero guest RAM page hash referenced by a legacy v3
-/// [`LegacyClusterKeyframeV3`] (v3 disk blocks were stored inline).
-pub(crate) fn collect_v3_keyframe_live_assets(
-    ckf: &LegacyClusterKeyframeV3,
-    hashes: &mut Vec<[u8; 32]>,
-) {
-    for node in &ckf.nodes {
-        if let Some(kf) = &node.keyframe {
-            hashes.extend(
-                kf.pages
-                    .iter()
-                    .map(|&(_, h)| h)
-                    .filter(|h| *h != falsim_vmm::snapshot::ZERO_PAGE),
-            );
-        }
-    }
-}
-
 /// Extracts every non-zero content-addressed page hash (guest RAM and disk
 /// blocks) and every `disk.base_image` path referenced by a `.ckf` file,
-/// sharing [`parse_keyframe_file`] with restore so `falsim gc` validates
+/// sharing [`decode_keyframe`] with restore so `falsim gc` validates
 /// identically and fails closed on corrupt or unsupported keyframes.
 #[cfg(test)]
 pub(crate) fn decode_keyframe_live_assets(bytes: &[u8]) -> Result<(Vec<[u8; 32]>, Vec<PathBuf>)> {
     let mut hashes = Vec::new();
     let mut images = Vec::new();
-    match parse_keyframe_file(bytes)? {
-        DecodedKeyframeFile::Current(ckf) => {
-            collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
-        }
-        DecodedKeyframeFile::LegacyV3(ckf) => {
-            collect_v3_keyframe_live_assets(&ckf, &mut hashes);
-        }
-    }
+    let ckf = decode_keyframe(bytes)?;
+    collect_keyframe_live_assets(&ckf, &mut hashes, &mut images)?;
     Ok((hashes, images))
 }
 
@@ -2130,47 +1285,6 @@ impl PreparedClusterTemplate {
             per_node.push(frozen);
         }
         Ok(per_node)
-    }
-
-    /// Old minimized OCI reproducers pin one filesystem. Keep the resolved
-    /// runtime defaults, rebuild the original job archive and check the
-    /// resulting cluster ID against the artifact before starting any VM.
-    pub(crate) fn with_legacy_oci_roots(
-        mut self,
-        inputs: &[crate::explore::ReproducerNodeInput],
-    ) -> Result<Self> {
-        let manifest = &mut self.base.manifest;
-        let config = &mut self.base.cluster_config;
-        for ((node, machine), pinned) in manifest.nodes.iter_mut().zip(&mut config.nodes).zip(inputs)
-        {
-            if node.oci_digest.is_none() || !pinned.lower_hashes.is_empty() {
-                continue;
-            }
-            let (Some(path), Some(hash)) = (&pinned.root_image, &pinned.root_image_hash) else {
-                continue;
-            };
-            let path = Path::new(path);
-            if !path.is_file() || crate::image::hash_file(path)? != *hash {
-                continue;
-            }
-            node.spec.image = Some(path.to_owned());
-            node.spec.image_hash = Some(hash.clone());
-            node.spec.layers.clear();
-            node.spec.job.layers = 0;
-            let restored = node.spec.config()?;
-            machine.config.image = restored.image;
-            machine.config.layers = restored.layers;
-            machine.config.initrd = restored.initrd;
-        }
-        manifest.id = compute_cluster_id(
-            &manifest.nodes,
-            &manifest.network_json,
-            config.stop_when,
-            config.max_virtual_ns,
-            config.slice_ns,
-        );
-        self.base.id = manifest.id.clone();
-        Ok(self)
     }
 
     fn effective_nemesis(&self, schedule: u64, nemesis_enabled: bool) -> Option<NemesisConfig> {
@@ -3432,13 +2546,11 @@ pub fn prepare_cluster(
             clock: opts.clock,
             preemption: Preemption::AtExits,
             extras,
-            virtio_devices: false,
             cmdline: BASE_CMDLINE.to_string(),
             job,
             ebpf_objects,
         };
         let skew_ns = n.clock_skew_ms.saturating_mul(1_000_000);
-        let x86_nested_kvm = cfg!(target_arch = "x86_64") && n.nested_kvm;
         let has_raw_unmounted_disk =
             (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() == Some("");
         node_manifests.push(ClusterNodeManifest {
@@ -3462,16 +2574,9 @@ pub fn prepare_cluster(
             disk_image_hash,
             disk_mount: n.disk_mount.clone(),
             nested_kvm: n.nested_kvm,
-            x86_nested_kvm,
-            x86_nested_phys_bits: (x86_nested_kvm && opts.cpu != CpuModel::Host)
-                .then_some(falsim_vmm::X86_NESTED_PHYS_BITS),
             // Every new cluster node has a coverage region: its probes,
             // BUGGIFY sites and sanitizer counters are what exploration reads.
             coverage: true,
-            virtio_devices: true,
-            virtio_devices_v2: true,
-            fast_cluster_exits: opts.clock == ClockSource::Exits,
-            virtio_fast_path: true,
             fast_restart: opts.fast_restart.unwrap_or_else(fast_restart_enabled)
                 && !has_raw_unmounted_disk,
             root_blk,
@@ -3495,7 +2600,7 @@ pub fn prepare_cluster(
     }
 
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    if node_manifests.iter().any(|n| n.x86_nested_kvm) {
+    if node_manifests.iter().any(|n| n.nested_kvm) {
         let kvm = falsim_vmm::kvm::open()?;
         falsim_vmm::cpu::check_nested(&kvm, opts.cpu)?;
     }
@@ -3618,25 +2723,6 @@ pub(crate) fn compute_cluster_id(
         }
         if n.nested_kvm {
             hasher.update(b"nested_kvm=1");
-        }
-        if n.x86_nested_kvm {
-            hasher.update(b"x86_nested_kvm=1");
-        }
-        if let Some(bits) = n.x86_nested_phys_bits {
-            hasher.update(b"x86_nested_phys_bits=");
-            hasher.update(&[bits]);
-        }
-        if n.virtio_devices {
-            hasher.update(crate::run::VIRTIO_LAYOUT_ID);
-        }
-        if n.virtio_devices_v2 {
-            hasher.update(b"virtio_devices_v2=1");
-        }
-        if n.fast_cluster_exits {
-            hasher.update(b"fast_cluster_exits=1");
-        }
-        if n.virtio_fast_path {
-            hasher.update(b"virtio_fast_path=1");
         }
         if n.fast_restart {
             hasher.update(b"fast_restart=1");
@@ -3785,26 +2871,8 @@ fn node_machine_config(
     cfg.disk_image = n.disk_image.clone();
     cfg.disk_image_hash = disk_image_hash;
     cfg.disk_dir = Some(home.disks());
-    #[cfg(target_arch = "x86_64")]
-    {
-        if n.x86_nested_kvm && !n.nested_kvm {
-            bail!(
-                "node {:?} manifest enables x86_nested_kvm without nested_kvm",
-                n.name
-            );
-        }
-        cfg.nested_kvm = n.nested_kvm && n.x86_nested_kvm;
-        cfg.x86_nested_phys_bits = n.x86_nested_phys_bits;
-    }
-    #[cfg(not(target_arch = "x86_64"))]
-    {
-        cfg.nested_kvm = n.nested_kvm;
-    }
+    cfg.nested_kvm = n.nested_kvm;
     cfg.coverage = n.coverage;
-    cfg.virtio_devices = n.virtio_devices;
-    cfg.virtio_devices_v2 = n.virtio_devices_v2;
-    cfg.fast_cluster_exits = n.fast_cluster_exits;
-    cfg.virtio_fast_path = n.virtio_fast_path;
     cfg.fast_restart = n.fast_restart;
     cfg.sched_fuzz_ppm = sched_fuzz_ppm;
     Ok(cfg)
@@ -4388,7 +3456,7 @@ impl ClusterRun {
         let mut cluster = self.open_cluster_at(home, from_ns)?;
 
         write_pcap_header(out)?;
-        let segment_tso4 = self.manifest.nodes.iter().any(|n| n.virtio_fast_path);
+        let segment_tso4 = true;
         let mut observer = PcapObserver {
             out,
             epoch_secs,
@@ -6100,38 +5168,6 @@ fn differing_pages_of_live_nodes(
         .collect()
 }
 
-/// Compares two optional [`DiskSnapshot`]s using only the fields persisted by
-/// legacy v3..v14 keyframes (ignoring v15-only `disk_mounted`,
-/// `transient_io_error_ppm`, `arm_after_mount`, and `fail_writes_only` so
-/// replaying pre-v15 recordings with a live writable disk does not spuriously
-/// diverge on `Mark::Start`).
-fn legacy_disk_snapshot_eq(
-    rec: Option<&falsim_vmm::disk::DiskSnapshot>,
-    act: Option<&falsim_vmm::disk::DiskSnapshot>,
-) -> bool {
-    match (rec, act) {
-        (None, None) => true,
-        (Some(r), Some(a)) => {
-            r.capacity_bytes == a.capacity_bytes
-                && r.base_image == a.base_image
-                && r.base_image_hash == a.base_image_hash
-                && r.committed_hashes == a.committed_hashes
-                && r.dirty_hashes == a.dirty_hashes
-                && r.stats == a.stats
-                && r.rng_state == a.rng_state
-                && r.faults.seed == a.faults.seed
-                && r.faults.read_latency_us == a.faults.read_latency_us
-                && r.faults.write_latency_us == a.faults.write_latency_us
-                && r.faults.flush_latency_us == a.faults.flush_latency_us
-                && r.faults.jitter_us == a.faults.jitter_us
-                && r.faults.partial_flush_on_crash_ppm == a.faults.partial_flush_on_crash_ppm
-                && r.faults.torn_write_on_crash_ppm == a.faults.torn_write_on_crash_ppm
-                && r.faults.io_error_ppm == a.faults.io_error_ppm
-        }
-        _ => false,
-    }
-}
-
 /// Compares a recorded [`ClusterKeyframe`] against a replayed one: virtual
 /// switch state, per-node metadata, virtual disk snapshots, CPU/device state,
 /// and full reconstructed guest RAM page hashes.
@@ -6154,22 +5190,22 @@ fn compare_cluster_keyframe(
             "virtual switch state differs at keyframe ({at})"
         )));
     }
-    if recorded.switch_config.is_some() && recorded.switch_config != actual.switch_config {
+    if recorded.switch_config != actual.switch_config {
         return Ok(Some(format!(
             "virtual switch config differs at keyframe ({at})"
         )));
     }
-    if !recorded.node_schedules.is_empty() && recorded.node_schedules != actual.node_schedules {
+    if recorded.node_schedules != actual.node_schedules {
         return Ok(Some(format!(
             "cluster node schedules differ at keyframe ({at})"
         )));
     }
-    if !recorded.node_base_seeds.is_empty() && recorded.node_base_seeds != actual.node_base_seeds {
+    if recorded.node_base_seeds != actual.node_base_seeds {
         return Ok(Some(format!(
             "cluster node base seeds differ at keyframe ({at})"
         )));
     }
-    if !recorded.dynamic_faults.is_empty() && recorded.dynamic_faults != actual.dynamic_faults {
+    if recorded.dynamic_faults != actual.dynamic_faults {
         return Ok(Some(format!(
             "cluster dynamic faults differ at keyframe ({at})"
         )));
@@ -6216,12 +5252,7 @@ fn compare_cluster_keyframe(
                 act.paused,
             )));
         }
-        let disk_eq = if recorded.has_disk_fault_ext {
-            rec.disk == act.disk
-        } else {
-            legacy_disk_snapshot_eq(rec.disk.as_ref(), act.disk.as_ref())
-        };
-        if !disk_eq {
+        if rec.disk != act.disk {
             return Ok(Some(format!(
                 "node {name} virtual disk snapshot differs at keyframe ({at})"
             )));
@@ -9417,24 +8448,25 @@ mod keyframe_file_tests {
                 step_base: 3,
                 exited: false,
                 paused: false,
-                clock_drift_ppm: None,
+                clock_drift_ppm: 0,
                 reset_switches_next: false,
                 reset_io_next: false,
                 disk: None,
                 pending_rx: Vec::new(),
                 coverage_carry: carry,
             }],
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: 1,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default()],
+            node_base_seeds: vec![0],
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: true,
         }
     }
 
     /// A node's coverage carried from earlier boots (including syscall
-    /// coverage) survives a round trip, and v7 keyframes with non-empty
-    /// legacy carries decode cleanly in both restore and GC.
+    /// coverage) survives a round trip in both restore and GC.
     #[test]
     fn a_keyframe_file_keeps_the_coverage_carry() {
         let mut carry = Coverage::default();
@@ -9450,42 +8482,12 @@ mod keyframe_file_tests {
         let back = decode_keyframe(&bytes).expect("decoding");
         assert_eq!(back.nodes[0].coverage_carry.as_deref(), Some(&carry));
         assert_eq!(back.nodes[0].boot_count, 2);
-        decode_keyframe_live_assets(&bytes).expect("gc accepts valid v12");
-
-        // Legacy v7 keyframes with a non-empty pre-syscall crash carry
-        // decode without misreading trailing metadata as syscall coverage.
-        let mut legacy = LegacyCoverageV11::default();
-        legacy.edges.insert(0xa, vec![1, 2, 3]);
-        let expected_legacy = Coverage::from(legacy.clone());
-        let legacy_carries = vec![Some(Box::new(legacy))];
-        let kf = keyframe(None);
-
-        let mut v7 = CKF_MAGIC.to_vec();
-        v7.extend_from_slice(&CKF_VERSION_V7.to_le_bytes());
-        v7.extend_from_slice(&bincode::serialize(&kf).expect("v7 body"));
-        v7.extend_from_slice(&bincode::serialize(&legacy_carries).expect("v7 carry"));
-        let back_v7 = decode_keyframe(&v7).expect("decode legacy v7 carry");
-        assert_eq!(back_v7.nodes[0].coverage_carry.as_deref(), Some(&expected_legacy));
-        decode_keyframe_live_assets(&v7).expect("gc accepts legacy v7 carry");
+        decode_keyframe_live_assets(&bytes).expect("gc accepts valid keyframe");
     }
 
-    /// A file written before coverage regions, version 4, is the keyframe's
-    /// bincode alone, and still decodes, carrying nothing.
-    #[test]
-    fn a_keyframe_file_from_before_coverage_still_decodes() {
-        let mut v4 = CKF_MAGIC.to_vec();
-        v4.extend_from_slice(&4u32.to_le_bytes());
-        v4.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
-        let back = decode_keyframe(&v4).expect("decoding a version 4 file");
-        assert_eq!((back.cluster_step, back.nodes[0].step_base), (7, 3));
-        assert_eq!(back.nodes[0].coverage_carry, None);
-        decode_keyframe_live_assets(&v4).expect("gc accepts valid v4");
-    }
-
-    /// Finding #1421: v8 `.ckf` preserves the active branch's `NetSwitchConfig`
-    /// (including nemesis, seed, jitter, and tagged-serde faults), v7 `.ckf`
-    /// still decodes with `switch_config: None`, and invalid `switch_config`
-    /// fails closed in both restore and GC.
+    /// Cluster keyframes preserve `NetSwitchConfig`, VirtIO devices, branch
+    /// state, nested state, root_blk, and incarnations, and reject older
+    /// versions and malformed payloads identically in restore and GC.
     #[test]
     fn keyframe_file_roundtrips_and_validates_switch_config() {
         let mut kf = keyframe(None);
@@ -9513,29 +8515,11 @@ mod keyframe_file_tests {
             buggify_enabled: true,
             ..NetSwitchConfig::default()
         };
-        kf.switch_config = Some(switch_cfg.clone());
-        let bytes = encode_keyframe(&kf).expect("encode v8");
-        let back = decode_keyframe(&bytes).expect("decode v8");
-        assert_eq!(back.switch_config.as_ref(), Some(&switch_cfg));
-        decode_keyframe_live_assets(&bytes).expect("gc accepts valid v8");
-
-        // Legacy v7 file without trailing switch_config still decodes cleanly.
-        let mut v7 = CKF_MAGIC.to_vec();
-        v7.extend_from_slice(&CKF_VERSION_V7.to_le_bytes());
-        v7.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("v7 body"));
-        v7.extend_from_slice(&bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v7 carries"));
-        let back_v7 = decode_keyframe(&v7).expect("decode v7");
-        assert!(back_v7.switch_config.is_none());
-        decode_keyframe_live_assets(&v7).expect("gc accepts valid v7");
-
-        // Legacy v8 file without trailing VirtIO extension still decodes cleanly.
-        let mut v8 = CKF_MAGIC.to_vec();
-        v8.extend_from_slice(&CKF_VERSION_V8.to_le_bytes());
-        v8.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("v8 body"));
-        v8.extend_from_slice(&bincode::serialize(&vec![None::<Box<Coverage>>]).expect("v8 carries"));
-        v8.extend_from_slice(&bincode::serialize(&None::<String>).expect("v8 switch_cfg"));
-        decode_keyframe(&v8).expect("decode v8");
-        decode_keyframe_live_assets(&v8).expect("gc accepts valid v8");
+        kf.switch_config = switch_cfg.clone();
+        let bytes = encode_keyframe(&kf).expect("encode keyframe");
+        let back = decode_keyframe(&bytes).expect("decode keyframe");
+        assert_eq!(back.switch_config, switch_cfg);
+        decode_keyframe_live_assets(&bytes).expect("gc accepts valid keyframe");
 
         let mut device_kf = keyframe(None);
         let mut node_kf = falsim_vmm::snapshot::Keyframe::blank_for_test();
@@ -9561,7 +8545,7 @@ mod keyframe_file_tests {
         decode_keyframe_live_assets(&device_bytes).expect("gc accepts device state");
 
         assert_eq!(back_virtio.fs.as_ref().unwrap().cov_addr(), 0x4fc0_0000);
-        for version in 9u32..CKF_VERSION {
+        for version in 1u32..CKF_VERSION {
             let mut old = device_bytes.clone();
             old[CKF_MAGIC.len()..CKF_MAGIC.len() + 4].copy_from_slice(&version.to_le_bytes());
             assert!(decode_keyframe(&old).is_err());
@@ -9607,7 +8591,7 @@ mod keyframe_file_tests {
                 }),
             },
         });
-        branch_kf.switch_config = Some(sc);
+        branch_kf.switch_config = sc;
         let branch_bytes = encode_keyframe(&branch_kf).expect("encode branch");
         let back_branch = decode_keyframe(&branch_bytes).expect("decode branch");
         assert_eq!(back_branch.node_schedules, vec![sched]);
@@ -9615,7 +8599,8 @@ mod keyframe_file_tests {
         assert_eq!(back_branch.dynamic_faults, vec![(500_000, FaultKind::Heal)]);
         decode_keyframe_live_assets(&branch_bytes).expect("gc accepts branch state");
 
-        // Restore-vs-GC rejection parity on malformed branch extension and nested ApplyBranch.
+        // Restore-vs-GC rejection parity on malformed branch state, missing per-node
+        // schedules/seeds, and nested ApplyBranch.
         let mut trailing = branch_bytes.clone();
         trailing.push(0);
         assert!(decode_keyframe(&trailing).is_err());
@@ -9625,11 +8610,27 @@ mod keyframe_file_tests {
         assert!(decode_keyframe(truncated).is_err());
         assert!(decode_keyframe_live_assets(truncated).is_err());
 
-        let mut mismatched = branch_kf.clone();
-        mismatched.node_schedules.push(Default::default());
-        let bad_branch = encode_keyframe(&mismatched).unwrap();
-        assert!(decode_keyframe(&bad_branch).is_err());
-        assert!(decode_keyframe_live_assets(&bad_branch).is_err());
+        for bad_kf in [
+            {
+                let mut m = branch_kf.clone();
+                m.node_schedules.push(Default::default());
+                m
+            },
+            {
+                let mut m = branch_kf.clone();
+                m.node_schedules.clear();
+                m
+            },
+            {
+                let mut m = branch_kf.clone();
+                m.node_base_seeds.clear();
+                m
+            },
+        ] {
+            let bad_branch = encode_keyframe(&bad_kf).unwrap();
+            assert!(decode_keyframe(&bad_branch).is_err());
+            assert!(decode_keyframe_live_assets(&bad_branch).is_err());
+        }
 
         // The keyframe preserves valid x86 nested KVM state and rejects malformed payloads in restore and GC.
         let mut svm_blob = vec![0u8; falsim_vmm::X86_NESTED_STATE_HDR_LEN];
@@ -9664,7 +8665,7 @@ mod keyframe_file_tests {
             .virtio_state()
             .clone();
         root_virtio.root_blk =
-            Some(falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot());
+            Some(falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20).snapshot());
         root_kf.nodes[0]
             .keyframe
             .as_mut()
@@ -9684,10 +8685,10 @@ mod keyframe_file_tests {
         decode_keyframe_live_assets(&root_bytes).expect("gc accepts valid root_blk");
 
         let mut bad_ro_snap =
-            falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20, false).snapshot();
+            falsim_vmm::virtio_blk::VirtioBlk::new_read_only(16 << 20).snapshot();
         bad_ro_snap.status = 0x0f; // ACKNOWLEDGE | DRIVER | DRIVER_OK | FEATURES_OK
         bad_ro_snap.driver_features = (1u64 << 32) | (1u64 << 9); // VIRTIO_F_VERSION_1 | VIRTIO_BLK_F_FLUSH
-        assert!(bad_ro_snap.validate_features_for(false, true).is_err());
+        assert!(bad_ro_snap.validate_features_for(true).is_err());
 
         // Structural root_blk corruption fails both decode_keyframe and GC.
         bad_ro_snap.interrupt_status = 0x8000;
@@ -9708,9 +8709,7 @@ mod keyframe_file_tests {
         assert!(decode_keyframe(&bad_ro_bytes).is_err());
         assert!(decode_keyframe_live_assets(&bad_ro_bytes).is_err());
 
-        // Corrupt nested_state payloads fail both restore and GC: header size
-        // mismatch, SVM > 4224, intermediate length, unknown flags, GUEST_MODE
-        // without vmcb12/vmcs12, and cross-vendor flag bits.
+        // Corrupt nested_state payloads fail both restore and GC.
         let bad_blobs: Vec<(&str, Vec<u8>)> = vec![
             (
                 "header size mismatch",
@@ -9810,12 +8809,12 @@ mod keyframe_file_tests {
         );
         decode_keyframe_live_assets(&incarnation_bytes).expect("gc accepts valid incarnation");
 
-        // Impossible incarnation >= boot_count (including boot_count == 0 and u32::MAX)
-        // must fail closed in both restore and GC (#8302, #8331).
+        // Impossible incarnation >= boot_count must fail closed in both restore and GC.
         for (bad_boot, bad_inc) in [(0u32, 0u32), (0, 1), (1, 1), (1, 2), (1, u32::MAX)] {
             let mut bad_inc_kf = root_kf.clone();
             bad_inc_kf.nodes[0].boot_count = bad_boot;
             bad_inc_kf.nodes[0].incarnation = bad_inc;
+            bad_inc_kf.switch.control.set_node_incarnation(0, bad_inc);
             let bad_inc_bytes = encode_keyframe(&bad_inc_kf).expect("encode impossible inc");
             assert!(
                 decode_keyframe(&bad_inc_bytes).is_err(),
@@ -9827,61 +8826,16 @@ mod keyframe_file_tests {
             );
         }
 
-        // Keyframe v18 rejects keep_alive_conns referencing a nonexistent connection
-        // in both restore and GC, and decodes v17 keyframes without the trailer.
-        let mut bad_ka_kf = root_kf.clone();
-        bad_ka_kf
-            .switch
-            .control
-            .set_keep_alive_conns([999u64].into_iter().collect());
-        let bad_ka_bytes = encode_keyframe(&bad_ka_kf).expect("encode bad keep_alive");
-        assert!(decode_keyframe(&bad_ka_bytes).is_err());
-        assert!(decode_keyframe_live_assets(&bad_ka_bytes).is_err());
-
-        // Construct a valid v17 payload by stripping the empty v18 keep_alive trailer
-        // (8-byte bincode u64 length = 0) and stamping CKF_VERSION_V17.
-        let v18_bytes = encode_keyframe(&root_kf).expect("encode v18");
-        assert!(v18_bytes.ends_with(&0u64.to_le_bytes()));
-        let mut v17_bytes = v18_bytes[..v18_bytes.len() - 8].to_vec();
-        v17_bytes[CKF_MAGIC.len()..CKF_MAGIC.len() + 4]
-            .copy_from_slice(&CKF_VERSION_V17.to_le_bytes());
-        let back_v17 = decode_keyframe(&v17_bytes).expect("decode v17");
-        assert!(back_v17.switch.control.keep_alive_conns().is_empty());
-        decode_keyframe_live_assets(&v17_bytes).expect("gc accepts v17");
-
-        // Restore-vs-GC rejection parity on truncated, trailing-garbage, and
-        // count-mismatched ClusterIncarnationExtension.
-        let trunc_incarnation = &incarnation_bytes[..incarnation_bytes.len() - 1];
-        assert!(decode_keyframe(trunc_incarnation).is_err());
-        assert!(decode_keyframe_live_assets(trunc_incarnation).is_err());
-
-        let mut trail_incarnation = incarnation_bytes.clone();
-        trail_incarnation.push(0x42);
-        assert!(decode_keyframe(&trail_incarnation).is_err());
-        assert!(decode_keyframe_live_assets(&trail_incarnation).is_err());
-
-        let ka = bincode::serialize(&extract_keep_alive_ext(&incarnation_kf)).unwrap();
-        let disk = bincode::serialize(&extract_disk_fault_ext(&incarnation_kf)).unwrap();
-        let inc = bincode::serialize(&extract_incarnation_ext(&incarnation_kf)).unwrap();
-        let mut mismatch_incarnation = incarnation_bytes
-            .strip_suffix(ka.as_slice())
-            .unwrap()
-            .strip_suffix(disk.as_slice())
-            .unwrap()
-            .strip_suffix(inc.as_slice())
-            .unwrap()
-            .to_vec();
-        mismatch_incarnation.extend(bincode::serialize(&ClusterIncarnationExtension {
-            node_incarnations: vec![1, 2],
-        }).unwrap());
-        mismatch_incarnation.extend(disk);
-        mismatch_incarnation.extend(ka);
-        assert!(decode_keyframe(&mismatch_incarnation).is_err());
-        assert!(decode_keyframe_live_assets(&mismatch_incarnation).is_err());
+        // Control plane incarnation disagreeing with node incarnation must fail closed.
+        let mut mismatch_inc_kf = incarnation_kf.clone();
+        mismatch_inc_kf.switch.control.set_node_incarnation(0, 2);
+        let mismatch_inc_bytes = encode_keyframe(&mismatch_inc_kf).unwrap();
+        assert!(decode_keyframe(&mismatch_inc_bytes).is_err());
+        assert!(decode_keyframe_live_assets(&mismatch_inc_bytes).is_err());
 
         // Mismatched node_count in switch_config fails both restore and GC.
         let mut bad = kf.clone();
-        bad.switch_config.as_mut().unwrap().node_count = 3;
+        bad.switch_config.node_count = 3;
         let bad_bytes = encode_keyframe(&bad).expect("encode bad");
         assert!(decode_keyframe(&bad_bytes).is_err());
         assert!(decode_keyframe_live_assets(&bad_bytes).is_err());
@@ -9890,8 +8844,6 @@ mod keyframe_file_tests {
         let mut bad_nem = kf;
         bad_nem
             .switch_config
-            .as_mut()
-            .unwrap()
             .nemesis
             .as_mut()
             .unwrap()
@@ -9901,21 +8853,18 @@ mod keyframe_file_tests {
         assert!(decode_keyframe_live_assets(&bad_nem_bytes).is_err());
     }
 
-    /// Unshipped dev versions (5, 6), truncated, trailing-garbage, 1-byte
-    /// corrupted, and node-count-mismatched keyframes are all rejected
-    /// identically by restore and `falsim gc`.
+    /// Older versions, truncated, trailing-garbage, and 1-byte corrupted
+    /// keyframes are all rejected identically by restore and `falsim gc`.
     #[test]
-    fn corrupt_and_unshipped_keyframes_fail_closed_in_restore_and_gc() {
+    fn corrupt_and_old_keyframes_fail_closed_in_restore_and_gc() {
         let mut carry = Coverage::default();
         carry.edges.insert(0xa, vec![1, 2, 3]);
         let good = encode_keyframe(&keyframe(Some(Box::new(carry)))).expect("encoding");
 
-        // Unshipped v5 and v6 must be rejected fail-closed.
-        for bad_ver in [5u32, 6u32] {
-            let mut raw = CKF_MAGIC.to_vec();
-            raw.extend_from_slice(&bad_ver.to_le_bytes());
-            raw.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
-            raw.extend_from_slice(&bincode::serialize(&vec![None::<Box<Coverage>>]).expect("carries"));
+        // Older versions must be rejected fail-closed.
+        for bad_ver in [1u32, 3, 4, 7, 8, CKF_VERSION - 1] {
+            let mut raw = good.clone();
+            raw[CKF_MAGIC.len()..CKF_MAGIC.len() + 4].copy_from_slice(&bad_ver.to_le_bytes());
             assert!(decode_keyframe(&raw).is_err(), "v{bad_ver} restore must fail");
             assert!(
                 decode_keyframe_live_assets(&raw).is_err(),
@@ -9923,27 +8872,16 @@ mod keyframe_file_tests {
             );
         }
 
-        // Trailing garbage byte on v7 must fail both restore and gc.
+        // Trailing garbage byte must fail both restore and gc.
         let mut trailing = good.clone();
         trailing.push(0xaa);
         assert!(decode_keyframe(&trailing).is_err());
         assert!(decode_keyframe_live_assets(&trailing).is_err());
 
-        // Truncated v7 must fail both restore and gc.
+        // Truncated payload must fail both restore and gc.
         let truncated = &good[..good.len() - 1];
         assert!(decode_keyframe(truncated).is_err());
         assert!(decode_keyframe_live_assets(truncated).is_err());
-
-        // Corrupted v7 carries length (2 carries for 1 node) must fail both.
-        let mut wrong_nodes = CKF_MAGIC.to_vec();
-        wrong_nodes.extend_from_slice(&CKF_VERSION.to_le_bytes());
-        wrong_nodes.extend_from_slice(&bincode::serialize(&keyframe(None)).expect("encoding"));
-        wrong_nodes.extend_from_slice(
-            &bincode::serialize(&vec![None::<Box<Coverage>>, None::<Box<Coverage>>])
-                .expect("carries"),
-        );
-        assert!(decode_keyframe(&wrong_nodes).is_err());
-        assert!(decode_keyframe_live_assets(&wrong_nodes).is_err());
 
         // 1-byte corruption in the header version fails both.
         let mut flipped = good.clone();
@@ -9952,128 +8890,11 @@ mod keyframe_file_tests {
         assert!(decode_keyframe_live_assets(&flipped).is_err());
     }
 
-    fn encode_v3_keyframe(ckf: &LegacyClusterKeyframeV3) -> Vec<u8> {
-        let mut out = CKF_MAGIC.to_vec();
-        out.extend_from_slice(&CKF_VERSION_V3.to_le_bytes());
-        out.extend_from_slice(&bincode::serialize(ckf).expect("serialize v3 keyframe"));
-        out
-    }
-
-    fn v3_keyframe_with_disk(disk: LegacyDiskSnapshotV3) -> LegacyClusterKeyframeV3 {
-        LegacyClusterKeyframeV3 {
-            cluster_step: 10,
-            cluster_ns: 1000,
-            parent: None,
-            switch: NetSwitch::new(NetSwitchConfig::default()).snapshot(),
-            nodes: vec![LegacyClusterNodeKeyframeV3 {
-                keyframe: None,
-                idle: false,
-                net_rx_pending: false,
-                cluster_ns: 1000,
-                boot_cluster_ns: 0,
-                local_base_ns: 0,
-                boot_count: 1,
-                step_base: 0,
-                exited: false,
-                paused: false,
-                clock_drift_ppm: None,
-                reset_switches_next: false,
-                reset_io_next: false,
-                disk: Some(disk),
-                pending_rx: Vec::new(),
-            }],
-        }
-    }
-
-    /// Legacy v3 inline disk invariants and v7 disk snapshot structural checks
-    /// must be rejected identically by restore and `falsim gc` (#1356).
+    /// Disk snapshot structural checks must be rejected identically by restore
+    /// and `falsim gc`.
     #[test]
-    fn v3_and_v7_disk_invariants_fail_closed_in_restore_and_gc() {
-        let tmp = std::env::temp_dir().join(format!(
-            "falsim-kf-disk-parity-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&tmp).unwrap();
-        let mut store = Store::open(&tmp.join("pages")).unwrap();
-
-        let cap = (2 * falsim_vmm::disk::BLOCK_SIZE) as u64; // 2 blocks = 16 sectors
-        let base_disk = LegacyDiskSnapshotV3 {
-            capacity_bytes: cap,
-            committed: vec![(0, vec![0x11u8; falsim_vmm::disk::BLOCK_SIZE])],
-            dirty: vec![(1, vec![0x22u8; falsim_vmm::disk::SECTOR_SIZE])],
-            stats: LegacyDiskStatsV3 {
-                capacity_bytes: cap,
-                ..LegacyDiskStatsV3::default()
-            },
-            faults: falsim_vmm::disk::DiskFaultConfig::default(),
-            rng_state: 0,
-        };
-
-        // Valid v3 keyframe decodes in both restore (with store) and GC.
-        let valid_v3 = encode_v3_keyframe(&v3_keyframe_with_disk(base_disk.clone()));
-        assert!(decode_keyframe_with_store(&valid_v3, &mut store).is_ok());
-        assert!(decode_keyframe_live_assets(&valid_v3).is_ok());
-
-        // Malformed v3 committed block length.
-        let mut bad_committed_len = base_disk.clone();
-        bad_committed_len.committed = vec![(0, vec![0u8; falsim_vmm::disk::BLOCK_SIZE - 1])];
-        let raw = encode_v3_keyframe(&v3_keyframe_with_disk(bad_committed_len));
-        assert!(decode_keyframe(&raw).is_err());
-        assert!(decode_keyframe_with_store(&raw, &mut store).is_err());
-        assert!(decode_keyframe_live_assets(&raw).is_err());
-
-        // Out-of-bounds v3 committed block index (>= cap_blocks).
-        let mut bad_committed_idx = base_disk.clone();
-        bad_committed_idx.committed = vec![(2, vec![0u8; falsim_vmm::disk::BLOCK_SIZE])];
-        let raw = encode_v3_keyframe(&v3_keyframe_with_disk(bad_committed_idx));
-        assert!(decode_keyframe(&raw).is_err());
-        assert!(decode_keyframe_with_store(&raw, &mut store).is_err());
-        assert!(decode_keyframe_live_assets(&raw).is_err());
-
-        // Duplicate v3 committed block index.
-        let mut dup_committed = base_disk.clone();
-        dup_committed.committed = vec![
-            (0, vec![0u8; falsim_vmm::disk::BLOCK_SIZE]),
-            (0, vec![0u8; falsim_vmm::disk::BLOCK_SIZE]),
-        ];
-        let raw = encode_v3_keyframe(&v3_keyframe_with_disk(dup_committed));
-        assert!(decode_keyframe(&raw).is_err());
-        assert!(decode_keyframe_with_store(&raw, &mut store).is_err());
-        assert!(decode_keyframe_live_assets(&raw).is_err());
-
-        // Malformed v3 dirty sector length.
-        let mut bad_dirty_len = base_disk.clone();
-        bad_dirty_len.dirty = vec![(0, vec![0u8; falsim_vmm::disk::SECTOR_SIZE - 1])];
-        let raw = encode_v3_keyframe(&v3_keyframe_with_disk(bad_dirty_len));
-        assert!(decode_keyframe(&raw).is_err());
-        assert!(decode_keyframe_with_store(&raw, &mut store).is_err());
-        assert!(decode_keyframe_live_assets(&raw).is_err());
-
-        // Out-of-bounds v3 dirty sector index (>= cap_sectors).
-        let mut bad_dirty_idx = base_disk.clone();
-        bad_dirty_idx.dirty = vec![(16, vec![0u8; falsim_vmm::disk::SECTOR_SIZE])];
-        let raw = encode_v3_keyframe(&v3_keyframe_with_disk(bad_dirty_idx));
-        assert!(decode_keyframe(&raw).is_err());
-        assert!(decode_keyframe_with_store(&raw, &mut store).is_err());
-        assert!(decode_keyframe_live_assets(&raw).is_err());
-
-        // Duplicate v3 dirty sector index (#1423).
-        let mut dup_dirty = base_disk.clone();
-        dup_dirty.dirty = vec![
-            (1, vec![0x22u8; falsim_vmm::disk::SECTOR_SIZE]),
-            (1, vec![0x99u8; falsim_vmm::disk::SECTOR_SIZE]),
-        ];
-        let raw = encode_v3_keyframe(&v3_keyframe_with_disk(dup_dirty));
-        assert!(decode_keyframe(&raw).is_err());
-        assert!(decode_keyframe_with_store(&raw, &mut store).is_err());
-        assert!(decode_keyframe_live_assets(&raw).is_err());
-
-        // V7 disk snapshot structural mismatches fail identically in restore and GC.
-        let bad_v7_disks = [
+    fn disk_invariants_fail_closed_in_restore_and_gc() {
+        let bad_disks = [
             falsim_vmm::disk::DiskSnapshot {
                 capacity_bytes: 1024 * 1024,
                 base_image: Some(PathBuf::from("/tmp/base.img")),
@@ -10126,249 +8947,19 @@ mod keyframe_file_tests {
                 transient_io_error_ppm: None,
             },
         ];
-        for bad_disk in bad_v7_disks {
+        for bad_disk in bad_disks {
             let mut kf = keyframe(None);
             kf.nodes[0].disk = Some(bad_disk);
-            let raw = encode_keyframe(&kf).expect("encode bad v7");
+            let raw = encode_keyframe(&kf).expect("encode bad disk");
             assert!(decode_keyframe(&raw).is_err());
             assert!(decode_keyframe_live_assets(&raw).is_err());
         }
-
-        let _ = fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn compute_cluster_id_distinguishes_coverage_and_preserves_legacy() {
-        let dir = std::env::temp_dir().join(format!(
-            "falsim-cov-id-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let home = Home::at(dir.join("home")).unwrap();
-        let kernel = dir.join("Image");
-        let initrd = dir.join("initrd");
-        fs::write(&kernel, b"fake-kernel").unwrap();
-        fs::write(&initrd, b"fake-initrd").unwrap();
-        let guest = Guest {
-            kernel,
-            initrd,
-            kernel_debug: None,
-        };
-        let spec_file: ClusterSpecFile = serde_json::from_str(
-            r#"{
-                "name": "cov-id-check",
-                "nodes": [
-                    { "name": "n1", "command": ["/bin/true"] }
-                ]
-            }"#,
-        )
-        .unwrap();
-        let opts = ClusterRunOptions {
-            epoch: Some(1_700_000_000),
-            fast_restart: Some(true),
-            ..ClusterRunOptions::default()
-        };
-        let prepared = prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &opts).unwrap();
-        let mut legacy_nodes = prepared.manifest.nodes.clone();
-        legacy_nodes[0].coverage = false;
-        legacy_nodes[0].virtio_devices = false;
-        legacy_nodes[0].virtio_devices_v2 = false;
-        legacy_nodes[0].fast_cluster_exits = false;
-        legacy_nodes[0].virtio_fast_path = false;
-        legacy_nodes[0].fast_restart = false;
-        let mut cov_nodes = prepared.manifest.nodes.clone();
-        cov_nodes[0].coverage = true;
-        cov_nodes[0].virtio_devices = false;
-        cov_nodes[0].virtio_devices_v2 = false;
-        cov_nodes[0].fast_cluster_exits = false;
-        cov_nodes[0].virtio_fast_path = false;
-        cov_nodes[0].fast_restart = false;
-        let mut virtio_v1_nodes = prepared.manifest.nodes.clone();
-        virtio_v1_nodes[0].coverage = true;
-        virtio_v1_nodes[0].virtio_devices = true;
-        virtio_v1_nodes[0].virtio_devices_v2 = false;
-        virtio_v1_nodes[0].fast_cluster_exits = false;
-        virtio_v1_nodes[0].virtio_fast_path = false;
-        virtio_v1_nodes[0].fast_restart = false;
-        let mut virtio_nodes = prepared.manifest.nodes.clone();
-        virtio_nodes[0].coverage = true;
-        virtio_nodes[0].virtio_devices = true;
-        virtio_nodes[0].virtio_devices_v2 = true;
-        virtio_nodes[0].fast_cluster_exits = false;
-        virtio_nodes[0].virtio_fast_path = false;
-        virtio_nodes[0].fast_restart = false;
-        let mut fast_exits_nodes = virtio_nodes.clone();
-        fast_exits_nodes[0].fast_cluster_exits = true;
-        let mut virtio_fast_nodes = fast_exits_nodes.clone();
-        virtio_fast_nodes[0].virtio_fast_path = true;
-        let mut fast_restart_nodes = virtio_fast_nodes.clone();
-        fast_restart_nodes[0].fast_restart = true;
-
-        let id_legacy = compute_cluster_id(
-            &legacy_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        let id_cov = compute_cluster_id(
-            &cov_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        let id_virtio_v1 = compute_cluster_id(
-            &virtio_v1_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        let id_virtio = compute_cluster_id(
-            &virtio_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        let id_fast_exits = compute_cluster_id(
-            &fast_exits_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        let id_virtio_fast = compute_cluster_id(
-            &virtio_fast_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        let id_fast_restart = compute_cluster_id(
-            &fast_restart_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        let mut nested_nodes = virtio_fast_nodes.clone();
-        nested_nodes[0].nested_kvm = true;
-        let id_legacy_nested = compute_cluster_id(
-            &nested_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        let mut x86_nested_nodes = nested_nodes.clone();
-        x86_nested_nodes[0].x86_nested_kvm = true;
-        let id_x86_nested = compute_cluster_id(
-            &x86_nested_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        assert_ne!(id_legacy, id_cov, "coverage-enabled cluster must have distinct ID");
-        assert_ne!(id_cov, id_virtio_v1, "virtio_devices cluster must have distinct ID");
-        assert_ne!(
-            id_virtio_v1, id_virtio,
-            "virtio_devices_v2 cluster must have distinct ID"
-        );
-        assert_ne!(
-            id_virtio, id_fast_exits,
-            "fast_cluster_exits cluster must have distinct ID"
-        );
-        assert_ne!(
-            id_fast_exits, id_virtio_fast,
-            "virtio_fast_path cluster must have distinct ID"
-        );
-        assert_ne!(
-            id_virtio_fast, id_fast_restart,
-            "fast_restart cluster must have distinct ID"
-        );
-        assert_eq!(
-            falsim_vmm::checkpoint::PRE_MOUNT_CMDLINE_FLAG,
-            falsim_init::PRE_MOUNT_CMDLINE_FLAG,
-            "VMM and guest init must agree on pre-mount cmdline flag"
-        );
-        assert_eq!(
-            falsim_init::Mark::PreMount.to_string(),
-            "falsim-pre-mount",
-            "VMM pre-mount mark parser must match falsim-init Display"
-        );
-        assert_ne!(
-            id_virtio_fast, id_legacy_nested,
-            "nested_kvm cluster must have distinct ID"
-        );
-        assert_ne!(
-            id_legacy_nested, id_x86_nested,
-            "x86_nested_kvm discriminator must distinguish new x86 nested runs from legacy nested_kvm manifests"
-        );
-        // Legacy x86 manifest with nested_kvm=true and x86_nested_kvm=false must
-        // keep cfg.nested_kvm=false on x86_64 so legacy recordings stay replayable.
-        let legacy_cfg =
-            node_machine_config(&home, &nested_nodes[0], None, 0).expect("legacy nested config");
-        #[cfg(target_arch = "x86_64")]
-        assert!(!legacy_cfg.nested_kvm);
-        #[cfg(not(target_arch = "x86_64"))]
-        assert!(legacy_cfg.nested_kvm);
-        let x86_cfg =
-            node_machine_config(&home, &x86_nested_nodes[0], None, 0).expect("x86 nested config");
-        assert!(x86_cfg.nested_kvm);
-        assert_eq!(x86_cfg.x86_nested_phys_bits, None, "a recording keeps its CPU's address width");
-
-        let mut wide_nodes = x86_nested_nodes.clone();
-        wide_nodes[0].x86_nested_phys_bits = Some(falsim_vmm::X86_NESTED_PHYS_BITS);
-        let id_wide = compute_cluster_id(
-            &wide_nodes,
-            &prepared.manifest.network_json,
-            prepared.cluster_config.stop_when,
-            prepared.manifest.max_virtual_ns,
-            prepared.manifest.slice_ns,
-        );
-        assert_ne!(
-            id_x86_nested, id_wide,
-            "a nested node with another address width must have a distinct ID"
-        );
-        #[cfg(target_arch = "x86_64")]
-        assert_eq!(
-            node_machine_config(&home, &wide_nodes[0], None, 0)
-                .expect("wide nested config")
-                .x86_nested_phys_bits,
-            Some(falsim_vmm::X86_NESTED_PHYS_BITS)
-        );
-        assert_eq!(id_fast_restart, prepared.id);
-        let cold_opts = ClusterRunOptions {
-            fast_restart: Some(false),
-            ..opts
-        };
-        let prepared_cold =
-            prepare_cluster(&home, &guest, &spec_file, &dir, "{}", &cold_opts).unwrap();
-        assert_eq!(
-            id_virtio_fast, prepared_cold.id,
-            "cold-restart mode must preserve the legacy virtio_fast_path cluster ID"
-        );
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn sched_fuzz_ppm_cluster_id_and_legacy_serde_compatibility() {
-        // Default sched_fuzz_ppm == 0 must be omitted from JSON for legacy
-        // cluster ID and manifest backwards compatibility.
+    fn sched_fuzz_ppm_cluster_id_validation() {
         let mut net = NetSwitchConfig::default();
         let net_zero = serde_json::to_value(&net).expect("serialize default net");
-        assert!(
-            net_zero.get("sched_fuzz_ppm").is_none(),
-            "sched_fuzz_ppm == 0 must not appear in serialized NetSwitchConfig: {net_zero}"
-        );
-        let decoded_legacy: NetSwitchConfig =
-            serde_json::from_value(net_zero.clone()).expect("decode legacy net");
-        assert_eq!(decoded_legacy.sched_fuzz_ppm, 0);
-
         net.sched_fuzz_ppm = 150_000;
         let net_fuzzed = serde_json::to_value(&net).expect("serialize fuzzed net");
         assert_eq!(net_fuzzed["sched_fuzz_ppm"], 150_000);
@@ -10379,7 +8970,7 @@ mod keyframe_file_tests {
         );
 
         let spec_json = serde_json::json!({
-            "name": "legacy-spec",
+            "name": "sched-fuzz-spec",
             "nodes": []
         });
         let spec: ClusterSpecFile =
@@ -10908,7 +9499,7 @@ mod keyframe_file_tests {
                 step_base: 0,
                 exited: false,
                 paused: false,
-                clock_drift_ppm: None,
+                clock_drift_ppm: 0,
                 reset_switches_next: false,
                 reset_io_next: false,
                 disk: disk_hash.map(|h| DiskSnapshot {
@@ -10943,11 +9534,13 @@ mod keyframe_file_tests {
                 make_node(5, None, 1, vec![(1, h_a), (2, h_b)], Some(h_a)),
                 make_node(3, None, 1, vec![(4, h_b)], None),
             ],
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: 2,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default(); 2],
+            node_base_seeds: vec![0; 2],
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: true,
         };
         let rec_kf1 = ClusterKeyframe {
             cluster_step: 20,
@@ -10959,11 +9552,13 @@ mod keyframe_file_tests {
                 // Node 1 rebooted (boot_count=2) with a fresh full keyframe.
                 make_node(1, None, 2, vec![(7, h_a)], None),
             ],
-            switch_config: None,
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: NetSwitchConfig {
+                node_count: 2,
+                ..NetSwitchConfig::default()
+            },
+            node_schedules: vec![Default::default(); 2],
+            node_base_seeds: vec![0; 2],
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: true,
         };
 
         let mut rec_mem = vec![Memory::new(64), Memory::new(64)];
@@ -10979,6 +9574,24 @@ mod keyframe_file_tests {
         assert_eq!(
             compare_cluster_keyframe(&names, &rec_kf0, &rec_kf0, &rec_mem, &act_mem).unwrap(),
             None
+        );
+
+        // An unexpected dynamic fault introduced during replay must fail even
+        // when the recording had an empty dynamic_faults list.
+        let mut extra_fault_kf = rec_kf0.clone();
+        extra_fault_kf.dynamic_faults.push((600_000, FaultKind::Heal));
+        let fault_diff = compare_cluster_keyframe(
+            &names,
+            &rec_kf0,
+            &extra_fault_kf,
+            &rec_mem,
+            &act_mem,
+        )
+        .unwrap()
+        .expect("empty vs nonempty dynamic_faults must diff");
+        assert!(
+            fault_diff.contains("cluster dynamic faults differ"),
+            "{fault_diff}"
         );
 
         apply_cluster_keyframe_memory(&mut rec_mem, &mut rec_boots, &ram_pages, &no_excl, &rec_kf1)
@@ -11499,69 +10112,7 @@ mod keyframe_file_tests {
     }
 
     #[test]
-    fn legacy_oci_reproducer_restores_only_the_verified_root() {
-        let dir = std::env::temp_dir().join(format!("falsim-oci-repro-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        let home = Home::at(dir.join("home")).unwrap();
-        let root = dir.join("old.erofs");
-        let top = dir.join("top.erofs");
-        // Replay uses the recorded CPU settings. Preparing a new cluster
-        // would probe the host's KVM device just to choose those settings.
-        let mut manifest = crate::cluster_session::test_cluster_manifest(&["app"]);
-        let node = &mut manifest.nodes[0];
-        node.oci_digest = Some("source".into());
-        node.spec.kernel = dir.join("kernel");
-        node.spec.initrd = dir.join("initrd");
-        for path in [&node.spec.kernel, &node.spec.initrd, &root, &top] {
-            fs::write(path, path.as_os_str().as_encoded_bytes()).unwrap();
-        }
-        node.spec.job.root = Root::Image;
-        node.spec.image = Some(root.clone());
-        node.spec.image_hash = Some(crate::image::hash_file(&root).unwrap());
-        let cluster_config = config_from_manifest(&home, &manifest).unwrap();
-        manifest.id = compute_cluster_id(
-            &manifest.nodes,
-            &manifest.network_json,
-            cluster_config.stop_when,
-            cluster_config.max_virtual_ns,
-            cluster_config.slice_ns,
-        );
-        let old = PreparedClusterTemplate {
-            base: PreparedCluster {
-                id: manifest.id.clone(),
-                manifest,
-                cluster_config,
-            },
-            base_latency_ns: 0,
-            base_jitter_ns: 0,
-            spec_nemesis: None,
-            default_nemesis: NemesisConfig::default(),
-        };
-        let pinned = crate::explore::ReproducerNodeInput::from_manifest(old.base_manifest());
-        let mut layered = old.clone();
-        let node = &mut layered.base.manifest.nodes[0];
-        node.spec.image = Some(top.clone());
-        node.spec.image_hash = Some(crate::image::hash_file(&top).unwrap());
-        node.spec.layers.push(falsim_trace::manifest::Layer {
-            path: root.clone(),
-            hash: crate::image::hash_file(&root).unwrap(),
-        });
-        node.spec.job.layers = 1;
-        layered.base.cluster_config.nodes[0].config = node.spec.config().unwrap();
-        let restored = layered.clone().with_legacy_oci_roots(&pinned).unwrap();
-        assert_eq!(restored.base_id(), old.base_id());
-        let machine = &restored.base.cluster_config.nodes[0].config;
-        assert_eq!(machine.image.as_ref(), Some(&root));
-        assert!(machine.layers.is_empty());
-        assert_eq!(machine.initrd, old.base.cluster_config.nodes[0].config.initrd);
-        fs::write(&root, b"changed").unwrap();
-        let rejected = layered.with_legacy_oci_roots(&pinned).unwrap();
-        assert_ne!(rejected.base_id(), old.base_id());
-        fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn cluster_id_preserves_legacy_replace_zero_and_distinguishes_heterogeneous_roots() {
+    fn cluster_id_distinguishes_heterogeneous_roots() {
         let dir = std::env::temp_dir().join(format!(
             "falsim-mixed-id-test-{}",
             std::process::id()
@@ -11633,12 +10184,7 @@ mod keyframe_file_tests {
         let p_swapped = prepare_cluster(&home, &guest, &s_swapped, &dir, "{}", &opts).unwrap();
         let p_replace = prepare_cluster(&home, &guest, &s_replace, &dir, "{}", &opts).unwrap();
 
-        let net_same_str = p_same.manifest.network_json.to_string();
         let net_rep_str = p_replace.manifest.network_json.to_string();
-        assert!(
-            !net_same_str.contains("replace_prob_ppm"),
-            "replace_prob_ppm == 0 must be omitted from network_json to preserve legacy cluster IDs: {net_same_str}"
-        );
         assert!(net_rep_str.contains("\"replace_prob_ppm\":50000"));
         assert_ne!(p_same.manifest.id, p_replace.manifest.id, "replace_prob_ppm > 0 must change cluster ID");
         assert_ne!(p_same.manifest.id, p_mixed.manifest.id, "mixed per-node roots must change cluster ID");
@@ -11744,8 +10290,7 @@ mod keyframe_file_tests {
         let encoded = encode_keyframe(&ckf).unwrap();
         assert_eq!(u32::from_le_bytes(encoded[8..12].try_into().unwrap()), CKF_VERSION);
         let decoded = decode_keyframe(&encoded).unwrap();
-        assert!(decoded.has_disk_fault_ext);
-        decode_keyframe_live_assets(&encoded).expect("gc accepts valid v15");
+        decode_keyframe_live_assets(&encoded).expect("gc accepts valid keyframe");
         assert_eq!(decoded.switch.stalled_disks.get(&0), Some(&90_000_000));
         assert_eq!(decoded.switch.disk_errors.get(&0), Some(&(250_000, 120_000_000)));
         let n0_disk = decoded.nodes[0].disk.as_ref().unwrap();
@@ -11765,137 +10310,80 @@ mod keyframe_file_tests {
                 .stalled
         );
 
-        // A pre-VirtIO keyframe has no device or disk fault extension.
-        let mut legacy = CKF_MAGIC.to_vec();
-        legacy.extend_from_slice(&CKF_VERSION_V4.to_le_bytes());
-        legacy.extend_from_slice(&bincode::serialize(&ckf).unwrap());
-        let decoded_legacy = decode_keyframe(&legacy).unwrap();
-        assert!(!decoded_legacy.has_disk_fault_ext);
-        decode_keyframe_live_assets(&legacy).expect("gc accepts v4");
-        let legacy_disk = decoded_legacy.nodes[0].disk.as_ref().unwrap();
-        assert!(!legacy_disk.faults.arm_after_mount);
-        assert!(!legacy_disk.faults.fail_writes_only);
-        assert!(!legacy_disk.disk_mounted);
-        assert_eq!(legacy_disk.transient_io_error_ppm, None);
-        assert!(decoded_legacy.switch.stalled_disks.is_empty());
-
-        // Only recordings with the disk fault extension compare mount state.
-        let mut replayed_legacy = decoded_legacy.clone();
-        replayed_legacy.has_disk_fault_ext = true;
-        replayed_legacy.nodes[0].disk.as_mut().unwrap().disk_mounted = true;
         let names = vec!["n0".to_string()];
         let mems = vec![crate::keyframes::Memory::new(0)];
-        assert_eq!(
-            compare_cluster_keyframe(&names, &decoded_legacy, &replayed_legacy, &mems, &mems)
-                .unwrap(),
-            None,
-            "legacy v4 replay must tolerate disk_mounted=true from Mark::Start"
-        );
-        let mut v15_unmounted = decoded.clone();
-        v15_unmounted.nodes[0].disk.as_mut().unwrap().disk_mounted = false;
+        let mut unmounted = decoded.clone();
+        unmounted.nodes[0].disk.as_mut().unwrap().disk_mounted = false;
         assert!(
-            compare_cluster_keyframe(&names, &decoded, &v15_unmounted, &mems, &mems)
+            compare_cluster_keyframe(&names, &decoded, &unmounted, &mems, &mems)
                 .unwrap()
                 .is_some(),
-            "v15 replay must strictly catch disk_mounted mismatch"
+            "replay must strictly catch disk_mounted mismatch"
         );
 
-        // Trailing bytes after v15 extension must fail closed in both restore and GC.
+        // Trailing bytes must fail closed in both restore and GC.
         let mut trailing = encoded.clone();
         trailing.push(0xAA);
         assert!(decode_keyframe(&trailing).is_err());
         assert!(decode_keyframe_live_assets(&trailing).is_err());
 
-        // Malformed and contradictory v15 extensions must fail closed in BOTH restore and GC.
-        let make_v15_with_ext = |ext: &ClusterDiskFaultExtension| {
-            let mut out = CKF_MAGIC.to_vec();
-            out.extend_from_slice(&CKF_VERSION.to_le_bytes());
-            out.extend_from_slice(&bincode::serialize(&ckf).unwrap());
-            out.extend_from_slice(&bincode::serialize(&keyframe_carries(&ckf)).unwrap());
-            out.extend_from_slice(&bincode::serialize(&None::<String>).unwrap());
-            out.extend_from_slice(&bincode::serialize(&extract_virtio_ext(&ckf)).unwrap());
-            out.extend_from_slice(&bincode::serialize(&extract_branch_ext(&ckf).unwrap()).unwrap());
-            out.extend_from_slice(&bincode::serialize(&extract_nested_state_ext(&ckf)).unwrap());
-            out.extend_from_slice(&bincode::serialize(&extract_root_blk_ext(&ckf)).unwrap());
-            out.extend_from_slice(&bincode::serialize(&extract_incarnation_ext(&ckf)).unwrap());
-            out.extend_from_slice(&bincode::serialize(ext).unwrap());
-            out
-        };
-
-        let mut bad_stall = extract_disk_fault_ext(&ckf);
-        bad_stall.stalled_disks.insert(99, 100);
-        let bytes = make_v15_with_ext(&bad_stall);
+        // Malformed and contradictory disk fault states must fail closed in BOTH restore and GC.
+        let mut bad_stall = ckf.clone();
+        bad_stall.switch.stalled_disks.insert(99, 100);
+        let bytes = encode_keyframe(&bad_stall).unwrap();
         assert!(decode_keyframe(&bytes).is_err());
         assert!(decode_keyframe_live_assets(&bytes).is_err());
 
-        let mut bad_ppm = extract_disk_fault_ext(&ckf);
-        bad_ppm.disk_errors.insert(0, (1_000_001, 100));
-        let bytes = make_v15_with_ext(&bad_ppm);
-        assert!(decode_keyframe(&bytes).is_err());
-        assert!(decode_keyframe_live_assets(&bytes).is_err());
-
-        let mut bad_count = extract_disk_fault_ext(&ckf);
-        bad_count.nodes.pop();
-        let bytes = make_v15_with_ext(&bad_count);
+        let mut bad_ppm = ckf.clone();
+        bad_ppm.switch.disk_errors.insert(0, (1_000_001, 100));
+        let bytes = encode_keyframe(&bad_ppm).unwrap();
         assert!(decode_keyframe(&bytes).is_err());
         assert!(decode_keyframe_live_assets(&bytes).is_err());
 
         // Orphan blk_stalled (switch has no stalled_disks entry) fails closed.
-        let mut orphan_blk = extract_disk_fault_ext(&ckf);
-        orphan_blk.stalled_disks.clear();
-        let bytes = make_v15_with_ext(&orphan_blk);
+        let mut orphan_blk = ckf.clone();
+        orphan_blk.switch.stalled_disks.clear();
+        let bytes = encode_keyframe(&orphan_blk).unwrap();
         assert!(decode_keyframe(&bytes).is_err());
         assert!(decode_keyframe_live_assets(&bytes).is_err());
 
         // Orphan switch stalled_disks (blk_stalled is false) fails closed.
-        let mut orphan_sw_stall = extract_disk_fault_ext(&ckf);
-        orphan_sw_stall.nodes[0].blk_stalled = false;
-        let bytes = make_v15_with_ext(&orphan_sw_stall);
+        let mut orphan_sw_stall = ckf.clone();
+        let mut v = orphan_sw_stall.nodes[0]
+            .keyframe
+            .as_ref()
+            .unwrap()
+            .virtio_state()
+            .clone();
+        v.blk.as_mut().unwrap().stalled = false;
+        orphan_sw_stall.nodes[0]
+            .keyframe
+            .as_mut()
+            .unwrap()
+            .set_virtio_state(v);
+        let bytes = encode_keyframe(&orphan_sw_stall).unwrap();
         assert!(decode_keyframe(&bytes).is_err());
         assert!(decode_keyframe_live_assets(&bytes).is_err());
 
         // Mismatched switch disk_errors vs node transient_io_error_ppm fails closed.
-        let mut mismatched_err = extract_disk_fault_ext(&ckf);
-        mismatched_err.nodes[0].transient_io_error_ppm = Some(300_000);
-        let bytes = make_v15_with_ext(&mismatched_err);
+        let mut mismatched_err = ckf.clone();
+        mismatched_err.nodes[0]
+            .disk
+            .as_mut()
+            .unwrap()
+            .transient_io_error_ppm = Some(300_000);
+        let bytes = encode_keyframe(&mismatched_err).unwrap();
         assert!(decode_keyframe(&bytes).is_err());
         assert!(decode_keyframe_live_assets(&bytes).is_err());
 
         // Orphan disk transient_io_error_ppm with no switch deadline fails closed.
-        let mut orphan_err = extract_disk_fault_ext(&ckf);
-        orphan_err.disk_errors.clear();
-        let bytes = make_v15_with_ext(&orphan_err);
+        let mut orphan_err = ckf.clone();
+        orphan_err.switch.disk_errors.clear();
+        let bytes = encode_keyframe(&orphan_err).unwrap();
         assert!(decode_keyframe(&bytes).is_err());
         assert!(decode_keyframe_live_assets(&bytes).is_err());
 
-        // Setting blk_stalled on a node with no virtio_blk fails closed.
-        let mut no_blk_kf = keyframe(None);
-        let mut bad_blk = extract_disk_fault_ext(&no_blk_kf);
-        bad_blk.nodes[0].blk_stalled = true;
-        assert!(restore_disk_fault_ext(&mut no_blk_kf, bad_blk).is_err());
-
-        // Legacy NemesisConfig and DiskFaultConfig JSON omit new fields when default/false,
-        // preserving legacy cluster ID hashing.
-        let default_nem = serde_json::to_string(&NemesisConfig::default()).unwrap();
-        assert!(!default_nem.contains("disk_stall"));
-        assert!(!default_nem.contains("disk_error"));
-        let legacy_df = serde_json::to_string(&DiskFaultConfig {
-            io_error_ppm: 50_000,
-            ..DiskFaultConfig::default()
-        })
-        .unwrap();
-        assert!(!legacy_df.contains("arm_after_mount"));
-        assert!(!legacy_df.contains("fail_writes_only"));
-        let active_df = serde_json::to_string(&DiskFaultConfig {
-            io_error_ppm: 50_000,
-            arm_after_mount: true,
-            fail_writes_only: true,
-            ..DiskFaultConfig::default()
-        })
-        .unwrap();
-        assert!(active_df.contains("\"arm_after_mount\":true"));
-        assert!(active_df.contains("\"fail_writes_only\":true"));
-        // Bincode roundtrip preserves all 10 positional fields regardless of false values.
+        // Bincode roundtrip preserves all DiskFaultConfig fields.
         let df_bin = bincode::serialize(&DiskFaultConfig {
             io_error_ppm: 50_000,
             arm_after_mount: false,

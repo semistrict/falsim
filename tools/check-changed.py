@@ -260,17 +260,6 @@ def plan_steps(
             )
         )
 
-    if any(
-        f.startswith("crates/falsim-core/tests/formats/") or f.endswith(".rs")
-        for f in changed_files
-    ) and (root / "tools" / "format-freeze.py").is_file():
-        steps.append(
-            Step(
-                "format-freeze",
-                (sys.executable, "tools/format-freeze.py", "--base", base, "--worktree"),
-            )
-        )
-
     # 2. Tool & guardrail self-tests when their files change.
     tool_tests: list[tuple[set[str], Step]] = [
         (
@@ -284,10 +273,6 @@ def plan_steps(
         (
             {"tools/ci/probe_kvm.py", "tools/ci/test_probe_kvm.py", ".github/workflows/ci.yml"},
             Step("test_probe_kvm", (sys.executable, "-m", "unittest", "-v", "tools/ci/test_probe_kvm.py")),
-        ),
-        (
-            {"tools/format-freeze.py", "tools/test_format_freeze.py"},
-            Step("test_format_freeze", (sys.executable, "-m", "unittest", "-v", "tools/test_format_freeze.py")),
         ),
         (
             {"tools/test-weakening.py", "tools/test_test_weakening.py"},

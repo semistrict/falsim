@@ -4206,7 +4206,6 @@ fn warm_root_cache_key_with_digests(
     let mut h = blake3::Hasher::new();
     h.update(b"falsim-warm-root-v");
     h.update(&WARM_ROOT_CACHE_VERSION.to_le_bytes());
-    h.update(b"guest-ctl-v1");
     h.update(std::env::consts::OS.as_bytes());
     h.update(&[0]);
     h.update(std::env::consts::ARCH.as_bytes());
@@ -5428,59 +5427,8 @@ pub struct GrowthPoint {
     pub corpus: usize,
 }
 
-/// Wire helper for [`CorpusEntry`] deserialization that recovers the exact
-/// `new_edge_count` from `new_edges.len()` when loading legacy reports written
-/// before `new_edge_count` existed, while preserving explicit counts for
-/// sampled entries.
-#[derive(Deserialize)]
-struct CorpusEntryWire {
-    id: usize,
-    parent: Option<usize>,
-    lineage: Vec<LineageStep>,
-    branch: usize,
-    found_ms: u64,
-    new_features: usize,
-    new_probes: Vec<String>,
-    #[serde(default)]
-    new_probe_orders: Vec<String>,
-    #[serde(default)]
-    new_edges: Vec<(u16, u64, u32)>,
-    #[serde(default)]
-    new_edge_count: Option<usize>,
-    #[serde(default)]
-    new_syscalls: Vec<(u16, String)>,
-    #[serde(default)]
-    new_states: Vec<String>,
-    picks: u32,
-}
-
-impl From<CorpusEntryWire> for CorpusEntry {
-    fn from(raw: CorpusEntryWire) -> Self {
-        let new_edge_count = raw
-            .new_edge_count
-            .unwrap_or(raw.new_edges.len())
-            .max(raw.new_edges.len());
-        Self {
-            id: raw.id,
-            parent: raw.parent,
-            lineage: raw.lineage,
-            branch: raw.branch,
-            found_ms: raw.found_ms,
-            new_features: raw.new_features,
-            new_probes: raw.new_probes,
-            new_probe_orders: raw.new_probe_orders,
-            new_edges: raw.new_edges,
-            new_edge_count,
-            new_syscalls: raw.new_syscalls,
-            new_states: raw.new_states,
-            picks: raw.picks,
-        }
-    }
-}
-
 /// A corpus entry as the report shows it.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(from = "CorpusEntryWire")]
 pub struct CorpusEntry {
     pub id: usize,
     pub parent: Option<usize>,
@@ -11869,11 +11817,6 @@ fn prepare_verified_reproducer_template(
         &repro.spec_source,
         &run_opts,
     )?;
-    let template = if template.base_id().as_str() != repro.base_cluster_id {
-        template.with_legacy_oci_roots(&repro.node_inputs)?
-    } else {
-        template
-    };
     let actual_nodes = &template.base_manifest().nodes;
     for (actual, expected) in actual_nodes.iter().zip(&repro.node_inputs) {
         if actual
@@ -19808,12 +19751,7 @@ mod tests {
                 disk_attached: false,
                 sources: None,
                 nested_kvm: false,
-                x86_nested_phys_bits: None,
                 coverage: false,
-                virtio_devices: true,
-                virtio_devices_v2: true,
-                fast_cluster_exits: true,
-                virtio_fast_path: true,
                 fast_restart: true,
                 sched_fuzz_ppm: 0,
                 sched_fuzz_seed: None,
@@ -20140,12 +20078,7 @@ mod tests {
                 disk_attached: disk_mib.is_some(),
                 sources: None,
                 nested_kvm: false,
-                x86_nested_phys_bits: None,
                 coverage: false,
-                virtio_devices: true,
-                virtio_devices_v2: true,
-                fast_cluster_exits: true,
-                virtio_fast_path: true,
                 fast_restart: true,
                 sched_fuzz_ppm: 0,
                 sched_fuzz_seed: None,
@@ -20227,25 +20160,6 @@ mod tests {
                 },
             ]
         );
-    }
-
-    #[test]
-    fn nemesis_config_json_omits_zero_new_fields_for_legacy_hash_compat() {
-        let cfg = NemesisConfig {
-            tick_ns: 50_000_000,
-            partition_prob_ppm: 100_000,
-            heal_prob_ppm: 200_000,
-            eligible_nodes: vec![0, 1, 2],
-            ..NemesisConfig::default()
-        };
-        let json = serde_json::to_string(&cfg).expect("serialize NemesisConfig");
-        assert!(!json.contains("asymmetric_partition_prob_ppm"), "{json}");
-        assert!(!json.contains("clock_step_prob_ppm"), "{json}");
-        assert!(!json.contains("max_clock_step_ns"), "{json}");
-        assert!(!json.contains("clock_drift_prob_ppm"), "{json}");
-        assert!(!json.contains("max_clock_drift_ppm"), "{json}");
-        let roundtrip: NemesisConfig = serde_json::from_str(&json).expect("deserialize");
-        assert_eq!(roundtrip, cfg);
     }
 
     #[test]
@@ -20821,12 +20735,7 @@ mod tests {
                     disk_attached: false,
                     sources: None,
                     nested_kvm: false,
-                    x86_nested_phys_bits: None,
                     coverage: false,
-                    virtio_devices: true,
-                    virtio_devices_v2: true,
-                    fast_cluster_exits: true,
-                    virtio_fast_path: true,
                     fast_restart: true,
                     sched_fuzz_ppm: 0,
                     sched_fuzz_seed: None,
@@ -21114,117 +21023,6 @@ mod tests {
             saw_set_edge_pause_fault,
             "expected guided fork to emit BranchFault::SetEdgePause"
         );
-    }
-
-    #[test]
-    fn legacy_reproducer_and_minimized_failure_json_decode_without_new_fields() {
-        let mut repro = MinimizedReproducer {
-            mode: ExploreMode::Guided,
-            interventions: Vec::new(),
-            format_version: MINIMIZED_REPRODUCER_VERSION,
-            name: "legacy".into(),
-            spec: ClusterSpecFile {
-                name: "legacy".into(),
-                slice_us: None,
-                sched_fuzz_ppm: 0,
-                max_virtual_ms: None,
-                mem_mib: None,
-                cores: None,
-                stop_when: None,
-                packages: Vec::new(),
-                network: Default::default(),
-                faults: Vec::new(),
-                nemesis: None,
-                corpus_in: None,
-                corpus_out: None,
-                trigger_probes: Vec::new(),
-                ebpf: Vec::new(),
-                nodes: Vec::new(),
-            },
-            spec_dir: "/tmp".into(),
-            spec_source: "legacy.json".into(),
-            warm_ms: 10,
-            warm_until_signal: None,
-            warm_cache_entry: None,
-            quiesce_ms: 0,
-            edge_pause_ppm: 50_000,
-            edge_pause_adaptive: false,
-            sched_fuzz_ppm: 0,
-            root_ns: 10_000_000,
-            seed: 1,
-            epoch: 1_700_000_000,
-            cpu: CpuModel::V3,
-            clock: ClockSource::Exits,
-            fast_restart: false,
-            mem_mib_override: None,
-            cores_override: None,
-            max_virtual_ms_override: None,
-            wall_timeout_ms: None,
-            base_cluster_id: "0123456789abcdef".into(),
-            node_inputs: Vec::new(),
-            branch_template: BranchConfig::default(),
-            lineage: Vec::new(),
-            stop: ClusterStop::Completed,
-            failure_reasons: vec!["node n0: failed".into()],
-            divergence: None,
-        };
-        let mut val = serde_json::to_value(&repro).expect("serialize");
-        val.as_object_mut().unwrap().remove("edge_pause_adaptive");
-        val.as_object_mut().unwrap().remove("fast_restart");
-        let decoded: MinimizedReproducer =
-            serde_json::from_value(val).expect("legacy reproducer JSON must decode");
-        assert!(!decoded.edge_pause_adaptive);
-        assert!(!decoded.fast_restart);
-        assert_eq!(decoded.edge_pause_ppm, 50_000);
-
-        repro.edge_pause_adaptive = true;
-        repro.fast_restart = true;
-        let roundtrip: MinimizedReproducer =
-            serde_json::from_str(&serde_json::to_string(&repro).unwrap()).unwrap();
-        assert!(roundtrip.edge_pause_adaptive);
-        assert!(roundtrip.fast_restart);
-
-        let min_json = serde_json::json!({
-            "original_steps": 2,
-            "minimized_steps": 1,
-            "original_mutations": 3,
-            "minimized_mutations": 1,
-            "trials": 4,
-            "elapsed_ms": 10,
-            "outcome": {
-                "seed": 1,
-                "schedule": 1,
-                "passed": false,
-                "stop": "completed",
-                "cluster_ns": 100,
-                "cluster_step": 1,
-                "wall_ms": 1,
-                "rewind_us": 1,
-                "pages_rewritten": 0,
-                "failure_reasons": ["node n0: failed"],
-                "depth": 0,
-                "lineage": [],
-                "features": 0,
-                "new_features": 0,
-                "at_ms": 1
-            }
-        });
-        let min_decoded: MinimizedFailure =
-            serde_json::from_value(min_json).expect("legacy MinimizedFailure JSON must decode");
-        assert_eq!(min_decoded.materialized_mutations, None);
-
-        // Legacy NetSwitchConfig JSON without edge_pause_adaptive still decodes.
-        let mut net_val = serde_json::to_value(NetSwitchConfig {
-            edge_pause_ppm: 50_000,
-            edge_pause_adaptive: true,
-            ..NetSwitchConfig::default()
-        })
-        .expect("serialize NetSwitchConfig");
-        net_val.as_object_mut().unwrap().remove("edge_pause_adaptive");
-        let legacy_net: NetSwitchConfig =
-            serde_json::from_value(net_val).expect("legacy NetSwitchConfig JSON must decode");
-        assert_eq!(legacy_net.edge_pause_ppm, 50_000);
-        assert!(!legacy_net.edge_pause_adaptive);
     }
 
     #[test]
@@ -22579,13 +22377,7 @@ mod tests {
         };
         assert_eq!(decoded_run.outcome.max_probes, extracted);
 
-        // 3. Backwards-compatible JSON decode when legacy BranchOutcome omits `max_probes`.
-        let mut val = serde_json::to_value(&decoded_run.outcome).unwrap();
-        val.as_object_mut().unwrap().remove("max_probes");
-        let legacy: BranchOutcome = serde_json::from_value(val).unwrap();
-        assert!(legacy.max_probes.is_empty());
-
-        // 4. `Search::finish()` sums per-branch `max_probes` into `max_probes_sum`.
+        // 3. `Search::finish()` sums per-branch `max_probes` into `max_probes_sum`.
         let mut cfg = config(ExploreMode::Flat);
         cfg.max_branches = 3;
         let mut s = Search::new(&cfg, 0, 1, 1);
@@ -23051,12 +22843,7 @@ mod tests {
                 disk_attached: disk_mib.is_some(),
                 sources: None,
                 nested_kvm: false,
-                x86_nested_phys_bits: None,
                 coverage: false,
-                virtio_devices: true,
-                virtio_devices_v2: true,
-                fast_cluster_exits: true,
-                virtio_fast_path: true,
                 fast_restart: false,
                 root_blk: None,
                 root_blk_hash: None,
@@ -24347,147 +24134,6 @@ mod tests {
             ..RunCoverage::default()
         };
         assert!(bad_inline.validate().is_err());
-    }
-
-    #[test]
-    fn legacy_explore_report_recovers_exact_new_edge_count_on_load_and_merge() {
-        let legacy_entry_json = serde_json::json!({
-            "id": 0,
-            "parent": null,
-            "lineage": [],
-            "branch": 0,
-            "found_ms": 10,
-            "new_features": 100,
-            "new_probes": [],
-            "new_edges": (0..100u32).map(|i| (0u16, 0x1234u64, i)).collect::<Vec<_>>(),
-            "new_syscalls": [],
-            "picks": 2
-        });
-        let legacy_entry: CorpusEntry =
-            serde_json::from_value(legacy_entry_json).expect("decode legacy CorpusEntry");
-        assert_eq!(legacy_entry.new_edges.len(), 100);
-        assert_eq!(
-            legacy_entry.new_edge_count, 100,
-            "legacy CorpusEntry without new_edge_count must recover exact count from new_edges.len()"
-        );
-
-        let sampled_entry_json = serde_json::json!({
-            "id": 1,
-            "parent": 0,
-            "lineage": [],
-            "branch": 1,
-            "found_ms": 20,
-            "new_features": 5000,
-            "new_probes": [],
-            "new_edges": (0..64u32).map(|i| (0u16, 0x1234u64, i)).collect::<Vec<_>>(),
-            "new_edge_count": 5000,
-            "new_syscalls": [],
-            "picks": 1
-        });
-        let sampled_entry: CorpusEntry =
-            serde_json::from_value(sampled_entry_json).expect("decode sampled CorpusEntry");
-        assert_eq!(sampled_entry.new_edges.len(), 64);
-        assert_eq!(sampled_entry.new_edge_count, 5000);
-
-        // Verify load_explore_report and merge_explore_reports both preserve
-        // recovered legacy counts and explicit sampled counts.
-        let mut base_report = ExploreReport {
-            interrupted_audits: Vec::new(),
-            interrupted_interventions: Vec::new(),
-            alternatives: Vec::new(),
-            name: "legacy-edge-count".into(),
-            mode: "guided".into(),
-            workers: 1,
-            warm_ms: 0,
-            warm_until_signal: None,
-            quiesce_ms: 0,
-            warm_cache_hit: false,
-            boot_ms: 0.0,
-            elapsed_ms: 100,
-            minimize_ms: 0,
-            record_ms: 0,
-            branches_per_sec: 20.0,
-            total_branches: 2,
-            passed: 2,
-            failed: 0,
-            features: 5100,
-            points: 5100,
-            corpus_size: 2,
-            probes: Vec::new(),
-            max_probes: BTreeMap::new(),
-            max_probes_sum: BTreeMap::new(),
-            guidance: BTreeMap::new(),
-            properties: BTreeMap::new(),
-            unmet_properties: Vec::new(),
-            strict_properties: false,
-            properties_failed: false,
-            verdict: "passed".into(),
-            edge_pauses: 0,
-            sched_fuzz_events: 0,
-            buggify_sites: 0,
-            cross_node_pairs: 0,
-            state_features: 0,
-            cross_node_state_pairs: 0,
-            switch_features: 0,
-            syscall_features: 0,
-            syscalls_dropped: 0,
-            unreached_probes: Vec::new(),
-            trigger_probes: Vec::new(),
-            trigger_forks: 0,
-            probe_orders: 0,
-            order_forks: 0,
-            sancov: RegionStats::default(),
-            avg_rewind_ms: 0.0,
-            avg_branch_ms: 1.0,
-            first_failure: None,
-            first_failure_ms: None,
-            minimized_failure: None,
-            failure_groups: Vec::new(),
-            errors: 0,
-            first_error: None,
-            aborted_reason: None,
-            reproducer_path: None,
-            recorded_run_id: None,
-            report_html_path: None,
-            report_html_error: None,
-            shard_index: Some(0),
-            shard_count: Some(1),
-            coverage_digest_path: None,
-            corpus_loaded: 0,
-            corpus_dropped: 0,
-            corpus_out_path: None,
-            growth: Vec::new(),
-            corpus: vec![legacy_entry, sampled_entry],
-            outcomes: Vec::new(),
-        };
-        // Strip `new_edge_count` from corpus[0] in serialized JSON to simulate
-        // an exact pre-change report file on disk.
-        let mut raw_json = serde_json::to_value(&base_report).unwrap();
-        raw_json["corpus"][0]
-            .as_object_mut()
-            .unwrap()
-            .remove("new_edge_count");
-        let tmp = std::env::temp_dir().join(format!(
-            "falsim-legacy-report-edge-count-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let report_path = tmp.join("report.json");
-        std::fs::write(&report_path, serde_json::to_vec(&raw_json).unwrap()).unwrap();
-        let loaded = load_explore_report(&report_path).expect("load legacy report");
-        assert_eq!(loaded.corpus[0].new_edge_count, 100);
-        assert_eq!(loaded.corpus[1].new_edge_count, 5000);
-
-        // Also test merging an in-memory legacy entry whose new_edge_count was 0.
-        base_report.corpus[0].new_edge_count = 0;
-        let merged = merge_explore_reports(&[loaded, base_report], &[], None, None, &[])
-            .expect("merge reports");
-        assert_eq!(merged.corpus[0].new_edge_count, 100);
-        assert_eq!(merged.corpus[1].new_edge_count, 5000);
-        assert_eq!(merged.corpus[2].new_edge_count, 100);
-        assert_eq!(merged.corpus[3].new_edge_count, 5000);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

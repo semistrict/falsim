@@ -121,19 +121,18 @@ jobs:
             python3 tools/check-rules.py
           fi
 
-      - name: Format freeze and test-weakening guardrails
+      - name: Test-weakening guardrail
         if: github.event_name == 'pull_request'
         env:
           PR_TITLE: ${{ github.event.pull_request.title }}
           PR_BODY: ${{ github.event.pull_request.body }}
         run: |
           printf '%s\n\n%s\n' "$PR_TITLE" "$PR_BODY" > /tmp/pr-message.txt
-          python3 tools/format-freeze.py --base "${{ github.event.pull_request.base.sha }}" --head HEAD --message-file /tmp/pr-message.txt
           python3 tools/test-weakening.py --base "${{ github.event.pull_request.base.sha }}" --head HEAD --message-file /tmp/pr-message.txt
 
       - name: Guardrail and tool unit tests
         run: |
-          python3 -m unittest -v tools/test_check_rules.py tools/test_check_changed.py tools/test_format_freeze.py tools/test_test_weakening.py tools/ci/test_probe_kvm.py
+          python3 -m unittest -v tools/test_check_rules.py tools/test_check_changed.py tools/test_test_weakening.py tools/ci/test_probe_kvm.py
           python3 -m unittest discover -s tools -p test_bench.py
           node --test tools/setup-worktree.test.mjs .github/scripts/test-delta.test.cjs
 
@@ -483,8 +482,7 @@ jobs:
             # preparation queries the host's IPA width through extras_for.
             # Opening /dev/kvm alone can succeed without KVM_CREATE_VM.
             args+=(
-              --skip cluster::keyframe_file_tests::cluster_id_preserves_legacy_replace_zero_and_distinguishes_heterogeneous_roots
-              --skip cluster::keyframe_file_tests::compute_cluster_id_distinguishes_coverage_and_preserves_legacy
+              --skip cluster::keyframe_file_tests::cluster_id_distinguishes_heterogeneous_roots
               --skip cluster::pcap_tests::manifest_disk_image_pair_validation_is_symmetric_across_gc_and_restore
               --skip cluster::pcap_tests::prepared_template_matches_prepare_cluster_exactly
               --skip cluster::tests::failed_local_node_keyframe_preserves_dirty_ram_pages_across_retry
@@ -496,18 +494,6 @@ jobs:
             )
           fi
           cargo test --locked --workspace --lib --bins -- "${args[@]}"
-
-      # Keep --workspace so Cargo reuses the unified workspace feature set
-      # instead of recompiling falsim-init through falsim-core for formats.
-      - name: Format parity test
-        run: |
-          # The checked-in keyframes encode x86 KVM registers. All other
-          # samples, including their pinned hashes, apply on both platforms.
-          args=()
-          if [ "$(uname -m)" = aarch64 ]; then
-            args+=(--skip the_keyframe_sample_reads_and_writes_back)
-          fi
-          cargo test --locked --workspace --test formats -- --nocapture "${args[@]}"
 
   # End-to-end KVM integration suites (standalone VirtIO, coverage, Go GC)
   # using the guest images from build-guest and test binaries from build-rust.

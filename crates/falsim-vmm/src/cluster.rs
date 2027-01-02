@@ -299,22 +299,16 @@ pub struct ClusterNodeKeyframe {
     pub step_base: u64,
     pub exited: bool,
     pub paused: bool,
-    pub clock_drift_ppm: Option<i32>,
+    pub clock_drift_ppm: i32,
     pub reset_switches_next: bool,
     pub reset_io_next: bool,
     pub disk: Option<crate::disk::DiskSnapshot>,
     pub pending_rx: Vec<InFlightFrame>,
     /// Coverage of the node's earlier boots, which a crash wiped from its
-    /// region; see [`Cluster::coverage`]. Not in the keyframe's bincode,
-    /// which keeps the layout keyframes had before coverage regions: the
-    /// `.ckf` file carries it after the keyframe (`falsim-core`'s
-    /// `encode_keyframe`).
-    #[serde(skip)]
+    /// region; see [`Cluster::coverage`].
     pub coverage_carry: Option<Box<Coverage>>,
     /// Permanent node replacement incarnation counter (`0` until replaced via
-    /// `FaultKind::ReplaceNode`). Persisted out-of-band in `.ckf` / `rwcsnap`
-    /// v15 (`ClusterIncarnationExtension`) to keep v3..v14 bincode untouched.
-    #[serde(skip)]
+    /// `FaultKind::ReplaceNode`).
     pub incarnation: u32,
 }
 
@@ -329,30 +323,20 @@ pub struct ClusterKeyframe {
     pub nodes: Vec<ClusterNodeKeyframe>,
     /// Effective virtual switch configuration at the time this keyframe was
     /// captured (including active branch seed, jitter, fault window, nemesis,
-    /// and BUGGIFY settings). Omitted from the v4 bincode body and carried as
-    /// JSON in v8 `.ckf` / `rwcsnap` files because [`NetSwitchConfig`] holds
-    /// tagged-serde faults and legacy v3/v4/v7 files omit it.
+    /// and BUGGIFY settings). Serialized alongside the bincode body as JSON
+    /// because [`NetSwitchConfig`] holds tagged-serde faults.
     #[serde(skip)]
-    pub switch_config: Option<NetSwitchConfig>,
-    /// Per-node active [`falsim_trace::schedule::Schedule`] at keyframe time
-    /// (persisted out-of-band in `.ckf` / `rwcsnap` v11 so `branch_in_place`
-    /// schedules survive keyframe/snapshot restore). Empty on legacy v3..v10.
-    #[serde(skip)]
+    pub switch_config: NetSwitchConfig,
+    /// Per-node active [`falsim_trace::schedule::Schedule`] at keyframe time.
     pub node_schedules: Vec<falsim_trace::schedule::Schedule>,
     /// Per-node effective `base_seed` at keyframe time (used for deterministic
-    /// reboot seeds after `branch_in_place`). Empty on legacy v3..v10.
-    #[serde(skip)]
+    /// reboot seeds after `branch_in_place`).
     pub node_base_seeds: Vec<u64>,
     /// Pending delayed dynamic faults scheduled by `branch_in_place` at
-    /// keyframe time (persisted out-of-band as JSON in v11). Empty on legacy v3..v10.
+    /// keyframe time (serialized alongside the bincode body as JSON because
+    /// [`FaultKind`] uses tagged serde).
     #[serde(skip)]
     pub dynamic_faults: Vec<(u64, FaultKind)>,
-    /// True when this keyframe was captured by or decoded from v15+ (carrying
-    /// `ClusterDiskFaultExtension`); false on legacy v3..v14 keyframes so
-    /// replay comparison ignores v15-only `disk_mounted` state that legacy
-    /// recordings never persisted.
-    #[serde(skip)]
-    pub has_disk_fault_ext: bool,
 }
 
 /// In-memory trace encoders for one cluster node (`None` when crashed).
@@ -8183,16 +8167,28 @@ impl Cluster {
                 config.nodes.len()
             );
         }
-        if let Some(sc) = &last.switch_config
-            && sc.node_count != config.nodes.len()
-        {
+        if last.switch_config.node_count != config.nodes.len() {
             bail!(
                 "cluster keyframe switch_config has {} nodes, spec has {}",
-                sc.node_count,
+                last.switch_config.node_count,
                 config.nodes.len()
             );
         }
-        let target_net_cfg = last.switch_config.as_ref().unwrap_or(&config.network);
+        if last.node_schedules.len() != config.nodes.len() {
+            bail!(
+                "cluster keyframe has {} node_schedules, spec has {}",
+                last.node_schedules.len(),
+                config.nodes.len()
+            );
+        }
+        if last.node_base_seeds.len() != config.nodes.len() {
+            bail!(
+                "cluster keyframe has {} node_base_seeds, spec has {}",
+                last.node_base_seeds.len(),
+                config.nodes.len()
+            );
+        }
+        let target_net_cfg = &last.switch_config;
         if target_net_cfg.sched_fuzz_ppm > 1_000_000 {
             bail!(
                 "cluster keyframe switch_config sched_fuzz_ppm ({}) must be in 0..=1_000_000",
@@ -8224,14 +8220,8 @@ impl Cluster {
                     // Always strip boot-time disk config so the snapshot's
                     // `last_nk.disk` is authoritative (even when `None`, #1159).
                     let mut m_cfg = strip_disk_config(&node_cfg.config);
-                    if let Some(sched) = last.node_schedules.get(idx) {
-                        m_cfg.schedule = sched.clone();
-                    }
-                    let eff_base_seed = last
-                        .node_base_seeds
-                        .get(idx)
-                        .copied()
-                        .unwrap_or(node_cfg.base_seed);
+                    m_cfg.schedule = last.node_schedules[idx].clone();
+                    let eff_base_seed = last.node_base_seeds[idx];
                     if last_nk.boot_count > 1 {
                         m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                     }
@@ -8287,14 +8277,8 @@ impl Cluster {
                 let (vm_gen, next_vm_gen) = if is_live { (1, 2) } else { (0, 1) };
                 let mut live_cfg = node_cfg.clone();
                 live_cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
-                if let Some(&bs) = last.node_base_seeds.get(idx) {
-                    live_cfg.base_seed = bs;
-                }
-                let active_schedule = last
-                    .node_schedules
-                    .get(idx)
-                    .cloned()
-                    .unwrap_or_else(|| live_cfg.config.schedule.clone());
+                live_cfg.base_seed = last.node_base_seeds[idx];
+                let active_schedule = last.node_schedules[idx].clone();
                 let fast_restart = live_cfg.config.fast_restart;
                 let mut live = LiveNode {
                     startup: None,
@@ -8317,7 +8301,7 @@ impl Cluster {
                     cluster_ns: last_nk.cluster_ns,
                     boot_cluster_ns: last_nk.boot_cluster_ns,
                     local_base_ns: last_nk.local_base_ns,
-                    clock_drift_ppm: last_nk.clock_drift_ppm.unwrap_or(node_cfg.clock_drift_ppm),
+                    clock_drift_ppm: last_nk.clock_drift_ppm,
                     boot_count: last_nk.boot_count,
                     incarnation: last_nk.incarnation,
                     fast_restarts: 0,
@@ -8344,10 +8328,7 @@ impl Cluster {
                 nodes.push(live);
             }
 
-            let net_cfg = last
-                .switch_config
-                .clone()
-                .unwrap_or_else(|| config.network.clone());
+            let net_cfg = last.switch_config.clone();
             let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
             let mut total_replacements = 0u64;
             for (idx, last_nk) in last.nodes.iter().enumerate() {
@@ -8388,14 +8369,8 @@ impl Cluster {
             // Always strip boot-time disk config so the snapshot's
             // `last_nk.disk` is authoritative (even when `None`, #1159).
             let mut m_cfg = strip_disk_config(&node_cfg.config);
-            if let Some(sched) = last.node_schedules.get(idx) {
-                m_cfg.schedule = sched.clone();
-            }
-            let eff_base_seed = last
-                .node_base_seeds
-                .get(idx)
-                .copied()
-                .unwrap_or(node_cfg.base_seed);
+            m_cfg.schedule = last.node_schedules[idx].clone();
+            let eff_base_seed = last.node_base_seeds[idx];
             if last_nk.boot_count > 1 {
                 m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
             }
@@ -8467,14 +8442,8 @@ impl Cluster {
 
             let mut live_cfg = node_cfg.clone();
             live_cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
-            if let Some(&bs) = last.node_base_seeds.get(idx) {
-                live_cfg.base_seed = bs;
-            }
-            let active_schedule = last
-                .node_schedules
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| live_cfg.config.schedule.clone());
+            live_cfg.base_seed = last.node_base_seeds[idx];
+            let active_schedule = last.node_schedules[idx].clone();
             let fast_restart = live_cfg.config.fast_restart;
             let mut live = LiveNode {
                 startup: None,
@@ -8503,7 +8472,7 @@ impl Cluster {
                 cluster_ns: last_nk.cluster_ns,
                 boot_cluster_ns: last_nk.boot_cluster_ns,
                 local_base_ns: last_nk.local_base_ns,
-                clock_drift_ppm: last_nk.clock_drift_ppm.unwrap_or(node_cfg.clock_drift_ppm),
+                clock_drift_ppm: last_nk.clock_drift_ppm,
                 boot_count: last_nk.boot_count,
                 incarnation: last_nk.incarnation,
                 fast_restarts: 0,
@@ -8530,10 +8499,7 @@ impl Cluster {
             nodes.push(live);
         }
 
-        let net_cfg = last
-            .switch_config
-            .clone()
-            .unwrap_or_else(|| config.network.clone());
+        let net_cfg = last.switch_config.clone();
         let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
         let mut total_replacements = 0u64;
         for (idx, last_nk) in last.nodes.iter().enumerate() {
@@ -10313,19 +10279,28 @@ impl Cluster {
                 self.nodes.len()
             );
         }
-        if let Some(sc) = &last.switch_config
-            && sc.node_count != self.nodes.len()
-        {
+        if last.switch_config.node_count != self.nodes.len() {
             bail!(
                 "cluster keyframe switch_config has {} nodes, cluster has {}",
-                sc.node_count,
+                last.switch_config.node_count,
                 self.nodes.len()
             );
         }
-        let target_net_cfg = last
-            .switch_config
-            .as_ref()
-            .unwrap_or(&self.config.network);
+        if last.node_schedules.len() != self.nodes.len() {
+            bail!(
+                "cluster keyframe has {} node_schedules, cluster has {}",
+                last.node_schedules.len(),
+                self.nodes.len()
+            );
+        }
+        if last.node_base_seeds.len() != self.nodes.len() {
+            bail!(
+                "cluster keyframe has {} node_base_seeds, cluster has {}",
+                last.node_base_seeds.len(),
+                self.nodes.len()
+            );
+        }
+        let target_net_cfg = &last.switch_config;
         if target_net_cfg.sched_fuzz_ppm > 1_000_000 {
             bail!(
                 "cluster keyframe switch_config sched_fuzz_ppm ({}) must be in 0..=1_000_000",
@@ -10423,14 +10398,8 @@ impl Cluster {
                     // Always strip boot-time disk config so the snapshot's
                     // `last_nk.disk` is authoritative (even when `None`, #1159).
                     let mut m_cfg = strip_disk_config(&self.nodes[idx].cfg.config);
-                    if let Some(sched) = last.node_schedules.get(idx) {
-                        m_cfg.schedule = sched.clone();
-                    }
-                    let eff_base_seed = last
-                        .node_base_seeds
-                        .get(idx)
-                        .copied()
-                        .unwrap_or(self.config.nodes[idx].base_seed);
+                    m_cfg.schedule = last.node_schedules[idx].clone();
+                    let eff_base_seed = last.node_base_seeds[idx];
                     if last_nk.boot_count > 1 {
                         m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                     }
@@ -10613,16 +10582,8 @@ impl Cluster {
                     format!("staging in-place restore for cluster node {}", node.cfg.name)
                 }) {
                     Ok(mut staged) => {
-                        let target_sched = last
-                            .node_schedules
-                            .get(idx)
-                            .cloned()
-                            .unwrap_or_else(|| node.cfg.config.schedule.clone());
-                        let eff_base_seed = last
-                            .node_base_seeds
-                            .get(idx)
-                            .copied()
-                            .unwrap_or(self.config.nodes[idx].base_seed);
+                        let target_sched = last.node_schedules[idx].clone();
+                        let eff_base_seed = last.node_base_seeds[idx];
                         let pre_setup_fuzz_seed = if restore_sched_fuzz_ppm == 0 {
                             0
                         } else {
@@ -10925,14 +10886,8 @@ impl Cluster {
                 // Always strip boot-time disk config so the snapshot's
                 // `last_nk.disk` is authoritative (even when `None`, #1159).
                 let mut m_cfg = strip_disk_config(&node.cfg.config);
-                if let Some(sched) = last.node_schedules.get(idx) {
-                    m_cfg.schedule = sched.clone();
-                }
-                let eff_base_seed = last
-                    .node_base_seeds
-                    .get(idx)
-                    .copied()
-                    .unwrap_or(self.config.nodes[idx].base_seed);
+                m_cfg.schedule = last.node_schedules[idx].clone();
+                let eff_base_seed = last.node_base_seeds[idx];
                 if last_nk.boot_count > 1 {
                     m_cfg.seed = reboot_seed(eff_base_seed, last_nk.boot_count);
                 }
@@ -11425,7 +11380,7 @@ impl Cluster {
             node.cluster_ns = last_nk.cluster_ns;
             node.boot_cluster_ns = last_nk.boot_cluster_ns;
             node.local_base_ns = last_nk.local_base_ns;
-            node.clock_drift_ppm = last_nk.clock_drift_ppm.unwrap_or(node.cfg.clock_drift_ppm);
+            node.clock_drift_ppm = last_nk.clock_drift_ppm;
             node.boot_count = last_nk.boot_count;
             node.incarnation = last_nk.incarnation;
             node.step_base = last_nk.step_base;
@@ -11445,24 +11400,13 @@ impl Cluster {
             node.cfg.config.sched_fuzz_ppm = restore_sched_fuzz_ppm;
             node.restart_template
                 .invalidate_if_sched_fuzz_mismatch(restore_sched_fuzz_ppm);
-            node.cfg.base_seed = last
-                .node_base_seeds
-                .get(idx)
-                .copied()
-                .unwrap_or(self.config.nodes[idx].base_seed);
-            node.active_schedule = last
-                .node_schedules
-                .get(idx)
-                .cloned()
-                .unwrap_or_else(|| node.cfg.config.schedule.clone());
+            node.cfg.base_seed = last.node_base_seeds[idx];
+            node.active_schedule = last.node_schedules[idx].clone();
             if let Some((_, local_staged)) = staged_disks[idx].take() {
                 node.commit_staged_disk(local_staged)?;
             }
         }
-        let net_cfg = last
-            .switch_config
-            .clone()
-            .unwrap_or_else(|| self.config.network.clone());
+        let net_cfg = last.switch_config.clone();
         self.switch = NetSwitch::restore(net_cfg, last.switch.clone());
         let mut total_replacements = 0u64;
         for (idx, last_nk) in last.nodes.iter().enumerate() {
@@ -11738,7 +11682,7 @@ impl Cluster {
                 step_base: node.step_base,
                 exited: node.exited,
                 paused: node.paused,
-                clock_drift_ppm: Some(node.clock_drift_ppm),
+                clock_drift_ppm: node.clock_drift_ppm,
                 reset_switches_next: node.reset_switches_next,
                 reset_io_next: node.reset_io_next,
                 disk,
@@ -11754,7 +11698,7 @@ impl Cluster {
             parent,
             switch: self.switch.snapshot(),
             nodes: node_kfs,
-            switch_config: Some(self.switch.config().clone()),
+            switch_config: self.switch.config().clone(),
             node_schedules: self
                 .nodes
                 .iter()
@@ -11762,7 +11706,6 @@ impl Cluster {
                 .collect(),
             node_base_seeds: self.nodes.iter().map(|n| n.cfg.base_seed).collect(),
             dynamic_faults: self.switch.dynamic_faults().to_vec(),
-            has_disk_fault_ext: true,
         })
     }
 
@@ -11936,7 +11879,7 @@ impl Cluster {
     }
 
     /// The BUGGIFY sites the nodes drew, by name, with whether each is
-    /// active (on any node), including sites drawn via legacy HTTP `/buggify/`.
+    /// active (on any node).
     pub fn buggify_sites(&self) -> Result<BTreeMap<String, bool>> {
         let mut sites = BTreeMap::new();
         for cov in self.coverage()?.into_iter().flatten() {
@@ -11944,24 +11887,16 @@ impl Cluster {
                 *sites.entry(name).or_insert(false) |= active;
             }
         }
-        for (name, &active) in self.switch.legacy_buggify_sites() {
-            *sites.entry(name.clone()).or_insert(false) |= active;
-        }
         Ok(sites)
     }
 
     /// The probes the nodes hit, by name, with their hits summed over the
-    /// nodes, including probes reported via legacy HTTP `/probe/`.
+    /// nodes.
     pub fn probes(&self) -> Result<BTreeMap<String, u64>> {
         let mut probes = BTreeMap::new();
         for cov in self.coverage()?.into_iter().flatten() {
             for (name, hits) in cov.probes() {
                 *probes.entry(name).or_insert(0) += hits;
-            }
-        }
-        for (name, &hits) in self.switch.legacy_probes() {
-            if hits > 0 {
-                *probes.entry(name.clone()).or_insert(0) += hits;
             }
         }
         Ok(probes)
@@ -14774,12 +14709,7 @@ mod tests {
                 disk_attached: false,
                 sources: None,
                 nested_kvm: false,
-                x86_nested_phys_bits: None,
                 coverage: true,
-                virtio_devices: true,
-                virtio_devices_v2: true,
-                fast_cluster_exits: false,
-                virtio_fast_path: false,
                 fast_restart: false,
                 sched_fuzz_ppm: 0,
                 sched_fuzz_seed: None,
@@ -14809,7 +14739,7 @@ mod tests {
         let mut machine = Machine::create(&cfg, DirtyLog::Off)?;
 
         let ctrl_ip = [10, 0, 0, 254];
-        let mut cp = ControlPlane::new(Some(ctrl_ip), vec![], false, 7);
+        let mut cp = ControlPlane::new(Some(ctrl_ip), vec![], false);
         let pending = http_roundtrip(
             &mut cp,
             ctrl_ip,
@@ -14824,6 +14754,7 @@ mod tests {
         // Prepare the RX ring with descriptor zero writable but still unpublished.
         let net = machine.virtio_net.as_mut().expect("node has virtio-net");
         let mut state = net.snapshot();
+        state.status = crate::virtio_mmio::STATUS_DRIVER_OK;
         let rx = &mut state.queues[0];
         *rx = VringState {
             num: 8,
@@ -15171,38 +15102,11 @@ mod tests {
         );
     }
 
-    /// Finding #1360: legacy HTTP `/probe/<name>` and `/buggify/<name>` calls
-    /// handled by `ControlPlane` must appear in `Cluster::probes()` and
-    /// `Cluster::buggify_sites()`, merged with region coverage. Also verifies
-    /// `Cluster::live_coverage()` excludes carried coverage from dead boots
-    /// (#1359).
+    /// Carried coverage from dead boots appears in `probes()` and
+    /// `buggify_sites()`, while `live_coverage()` excludes carried coverage.
     #[test]
-    fn legacy_http_probes_and_buggify_appear_in_cluster_queries() {
-        let ctrl_ip = [10, 0, 0, 254];
-        let guest_ip = [10, 0, 0, 1];
-        let guest_mac = crate::net::mac_for_node(0);
+    fn carried_coverage_appears_in_cluster_queries_but_not_live_coverage() {
         let mut cluster = dummy_local_cluster(None);
-        let net_cfg = NetSwitchConfig {
-            node_count: 1,
-            latency_ns: 1_000_000,
-            jitter_ns: 0,
-            seed: 12345,
-            control_ip: Some(ctrl_ip),
-            control_nodes: vec![crate::control::ControlNodeMeta {
-                name: "n0".into(),
-                ip: "10.0.0.1".into(),
-                zone: None,
-                rack: None,
-                dc: None,
-            }],
-            buggify_enabled: true,
-            ..NetSwitchConfig::default()
-        };
-        cluster.switch = NetSwitch::new(net_cfg);
-
-        // Also seed carried coverage on node 0 (dead boot) to confirm
-        // `probes()` / `buggify_sites()` merge region + legacy while
-        // `live_coverage()` returns None for a node with no live VM.
         let mut carry = Coverage::default();
         let h_foo = crate::coverage::name_hash(b"foo");
         carry.sites.insert(
@@ -15230,48 +15134,10 @@ mod tests {
         );
         cluster.nodes[0].coverage_carry = Some(Box::new(carry));
 
-        let resp_probe = crate::control::tests::http_roundtrip(
-            cluster.switch.control_mut(),
-            ctrl_ip,
-            guest_mac,
-            guest_ip,
-            42000,
-            10_000,
-            b"POST /probe/foo HTTP/1.1\r\nHost: falsim\r\nContent-Length: 0\r\n\r\n",
-        );
-        assert!(resp_probe.contains(r#""count":1"#), "{resp_probe}");
-
-        let resp_probe_only_http = crate::control::tests::http_roundtrip(
-            cluster.switch.control_mut(),
-            ctrl_ip,
-            guest_mac,
-            guest_ip,
-            42001,
-            20_000,
-            b"GET /probe/http-only HTTP/1.1\r\nHost: falsim\r\n\r\n",
-        );
-        assert!(
-            resp_probe_only_http.contains(r#""count":1"#),
-            "{resp_probe_only_http}"
-        );
-
-        let resp_buggify = crate::control::tests::http_roundtrip(
-            cluster.switch.control_mut(),
-            ctrl_ip,
-            guest_mac,
-            guest_ip,
-            42002,
-            30_000,
-            b"GET /buggify/bar?p=1.0 HTTP/1.1\r\nHost: falsim\r\n\r\n",
-        );
-        let bar_activated = resp_buggify.contains(r#""activated":true"#);
-
         let probes = cluster.probes().expect("probes");
-        assert_eq!(probes.get("foo"), Some(&3));
-        assert_eq!(probes.get("http-only"), Some(&1));
+        assert_eq!(probes.get("foo"), Some(&2));
 
         let buggify = cluster.buggify_sites().expect("buggify_sites");
-        assert_eq!(buggify.get("bar"), Some(&bar_activated));
         assert_eq!(buggify.get("dead-boot-site"), Some(&true));
 
         let live = cluster.live_coverage().expect("live_coverage");
@@ -15857,7 +15723,7 @@ mod tests {
         let mut cluster = dummy_local_cluster(None);
         let mut pages = MemPages::default();
         let base_kf = cluster.keyframe(&mut pages, None, &[]).expect("base kf");
-        assert!(base_kf.switch_config.is_some());
+        assert_eq!(base_kf.switch_config.node_count, 1);
 
         let nem = NemesisConfig {
             tick_ns: 15_000_000,
@@ -15889,7 +15755,7 @@ mod tests {
         let branched_kf = cluster
             .keyframe(&mut pages, Some(base_kf.cluster_step), &[None])
             .expect("branched kf");
-        assert_eq!(branched_kf.switch_config.as_ref(), Some(&expected_cfg));
+        assert_eq!(branched_kf.switch_config, expected_cfg);
 
         // Restore in place back to base keyframe -> reverts switch config.
         cluster
@@ -15908,7 +15774,7 @@ mod tests {
         // Fresh Cluster::restore from the base ClusterConfig (which has no
         // nemesis or jitter) also reinstates the branched switch config!
         let mut base_cluster_cfg = cluster.config.clone();
-        base_cluster_cfg.network = base_kf.switch_config.clone().unwrap();
+        base_cluster_cfg.network = base_kf.switch_config.clone();
         let reopened = Cluster::restore(
             base_cluster_cfg,
             &[base_kf, branched_kf],
@@ -16242,7 +16108,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_in_place_preserves_base_network_jitter_and_resets_legacy_base_seed() {
+    fn restore_in_place_preserves_base_network_jitter_and_rejects_missing_node_state() {
         struct EmptyPages;
         impl Pages for EmptyPages {
             fn put_all(&mut self, pages: &[&[u8]]) -> Result<Vec<[u8; 32]>> {
@@ -16271,24 +16137,36 @@ mod tests {
             .expect("apply explicit-jitter branch");
         assert_eq!(cluster.switch.config().jitter_ns, 100_000);
         assert_ne!(cluster.nodes[0].cfg.base_seed, orig_base_seed);
+        let branched_seed = cluster.nodes[0].cfg.base_seed;
 
         let mut pages = EmptyPages;
-        let mut legacy_kf = cluster
+        let valid_kf = cluster
             .keyframe(&mut pages, None, &[None])
             .expect("capture keyframe");
-        // Strip v11 node_base_seeds to simulate restoring a pre-v11 legacy snapshot.
-        legacy_kf.node_base_seeds.clear();
+
+        // Stripping node_base_seeds or node_schedules must fail closed without
+        // poisoning the cluster.
+        let mut missing_seeds = valid_kf.clone();
+        missing_seeds.node_base_seeds.clear();
+        assert!(
+            cluster
+                .restore_in_place(&[missing_seeds], &pages, &[Vec::new()])
+                .is_err(),
+            "restore_in_place must reject missing node_base_seeds"
+        );
+        let mut missing_schedules = valid_kf.clone();
+        missing_schedules.node_schedules.clear();
+        assert!(
+            cluster
+                .restore_in_place(&[missing_schedules], &pages, &[Vec::new()])
+                .is_err(),
+            "restore_in_place must reject missing node_schedules"
+        );
 
         cluster
-            .restore_in_place(&[legacy_kf], &pages, &[Vec::new()])
-            .expect("restore_in_place from legacy keyframe");
-
-        // Regression #2734: legacy snapshot restore must reset node.cfg.base_seed
-        // back to the immutable boot-time config seed, not keep the discarded branch's seed.
-        assert_eq!(
-            cluster.nodes[0].cfg.base_seed, orig_base_seed,
-            "legacy restore_in_place must reset discarded branch base_seed to boot-time seed"
-        );
+            .restore_in_place(&[valid_kf], &pages, &[Vec::new()])
+            .expect("restore_in_place from valid keyframe");
+        assert_eq!(cluster.nodes[0].cfg.base_seed, branched_seed);
 
         // Regression #2733: restore_in_place must NOT overwrite self.config.network.jitter_ns
         // with the snapshot's branched switch_config (100_000), so a subsequent branch with
@@ -16666,8 +16544,6 @@ mod tests {
         cfg0.config.cpu = crate::cpu::default_model(&kvm).expect("default cpu model");
         cfg0.config.mem_bytes = 64 << 20;
         cfg0.config.coverage = false;
-        cfg0.config.virtio_devices = false;
-        cfg0.config.virtio_devices_v2 = false;
         let m0 = Machine::create(&cfg0.config, DirtyLog::On).expect("create real Machine");
         let meta0 = NodeMeta::from_machine(&m0);
 
@@ -16990,7 +16866,7 @@ mod tests {
                     step_base: 0,
                     exited: false,
                     paused: false,
-                    clock_drift_ppm: Some(0),
+                    clock_drift_ppm: 0,
                     reset_switches_next: false,
                     reset_io_next: false,
                     disk: None,
@@ -17009,7 +16885,7 @@ mod tests {
                     step_base: 0,
                     exited: false,
                     paused: false,
-                    clock_drift_ppm: Some(0),
+                    clock_drift_ppm: 0,
                     reset_switches_next: false,
                     reset_io_next: false,
                     disk: None,
@@ -17017,11 +16893,10 @@ mod tests {
                     coverage_carry: None,
                 },
             ],
-            switch_config: Some(bad_net),
-            node_schedules: Vec::new(),
-            node_base_seeds: Vec::new(),
+            switch_config: bad_net,
+            node_schedules: vec![Default::default(); 2],
+            node_base_seeds: vec![0; 2],
             dynamic_faults: Vec::new(),
-            has_disk_fault_ext: false,
         };
         let pages = MemPages::default();
         let err = cluster
@@ -17103,7 +16978,7 @@ mod tests {
                 step_base: 0,
                 exited: false,
                 paused: false,
-                clock_drift_ppm: Some(0),
+                clock_drift_ppm: 0,
                 reset_switches_next: false,
                 reset_io_next: false,
                 disk: None,
@@ -17116,11 +16991,10 @@ mod tests {
                 parent: None,
                 switch: sw,
                 nodes: vec![nk.clone(), nk],
-                switch_config: Some(net),
-                node_schedules: Vec::new(),
-                node_base_seeds: Vec::new(),
+                switch_config: net,
+                node_schedules: vec![Default::default(); 2],
+                node_base_seeds: vec![0; 2],
                 dynamic_faults: Vec::new(),
-                has_disk_fault_ext: false,
             }
         };
 

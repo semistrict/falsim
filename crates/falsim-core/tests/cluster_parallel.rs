@@ -2899,7 +2899,6 @@ fn virtio_fast_path_tso4_mrg_rxbuf_event_idx_determinism_and_pcap() {
     let tmp_b = TempHome::new("tso4-b");
     let prep_a = prepare_cluster(&tmp_a.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts).unwrap();
     let prep_b = prepare_cluster(&tmp_b.home, &guest, &spec, PathBuf::from(".").as_path(), &spec_src, &opts).unwrap();
-    assert!(prep_a.manifest.nodes.iter().all(|n| n.virtio_fast_path));
     let run_a = ClusterRun::record(&tmp_a.home, &prep_a, Keyframes::Take, false, None).unwrap();
     let run_b = ClusterRun::record(&tmp_b.home, &prep_b, Keyframes::Take, false, None).unwrap();
     assert!(run_a.manifest.verdict.passed(), "run_a failed: {:?}", run_a.manifest.verdict);

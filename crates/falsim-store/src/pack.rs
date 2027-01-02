@@ -21,9 +21,6 @@ impl Layout {
             // Standalone runs share a store without a session header.
             (dir.join(DATABASE), dir.join("packs"))
         };
-        if dir.join("format").try_exists()? || dir.join("index").try_exists()? {
-            bail!("unsupported legacy store in {}", dir.display());
-        }
         Ok(Self {
             dir: dir.to_owned(),
             db,

@@ -146,7 +146,7 @@ impl Machine {
         }
         crate::no_preempt::validate(config)?;
 
-        let vm = HvfVm::create_with_options(config.nested_kvm, config.virtio_devices)?;
+        let vm = HvfVm::create_with_options(config.nested_kvm, true)?;
         let ram_len = (ram_span(config.mem_bytes) as usize).next_multiple_of(HOST_PAGE_SIZE);
         let ram = Mapping::for_machine(ram_len, image)?;
         let _advice = ram.prefer_huge_pages();
@@ -221,31 +221,33 @@ impl Machine {
             ram.len() as u64,
             config.fb,
             config.coverage,
-            config.virtio_devices,
         )?;
         let dirty = DirtyTracker::new(
             ram.len(),
             dirty_log == DirtyLog::On,
             top.coverage.and_then(|(c, _)| c.counter_gpa_range()),
         );
-        let virtio_fs = (config.virtio_devices && vm.gic_enabled())
+        let virtio_fs = vm
+            .gic_enabled()
             .then_some(())
             .and(top.coverage)
             .map(|(info, _)| {
                 crate::virtio_fs::VirtioFs::new(info.addr, u64::from(info.size))
                     .with_sources(config)
             });
-        let virtio_net = (config.virtio_devices && vm.gic_enabled())
+        let virtio_net = vm
+            .gic_enabled()
             .then_some(())
             .and(config.net)
-            .map(|n| crate::virtio_net::VirtioNet::with_fast_path(n.mac, config.virtio_fast_path));
-        let virtio_gpu = (config.virtio_devices && vm.gic_enabled())
+            .map(|n| crate::virtio_net::VirtioNet::new(n.mac));
+        let virtio_gpu = vm
+            .gic_enabled()
             .then_some(())
             .and(top.fb)
             .map(|(info, _, _)| crate::virtio_gpu::VirtioGpu::new(info.width, info.height));
-        let virtio_input_ptr = (config.virtio_devices && vm.gic_enabled() && config.fb.is_some())
+        let virtio_input_ptr = (vm.gic_enabled() && config.fb.is_some())
             .then(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Pointer));
-        let virtio_input_kbd = (config.virtio_devices && vm.gic_enabled() && config.fb.is_some())
+        let virtio_input_kbd = (vm.gic_enabled() && config.fb.is_some())
             .then(|| crate::virtio_input::VirtioInput::new(crate::virtio_input::VirtioInputKind::Keyboard));
         let disk = crate::disk::VirtualDisk::from_config(
             config.disk_mib,
@@ -254,27 +256,20 @@ impl Machine {
             config.disk_dir.as_deref(),
         )?
         .map(|d| Arc::new(std::sync::Mutex::new(d)));
-        let virtio_v2 = config.virtio_devices && config.virtio_devices_v2 && vm.gic_enabled();
+        let virtio_v2 = vm.gic_enabled();
         let has_disk_slot = disk.is_some() || config.disk_attached;
         let virtio_blk = if virtio_v2 && has_disk_slot {
             let cap = disk
                 .as_ref()
                 .and_then(|d| d.lock().ok().map(|g| g.capacity_bytes()))
                 .unwrap_or(0);
-            Some(crate::virtio_blk::VirtioBlk::with_fast_path(
-                cap,
-                config.virtio_fast_path,
-            ))
+            Some(crate::virtio_blk::VirtioBlk::new(cap))
         } else {
             None
         };
         let (root_blk_backing, virtio_root_blk) = if let Some(ref root_path) = config.root_blk {
-            if !virtio_v2 {
-                bail!("read-only block root requires VirtIO v2 devices");
-            }
             let backing = crate::ro_block::open_read_only_block(root_path)?;
-            let blk =
-                crate::virtio_blk::VirtioBlk::new_read_only(backing.len(), config.virtio_fast_path);
+            let blk = crate::virtio_blk::VirtioBlk::new_read_only(backing.len());
             (Some(backing), Some(blk))
         } else {
             (None, None)
@@ -321,8 +316,6 @@ impl Machine {
                 keyframe_dirty_pages: checkpoint::PageBitmap::default(),
                 virtio_blk_enabled,
                 clock_is_exits: config.clock == crate::ClockSource::Exits,
-                fast_cluster_exits: config.fast_cluster_exits,
-                virtio_fast_path: config.virtio_fast_path,
                 deferred_irq: false,
                 fast_virtio: false,
                 shared_timer: false,
@@ -435,8 +428,6 @@ impl Machine {
             net: config.net.is_some(),
             disk: config.disk_mib.is_some() || config.disk_image.is_some() || config.disk_attached,
             root_blk: config.root_blk.is_some(),
-            virtio_devices: config.virtio_devices,
-            virtio_devices_v2: config.virtio_devices_v2,
             gic,
             nested_kvm: config.nested_kvm,
         }
@@ -2471,12 +2462,7 @@ mod tests {
             disk_attached: false,
             sources: None,
             nested_kvm: false,
-            x86_nested_phys_bits: None,
             coverage: false,
-            virtio_devices: false,
-            virtio_devices_v2: false,
-            fast_cluster_exits: false,
-            virtio_fast_path: false,
             fast_restart: false,
             sched_fuzz_ppm: 0,
             sched_fuzz_seed: None,
@@ -2923,7 +2909,6 @@ mod tests {
         }
         let mut cfg = test_config();
         cfg.coverage = true;
-        cfg.virtio_devices = true;
         let mut m = Machine::create(&cfg, DirtyLog::On).unwrap();
         let cov = m.dev.cov_region.expect("coverage region present");
         let cov_off = (cov.addr - RAM_BASE) as usize;
@@ -3086,7 +3071,6 @@ mod tests {
         }
         let mut cfg = test_config();
         cfg.coverage = true;
-        cfg.virtio_devices = true;
         let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
         let cov = m.dev.cov_region.expect("coverage region present");
         let cov_off = (cov.addr - RAM_BASE) as usize;
@@ -3190,7 +3174,6 @@ mod tests {
         }
         let mut cfg = test_config();
         cfg.coverage = true; // enables GICv3 without nested_kvm
-        cfg.virtio_devices = true;
 
         // Boot-like create & capture a full keyframe.
         #[derive(Default)]
@@ -3273,8 +3256,7 @@ mod tests {
             eprintln!("skipped: Hypervisor.framework entitlement not present on test binary");
             return;
         }
-        let mut cfg = test_config();
-        cfg.virtio_devices = true;
+        let cfg = test_config();
         {
             let m = Machine::create(&cfg, DirtyLog::Off).unwrap();
             crate::hvf::cpu::setup_boot_vcpu(&m.vcpu, RAM_BASE + 0x20000, 0).unwrap();
@@ -3318,7 +3300,6 @@ mod tests {
             }
             let mut kcfg = test_config();
             kcfg.mem_bytes = 256 << 20;
-            kcfg.virtio_devices = true;
             kcfg.kernel = kernel;
             kcfg.initrd = std::fs::read(&initrd).unwrap();
             kcfg.cmdline = "nolapic_timer lpj=1000000 panic=-1 rdinit=/init loglevel=3 mitigations=off falsum.cpus=1".into();
@@ -3350,8 +3331,7 @@ mod tests {
         struct NullObs;
         impl Observer for NullObs {}
 
-        let mut cfg = test_config();
-        cfg.virtio_devices = true;
+        let cfg = test_config();
         // Raw AArch64 tight infinite loop: `b .` (0x1400_0000), zero VM exits.
         let loop_gpa = RAM_BASE + 0x2_0000;
         let loop_insn = 0x1400_0000u32.to_le_bytes();
@@ -3648,7 +3628,6 @@ mod tests {
         // host core cache IDs cannot leak into L2 guests).
         let mut cfg = test_config();
         cfg.nested_kvm = true;
-        cfg.virtio_devices = true;
         let mut m = Machine::create(&cfg, DirtyLog::Off).unwrap();
 
         let entry_off = 0x20000u64;

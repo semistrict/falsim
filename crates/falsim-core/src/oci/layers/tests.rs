@@ -126,34 +126,13 @@ fn erofs_overlay_limits_and_cached_reuse() {
             .unwrap(),
         first
     );
-    // A catalog from the old release only has the raw layers and one
-    // filesystem per image. Upgrade it offline and leave the old file alone.
+    // Verify stack_hash catches tampered layer order or count.
     db.batch_execute("UPDATE filesystems SET lower_layers = json_array(json_extract(lower_layers,'$[1]'),json_extract(lower_layers,'$[0]'))")
         .unwrap();
     assert!(cache::lookup(&home, "amd64", &first.digest).is_err());
     db.batch_execute("UPDATE filesystems SET lower_layers = '[]'")
         .unwrap();
     assert!(cache::lookup(&home, "amd64", &first.digest).is_err());
-    db.batch_execute("UPDATE filesystems SET lower_layers = NULL, stack_hash = NULL")
-        .unwrap();
-    db.batch_execute("DELETE FROM erofs_parts").unwrap();
-    let legacy = fs::read(&first.image_path).unwrap();
-    assert_eq!(
-        cache::lookup(&home, "amd64", &first.digest)
-            .unwrap()
-            .unwrap(),
-        first
-    );
-    assert_eq!(fs::read(&first.image_path).unwrap(), legacy);
-    let upgraded = lower.metadata().unwrap().ino();
-    assert_eq!(
-        build(b"four").unwrap().layers[0]
-            .path
-            .metadata()
-            .unwrap()
-            .ino(),
-        upgraded
-    );
 }
 
 #[test]

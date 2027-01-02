@@ -36,8 +36,7 @@ const VIRTIO_NET_F_GUEST_TSO4: u32 = 1 << 7;
 const VIRTIO_NET_F_HOST_TSO4: u32 = 1 << 11;
 const VIRTIO_NET_F_MRG_RXBUF: u32 = 1 << 15;
 
-const OFFERED_LEGACY_FEATURES_LOW: u32 = VIRTIO_NET_F_MAC;
-const OFFERED_FAST_FEATURES_LOW: u32 = VIRTIO_NET_F_CSUM
+const OFFERED_FEATURES_LOW: u32 = VIRTIO_NET_F_CSUM
     | VIRTIO_NET_F_GUEST_CSUM
     | VIRTIO_NET_F_MTU
     | VIRTIO_NET_F_MAC
@@ -47,22 +46,17 @@ const OFFERED_FAST_FEATURES_LOW: u32 = VIRTIO_NET_F_CSUM
     | VIRTIO_RING_F_INDIRECT_DESC
     | VIRTIO_RING_F_EVENT_IDX;
 
-/// Standard Ethernet MTU advertised via `VIRTIO_NET_F_MTU` in fast-path mode.
+/// Standard Ethernet MTU advertised via `VIRTIO_NET_F_MTU`.
 const ETH_MTU: u16 = 1500;
 
-fn offered_features_for(fast_path: bool) -> u64 {
-    let low = if fast_path {
-        OFFERED_FAST_FEATURES_LOW
-    } else {
-        OFFERED_LEGACY_FEATURES_LOW
-    };
-    VIRTIO_F_VERSION_1 | u64::from(low)
+fn offered_features() -> u64 {
+    VIRTIO_F_VERSION_1 | u64::from(OFFERED_FEATURES_LOW)
 }
 
 /// Validates VirtIO 1.2 feature acceptance and §5.1.3.1 offload dependencies
 /// (`HOST_TSO4 => CSUM`, `GUEST_TSO4 => GUEST_CSUM`).
-fn validate_net_driver_features(driver_features: u64, fast_path: bool) -> bool {
-    let offered = offered_features_for(fast_path);
+fn validate_net_driver_features(driver_features: u64) -> bool {
+    let offered = offered_features();
     if (driver_features & VIRTIO_F_VERSION_1) == 0 || (driver_features & !offered) != 0 {
         return false;
     }
@@ -138,18 +132,18 @@ impl VirtioNetSnapshot {
         Ok(())
     }
 
-    /// Validates that accepted `driver_features` are permitted under
-    /// `fast_path` (shared by restore and `falsim gc`). Snapshots taken before
-    /// `STATUS_FEATURES_OK` is set are allowed to carry in-progress writes.
-    pub fn validate_features(&self, fast_path: bool) -> Result<()> {
+    /// Validates that accepted `driver_features` are valid (shared by restore
+    /// and `falsim gc`). Snapshots taken before `STATUS_FEATURES_OK` is set
+    /// are allowed to carry in-progress writes.
+    pub fn validate_features(&self) -> Result<()> {
         if (self.status & STATUS_FEATURES_OK) != 0
-            && !validate_net_driver_features(self.driver_features, fast_path)
+            && !validate_net_driver_features(self.driver_features)
         {
             bail!(
                 "virtio-net snapshot has invalid accepted driver_features {:#x} \
-                 for fast_path={fast_path} (offered {:#x})",
+                 (offered {:#x})",
                 self.driver_features,
-                offered_features_for(fast_path)
+                offered_features()
             );
         }
         Ok(())
@@ -160,7 +154,6 @@ impl VirtioNetSnapshot {
 #[derive(Clone, Debug)]
 pub struct VirtioNet {
     mac: [u8; 6],
-    fast_path: bool,
     status: u32,
     device_features_sel: u32,
     driver_features_sel: u32,
@@ -179,13 +172,8 @@ impl Default for VirtioNet {
 
 impl VirtioNet {
     pub fn new(mac: [u8; 6]) -> Self {
-        Self::with_fast_path(mac, false)
-    }
-
-    pub fn with_fast_path(mac: [u8; 6], fast_path: bool) -> Self {
         Self {
             mac,
-            fast_path,
             status: 0,
             device_features_sel: 0,
             driver_features_sel: 0,
@@ -198,16 +186,12 @@ impl VirtioNet {
     }
 
     fn offered_features_low(&self) -> u32 {
-        if self.fast_path {
-            OFFERED_FAST_FEATURES_LOW
-        } else {
-            OFFERED_LEGACY_FEATURES_LOW
-        }
+        OFFERED_FEATURES_LOW
     }
 
     fn accepted_features(&self) -> u64 {
         if (self.status & STATUS_FEATURES_OK) != 0
-            && validate_net_driver_features(self.driver_features, self.fast_path)
+            && validate_net_driver_features(self.driver_features)
         {
             self.driver_features
         } else {
@@ -216,7 +200,7 @@ impl VirtioNet {
     }
 
     fn driver_ready(&self) -> bool {
-        !self.fast_path || (self.status & STATUS_DRIVER_OK) != 0
+        (self.status & STATUS_DRIVER_OK) != 0
     }
 
     fn event_idx_enabled(&self) -> bool {
@@ -249,7 +233,7 @@ impl VirtioNet {
     /// (with `VIRTIO_NET_F_GUEST_CSUM`) and can accept coalesced IPv4 TSO4
     /// super-frames directly on its RX ring.
     pub fn accepts_tso4_rx(&self) -> bool {
-        self.fast_path && self.driver_ready() && self.guest_tso4_enabled()
+        self.driver_ready() && self.guest_tso4_enabled()
     }
 
     pub fn snapshot(&self) -> VirtioNetSnapshot {
@@ -523,11 +507,8 @@ impl VirtioNet {
             )?;
         }
         let delivered = if let Some((head, chain)) = selected {
-            // VirtIO 1.2 §5.1.6.4.1 requires num_buffers = 1 without MRG_RXBUF;
-            // preserve legacy 0 bytes when replaying pre-fast-path recordings.
-            if self.fast_path {
-                hdr[10..12].copy_from_slice(&1u16.to_le_bytes());
-            }
+            // VirtIO 1.2 §5.1.6.4.1 requires num_buffers = 1 without MRG_RXBUF.
+            hdr[10..12].copy_from_slice(&1u16.to_le_bytes());
             write_chain_from_two_slices(
                 &chain,
                 &hdr,
@@ -601,10 +582,8 @@ impl VirtioNet {
         if offset >= REG_CONFIG_BASE {
             let mut cfg = [0u8; 12];
             cfg[0..6].copy_from_slice(&self.mac);
-            if self.fast_path {
-                // VirtIO 1.2 §5.1.4: mtu sits at offset 10..12.
-                cfg[10..12].copy_from_slice(&ETH_MTU.to_le_bytes());
-            }
+            // VirtIO 1.2 §5.1.4: mtu sits at offset 10..12.
+            cfg[10..12].copy_from_slice(&ETH_MTU.to_le_bytes());
             let cfg_off = usize::from(offset - REG_CONFIG_BASE);
             let mut val = 0u64;
             for i in 0..size.min(8) {
@@ -721,7 +700,7 @@ impl VirtioNet {
                 if v == 0 {
                     self.reset();
                 } else if (v & STATUS_FEATURES_OK) != 0
-                    && !validate_net_driver_features(self.driver_features, self.fast_path)
+                    && !validate_net_driver_features(self.driver_features)
                 {
                     self.status = v & !STATUS_FEATURES_OK;
                 } else {
@@ -794,18 +773,14 @@ impl VirtioNet {
             if pkt.len() > VIRTIO_NET_HDR_LEN {
                 let hdr = &pkt[..VIRTIO_NET_HDR_LEN];
                 let frame = pkt[VIRTIO_NET_HDR_LEN..].to_vec();
-                if self.fast_path {
-                    emit_normalized_tx_frames(
-                        now_ns,
-                        hdr,
-                        frame,
-                        allow_csum,
-                        allow_tso4,
-                        &mut self.tx_queue,
-                    );
-                } else {
-                    self.tx_queue.push_back((now_ns, frame));
-                }
+                emit_normalized_tx_frames(
+                    now_ns,
+                    hdr,
+                    frame,
+                    allow_csum,
+                    allow_tso4,
+                    &mut self.tx_queue,
+                );
             }
             push_used(&mut self.queues[1], QUEUE_NUM_MAX, head, 0, ram_base, ram, dirty)?;
         }
@@ -1206,6 +1181,8 @@ mod tests {
         dev.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+        dev.write(REG_STATUS, u64::from(STATUS_DRIVER_OK), 0, 0, &mut ram)
+            .unwrap();
 
         // Populate descriptor 0: writable 2048 bytes at 0x4000.
         let s = ram.as_mut_slice();
@@ -1220,7 +1197,10 @@ mod tests {
         assert!(delivered);
         assert!(outcome.irq_level);
         assert!(!outcome.dirty_pages.is_empty());
-        assert_eq!(&ram.as_slice()[0x4000..0x400c], &[0u8; 12]);
+        assert_eq!(
+            &ram.as_slice()[0x4000..0x400c],
+            &[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
+        );
         assert_eq!(&ram.as_slice()[0x400c..0x400c + 60], frame.as_slice());
 
         let snap = dev.snapshot();
@@ -1233,12 +1213,16 @@ mod tests {
     fn short_rx_buffer_does_not_corrupt_ram_or_wedge_queue() {
         let mut dev = VirtioNet::new([0x02, 0x52, 0x57, 0x00, 0x00, 0x05]);
         let mut ram = Mapping::anonymous(65536).unwrap();
+        dev.write(REG_STATUS, u64::from(STATUS_DRIVER_OK), 0, 0, &mut ram)
+            .unwrap();
         dev.write(REG_QUEUE_SEL, 0, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_NUM, 8, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_DESC_LOW, 0x1000, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+        dev.write(REG_STATUS, u64::from(STATUS_DRIVER_OK), 0, 0, &mut ram)
+            .unwrap();
 
         let s = ram.as_mut_slice();
         // Sentinel fill on buffer 0 (only 16 bytes, too small for 12B hdr + 60B frame).
@@ -1271,12 +1255,16 @@ mod tests {
     fn tx_rejects_cyclic_and_oob_descriptors() {
         let mut dev = VirtioNet::new([0x02, 0x52, 0x57, 0x00, 0x00, 0x05]);
         let mut ram = Mapping::anonymous(65536).unwrap();
+        dev.write(REG_STATUS, u64::from(STATUS_DRIVER_OK), 0, 0, &mut ram)
+            .unwrap();
         dev.write(REG_QUEUE_SEL, 1, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_NUM, 8, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_DESC_LOW, 0x1000, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, 0, &mut ram).unwrap();
         dev.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
+        dev.write(REG_STATUS, u64::from(STATUS_DRIVER_OK), 0, 0, &mut ram)
+            .unwrap();
 
         // Self-cyclic descriptor 0 -> 0 with VRING_DESC_F_NEXT.
         let s = ram.as_mut_slice();
@@ -1417,10 +1405,10 @@ mod tests {
     #[test]
     fn tso4_mrg_rxbuf_event_idx_indirect_and_pcap_segmentation() {
         let mut ram = Mapping::anonymous(256 * 1024).unwrap();
-        let mut dev = VirtioNet::with_fast_path([0x02, 0x52, 0x57, 0x00, 0x00, 0x01], true);
+        let mut dev = VirtioNet::new([0x02, 0x52, 0x57, 0x00, 0x00, 0x01]);
 
         let offered = dev.read(REG_DEVICE_FEATURES, 4) as u32;
-        assert_eq!(offered, OFFERED_FAST_FEATURES_LOW);
+        assert_eq!(offered, OFFERED_FEATURES_LOW);
         assert_eq!(dev.read(REG_CONFIG_BASE + 10, 2), u64::from(ETH_MTU));
 
         // Negotiate all fast-path features.
@@ -1534,7 +1522,7 @@ mod tests {
 
         // Snapshot & restore before posting remaining buffers (6 total × 2048 = 12288 >= 10066).
         let snap = dev.snapshot();
-        let mut dev2 = VirtioNet::with_fast_path(snap.mac, true);
+        let mut dev2 = VirtioNet::new(snap.mac);
         dev2.restore(&snap);
         for i in 2..6u16 {
             let buf_gpa = 0x20000 + u64::from(i) * 2048;
@@ -1615,30 +1603,9 @@ mod tests {
     fn feature_rejection_non_merged_num_buffers_transactional_rx_and_snapshot_validation() {
         let mut ram = Mapping::anonymous(128 * 1024).unwrap();
 
-        // 1. Legacy TX must not mutate NEEDS_CSUM bytes even if guest sets NEEDS_CSUM.
-        let mut legacy = VirtioNet::new([0x02, 0x52, 0x57, 0x00, 0x00, 0x01]);
-        legacy.write(REG_QUEUE_SEL, 1, 0, 0, &mut ram).unwrap();
-        legacy.write(REG_QUEUE_NUM, 8, 0, 0, &mut ram).unwrap();
-        legacy.write(REG_QUEUE_DESC_LOW, 0x1000, 0, 0, &mut ram).unwrap();
-        legacy.write(REG_QUEUE_DRIVER_LOW, 0x2000, 0, 0, &mut ram).unwrap();
-        legacy.write(REG_QUEUE_DEVICE_LOW, 0x3000, 0, 0, &mut ram).unwrap();
-        legacy.write(REG_QUEUE_READY, 1, 0, 0, &mut ram).unwrap();
-        let raw_frame = build_ipv4_tcp_frame(b"legacy", false);
-        let mut hdr = [0u8; VIRTIO_NET_HDR_LEN];
-        hdr[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-        hdr[6..8].copy_from_slice(&34u16.to_le_bytes());
-        hdr[8..10].copy_from_slice(&16u16.to_le_bytes());
-        ram.as_mut_slice()[0x4000..0x400c].copy_from_slice(&hdr);
-        ram.as_mut_slice()[0x400c..0x400c + raw_frame.len()].copy_from_slice(&raw_frame);
-        write_desc(&mut ram, 0x1000, 0, 0x4000, (12 + raw_frame.len()) as u32, 0, 0);
-        ram.as_mut_slice()[0x2002..0x2004].copy_from_slice(&1u16.to_le_bytes());
-        ram.as_mut_slice()[0x2004..0x2006].copy_from_slice(&0u16.to_le_bytes());
-        legacy.write(REG_QUEUE_NOTIFY, 1, 10, 0, &mut ram).unwrap();
-        assert_eq!(legacy.take_tx_frames()[0].1, raw_frame);
-
-        // 2. Rejecting HOST_TSO4 without CSUM (and unoffered features) clears FEATURES_OK
-        //    and keeps all fast-path features disabled.
-        let mut dev = VirtioNet::with_fast_path([0x02, 0x52, 0x57, 0x00, 0x00, 0x02], true);
+        // 1. Rejecting HOST_TSO4 without CSUM (and unoffered features) clears FEATURES_OK
+        //    and keeps all offload/ring features disabled.
+        let mut dev = VirtioNet::new([0x02, 0x52, 0x57, 0x00, 0x00, 0x02]);
         dev.write(REG_DRIVER_FEATURES_SEL, 0, 0, 0, &mut ram).unwrap();
         dev.write(
             REG_DRIVER_FEATURES,
@@ -1711,11 +1678,13 @@ mod tests {
             1
         );
 
-        // 4. Snapshot validation catches bad features against legacy manifest and bad cursors.
+        // 3. Snapshot validation catches invalid features and bad cursors.
         let snap = dev.snapshot();
         snap.validate().unwrap();
-        snap.validate_features(true).unwrap();
-        assert!(snap.validate_features(false).is_err());
+        snap.validate_features().unwrap();
+        let mut bad_feat = snap.clone();
+        bad_feat.driver_features |= u64::from(VIRTIO_NET_F_HOST_TSO4);
+        assert!(bad_feat.validate_features().is_err());
 
         let mut bad_cursor = snap.clone();
         bad_cursor.queues[0].next_used = bad_cursor.queues[0].next_avail.wrapping_add(1);
