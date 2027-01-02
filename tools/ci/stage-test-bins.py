@@ -79,6 +79,23 @@ SDK_ONLY_CARGO_ARGS = [
     "cluster_grpc_e2e",
 ]
 
+FALSIM_BIN_CARGO_ARGS = [
+    "cargo",
+    "build",
+    "--locked",
+    "--profile",
+    "iterate",
+    "--message-format=json-render-diagnostics",
+    "-p",
+    "falsim",
+    "--bin",
+    "falsim",
+]
+
+FALSIM_BIN_TARGETS = {
+    "falsim": (False, "bin", "falsim"),
+}
+
 ETCD_EXAMPLE_CARGO_ARGS = [
     "cargo",
     "test",
@@ -97,7 +114,6 @@ ETCD_EXAMPLE_TARGETS = {
 
 # Maps logical binary name -> (profile.test, target.kind[0], target.name)
 FULL_TARGETS = {
-    "falsim": (False, "bin", "falsim"),
     "explore": (True, "test", "explore"),
     "antithesis_e2e": (True, "test", "antithesis_e2e"),
     "oci_compose_e2e": (True, "test", "oci_compose_e2e"),
@@ -116,7 +132,6 @@ FULL_TARGETS = {
 }
 
 SDK_ONLY_TARGETS = {
-    "falsim": (False, "bin", "falsim"),
     "explore": (True, "test", "explore"),
     "antithesis_e2e": (True, "test", "antithesis_e2e"),
     "oci_compose_e2e": (True, "test", "oci_compose_e2e"),
@@ -239,12 +254,14 @@ def main():
 
     if args.sdk_only:
         found = build_and_collect(SDK_ONLY_CARGO_ARGS, SDK_ONLY_TARGETS)
+        found.update(build_and_collect(FALSIM_BIN_CARGO_ARGS, FALSIM_BIN_TARGETS))
         found.update(
             build_and_collect(ETCD_EXAMPLE_CARGO_ARGS, ETCD_EXAMPLE_TARGETS, env=example_env)
         )
         pack_bundles(found, SDK_ONLY_BUNDLES)
     else:
         found = build_and_collect(FULL_CARGO_ARGS, FULL_TARGETS)
+        found.update(build_and_collect(FALSIM_BIN_CARGO_ARGS, FALSIM_BIN_TARGETS))
         found.update(
             build_and_collect(ETCD_EXAMPLE_CARGO_ARGS, ETCD_EXAMPLE_TARGETS, env=example_env)
         )

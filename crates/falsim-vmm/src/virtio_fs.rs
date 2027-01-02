@@ -183,6 +183,13 @@ impl VirtioFs {
         self
     }
 
+    pub(crate) fn commit_inputs(&self) -> Result<()> {
+        if let Some(fs) = &self.sources {
+            fs.commit_inputs()?;
+        }
+        Ok(())
+    }
+
     // A snapshot must never point into a device's private write buffer.
     pub(crate) fn snapshot(&self) -> Result<Self> {
         if let Some(fs) = &self.sources {

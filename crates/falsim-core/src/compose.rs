@@ -1220,6 +1220,7 @@ fn apply_volume(
                 source: src_path,
                 target,
                 read_only,
+                follow_external_symlinks: false,
             });
             Ok(())
         }

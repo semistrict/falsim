@@ -293,6 +293,13 @@ impl Home {
         self.root.join("snapshot-roots")
     }
 
+    /// Content-addressed copies of mounted regular files frozen when a failing
+    /// run exports a `repro.json`, so `replay-repro` reproduces even after the
+    /// original binary is rebuilt or deleted.
+    pub fn repro_inputs(&self) -> PathBuf {
+        self.root.join("repro-inputs")
+    }
+
     /// The source files read out of each run's VM, by run id (see
     /// [`crate::source_cache`]).
     pub fn source_cache(&self) -> PathBuf {

@@ -759,8 +759,8 @@ fn guest_times_use_recorded_metadata_and_virtual_time() -> Result<()> {
             seconds: le_u64(&reply[56 + i * 8..]) as i64,
             nanos: le_u32(&reply[80 + i * 4..]),
         };
+        assert_eq!(stamp(0), stamp(1), "FUSE atime must equal mtime");
         Times {
-            access: stamp(0),
             modified: stamp(1),
             changed: stamp(2),
         }
@@ -790,7 +790,6 @@ fn guest_times_use_recorded_metadata_and_virtual_time() -> Result<()> {
         assert_eq!(*key, before);
         body[60..64].copy_from_slice(&987_654_321u32.to_le_bytes());
         fs.request(key, &request(4, 3, &body), now)?;
-        expected.access = now;
         expected.modified = Timestamp {
             seconds: -17,
             nanos: 987_654_321,
@@ -805,6 +804,16 @@ fn guest_times_use_recorded_metadata_and_virtual_time() -> Result<()> {
             .seconds,
         -17
     );
+
+    // Reading a mounted directory after its mtime updates host atime under
+    // relatime; because FUSE does not store atime, boot-layer identity is unchanged.
+    let sub = dir.0.join("dir_mount");
+    fs::create_dir_all(&sub)?;
+    fs::write(sub.join("a"), b"1")?;
+    let before_root = dir.mount(&sub, true)?.root;
+    let _entries: Vec<_> = fs::read_dir(&sub)?.collect();
+    let after_root = dir.mount(&sub, true)?.root;
+    assert_eq!(before_root, after_root);
     Ok(())
 }
 

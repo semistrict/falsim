@@ -1541,16 +1541,43 @@ impl ClusterSession {
     /// prepared [`PreparedCluster`].
     pub fn start_prepared(
         home: Home,
-        mut prepared: PreparedCluster,
+        prepared: PreparedCluster,
         keyframes_mode: Keyframes,
         echo: bool,
     ) -> Result<ClusterSession> {
-        branch_sources(&mut prepared.cluster_config)?;
         // Always enable KVM dirty logging in interactive sessions so `snapshot()`
         // and periodic keyframes work seamlessly on demand.
-        let dirty_log = DirtyLog::On;
+        Self::start_prepared_with_dirty_log(home, prepared, keyframes_mode, echo, DirtyLog::On)
+    }
+
+    pub(crate) fn start_prepared_with_dirty_log(
+        home: Home,
+        mut prepared: PreparedCluster,
+        keyframes_mode: Keyframes,
+        echo: bool,
+        dirty_log: DirtyLog,
+    ) -> Result<ClusterSession> {
+        branch_sources(&mut prepared.cluster_config)?;
         let cluster = Cluster::boot(prepared.cluster_config.clone(), dirty_log)?;
         Self::from_cluster(home, prepared, keyframes_mode, echo, cluster)
+    }
+
+    /// Switches a fast-booting session from `DirtyLog::Off` + `Keyframes::Skip`
+    /// to `DirtyLog::On` + `Keyframes::Take` and captures a full keyframe at the
+    /// current boundary.
+    pub(crate) fn enable_dirty_log_and_keyframes(&mut self) -> Result<()> {
+        self.cluster.enable_dirty_log()?;
+        if self.store.is_none() {
+            let chunks = cluster_chunks_dir(&self.tree_dir);
+            self.store = Some(Store::open(&chunks)?);
+        }
+        self.keyframes_mode = Keyframes::Take;
+        self.capture_keyframe_now()?;
+        self.next_kf_ns = self
+            .cluster
+            .cluster_ns()
+            .saturating_add(CLUSTER_KEYFRAME_INTERVAL_NS);
+        Ok(())
     }
 
     fn from_cluster(
@@ -3530,7 +3557,8 @@ impl ClusterSession {
         )
     }
 
-    fn source_inputs(&self) -> Result<Vec<Option<falsim_store::Hash>>> {
+    fn source_inputs(&mut self) -> Result<Vec<Option<falsim_store::Hash>>> {
+        self.cluster.commit_source_inputs()?;
         self.prepared
             .cluster_config
             .nodes
@@ -3566,7 +3594,7 @@ impl ClusterSession {
         manifest
     }
 
-    fn capture_branch_state(&self) -> Result<SessionBranchState> {
+    fn capture_branch_state(&mut self) -> Result<SessionBranchState> {
         self.capture_branch_state_with_keyframes(
             self.keyframes.clone(),
             self.callback_keyframe.clone(),
@@ -3574,12 +3602,13 @@ impl ClusterSession {
     }
 
     fn capture_branch_state_with_keyframes(
-        &self,
+        &mut self,
         keyframes: Vec<ClusterKeyframe>,
         callback_keyframe: Option<ClusterKeyframe>,
     ) -> Result<SessionBranchState> {
+        let source_inputs = self.source_inputs()?;
         Ok(SessionBranchState {
-            source_inputs: self.source_inputs()?,
+            source_inputs,
             keyframes,
             callback_keyframe,
             node_encoders: self.cluster.node_encoders(),
@@ -4242,6 +4271,7 @@ impl ClusterSession {
         if self.finished {
             bail!("cluster session is already finished");
         }
+        self.cluster.verify_base_disks()?;
 
         if self.keyframes_mode == Keyframes::Take {
             self.capture_keyframe_now()?;
@@ -4265,7 +4295,8 @@ impl ClusterSession {
         let network_json = serde_json::to_value(&net_cfg)?;
 
         let stop_when = parse_stop_when(Some(&self.prepared.manifest.stop_when), false)?;
-        let mut manifest = self.manifest_with_inputs(&self.source_inputs()?);
+        let source_inputs = self.source_inputs()?;
+        let mut manifest = self.manifest_with_inputs(&source_inputs);
         let id = if (prepared_run
             || (self.prepared.manifest.nodes.len() == 1
                 && self.prepared.manifest.nodes[0].command.is_some()))

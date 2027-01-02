@@ -343,6 +343,7 @@ fn disk(home: &Home) -> Finding {
         images: bytes_under(&home.images()),
         pages,
         other: bytes_under(&home.inputs())
+            + bytes_under(&home.repro_inputs())
             + bytes_under(&home.source_cache())
             + bytes_under(&home.source_lists())
             + bytes_under(&home.debuginfod_cache()),

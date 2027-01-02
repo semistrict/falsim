@@ -256,6 +256,7 @@ fn run_opts(cpu: CpuModel, keyframes: Keyframes) -> ClusterRunOptions {
         parent: None,
         fast_restart: None,
         sched_fuzz_ppm: None,
+        source_mount_overrides: Default::default(),
     }
 }
 

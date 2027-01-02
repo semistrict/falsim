@@ -834,6 +834,19 @@ impl SessionDb {
         Ok(())
     }
 
+    /// Returns `true` when `session.manifest_json` is populated.
+    pub fn has_cluster_manifest(&mut self) -> Result<bool> {
+        use schema::session::dsl as sess;
+
+        let json_opt: Option<Option<String>> = sess::session
+            .filter(sess::id.eq(1i64))
+            .select(sess::manifest_json)
+            .first(&mut self.conn)
+            .optional()
+            .with_context(|| format!("checking manifest_json in {}", self.path.display()))?;
+        Ok(json_opt.flatten().is_some())
+    }
+
     /// Reads and validates the primary `manifest_json` from `session` (or the
     /// latest row in `runs` for a `fork_tree` DB whose `session.manifest_json`
     /// is null).
