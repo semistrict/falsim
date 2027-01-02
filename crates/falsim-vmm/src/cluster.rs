@@ -15015,28 +15015,22 @@ mod tests {
         let mut cluster = dummy_local_cluster(None);
         let mut carry = Coverage::default();
         let h_foo = crate::coverage::name_hash(b"foo");
-        carry.sites.insert(
+        carry.insert_named_site(
             h_foo,
-            crate::coverage::Site {
-                hash: h_foo,
-                name: Some("foo".into()),
-                kind: crate::coverage::KIND_PROBE,
-                state: crate::coverage::STATE_UNDRAWN,
-                calls: 0,
-                hits: 2,
-            },
+            Some("foo"),
+            crate::coverage::KIND_PROBE,
+            crate::coverage::STATE_UNDRAWN,
+            0,
+            2,
         );
         let h_dead_b = crate::coverage::name_hash(b"dead-boot-site");
-        carry.sites.insert(
+        carry.insert_named_site(
             h_dead_b,
-            crate::coverage::Site {
-                hash: h_dead_b,
-                name: Some("dead-boot-site".into()),
-                kind: crate::coverage::KIND_BUGGIFY,
-                state: crate::coverage::STATE_ACTIVE,
-                calls: 1,
-                hits: 0,
-            },
+            Some("dead-boot-site"),
+            crate::coverage::KIND_BUGGIFY,
+            crate::coverage::STATE_ACTIVE,
+            1,
+            0,
         );
         cluster.nodes[0].coverage_carry = Some(Box::new(carry));
 

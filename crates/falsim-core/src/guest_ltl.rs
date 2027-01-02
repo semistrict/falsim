@@ -17,8 +17,30 @@ use falsim_trace::ltl::{
     LtlFact, LtlPropertyResult, LtlPropertyStatus, LtlViolation, ObligationFrontier,
 };
 use falsim_trace::net_log::NetEvent;
+use falsim_trace::{SymbolId, SymbolTable};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+/// Built-in [`SimEvent`] kinds pre-seeded up-front into every [`SimEventLog`]
+/// symbol table so infrastructure and observation events never allocate kind
+/// strings on the hot path.
+const KNOWN_EVENT_KINDS: &[&str] = &[
+    "observe",
+    "signal",
+    "node_crash",
+    "node_restart",
+    "node_replace",
+    "node_pause",
+    "node_resume",
+    "partition",
+    "heal",
+    "disk_stall",
+    "disk_unstall",
+    "disk_error",
+    "disk_power_loss",
+    "clock_step",
+    "clock_drift",
+];
 
 /// Maximum retained events per branch before oldest entries roll off and
 /// advance `first_available_seq` (triggering explicit gap detection instead of
@@ -70,10 +92,10 @@ pub(crate) struct SimEvent {
     /// Canonical cluster virtual timestamp in nanoseconds.
     pub cluster_ns: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub node: Option<String>,
+    pub node: Option<SymbolId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<u64>,
-    pub kind: String,
+    pub kind: SymbolId,
     pub payload: Value,
 }
 
@@ -159,6 +181,7 @@ pub(crate) struct ReadyEventWaiter {
 /// event is still to come.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct SimEventLog {
+    symbols: SymbolTable,
     next_seq: u64,
     first_available_seq: u64,
     max_retained: usize,
@@ -180,6 +203,7 @@ impl Default for SimEventLog {
 impl SimEventLog {
     pub(crate) fn with_capacity(max_retained: usize) -> Self {
         Self {
+            symbols: SymbolTable::from_known(KNOWN_EVENT_KINDS),
             next_seq: 1,
             first_available_seq: 1,
             max_retained: max_retained.max(1),
@@ -268,13 +292,15 @@ impl SimEventLog {
             }
         }
         let payload = json!({ "key": obs.key, "value": storable(obs.value) });
+        let node = Some(self.symbols.intern_owned(obs.node));
+        let kind = self.symbols.intern("observe");
         self.stage(StagedEvent {
             event: SimEvent {
                 seq: 0,
                 cluster_ns: obs.asked_ns.max(self.clock_ns),
-                node: Some(obs.node),
+                node,
                 step: obs.step,
-                kind: "observe".to_string(),
+                kind,
                 payload,
             },
             observers: vec![observer],
@@ -289,6 +315,16 @@ impl SimEventLog {
 
     /// Rejects restored state that could not have come from a live log.
     pub(crate) fn validate(&self, node_count: usize) -> Result<(), String> {
+        for ev in self.events.iter().chain(self.staged.iter().map(|s| &s.event)) {
+            if !self.symbols.contains_id(ev.kind) {
+                return Err(format!("event feed references unknown kind symbol {}", ev.kind));
+            }
+            if let Some(node) = ev.node
+                && !self.symbols.contains_id(node)
+            {
+                return Err(format!("event feed references unknown node symbol {node}"));
+            }
+        }
         let first = self.events.front().map_or(self.next_seq, |e| e.seq);
         let contiguous = self.events.iter().zip(first..).all(|(e, seq)| e.seq == seq);
         if self.max_retained == 0
@@ -337,16 +373,18 @@ impl SimEventLog {
         cluster_ns: u64,
         node: Option<String>,
         step: Option<u64>,
-        kind: impl Into<String>,
+        kind: impl AsRef<str>,
         payload: Value,
     ) {
+        let node = node.map(|n| self.symbols.intern_owned(n));
+        let kind = self.symbols.intern(kind.as_ref());
         self.stage(StagedEvent {
             event: SimEvent {
                 seq: 0,
                 cluster_ns: cluster_ns.max(self.clock_ns),
                 node,
                 step,
-                kind: kind.into(),
+                kind,
                 payload,
             },
             observers: Vec::new(),
@@ -639,7 +677,21 @@ impl SimEventLog {
         let mut bytes = 0;
         for ev in &self.events {
             if ev.seq > since_seq {
-                let event = json!(ev);
+                let mut obj = serde_json::Map::with_capacity(6);
+                obj.insert("seq".to_string(), json!(ev.seq));
+                obj.insert("cluster_ns".to_string(), json!(ev.cluster_ns));
+                if let Some(node) = ev.node.and_then(|id| self.symbols.resolve(id)) {
+                    obj.insert("node".to_string(), json!(node));
+                }
+                if let Some(step) = ev.step {
+                    obj.insert("step".to_string(), json!(step));
+                }
+                obj.insert(
+                    "kind".to_string(),
+                    json!(self.symbols.resolve(ev.kind).unwrap_or("")),
+                );
+                obj.insert("payload".to_string(), ev.payload.clone());
+                let event = Value::Object(obj);
                 bytes += event.to_string().len();
                 batch.push((ev.seq, event));
                 if batch.len() >= cap || bytes >= MAX_BATCH_BYTES {
@@ -677,16 +729,16 @@ impl SimEventLog {
 /// 1. emit `Point::LtlObligation` coverage feedback,
 /// 2. schedule high-priority targeted fault forks while recovery is pending, and
 /// 3. classify the property if the branch stops before the guest finalizes.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct OpenGuestObligation {
-    property_id: String,
+    property_id: SymbolId,
     obligation_hash: u64,
     onset_ns: u64,
     deadline_ns: Option<u64>,
     /// Whether missing the deadline alone fails the property. False for one
     /// alternative of an `or`, where another can still hold.
     definitive_on_expiry: bool,
-    scenario: Option<String>,
+    scenario: Option<SymbolId>,
 }
 
 /// High-priority targeted fork trigger emitted whenever a guest driver opens a
@@ -744,11 +796,11 @@ struct LiveMonitor {
     node: usize,
     /// Caller's name for this registration, so a retry finds it again.
     registration: Option<String>,
-    properties: BTreeMap<String, RegisteredProperty>,
+    properties: BTreeMap<SymbolId, RegisteredProperty>,
     /// Properties this monitor has reported a violation for.
-    violated: BTreeSet<String>,
+    violated: BTreeSet<SymbolId>,
     /// Verdicts sent ahead of `finish`.
-    verdicts: BTreeMap<String, LtlPropertyResult>,
+    verdicts: BTreeMap<SymbolId, LtlPropertyResult>,
     /// Keyed by `(property_id, obligation_hash)`.
     open: Vec<OpenGuestObligation>,
     /// Last feed event whose verdicts this monitor has already reported.
@@ -758,11 +810,14 @@ struct LiveMonitor {
 impl LiveMonitor {
     /// Runs fail on recorded violations, so a verdict without one, or one that
     /// denies it, would be lost.
-    fn check_verdict(&self, res: &LtlPropertyResult) -> Result<(), String> {
-        if !self.properties.contains_key(&res.id) {
+    fn check_verdict(&self, symbols: &SymbolTable, res: &LtlPropertyResult) -> Result<SymbolId, String> {
+        let Some(prop_sym) = symbols
+            .get(&res.id)
+            .filter(|sym| self.properties.contains_key(sym))
+        else {
             return Err(format!("verdict for unregistered property {:?}", res.id));
-        }
-        let violated = !res.violations.is_empty() || self.violated.contains(&res.id);
+        };
+        let violated = !res.violations.is_empty() || self.violated.contains(&prop_sym);
         if violated != (res.status == LtlPropertyStatus::Fail)
             || res.violations.iter().any(|v| v.property_id != res.id)
         {
@@ -771,7 +826,7 @@ impl LiveMonitor {
                 res.status, res.id
             ));
         }
-        Ok(())
+        Ok(prop_sym)
     }
 }
 
@@ -781,7 +836,7 @@ impl LiveMonitor {
 struct FinishedMonitor {
     node: usize,
     registration: Option<String>,
-    verdicts: BTreeMap<String, LtlPropertyResult>,
+    verdicts: BTreeMap<SymbolId, LtlPropertyResult>,
 }
 
 /// State that a disposable audit copies from its parent branch. The guests in
@@ -800,13 +855,14 @@ pub(crate) struct Monitors {
 /// `POST http://falsim/sim/ltl`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub(crate) struct GuestLtlTracker {
+    symbols: SymbolTable,
     last_monitor: u64,
     live: BTreeMap<u64, LiveMonitor>,
     finished: BTreeMap<u64, FinishedMonitor>,
     seen_obligations: BTreeSet<(u64, u64)>,
     new_obligations: Vec<ObligationFrontier>,
     obligation_triggers: Vec<ObligationTrigger>,
-    results: BTreeMap<String, LtlPropertyResult>,
+    results: BTreeMap<SymbolId, LtlPropertyResult>,
     fail_fast_triggered: bool,
 }
 
@@ -846,13 +902,17 @@ impl GuestLtlTracker {
     /// later, so obligations opened before the choice and still pending are
     /// offered again from there. Each alternative gets its own recovery window.
     pub(crate) fn begin_continuation(&mut self, at_ns: u64) {
+        let symbols = &self.symbols;
         self.obligation_triggers = self
             .live
             .values()
             .flat_map(|m| &m.open)
             .map(|ob| ObligationTrigger {
-                property_id: ob.property_id.clone(),
-                scenario: ob.scenario.clone(),
+                property_id: symbols.resolve(ob.property_id).unwrap_or("").to_string(),
+                scenario: ob
+                    .scenario
+                    .and_then(|s| symbols.resolve(s))
+                    .map(str::to_string),
                 at_ns: at_ns.saturating_add(1),
             })
             .collect();
@@ -866,7 +926,10 @@ impl GuestLtlTracker {
             .values()
             .flat_map(|r| &r.violations)
             .filter(|v| {
-                let before = parent.results.get(&v.property_id);
+                let before = parent
+                    .symbols
+                    .get(&v.property_id)
+                    .and_then(|sym| parent.results.get(&sym));
                 before.is_none_or(|r| !r.violations.contains(v))
             })
             .map(ToString::to_string)
@@ -874,7 +937,12 @@ impl GuestLtlTracker {
         if returned {
             let started = self.live.range(parent.last_monitor.saturating_add(1)..);
             failures.extend(started.map(|(_, m)| {
-                let ids: Vec<&str> = m.properties.keys().map(String::as_str).collect();
+                let mut ids: Vec<&str> = m
+                    .properties
+                    .keys()
+                    .filter_map(|&sym| self.symbols.resolve(sym))
+                    .collect();
+                ids.sort_unstable();
                 format!("monitor for {ids:?} started but never finished")
             }));
         }
@@ -889,25 +957,60 @@ impl GuestLtlTracker {
                 return Err(format!("LTL monitor {id} on node {node} is invalid"));
             }
         }
-        for res in self.results.values() {
+        for (&sym, res) in &self.results {
+            if self.symbols.resolve(sym) != Some(res.id.as_str()) {
+                return Err(format!("LTL result symbol {sym} does not match {:?}", res.id));
+            }
             if (res.status == LtlPropertyStatus::Fail) == res.violations.is_empty() {
                 return Err(format!("LTL result {:?} contradicts its violations", res.id));
             }
         }
+        for (id, done) in &self.finished {
+            for (&sym, res) in &done.verdicts {
+                if self.symbols.resolve(sym) != Some(res.id.as_str()) {
+                    return Err(format!(
+                        "finished LTL monitor {id} verdict symbol {sym} does not match {:?}",
+                        res.id
+                    ));
+                }
+            }
+        }
         for (id, monitor) in &self.live {
-            for res in monitor.verdicts.values() {
-                monitor.check_verdict(res)?;
+            for (&sym, prop) in &monitor.properties {
+                if self.symbols.resolve(sym) != Some(prop.id.as_str()) {
+                    return Err(format!(
+                        "LTL monitor {id} property symbol {sym} does not match {:?}",
+                        prop.id
+                    ));
+                }
+            }
+            for &sym in &monitor.violated {
+                if !self.symbols.contains_id(sym) {
+                    return Err(format!(
+                        "LTL monitor {id} violated symbol {sym} is out of range"
+                    ));
+                }
+            }
+            for (&sym, res) in &monitor.verdicts {
+                let checked = monitor.check_verdict(&self.symbols, res)?;
+                if checked != sym {
+                    return Err(format!(
+                        "LTL monitor {id} verdict symbol {sym} does not match {:?}",
+                        res.id
+                    ));
+                }
             }
             if self.finished.contains_key(id) || monitor.acked_seq > feed.latest_seq() {
                 return Err(format!("LTL monitor {id} has inconsistent progress"));
             }
-            if let Some(ob) = monitor
-                .open
-                .iter()
-                .find(|ob| !monitor.properties.contains_key(&ob.property_id))
-            {
+            if let Some(ob) = monitor.open.iter().find(|ob| {
+                !monitor.properties.contains_key(&ob.property_id)
+                    || ob
+                        .scenario
+                        .is_some_and(|sc| !self.symbols.contains_id(sc))
+            }) {
                 return Err(format!(
-                    "LTL monitor {id} has an obligation for unregistered property {:?}",
+                    "LTL monitor {id} has an obligation for unregistered property {}",
                     ob.property_id
                 ));
             }
@@ -937,10 +1040,10 @@ impl GuestLtlTracker {
                 .ok_or_else(|| "register requires \"properties\" array".to_string())?;
             let declared: Vec<RegisteredProperty> = serde_json::from_value(declared.clone())
                 .map_err(|e| format!("invalid register properties: {e}"))?;
-            let mut properties = BTreeMap::new();
-            for prop in declared {
-                if let Some(dup) = properties.insert(prop.id.clone(), prop) {
-                    return Err(format!("register repeats property {:?}", dup.id));
+            let mut seen_ids = BTreeSet::new();
+            for prop in &declared {
+                if !seen_ids.insert(prop.id.as_str()) {
+                    return Err(format!("register repeats property {:?}", prop.id));
                 }
             }
             let registration = body
@@ -961,7 +1064,14 @@ impl GuestLtlTracker {
                     .iter_mut()
                     .find(|(_, m)| m.node == src_node && m.registration == registration)
                 {
-                    if live.properties != properties {
+                    let matches = live.properties.len() == declared.len()
+                        && declared.iter().all(|prop| {
+                            self.symbols
+                                .get(&prop.id)
+                                .and_then(|sym| live.properties.get(&sym))
+                                == Some(prop)
+                        });
+                    if !matches {
                         return Err("register: retry declares different properties".to_string());
                     }
                     // The caller starts over and reads the feed from the top.
@@ -970,6 +1080,11 @@ impl GuestLtlTracker {
                     live.acked_seq = 0;
                     return Ok(reply(*id));
                 }
+            }
+            let mut properties = BTreeMap::new();
+            for prop in declared {
+                let sym = self.symbols.intern(&prop.id);
+                properties.insert(sym, prop);
             }
             self.last_monitor += 1;
             self.live.insert(
@@ -992,18 +1107,21 @@ impl GuestLtlTracker {
             && let Some(done) = self.finished.get(&id).filter(|m| m.node == src_node)
         {
             let repeated = finish_results(body)?;
-            return if repeated.iter().all(|r| done.verdicts.get(&r.id) == Some(r)) {
+            return if repeated.iter().all(|r| {
+                self.symbols
+                    .get(&r.id)
+                    .and_then(|sym| done.verdicts.get(&sym))
+                    == Some(r)
+            }) {
                 Ok(json!({ "ok": true, "cluster_ns": cluster_ns }))
             } else {
                 Err("finish: monitor already reported different results".to_string())
             };
         }
 
-        let monitor = self
-            .live
-            .get_mut(&id)
-            .filter(|m| m.node == src_node)
-            .ok_or_else(|| format!("{action}: monitor {id} is not live on this node"))?;
+        if !self.live.get(&id).is_some_and(|m| m.node == src_node) {
+            return Err(format!("{action}: monitor {id} is not live on this node"));
+        }
         match action {
             "ack" => {
                 let seq = required_u64(body, action, "seq")?;
@@ -1013,51 +1131,59 @@ impl GuestLtlTracker {
                         feed.latest_seq()
                     ));
                 }
+                let monitor = self.live.get_mut(&id).expect("checked live monitor");
                 monitor.acked_seq = monitor.acked_seq.max(seq);
             }
             "obligation_open" => {
                 let property_id = required_str(body, action, "property_id")?;
-                if !monitor.properties.contains_key(property_id) {
+                let Some(prop_sym) = self
+                    .symbols
+                    .get(property_id)
+                    .filter(|sym| self.live[&id].properties.contains_key(sym))
+                else {
                     return Err(format!("{action}: unregistered property {property_id:?}"));
-                }
+                };
+                let obligation_hash = required_u64(body, action, "obligation_hash")?;
+                let onset_ns = body
+                    .get("onset_ns")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(cluster_ns);
+                let deadline_ns = body.get("deadline_ns").and_then(Value::as_u64);
+                let definitive_on_expiry = body
+                    .get("definitive_on_expiry")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let scenario_str = body.get("scenario").and_then(Value::as_str);
+                let scenario_sym = scenario_str.map(|s| self.symbols.intern(s));
                 let property_hash = hash_str(property_id);
                 let obligation = OpenGuestObligation {
-                    property_id: property_id.to_string(),
-                    obligation_hash: required_u64(body, action, "obligation_hash")?,
-                    onset_ns: body
-                        .get("onset_ns")
-                        .and_then(Value::as_u64)
-                        .unwrap_or(cluster_ns),
-                    deadline_ns: body.get("deadline_ns").and_then(Value::as_u64),
-                    definitive_on_expiry: body
-                        .get("definitive_on_expiry")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false),
-                    scenario: body
-                        .get("scenario")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
+                    property_id: prop_sym,
+                    obligation_hash,
+                    onset_ns,
+                    deadline_ns,
+                    definitive_on_expiry,
+                    scenario: scenario_sym,
                 };
-                let hash = obligation.obligation_hash;
+                let monitor = self.live.get_mut(&id).expect("checked live monitor");
                 if let Some(live) = monitor
                     .open
                     .iter_mut()
-                    .find(|o| o.property_id == property_id && o.obligation_hash == hash)
+                    .find(|o| o.property_id == prop_sym && o.obligation_hash == obligation_hash)
                 {
                     // A later deadline for the same obligation is an update,
                     // not a new window to branch from.
                     *live = obligation;
                 } else {
-                    if self.seen_obligations.insert((property_hash, hash)) {
+                    if self.seen_obligations.insert((property_hash, obligation_hash)) {
                         self.new_obligations.push(ObligationFrontier {
                             property_hash,
-                            obligation_hash: hash,
+                            obligation_hash,
                             at_ns: obligation.onset_ns,
                         });
                     }
                     self.obligation_triggers.push(ObligationTrigger {
                         property_id: property_id.to_string(),
-                        scenario: obligation.scenario.clone(),
+                        scenario: scenario_str.map(str::to_string),
                         at_ns: obligation.onset_ns,
                     });
                     monitor.open.push(obligation);
@@ -1066,9 +1192,12 @@ impl GuestLtlTracker {
             "obligation_close" => {
                 let property_id = required_str(body, action, "property_id")?;
                 let hash = required_u64(body, action, "obligation_hash")?;
-                monitor
-                    .open
-                    .retain(|o| o.property_id != property_id || o.obligation_hash != hash);
+                if let Some(prop_sym) = self.symbols.get(property_id) {
+                    let monitor = self.live.get_mut(&id).expect("checked live monitor");
+                    monitor
+                        .open
+                        .retain(|o| o.property_id != prop_sym || o.obligation_hash != hash);
+                }
             }
             "violation" => {
                 let violation = body
@@ -1076,13 +1205,18 @@ impl GuestLtlTracker {
                     .ok_or_else(|| "violation requires \"violation\" object".to_string())?;
                 let violation: LtlViolation = serde_json::from_value(violation.clone())
                     .map_err(|e| format!("invalid LtlViolation payload: {e}"))?;
-                let prop = monitor
-                    .properties
+                let Some(prop_sym) = self
+                    .symbols
                     .get(&violation.property_id)
-                    .ok_or_else(|| {
-                        format!("{action}: unregistered property {:?}", violation.property_id)
-                    })?;
-                if let Some(sent) = monitor.verdicts.get(&violation.property_id)
+                    .filter(|sym| self.live[&id].properties.contains_key(sym))
+                else {
+                    return Err(format!(
+                        "{action}: unregistered property {:?}",
+                        violation.property_id
+                    ));
+                };
+                let monitor = self.live.get_mut(&id).expect("checked live monitor");
+                if let Some(sent) = monitor.verdicts.get(&prop_sym)
                     && sent.status != LtlPropertyStatus::Fail
                 {
                     return Err(format!(
@@ -1090,9 +1224,13 @@ impl GuestLtlTracker {
                         sent.id, sent.status
                     ));
                 }
-                monitor.violated.insert(violation.property_id.clone());
+                monitor.violated.insert(prop_sym);
                 let end_ns = violation.violation_ns.max(cluster_ns);
-                let result = prop.result(LtlPropertyStatus::Fail, end_ns, vec![violation]);
+                let result = monitor.properties[&prop_sym].result(
+                    LtlPropertyStatus::Fail,
+                    end_ns,
+                    vec![violation],
+                );
                 self.merge_result(result);
                 if body
                     .get("fail_fast")
@@ -1104,38 +1242,54 @@ impl GuestLtlTracker {
             }
             "verdicts" => {
                 let results = finish_results(body)?;
-                for res in &results {
-                    monitor.check_verdict(res)?;
+                let mut checked = Vec::with_capacity(results.len());
+                {
+                    let monitor = &self.live[&id];
+                    for res in results {
+                        let sym = monitor.check_verdict(&self.symbols, &res)?;
+                        checked.push((sym, res));
+                    }
                 }
-                let verdicts = results.into_iter().map(|r| (r.id.clone(), r));
-                monitor.verdicts.extend(verdicts);
+                let monitor = self.live.get_mut(&id).expect("checked live monitor");
+                monitor.verdicts.extend(checked);
             }
             "finish" => {
                 let results = finish_results(body)?;
-                let mut verdicts = monitor.verdicts.clone();
-                for res in &results {
-                    monitor.check_verdict(res)?;
-                    if verdicts.insert(res.id.clone(), res.clone()).is_some() {
-                        return Err(format!("finish: {:?} has two verdicts", res.id));
+                let (verdicts, done) = {
+                    let monitor = &self.live[&id];
+                    let mut verdicts = monitor.verdicts.clone();
+                    for res in &results {
+                        let sym = monitor.check_verdict(&self.symbols, res)?;
+                        if verdicts.insert(sym, res.clone()).is_some() {
+                            return Err(format!("finish: {:?} has two verdicts", res.id));
+                        }
                     }
-                }
-                if !verdicts.keys().eq(monitor.properties.keys()) {
-                    return Err(format!(
-                        "finish: missing verdicts, expected {:?}, got {:?}",
-                        monitor.properties.keys().collect::<Vec<_>>(),
-                        verdicts.keys().collect::<Vec<_>>(),
-                    ));
-                }
-                let done = FinishedMonitor {
-                    node: src_node,
-                    registration: monitor.registration.clone(),
-                    verdicts: verdicts.clone(),
+                    if !verdicts.keys().eq(monitor.properties.keys()) {
+                        let expected: Vec<&str> = monitor
+                            .properties
+                            .keys()
+                            .filter_map(|&s| self.symbols.resolve(s))
+                            .collect();
+                        let got: Vec<&str> = verdicts
+                            .keys()
+                            .filter_map(|&s| self.symbols.resolve(s))
+                            .collect();
+                        return Err(format!(
+                            "finish: missing verdicts, expected {expected:?}, got {got:?}",
+                        ));
+                    }
+                    let done = FinishedMonitor {
+                        node: src_node,
+                        registration: monitor.registration.clone(),
+                        verdicts: verdicts.clone(),
+                    };
+                    for (&sym, res) in &mut verdicts {
+                        if res.description.is_none() {
+                            res.description = monitor.properties[&sym].description.clone();
+                        }
+                    }
+                    (verdicts, done)
                 };
-                for (id, res) in &mut verdicts {
-                    if res.description.is_none() {
-                        res.description = monitor.properties[id].description.clone();
-                    }
-                }
                 self.live.remove(&id);
                 self.finished.insert(id, done);
                 for res in verdicts.into_values() {
@@ -1149,8 +1303,9 @@ impl GuestLtlTracker {
 
     fn merge_result(&mut self, incoming: LtlPropertyResult) {
         use LtlPropertyStatus::{Fail, Inconclusive, Pass, Unmet};
-        let Some(existing) = self.results.get_mut(&incoming.id) else {
-            self.results.insert(incoming.id.clone(), incoming);
+        let sym = self.symbols.intern(&incoming.id);
+        let Some(existing) = self.results.get_mut(&sym) else {
+            self.results.insert(sym, incoming);
             return;
         };
         if existing.description.is_none() {
@@ -1209,10 +1364,19 @@ impl GuestLtlTracker {
                 };
                 let prop = &monitor.properties[&ob.property_id];
                 let node = node_name(monitor.node);
+                let prop_id = self
+                    .symbols
+                    .resolve(ob.property_id)
+                    .unwrap_or(prop.id.as_str())
+                    .to_string();
+                let scenario = ob
+                    .scenario
+                    .and_then(|s| self.symbols.resolve(s))
+                    .map(str::to_string);
                 let violation = LtlViolation {
-                    property_id: ob.property_id.clone(),
+                    property_id: prop_id,
                     description: prop.description.clone(),
-                    scenario: ob.scenario.clone(),
+                    scenario,
                     onset_ns: ob.onset_ns,
                     violation_ns: end_ns,
                     node: Some(node.clone()),
@@ -1284,7 +1448,9 @@ impl GuestLtlTracker {
             }
         }
 
-        self.results.values().cloned().collect()
+        let mut results: Vec<LtlPropertyResult> = self.results.values().cloned().collect();
+        results.sort_by(|a, b| a.id.cmp(&b.id));
+        results
     }
 }
 
@@ -1798,7 +1964,7 @@ mod tests {
         let seen: Vec<(&str, &Value)> = log
             .events
             .iter()
-            .map(|e| (e.kind.as_str(), &e.payload))
+            .map(|e| (log.symbols.resolve(e.kind).unwrap_or(""), &e.payload))
             .collect();
         assert_eq!(
             seen,
@@ -1878,5 +2044,30 @@ mod tests {
         assert_eq!(returned.len(), 2);
         assert!(returned[1].contains("started") && returned[1].contains("never finished"));
         assert!(parent.failures_since(&parent, true).is_empty());
+    }
+
+    #[test]
+    fn symbol_table_validation_rejects_out_of_range_ids_in_feed_and_tracker() {
+        let mut log = SimEventLog::default();
+        log.note_clock(10);
+        log.push_observation(10, "n0".into(), None, "k".into(), json!(1));
+        assert!(log.validate(1).is_ok());
+
+        let mut bad_log = log.clone();
+        bad_log.events[0].kind = SymbolId::from_u32(999);
+        assert!(bad_log.validate(1).is_err());
+
+        let mut bad_node_log = log;
+        bad_node_log.events[0].node = Some(SymbolId::from_u32(999));
+        assert!(bad_node_log.validate(1).is_err());
+
+        let mut tracker = GuestLtlTracker::default();
+        register(&mut tracker, 0, &["p"]);
+        open(&mut tracker, "p", 1, 100, true);
+        assert!(tracker.validate(1, &SimEventLog::default()).is_ok());
+
+        let mut bad_tracker = tracker;
+        bad_tracker.live.get_mut(&1).unwrap().open[0].scenario = Some(SymbolId::from_u32(999));
+        assert!(bad_tracker.validate(1, &SimEventLog::default()).is_err());
     }
 }

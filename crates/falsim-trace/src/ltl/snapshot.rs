@@ -27,6 +27,7 @@ use crate::ending::ExitStatus;
 use crate::net_log::{DropReason, NetEvent};
 use crate::properties::Glob;
 use crate::sdk::{SdkMark, parse_antithesis_signal};
+use crate::symbol::{SymbolId, SymbolTable};
 use crate::{Event, EventKind};
 
 use super::engine::State;
@@ -168,29 +169,73 @@ pub struct StampedValue<T> {
 /// Strictly streaming cluster state maintained incrementally as guest events,
 /// network/fault events, control signals, structured observations, and eBPF
 /// counters arrive.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct ClusterSnapshot {
+    pub symbols: SymbolTable,
+    clock_sym: SymbolId,
     pub now_ns: u64,
-    pub current_node: String,
+    pub current_node: SymbolId,
     pub current_step: Option<u64>,
     pub current_event: Option<SnapshotEvent>,
 
     // Sticky cluster/fault state
     pub partitioned: bool,
     pub quiescent: bool,
-    pub down_nodes: BTreeSet<String>,
-    pub paused_nodes: BTreeSet<String>,
-    pub stalled_disks: BTreeSet<String>,
+    pub down_nodes: BTreeSet<SymbolId>,
+    pub paused_nodes: BTreeSet<SymbolId>,
+    pub stalled_disks: BTreeSet<SymbolId>,
 
     // Structured key-value observations `(node, key) -> StampedValue<Value>`
-    pub obs: BTreeMap<(String, String), StampedValue<Value>>,
+    pub obs: BTreeMap<(SymbolId, SymbolId), StampedValue<Value>>,
     // eBPF counters `(node, key) -> StampedValue<i64>`
-    pub ebpf_counters: BTreeMap<(String, String), StampedValue<i64>>,
+    pub ebpf_counters: BTreeMap<(SymbolId, SymbolId), StampedValue<i64>>,
     // Latest assertion outcome `(node, id) -> StampedValue<bool>`
-    pub latest_asserts: BTreeMap<(String, String), StampedValue<bool>>,
+    pub latest_asserts: BTreeMap<(SymbolId, SymbolId), StampedValue<bool>>,
+}
+
+impl Default for ClusterSnapshot {
+    fn default() -> Self {
+        Self::with_nodes(&[])
+    }
 }
 
 impl ClusterSnapshot {
+    /// Creates a snapshot whose canonical [`SymbolTable`] is pre-seeded with
+    /// up-front known node names and built-in actor labels.
+    pub fn with_nodes(node_names: &[String]) -> Self {
+        let mut symbols = SymbolTable::with_capacity(node_names.len() + 4);
+        let empty_sym = symbols.intern("");
+        let clock_sym = symbols.intern("clock");
+        let _ = symbols.intern("network");
+        let _ = symbols.intern("cluster");
+        for name in node_names {
+            let _ = symbols.intern(name);
+        }
+        Self {
+            symbols,
+            clock_sym,
+            now_ns: 0,
+            current_node: empty_sym,
+            current_step: None,
+            current_event: None,
+            partitioned: false,
+            quiescent: false,
+            down_nodes: BTreeSet::new(),
+            paused_nodes: BTreeSet::new(),
+            stalled_disks: BTreeSet::new(),
+            obs: BTreeMap::new(),
+            ebpf_counters: BTreeMap::new(),
+            latest_asserts: BTreeMap::new(),
+        }
+    }
+
+    /// Name of the actor (`node`, `"network"`, `"cluster"`, `"clock"`) that
+    /// produced the current transition.
+    #[inline]
+    pub fn current_node_name(&self) -> &str {
+        self.symbols.resolve(self.current_node).unwrap_or("")
+    }
+
     /// Create a tracked read-only [`SnapshotView`] for evaluating one thunk.
     pub fn view(&self) -> SnapshotView<'_> {
         SnapshotView {
@@ -203,22 +248,35 @@ impl ClusterSnapshot {
     /// expires without any new event arriving).
     pub fn apply_time_tick(&mut self, ns: u64) {
         self.now_ns = self.now_ns.max(ns);
-        self.current_node = "clock".to_string();
+        self.current_node = self.clock_sym;
         self.current_step = None;
         self.current_event = Some(SnapshotEvent::TimeTick);
         self.quiescent = false;
     }
 
-    /// Apply one normalized event to the streaming snapshot.
+    /// Apply one normalized event to the streaming snapshot, interning `node`
+    /// into [`Self::symbols`].
     pub fn apply_event(
         &mut self,
         ns: u64,
-        node: String,
+        node: impl AsRef<str>,
+        step: Option<u64>,
+        event: SnapshotEvent,
+    ) {
+        let node_sym = self.symbols.intern(node.as_ref());
+        self.apply_event_sym(ns, node_sym, step, event);
+    }
+
+    /// Apply one normalized event with an already-interned `node` [`SymbolId`].
+    pub fn apply_event_sym(
+        &mut self,
+        ns: u64,
+        node: SymbolId,
         step: Option<u64>,
         event: SnapshotEvent,
     ) {
         self.now_ns = self.now_ns.max(ns);
-        self.current_node = node.clone();
+        self.current_node = node;
         self.current_step = step;
         self.quiescent = matches!(event, SnapshotEvent::Quiescent);
 
@@ -226,32 +284,44 @@ impl ClusterSnapshot {
             SnapshotEvent::NetPartition { .. } => self.partitioned = true,
             SnapshotEvent::NetHeal => self.partitioned = false,
             SnapshotEvent::NodeCrash { node: n } => {
-                self.down_nodes.insert(n.clone());
+                let sym = self.symbols.intern(n);
+                self.down_nodes.insert(sym);
             }
             SnapshotEvent::NodeRestart { node: n } => {
-                self.down_nodes.remove(n);
-                self.paused_nodes.remove(n);
+                if let Some(sym) = self.symbols.get(n) {
+                    self.down_nodes.remove(&sym);
+                    self.paused_nodes.remove(&sym);
+                }
             }
             SnapshotEvent::NodeReplace { node: n, .. } => {
-                self.down_nodes.remove(n);
-                self.paused_nodes.remove(n);
-                self.stalled_disks.remove(n);
+                if let Some(sym) = self.symbols.get(n) {
+                    self.down_nodes.remove(&sym);
+                    self.paused_nodes.remove(&sym);
+                    self.stalled_disks.remove(&sym);
+                }
             }
             SnapshotEvent::NodePause { node: n } => {
-                self.paused_nodes.insert(n.clone());
+                let sym = self.symbols.intern(n);
+                self.paused_nodes.insert(sym);
             }
             SnapshotEvent::NodeResume { node: n } => {
-                self.paused_nodes.remove(n);
+                if let Some(sym) = self.symbols.get(n) {
+                    self.paused_nodes.remove(&sym);
+                }
             }
             SnapshotEvent::DiskStall { node: n } => {
-                self.stalled_disks.insert(n.clone());
+                let sym = self.symbols.intern(n);
+                self.stalled_disks.insert(sym);
             }
             SnapshotEvent::DiskUnstall { node: n } => {
-                self.stalled_disks.remove(n);
+                if let Some(sym) = self.symbols.get(n) {
+                    self.stalled_disks.remove(&sym);
+                }
             }
             SnapshotEvent::ObsUpdate { key, value } => {
+                let key_sym = self.symbols.intern(key);
                 self.obs.insert(
-                    (node, key.clone()),
+                    (node, key_sym),
                     StampedValue {
                         value: value.clone(),
                         ns: self.now_ns,
@@ -260,8 +330,9 @@ impl ClusterSnapshot {
                 );
             }
             SnapshotEvent::EbpfUpdate { key, value } => {
+                let key_sym = self.symbols.intern(key);
                 self.ebpf_counters.insert(
-                    (node, key.clone()),
+                    (node, key_sym),
                     StampedValue {
                         value: *value,
                         ns: self.now_ns,
@@ -270,8 +341,9 @@ impl ClusterSnapshot {
                 );
             }
             SnapshotEvent::Assert { id, held, .. } => {
+                let id_sym = self.symbols.intern(id);
                 self.latest_asserts.insert(
-                    (node, id.clone()),
+                    (node, id_sym),
                     StampedValue {
                         value: *held,
                         ns: self.now_ns,
@@ -323,7 +395,7 @@ impl<'a> SnapshotView<'a> {
 
     fn record_current(&self, key: &str, value: Value) {
         self.push_fact(LtlFact {
-            node: self.snapshot.current_node.clone(),
+            node: self.snapshot.current_node_name().to_string(),
             step: self.snapshot.current_step,
             ns: self.snapshot.now_ns,
             key: key.to_string(),
@@ -338,8 +410,8 @@ impl<'a> SnapshotView<'a> {
 
     /// Node name (or `"network"` / `"cluster"` / `"clock"`) that produced the
     /// current transition.
-    pub fn current_node(&self) -> &str {
-        &self.snapshot.current_node
+    pub fn current_node(&self) -> &'a str {
+        self.snapshot.current_node_name()
     }
 
     /// Guest step number for the current transition, when originating from a node.
@@ -355,7 +427,13 @@ impl<'a> SnapshotView<'a> {
     // -- Structured guest observations (`{"falsim_obs": {...}}`) --
 
     pub fn obs(&self, node: &str, key: &str) -> Option<&'a Value> {
-        match self.snapshot.obs.get(&(node.to_string(), key.to_string())) {
+        let hit = self
+            .snapshot
+            .symbols
+            .get(node)
+            .zip(self.snapshot.symbols.get(key))
+            .and_then(|pair| self.snapshot.obs.get(&pair));
+        match hit {
             Some(sv) => {
                 self.push_fact(LtlFact {
                     node: node.to_string(),
@@ -398,11 +476,13 @@ impl<'a> SnapshotView<'a> {
     // -- eBPF counters --
 
     pub fn ebpf(&self, node: &str, key: &str) -> Option<i64> {
-        match self
+        let hit = self
             .snapshot
-            .ebpf_counters
-            .get(&(node.to_string(), key.to_string()))
-        {
+            .symbols
+            .get(node)
+            .zip(self.snapshot.symbols.get(key))
+            .and_then(|pair| self.snapshot.ebpf_counters.get(&pair));
+        match hit {
             Some(sv) => {
                 self.push_fact(LtlFact {
                     node: node.to_string(),
@@ -429,7 +509,7 @@ impl<'a> SnapshotView<'a> {
     // -- Signals, marks, assertions, output --
 
     pub fn signal(&self, node: &str, name: &str) -> bool {
-        let matched = self.snapshot.current_node == node
+        let matched = self.snapshot.current_node_name() == node
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::Signal { name: got, .. }) if got == name
@@ -452,7 +532,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn mark(&self, node: Option<&str>, substr: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::Mark { text }) if text.contains(substr)
@@ -466,7 +546,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn output(&self, node: Option<&str>, substr: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::Output { text }) if text.contains(substr)
@@ -480,7 +560,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn console(&self, node: Option<&str>, substr: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::Console { text }) if text.contains(substr)
@@ -494,7 +574,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn assert_pass(&self, node: Option<&str>, id: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::Assert { id: got, held: true, .. }) if got == id
@@ -506,7 +586,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn assert_fail(&self, node: Option<&str>, id: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::Assert { id: got, held: false, .. }) if got == id
@@ -527,7 +607,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn any_assert_fail(&self, node: Option<&str>) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::Assert { held: false, .. })
@@ -550,7 +630,7 @@ impl<'a> SnapshotView<'a> {
     // -- Process & filesystem events --
 
     pub fn exec(&self, node: Option<&str>, pattern: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::Exec { path }) if path.contains(pattern) || Glob::new(pattern).matches(path)
@@ -564,7 +644,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn proc_crash(&self, node: Option<&str>) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::ProcCrash { .. })
@@ -578,7 +658,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn file_write(&self, node: Option<&str>, glob: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::FileWrite { path }) if Glob::new(glob).matches(path)
@@ -592,7 +672,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn file_unlink(&self, node: Option<&str>, glob: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::FileUnlink { path }) if Glob::new(glob).matches(path)
@@ -606,7 +686,7 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn file_rename(&self, node: Option<&str>, glob: &str) -> bool {
-        let matched = node.is_none_or(|n| self.snapshot.current_node == n)
+        let matched = node.is_none_or(|n| self.snapshot.current_node_name() == n)
             && matches!(
                 &self.snapshot.current_event,
                 Some(SnapshotEvent::FileRename { from, to })
@@ -727,7 +807,11 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn node_down(&self, node: &str) -> bool {
-        let down = self.snapshot.down_nodes.contains(node);
+        let down = self
+            .snapshot
+            .symbols
+            .get(node)
+            .is_some_and(|sym| self.snapshot.down_nodes.contains(&sym));
         self.push_fact(LtlFact {
             node: node.to_string(),
             step: None,
@@ -739,7 +823,11 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn node_paused(&self, node: &str) -> bool {
-        let paused = self.snapshot.paused_nodes.contains(node);
+        let paused = self
+            .snapshot
+            .symbols
+            .get(node)
+            .is_some_and(|sym| self.snapshot.paused_nodes.contains(&sym));
         self.push_fact(LtlFact {
             node: node.to_string(),
             step: None,
@@ -801,7 +889,11 @@ impl<'a> SnapshotView<'a> {
     }
 
     pub fn disk_stalled(&self, node: &str) -> bool {
-        let stalled = self.snapshot.stalled_disks.contains(node);
+        let stalled = self
+            .snapshot
+            .symbols
+            .get(node)
+            .is_some_and(|sym| self.snapshot.stalled_disks.contains(&sym));
         self.push_fact(LtlFact {
             node: node.to_string(),
             step: None,

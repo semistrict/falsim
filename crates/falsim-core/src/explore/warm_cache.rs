@@ -122,6 +122,14 @@ pub(super) fn decode(
         "warm-root metadata node count mismatch"
     );
     ensure!(
+        meta.guidance.iter().all(|g| meta.symbols.contains_id(g.id))
+            && meta
+                .properties
+                .keys()
+                .all(|&sym| meta.symbols.contains_id(sym)),
+        "warm-root metadata contains out-of-range symbol id"
+    );
+    ensure!(
         blake3::hash(keyframe).to_hex().as_str() == meta.kf_blake3,
         "warm-root keyframe digest mismatch"
     );
