@@ -158,7 +158,10 @@ fn c_sancov_auto_injected_libvoidstar_explore_and_replay() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("parse pass report");
     assert_eq!(report["failed"], 0, "{report}");
     assert_eq!(report["warm_until_signal"], "setup_complete", "{report}");
-    assert!(report["sancov"]["sancov_modules"].as_u64().unwrap_or(0) > 0, "{report}");
+    assert!(
+        report["sancov"]["sancov_modules"].as_u64().unwrap_or(0) > 0,
+        "{report}"
+    );
     assert!(report["points"].as_u64().unwrap_or(0) > 0, "{report}");
 
     // 2. Failing assertion via libvoidstar.so: recorded and replayable.
@@ -182,11 +185,18 @@ fn c_sancov_auto_injected_libvoidstar_explore_and_replay() {
         ])
         .output()
         .expect("run fail explore");
-    assert!(!fail_out.status.success(), "expected failing assertion exit");
+    assert!(
+        !fail_out.status.success(),
+        "expected failing assertion exit"
+    );
     let fail_report: Value = serde_json::from_slice(&fail_out.stdout).expect("parse fail report");
     assert_eq!(fail_report["failed"], 1, "{fail_report}");
     assert!(fail_report["first_failure"].is_object(), "{fail_report}");
-    assert!(fail_report["first_failure"].to_string().contains("c_invariant"));
+    assert!(
+        fail_report["first_failure"]
+            .to_string()
+            .contains("c_invariant")
+    );
     let rec_id = fail_report["recorded_run_id"]
         .as_str()
         .expect("recorded_run_id");
@@ -217,7 +227,10 @@ fn c_sancov_auto_injected_libvoidstar_explore_and_replay() {
         ])
         .output()
         .expect("run oversized explore");
-    assert!(!ov_out.status.success(), "expected oversized failing assertion");
+    assert!(
+        !ov_out.status.success(),
+        "expected oversized failing assertion"
+    );
     let ov_report: Value = serde_json::from_slice(&ov_out.stdout).expect("parse oversized report");
     assert_eq!(ov_report["failed"], 1, "{ov_report}");
     let ov_summary = ov_report["first_failure"].to_string();
@@ -225,7 +238,10 @@ fn c_sancov_auto_injected_libvoidstar_explore_and_replay() {
     assert!(ov_summary.contains("_truncated"), "{ov_summary}");
 
     // 4. Oversized numeric and boolean guidance payloads.
-    let og_spec = write_spec("antithesis-c-oversized-guidance", &["FAIL_MODE=oversized_guidance"]);
+    let og_spec = write_spec(
+        "antithesis-c-oversized-guidance",
+        &["FAIL_MODE=oversized_guidance"],
+    );
     let og_out = run_cmd(
         Command::new(&bin)
             .env("FALSIM_HOME", &home)
@@ -247,9 +263,23 @@ fn c_sancov_auto_injected_libvoidstar_explore_and_replay() {
     let og_report: Value = serde_json::from_slice(&og_out.stdout).expect("parse guidance report");
     assert_eq!(og_report["failed"], 0, "{og_report}");
     let guidance = &og_report["guidance"];
-    check_f64_near(guidance["c_oversized_num"]["best_value"].as_f64().unwrap(), -3.5, "c_oversized_num");
-    check_f64_near(guidance["c_oversized_bool"]["best_value"].as_f64().unwrap(), 2.0, "c_oversized_bool");
-    check_f64_near(guidance["c_oversized_bool_map"]["best_value"].as_f64().unwrap(), 3.0, "c_oversized_bool_map");
+    check_f64_near(
+        guidance["c_oversized_num"]["best_value"].as_f64().unwrap(),
+        -3.5,
+        "c_oversized_num",
+    );
+    check_f64_near(
+        guidance["c_oversized_bool"]["best_value"].as_f64().unwrap(),
+        2.0,
+        "c_oversized_bool",
+    );
+    check_f64_near(
+        guidance["c_oversized_bool_map"]["best_value"]
+            .as_f64()
+            .unwrap(),
+        3.0,
+        "c_oversized_bool_map",
+    );
 }
 
 #[tokio::test]
@@ -370,18 +400,36 @@ async fn guidance_and_strict_properties_cli_and_grpc() {
     );
     let report: Value = serde_json::from_slice(&base_out.stdout).expect("parse base report");
     assert_eq!(report["failed"], 0, "{report}");
-    assert!(!report["strict_properties"].as_bool().unwrap_or(false), "{report}");
-    assert!(!report["properties_failed"].as_bool().unwrap_or(false), "{report}");
+    assert!(
+        !report["strict_properties"].as_bool().unwrap_or(false),
+        "{report}"
+    );
+    assert!(
+        !report["properties_failed"].as_bool().unwrap_or(false),
+        "{report}"
+    );
     assert_eq!(report["verdict"], "passed", "{report}");
     assert_eq!(report["max_probes"], json!({}), "{report}");
 
     let guidance = &report["guidance"];
-    check_f64_near(guidance["lag_margin"]["best_value"].as_f64().unwrap(), -3.0, "lag_margin");
+    check_f64_near(
+        guidance["lag_margin"]["best_value"].as_f64().unwrap(),
+        -3.0,
+        "lag_margin",
+    );
     assert_eq!(guidance["lag_margin"]["maximize"], true);
     assert_eq!(guidance["lag_margin"]["kind"], "numeric");
-    check_f64_near(guidance["headroom"]["best_value"].as_f64().unwrap(), 1.0, "headroom");
+    check_f64_near(
+        guidance["headroom"]["best_value"].as_f64().unwrap(),
+        1.0,
+        "headroom",
+    );
     assert_eq!(guidance["headroom"]["maximize"], false);
-    check_f64_near(guidance["all_checks"]["best_value"].as_f64().unwrap(), 2.0, "all_checks");
+    check_f64_near(
+        guidance["all_checks"]["best_value"].as_f64().unwrap(),
+        2.0,
+        "all_checks",
+    );
     assert_eq!(guidance["all_checks"]["kind"], "boolean");
 
     let props = &report["properties"];
@@ -393,18 +441,34 @@ async fn guidance_and_strict_properties_cli_and_grpc() {
         "reachable_never",
         "unreachable_safe",
     ] {
-        assert_eq!(props[pid]["registered"], true, "missing registered {pid}: {props}");
+        assert_eq!(
+            props[pid]["registered"], true,
+            "missing registered {pid}: {props}"
+        );
     }
     assert_eq!(props["sometimes_warmup_only"]["hits"], 1);
     assert_eq!(props["sometimes_warmup_only"]["true_hits"], 1);
     assert_eq!(props["sometimes_warmup_only"]["branches_true"], 0);
 
-    let unmet = report["unmet_properties"].as_array().expect("unmet_properties");
+    let unmet = report["unmet_properties"]
+        .as_array()
+        .expect("unmet_properties");
     assert_eq!(unmet.len(), 2, "{unmet:?}");
-    assert!(unmet.iter().any(|u| u.as_str().unwrap_or("").contains("sometimes_never")));
-    assert!(unmet.iter().any(|u| u.as_str().unwrap_or("").contains("reachable_never")));
+    assert!(
+        unmet
+            .iter()
+            .any(|u| u.as_str().unwrap_or("").contains("sometimes_never"))
+    );
+    assert!(
+        unmet
+            .iter()
+            .any(|u| u.as_str().unwrap_or("").contains("reachable_never"))
+    );
 
-    assert_eq!(report["report_html_path"], cli_html.to_string_lossy().as_ref());
+    assert_eq!(
+        report["report_html_path"],
+        cli_html.to_string_lossy().as_ref()
+    );
     let html_body = fs::read_to_string(&cli_html).expect("read cli html");
     assert!(html_body.contains("Property Scorecard"));
     assert!(html_body.contains("sometimes_never"));
@@ -432,11 +496,15 @@ async fn guidance_and_strict_properties_cli_and_grpc() {
         .output()
         .expect("run strict fail");
     assert!(!strict_fail.status.success());
-    let strict_report: Value = serde_json::from_slice(&strict_fail.stdout).expect("parse strict fail");
+    let strict_report: Value =
+        serde_json::from_slice(&strict_fail.stdout).expect("parse strict fail");
     assert_eq!(strict_report["strict_properties"], true);
     assert_eq!(strict_report["properties_failed"], true);
     assert_eq!(strict_report["verdict"], "failed");
-    assert_eq!(strict_report["unmet_properties"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        strict_report["unmet_properties"].as_array().unwrap().len(),
+        2
+    );
 
     // 3. With --strict-properties and all satisfied: exits 0.
     let strict_ok = run_cmd(
@@ -460,7 +528,10 @@ async fn guidance_and_strict_properties_cli_and_grpc() {
     );
     let ok_report: Value = serde_json::from_slice(&strict_ok.stdout).expect("parse strict ok");
     assert_eq!(ok_report["strict_properties"], true);
-    assert!(!ok_report["properties_failed"].as_bool().unwrap_or(false), "{ok_report}");
+    assert!(
+        !ok_report["properties_failed"].as_bool().unwrap_or(false),
+        "{ok_report}"
+    );
     assert_eq!(ok_report["verdict"], "passed");
     assert!(
         ok_report["unmet_properties"]
@@ -500,7 +571,13 @@ async fn guidance_and_strict_properties_cli_and_grpc() {
     assert_eq!(grpc_report["strict_properties"], true);
     assert_eq!(grpc_report["properties_failed"], true);
     assert_eq!(grpc_report["verdict"], "failed");
-    check_f64_near(grpc_report["guidance"]["lag_margin"]["best_value"].as_f64().unwrap(), -3.0, "grpc lag_margin");
+    check_f64_near(
+        grpc_report["guidance"]["lag_margin"]["best_value"]
+            .as_f64()
+            .unwrap(),
+        -3.0,
+        "grpc lag_margin",
+    );
     assert_eq!(grpc_report["unmet_properties"].as_array().unwrap().len(), 2);
     assert!(grpc_html.is_file());
     assert_eq!(
@@ -573,7 +650,10 @@ async fn v2_leases_revocation_eps_and_deterministic_replay() {
     let report: Value = serde_json::from_slice(&out.stdout).expect("parse v2 pass");
     assert_eq!(report["passed"], 2, "{report}");
     assert_eq!(report["failed"], 0, "{report}");
-    assert!(report["sancov"]["sancov_modules"].as_u64().unwrap_or(0) >= 1, "{report}");
+    assert!(
+        report["sancov"]["sancov_modules"].as_u64().unwrap_or(0) >= 1,
+        "{report}"
+    );
     assert_eq!(report["edge_pauses"].as_u64().unwrap_or(0), 0, "{report}");
 
     // 2. Uniform EPS-lite (--edge-pause-ppm 1000000): exact 377 pauses.
@@ -600,7 +680,11 @@ async fn v2_leases_revocation_eps_and_deterministic_replay() {
     let eps_report: Value = serde_json::from_slice(&eps_out.stdout).expect("parse eps");
     assert_eq!(eps_report["passed"], 2, "{eps_report}");
     assert_eq!(eps_report["failed"], 0, "{eps_report}");
-    assert_eq!(eps_report["edge_pauses"].as_u64().unwrap_or(0), 377, "{eps_report}");
+    assert_eq!(
+        eps_report["edge_pauses"].as_u64().unwrap_or(0),
+        377,
+        "{eps_report}"
+    );
 
     // 2b. Adaptive EPS-lite: decays hot edge while pausing rare post-branch edges.
     let adap_out = run_cmd(
@@ -629,7 +713,10 @@ async fn v2_leases_revocation_eps_and_deterministic_replay() {
     assert_eq!(adap_report["passed"], 2, "{adap_report}");
     assert_eq!(adap_report["failed"], 0, "{adap_report}");
     let adap_pauses = adap_report["edge_pauses"].as_u64().unwrap_or(0);
-    assert!((74..180).contains(&adap_pauses), "unexpected adaptive pauses: {adap_report}");
+    assert!(
+        (74..180).contains(&adap_pauses),
+        "unexpected adaptive pauses: {adap_report}"
+    );
 
     // 2c. Guided adaptive EPS-lite starting from --edge-pause-ppm 0.
     let guided_out = run_cmd(
@@ -659,7 +746,10 @@ async fn v2_leases_revocation_eps_and_deterministic_replay() {
     let guided_report: Value = serde_json::from_slice(&guided_out.stdout).expect("parse guided");
     assert_eq!(guided_report["passed"], 8, "{guided_report}");
     assert_eq!(guided_report["failed"], 0, "{guided_report}");
-    assert!(guided_report["edge_pauses"].as_u64().unwrap_or(0) > 0, "{guided_report}");
+    assert!(
+        guided_report["edge_pauses"].as_u64().unwrap_or(0) > 0,
+        "{guided_report}"
+    );
 
     // 3. Record failure with active adaptive EPS-lite and verify --machine every replay.
     let rec_out = Command::new(&bin)
@@ -688,8 +778,13 @@ async fn v2_leases_revocation_eps_and_deterministic_replay() {
     assert!(!rec_out.status.success());
     let rec_report: Value = serde_json::from_slice(&rec_out.stdout).expect("parse eps fail");
     assert_eq!(rec_report["failed"], 1, "{rec_report}");
-    assert!(rec_report["edge_pauses"].as_u64().unwrap_or(0) > 0, "{rec_report}");
-    let rec_id = rec_report["recorded_run_id"].as_str().expect("recorded_run_id");
+    assert!(
+        rec_report["edge_pauses"].as_u64().unwrap_or(0) > 0,
+        "{rec_report}"
+    );
+    let rec_id = rec_report["recorded_run_id"]
+        .as_str()
+        .expect("recorded_run_id");
     run_cmd(
         Command::new(&bin)
             .env("FALSIM_HOME", &home)

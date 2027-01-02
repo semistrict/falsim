@@ -53,7 +53,18 @@ async def send(events):
         ).encode("ascii") + body
         writer.write(req)
         await writer.drain()
-        await reader.read()
+        raw = await reader.read()
+        if not raw:
+            raise RuntimeError("empty HTTP response from http://falsim/sim/hid")
+        head, _, resp_body = raw.partition(b"\r\n\r\n")
+        status_line = head.split(b"\r\n", 1)[0].decode("latin1", errors="replace")
+        parts = status_line.split(" ", 2)
+        if len(parts) < 2 or not parts[1].isdigit():
+            raise RuntimeError(f"malformed HTTP response from /sim/hid: {status_line!r}")
+        code = int(parts[1])
+        if not (200 <= code < 300):
+            detail = resp_body.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(f"POST /sim/hid failed with HTTP {code}: {detail}")
     finally:
         writer.close()
         try:

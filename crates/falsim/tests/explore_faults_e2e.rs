@@ -98,7 +98,10 @@ async fn warm_until_signal_and_systematic_failure_abort() {
         .await
         .expect("explore sysfail");
     let total = fail_report["total_branches"].as_u64().unwrap_or(0);
-    assert!((10..24).contains(&total), "expected early abort: {fail_report}");
+    assert!(
+        (10..24).contains(&total),
+        "expected early abort: {fail_report}"
+    );
     assert!(
         fail_report["aborted_reason"]
             .as_str()
@@ -168,7 +171,10 @@ async fn nemesis_minimize_materializes_faults_and_records_keyframes() {
         .expect("explore mindup");
 
     assert!(report["failed"].as_u64().unwrap_or(0) >= 1, "{report}");
-    assert!(report["avg_branch_ms"].as_f64().unwrap_or(0.0) > 0.0, "{report}");
+    assert!(
+        report["avg_branch_ms"].as_f64().unwrap_or(0.0) > 0.0,
+        "{report}"
+    );
 
     let groups = report["failure_groups"].as_array().expect("failure_groups");
     assert!(!groups.is_empty(), "{report}");
@@ -177,12 +183,17 @@ async fn nemesis_minimize_materializes_faults_and_records_keyframes() {
 
     let mf = &report["minimized_failure"];
     assert!(mf.is_object(), "{report}");
-    assert!(mf["nemesis_materialized_faults"].as_u64().unwrap_or(0) > 0, "{mf}");
+    assert!(
+        mf["nemesis_materialized_faults"].as_u64().unwrap_or(0) > 0,
+        "{mf}"
+    );
     let min_lineage = mf["outcome"]["lineage"].as_array().expect("min_lineage");
     assert_eq!(min_lineage.len(), 1);
     assert_eq!(min_lineage[0]["nemesis"], false, "{min_lineage:?}");
     let concrete_count = min_lineage[0]["faults"].as_array().map_or(0, Vec::len)
-        + min_lineage[0]["delayed_faults"].as_array().map_or(0, Vec::len);
+        + min_lineage[0]["delayed_faults"]
+            .as_array()
+            .map_or(0, Vec::len);
     assert!((1..=2).contains(&concrete_count), "{min_lineage:?}");
 
     let rep = client
@@ -197,7 +208,10 @@ async fn nemesis_minimize_materializes_faults_and_records_keyframes() {
     for skipped in &groups[1..] {
         assert_eq!(skipped["verification"]["status"], "unverified");
     }
-    assert!(rep["keyframes_compared"].as_u64().unwrap_or(0) >= 1, "{rep}");
+    assert!(
+        rep["keyframes_compared"].as_u64().unwrap_or(0) >= 1,
+        "{rep}"
+    );
     client.close().await.expect("close");
 }
 
@@ -260,11 +274,17 @@ async fn warm_cache_matches_cold_boot_end_to_end() {
             .expect("query warm_roots")
     };
 
-    let cold = client.explore(base_req(false, 1)).await.expect("cold explore");
+    let cold = client
+        .explore(base_req(false, 1))
+        .await
+        .expect("cold explore");
     assert!(!cold["warm_cache_hit"].as_bool().unwrap_or(false));
     assert_eq!(warm_count(), 0);
 
-    let populate = client.explore(base_req(true, 1)).await.expect("populate explore");
+    let populate = client
+        .explore(base_req(true, 1))
+        .await
+        .expect("populate explore");
     assert!(!populate["warm_cache_hit"].as_bool().unwrap_or(false));
     assert_eq!(warm_count(), 1);
 
@@ -285,7 +305,10 @@ async fn warm_cache_matches_cold_boot_end_to_end() {
         .any(|e| e.path().is_dir() && e.file_name() != "chunks");
     assert!(!unexpected_dirs);
 
-    let cached = client.explore(base_req(true, 1)).await.expect("cached explore");
+    let cached = client
+        .explore(base_req(true, 1))
+        .await
+        .expect("cached explore");
     assert_eq!(cached["warm_cache_hit"], true, "{cached}");
 
     let cached_multi = client
@@ -336,7 +359,10 @@ async fn warm_cache_matches_cold_boot_end_to_end() {
         "switch_features",
         "syscall_features",
     ] {
-        assert_eq!(cold[key], populate[key], "cold vs populate mismatch on {key}");
+        assert_eq!(
+            cold[key], populate[key],
+            "cold vs populate mismatch on {key}"
+        );
         assert_eq!(cold[key], cached[key], "cold vs cached mismatch on {key}");
     }
 }
@@ -439,7 +465,10 @@ async fn quiesce_heals_restarts_and_replays_bit_for_bit() {
         .await
         .expect("replay quiesce");
     ensure_replay_ok(&rep, "quiesce replay");
-    assert!(rep["keyframes_compared"].as_u64().unwrap_or(0) >= 1, "{rep}");
+    assert!(
+        rep["keyframes_compared"].as_u64().unwrap_or(0) >= 1,
+        "{rep}"
+    );
     client.close().await.expect("close");
 }
 
@@ -451,10 +480,9 @@ async fn interactive_disk_faults_power_loss_forensics_and_logs_cli() {
     let tmp = TempDir::new("disk-faults");
     let home_str = tmp.path().to_string_lossy().into_owned();
     let bin = falsim_bin();
-    let script = fs::read_to_string(
-        repo_root().join("crates/falsim-core/tests/fixtures/disk_stall_srv.sh"),
-    )
-    .expect("read disk_stall_srv.sh");
+    let script =
+        fs::read_to_string(repo_root().join("crates/falsim-core/tests/fixtures/disk_stall_srv.sh"))
+            .expect("read disk_stall_srv.sh");
 
     // 1. Interactive StallDisk and SetDiskError over gRPC + exact replay.
     let mut client = GrpcClient::start_in(tmp.path(), &[("FALSIM_HOME", &home_str)])
@@ -569,7 +597,10 @@ async fn interactive_disk_faults_power_loss_forensics_and_logs_cli() {
         .iter()
         .filter(|e| e["type"] == "disk_power_loss")
         .collect();
-    assert!(!disk_loss.is_empty(), "expected disk_power_loss: {events:?}");
+    assert!(
+        !disk_loss.is_empty(),
+        "expected disk_power_loss: {events:?}"
+    );
     let ev0 = disk_loss[0];
     let affected = ev0["dirty_dropped"].as_u64().unwrap_or(0)
         + ev0["partial_flushed"].as_u64().unwrap_or(0)
@@ -664,14 +695,33 @@ async fn explore_sched_fuzz_ppm_e2e() {
 
     let base_report = client.explore(req_with(0)).await.expect("base explore");
     assert_eq!(base_report["failed"], 0, "{base_report}");
-    assert_eq!(base_report["errors"].as_u64().unwrap_or(0), 0, "{base_report}");
+    assert_eq!(
+        base_report["errors"].as_u64().unwrap_or(0),
+        0,
+        "{base_report}"
+    );
     assert_eq!(base_report["sched_fuzz_events"].as_u64().unwrap_or(0), 0);
 
-    let fuzz_report = client.explore(req_with(500_000)).await.expect("fuzz explore");
-    assert_eq!(fuzz_report["errors"].as_u64().unwrap_or(0), 0, "{fuzz_report}");
-    assert!(fuzz_report["failed"].as_u64().unwrap_or(0) >= 1, "{fuzz_report}");
-    assert!(fuzz_report["sched_fuzz_events"].as_u64().unwrap_or(0) > 0, "{fuzz_report}");
-    let groups = fuzz_report["failure_groups"].as_array().expect("failure_groups");
+    let fuzz_report = client
+        .explore(req_with(500_000))
+        .await
+        .expect("fuzz explore");
+    assert_eq!(
+        fuzz_report["errors"].as_u64().unwrap_or(0),
+        0,
+        "{fuzz_report}"
+    );
+    assert!(
+        fuzz_report["failed"].as_u64().unwrap_or(0) >= 1,
+        "{fuzz_report}"
+    );
+    assert!(
+        fuzz_report["sched_fuzz_events"].as_u64().unwrap_or(0) > 0,
+        "{fuzz_report}"
+    );
+    let groups = fuzz_report["failure_groups"]
+        .as_array()
+        .expect("failure_groups");
     assert!(!groups.is_empty(), "{fuzz_report}");
     for grp in groups {
         let reasons: String = grp["failure_reasons"]

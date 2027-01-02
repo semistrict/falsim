@@ -282,16 +282,13 @@ static int run_race_driver(void) {
                 }
             }
             uint64_t latest = 0;
-            parse_u64(buf, "next_seq", &cursor);
-            parse_u64(buf, "latest_seq", &latest);
-            /* Use the last cluster_ns (top-level page clock). */
-            const char *last_ns = buf;
-            const char *q = buf;
-            while ((q = strstr(q, "\"cluster_ns\":")) != NULL) {
-                last_ns = q;
-                q += 13;
+            if (parse_u64(buf, "next_seq", &cursor) != 0) fail("missing next_seq");
+            if (parse_u64(buf, "latest_seq", &latest) != 0) fail("missing latest_seq");
+            const char *top_ns = strstr(buf, "\"cluster_ns\":");
+            if (!top_ns || (ev_start && top_ns >= ev_start)) {
+                fail("missing top-level cluster_ns before events");
             }
-            parse_u64(last_ns, "cluster_ns", &now);
+            if (parse_u64(top_ns, "cluster_ns", &now) != 0) fail("invalid top-level cluster_ns");
             if (cursor == latest) {
                 if (now < expired) fail("page clock moved backward");
                 expired = now;

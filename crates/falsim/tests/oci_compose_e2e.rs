@@ -78,12 +78,7 @@ fn tar_add_dir(tb: &mut tar::Builder<Vec<u8>>, name: &str, mode: u32, uid: u64, 
     tb.append_data(&mut hdr, name, &[][..]).expect("append dir");
 }
 
-fn tar_add_link(
-    tb: &mut tar::Builder<Vec<u8>>,
-    name: &str,
-    target: &str,
-    kind: tar::EntryType,
-) {
+fn tar_add_link(tb: &mut tar::Builder<Vec<u8>>, name: &str, target: &str, kind: tar::EntryType) {
     let mut hdr = tar::Header::new_gnu();
     hdr.set_size(0);
     hdr.set_mode(0o777);
@@ -120,7 +115,14 @@ fn build_oci_archive(guest_bin: &Path, out_tar: &Path) {
         0,
         0,
     );
-    tar_add_bytes(&mut l1, "etc/group", b"root:x:0:\nappuser:x:1000:\n", 0o644, 0, 0);
+    tar_add_bytes(
+        &mut l1,
+        "etc/group",
+        b"root:x:0:\nappuser:x:1000:\n",
+        0o644,
+        0,
+        0,
+    );
     tar_add_bytes(&mut l1, "etc/keep.txt", b"keep\n", 0o644, 0, 0);
     tar_add_bytes(&mut l1, "etc/readonly.txt", b"ro\n", 0o444, 0, 0);
     tar_add_bytes(&mut l1, "etc/remove_me.txt", b"delete me\n", 0o644, 0, 0);
@@ -139,7 +141,12 @@ fn build_oci_archive(guest_bin: &Path, out_tar: &Path) {
     tar_add_bytes(&mut l2, "alias/new", b"added", 0o644, 0, 0);
     tar_add_bytes(&mut l2, "etc/.wh.remove_me.txt", b"", 0o644, 0, 0);
     tar_add_bytes(&mut l2, "etc/layer2.txt", b"layer2\n", 0o644, 0, 0);
-    tar_add_link(&mut l2, "etc/keep-alias.txt", "etc/keep.txt", tar::EntryType::Link);
+    tar_add_link(
+        &mut l2,
+        "etc/keep-alias.txt",
+        "etc/keep.txt",
+        tar::EntryType::Link,
+    );
     tar_add_bytes(&mut l2, "var/old/.wh..wh..opq", b"", 0o644, 0, 0);
     tar_add_bytes(&mut l2, "var/old/fresh.txt", b"fresh\n", 0o644, 0, 0);
     let l2_raw = l2.into_inner().expect("finish l2");
@@ -209,7 +216,14 @@ fn build_oci_archive(guest_bin: &Path, out_tar: &Path) {
         (&l2_digest, l2_gz.as_slice()),
     ] {
         let hex = digest.strip_prefix("sha256:").expect("sha256 prefix");
-        tar_add_bytes(&mut outer, &format!("blobs/sha256/{hex}"), blob, 0o644, 0, 0);
+        tar_add_bytes(
+            &mut outer,
+            &format!("blobs/sha256/{hex}"),
+            blob,
+            0o644,
+            0,
+            0,
+        );
     }
     fs::write(out_tar, outer.into_inner().expect("finish outer")).expect("write archive");
 }
@@ -256,8 +270,11 @@ async fn offline_oci_archive_compose_cli_and_grpc_e2e() {
     write_mode_file(&tmp.path().join("run.sh"), "#!/bin/sh\n", 0o755);
     write_mode_file(&tmp.path().join("secret.key"), "secret\n", 0o600);
     let compose_path = tmp.path().join("docker-compose.yml");
-    fs::copy(fixtures_dir().join("oci_offline.compose.yml"), &compose_path)
-        .expect("copy compose");
+    fs::copy(
+        fixtures_dir().join("oci_offline.compose.yml"),
+        &compose_path,
+    )
+    .expect("copy compose");
 
     let cli = || {
         let mut c = Command::new(&bin);
@@ -283,8 +300,14 @@ async fn offline_oci_archive_compose_cli_and_grpc_e2e() {
     assert_eq!(spec_obj["nodes"][0]["image"], "oci-archive:./test-app.tar");
     assert_eq!(spec_obj["nodes"][0]["disk_mount"], "/data");
     assert_eq!(spec_obj["nodes"][0]["disk_mib"], 16);
-    assert_eq!(spec_obj["nodes"][0]["aliases"], json!(["probe-host.local", "probe.alias"]));
-    assert_eq!(spec_obj["nodes"][0]["extra_hosts"], json!(["peer.ext:10.0.0.99"]));
+    assert_eq!(
+        spec_obj["nodes"][0]["aliases"],
+        json!(["probe-host.local", "probe.alias"])
+    );
+    assert_eq!(
+        spec_obj["nodes"][0]["extra_hosts"],
+        json!(["peer.ext:10.0.0.99"])
+    );
 
     // 4. Pull archive and verify shared catalog preserves original layer blobs.
     let pull_out = run_cmd(cli().args(["pull", compose_path.to_str().unwrap(), "--json"]));
@@ -359,7 +382,10 @@ async fn offline_oci_archive_compose_cli_and_grpc_e2e() {
     let logs_out = run_cmd(cli().args(["logs", run_id, "--node", "probe"]));
     let logs_str = String::from_utf8_lossy(&logs_out.stdout);
     assert!(logs_str.contains("ARG1=custom-arg"), "{logs_str}");
-    assert!(logs_str.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"), "{logs_str}");
+    assert!(
+        logs_str.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"),
+        "{logs_str}"
+    );
     let logs_pos = run_cmd(cli().args(["logs", run_id, "probe"]));
     assert_eq!(logs_pos.stdout, logs_out.stdout);
 
@@ -393,9 +419,15 @@ async fn offline_oci_archive_compose_cli_and_grpc_e2e() {
     )
     .await
     .expect("start grpc");
-    let conv = client.convert_compose(&compose_path).await.expect("from_compose");
+    let conv = client
+        .convert_compose(&compose_path)
+        .await
+        .expect("from_compose");
     assert_eq!(conv["spec"]["name"], "oci-e2e");
-    let pulled_grpc = client.pull_images(&compose_path).await.expect("pull_images");
+    let pulled_grpc = client
+        .pull_images(&compose_path)
+        .await
+        .expect("pull_images");
     let imgs = pulled_grpc["images"].as_array().unwrap();
     assert_eq!(imgs.len(), 1);
     assert_eq!(imgs[0]["layers"], pulled[0]["layers"]);
@@ -429,9 +461,17 @@ async fn offline_oci_archive_compose_cli_and_grpc_e2e() {
     client.wait_exit(None, Some(8000)).await.expect("wait exit");
     let res = client.finish(None).await.expect("finish");
     assert_eq!(res["verdict"], "passed", "{res}");
-    let glogs = client.logs("sdkprobe").await.expect("logs").lines.join("\n");
+    let glogs = client
+        .logs("sdkprobe")
+        .await
+        .expect("logs")
+        .lines
+        .join("\n");
     assert!(glogs.contains("ARG1=sdk-arg"), "{glogs}");
-    assert!(glogs.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"), "{glogs}");
+    assert!(
+        glogs.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"),
+        "{glogs}"
+    );
     let grep = client.replay(None, Some("every")).await.expect("replay");
     ensure_replay_ok(&grep, "grpc oci replay");
     client.close().await.expect("close");
@@ -530,7 +570,10 @@ async fn local_docker_image_and_dockerfile_workflows_e2e() {
     )
     .into_owned();
     assert!(log1.contains("ARG1=default-arg"), "{log1}");
-    assert!(log1.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"), "{log1}");
+    assert!(
+        log1.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"),
+        "{log1}"
+    );
 
     let shown = run_cmd(cli().args(["show", run1_meta["id"].as_str().unwrap(), "--json"]));
     let shown_val: Value = serde_json::from_slice(&shown.stdout).unwrap();
@@ -625,10 +668,16 @@ async fn local_docker_image_and_dockerfile_workflows_e2e() {
     assert_eq!(chk_meta["differing"], 0);
 
     // 4. Wrong-arch local image fails closed with platform diagnostic.
-    let bad = cli().args(["run", "--image", "wrongarch"]).output().unwrap();
+    let bad = cli()
+        .args(["run", "--image", "wrongarch"])
+        .output()
+        .unwrap();
     assert!(!bad.status.success());
     let bad_err = String::from_utf8_lossy(&bad.stderr);
-    assert!(bad_err.contains(&format!("linux/{wrong_arch}")), "{bad_err}");
+    assert!(
+        bad_err.contains(&format!("linux/{wrong_arch}")),
+        "{bad_err}"
+    );
     assert!(bad_err.contains(&format!("linux/{arch}")), "{bad_err}");
 
     // 5. `falsim run --dockerfile Containerfile` exercises `--load` retry fallback.
@@ -690,12 +739,14 @@ async fn local_docker_image_and_dockerfile_workflows_e2e() {
     assert_eq!(cmanifest["verdict"]["state"], "passed", "{cmanifest}");
     let cid = cmanifest["id"].as_str().unwrap();
 
-    let clogs = String::from_utf8_lossy(
-        &run_cmd(cli().args(["logs", cid, "--node", "probe"])).stdout,
-    )
-    .into_owned();
+    let clogs =
+        String::from_utf8_lossy(&run_cmd(cli().args(["logs", cid, "--node", "probe"])).stdout)
+            .into_owned();
     assert!(clogs.contains("ARG1=custom-arg"), "{clogs}");
-    assert!(clogs.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"), "{clogs}");
+    assert!(
+        clogs.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"),
+        "{clogs}"
+    );
 
     let creplay: Value = serde_json::from_slice(
         &run_cmd(cli().args(["replay", cid, "--machine", "every", "--json"])).stdout,
@@ -739,9 +790,17 @@ async fn local_docker_image_and_dockerfile_workflows_e2e() {
     client.wait_exit(None, Some(8000)).await.expect("wait exit");
     let res = client.finish(None).await.expect("finish");
     assert_eq!(res["verdict"], "passed", "{res}");
-    let glogs = client.logs("sdkprobe").await.expect("logs").lines.join("\n");
+    let glogs = client
+        .logs("sdkprobe")
+        .await
+        .expect("logs")
+        .lines
+        .join("\n");
     assert!(glogs.contains("ARG1=sdk-build-arg"), "{glogs}");
-    assert!(glogs.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"), "{glogs}");
+    assert!(
+        glogs.contains("OCI_COMPOSE_OK uid=1000 gid=1000 cwd=/app"),
+        "{glogs}"
+    );
     let rep = client.replay(None, Some("every")).await.expect("replay");
     ensure_replay_ok(&rep, "grpc build replay");
     client.close().await.expect("close");
@@ -764,10 +823,22 @@ fn live_docker_hub_alpine_compose_and_replay_e2e() {
     let bin = falsim_bin();
 
     fs::write(tmp.path().join("greeting.txt"), "hello-from-compose\n").unwrap();
-    fs::copy(fixtures_dir().join("oci_alpine_server.sh"), tmp.path().join("server.sh")).unwrap();
-    fs::copy(fixtures_dir().join("oci_alpine_client.sh"), tmp.path().join("client.sh")).unwrap();
+    fs::copy(
+        fixtures_dir().join("oci_alpine_server.sh"),
+        tmp.path().join("server.sh"),
+    )
+    .unwrap();
+    fs::copy(
+        fixtures_dir().join("oci_alpine_client.sh"),
+        tmp.path().join("client.sh"),
+    )
+    .unwrap();
     let compose_path = tmp.path().join("docker-compose.yml");
-    fs::copy(fixtures_dir().join("oci_alpine_live.compose.yml"), &compose_path).unwrap();
+    fs::copy(
+        fixtures_dir().join("oci_alpine_live.compose.yml"),
+        &compose_path,
+    )
+    .unwrap();
 
     let pull_out = run_cmd(
         Command::new(&bin)
@@ -843,7 +914,11 @@ fn live_docker_hub_valkey_compose_and_replay_e2e() {
     )
     .unwrap();
     let compose_path = tmp.path().join("docker-compose.yml");
-    fs::copy(fixtures_dir().join("oci_valkey_live.compose.yml"), &compose_path).unwrap();
+    fs::copy(
+        fixtures_dir().join("oci_valkey_live.compose.yml"),
+        &compose_path,
+    )
+    .unwrap();
 
     let run_out = run_cmd(
         Command::new(&bin)

@@ -195,7 +195,7 @@ async function testClusterSdkSwcount(falsimBin, probeErofs, home) {
     const cp = await c.checkpoint("mid-spin");
     await c.saveSnapshot(snapPath, { name: "mid-spin" });
     await c.advance({ ms: 20 });
-    await c.rewind(cp.checkpoint);
+    await c.rewind(cp);
     await c.advance({ ms: 20 });
 
     const workerOut = (await worker.logs()).join("\n");

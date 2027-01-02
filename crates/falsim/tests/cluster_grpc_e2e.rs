@@ -19,12 +19,7 @@ use common::{
 use falsim_core::cluster_grpc::proto;
 use serde_json::{Value, json};
 
-fn minimal_cluster_manifest(
-    cluster_id: &str,
-    name: &str,
-    created: u64,
-    verdict: Value,
-) -> Value {
+fn minimal_cluster_manifest(cluster_id: &str, name: &str, created: u64, verdict: Value) -> Value {
     json!({
         "version": 1,
         "id": cluster_id,
@@ -163,7 +158,10 @@ fn write_migrated_cluster(
     for (dir_name, up) in &scripts {
         let sql = fs::read_to_string(up).expect("read up.sql");
         conn.execute_batch(&sql).expect("apply migration");
-        let ver = dir_name.split('_').next().expect("migration version prefix");
+        let ver = dir_name
+            .split('_')
+            .next()
+            .expect("migration version prefix");
         conn.execute(
             "INSERT INTO __diesel_schema_migrations(version) VALUES (?1)",
             [ver],
@@ -283,15 +281,26 @@ async fn prune_and_remove_unreadable_end_to_end() {
     .expect("start grpc");
 
     // 1. Unreadable store rejects the entire remove batch.
-    let no_manifest_name = no_manifest.file_name().unwrap().to_string_lossy().into_owned();
-    let removable_name = removable.file_name().unwrap().to_string_lossy().into_owned();
+    let no_manifest_name = no_manifest
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let removable_name = removable
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
     for sel in ["example", no_manifest_name.as_str()] {
         let res = client
             .remove_clusters(vec![removable_name.clone(), sel.to_owned()])
             .await;
         expect_err_contains(res, "no run matches");
         assert!(removable.exists());
-        assert_eq!(fs::read(no_manifest.join("network.bin")).unwrap(), b"partial");
+        assert_eq!(
+            fs::read(no_manifest.join("network.bin")).unwrap(),
+            b"partial"
+        );
     }
     let removed = client
         .remove_clusters(vec![removable_name.clone()])
@@ -319,7 +328,10 @@ async fn prune_and_remove_unreadable_end_to_end() {
         .iter()
         .map(|r| r["id"].as_str().unwrap())
         .collect();
-    assert_eq!(dry_removed, vec!["2000000000000002", no_manifest_name.as_str()]);
+    assert_eq!(
+        dry_removed,
+        vec!["2000000000000002", no_manifest_name.as_str()]
+    );
     let dry_newer: Vec<&str> = dry["skipped_newer"]
         .as_array()
         .unwrap()
@@ -428,9 +440,13 @@ async fn cached_setup_pins_only_observed_source_files() {
     let st = cold.start(start_params("setup")).await.unwrap();
     assert_eq!(st["cache_hit"], false);
     cold.advance_ms(1).await.unwrap();
-    cold.snapshot(Some("ready"), Some("setup"), Some(true)).await.unwrap();
+    cold.snapshot(Some("ready"), Some("setup"), Some(true))
+        .await
+        .unwrap();
     cold.wait_exit(None, None).await.unwrap();
-    cold.snapshot(Some("done"), Some("done"), Some(true)).await.unwrap();
+    cold.snapshot(Some("done"), Some("done"), Some(true))
+        .await
+        .unwrap();
     let first = cold.finish(None).await.unwrap();
     assert_eq!(first["verdict"], "passed");
     cold.close().await.unwrap();
@@ -441,7 +457,10 @@ async fn cached_setup_pins_only_observed_source_files() {
     let st = warm.start(start_params("setup")).await.unwrap();
     assert_eq!(st["cache_hit"], true);
     warm.wait_exit(None, None).await.unwrap();
-    assert_eq!(warm.finish(None).await.unwrap()["trace_hash"], first["trace_hash"]);
+    assert_eq!(
+        warm.finish(None).await.unwrap()["trace_hash"],
+        first["trace_hash"]
+    );
     warm.close().await.unwrap();
 
     let replacement = tmp.path().join("replacement");
@@ -498,7 +517,10 @@ async fn cache_clear_preserves_recording_and_immutable_fork() {
     let mut cold = GrpcClient::start_in(tmp.path(), &[("FALSIM_HOME", &oci_str)])
         .await
         .unwrap();
-    assert_eq!(cold.start(start_params(false)).await.unwrap()["cache_hit"], false);
+    assert_eq!(
+        cold.start(start_params(false)).await.unwrap()["cache_hit"],
+        false
+    );
     cold.advance_ms(1).await.unwrap();
     let snap = cold
         .snapshot(Some("ready"), Some(key), Some(true))
@@ -518,7 +540,10 @@ async fn cache_clear_preserves_recording_and_immutable_fork() {
     assert_eq!(status["cache_hit"], true);
     assert_eq!(status["tree_snapshot_id"], snap);
     warm.wait_exit(None, None).await.unwrap();
-    assert_eq!(warm.finish(None).await.unwrap()["trace_hash"], recording["trace_hash"]);
+    assert_eq!(
+        warm.finish(None).await.unwrap()["trace_hash"],
+        recording["trace_hash"]
+    );
     warm.close().await.unwrap();
 
     let mut reset = GrpcClient::start_in(tmp.path(), &[("FALSIM_HOME", &oci_str)])
@@ -548,7 +573,10 @@ async fn cache_clear_preserves_recording_and_immutable_fork() {
         .unwrap();
     assert_eq!(fork_st["nodes"][0]["name"], "main");
     fork.wait_exit(None, None).await.unwrap();
-    assert_eq!(fork.finish(None).await.unwrap()["trace_hash"], recording["trace_hash"]);
+    assert_eq!(
+        fork.finish(None).await.unwrap()["trace_hash"],
+        recording["trace_hash"]
+    );
     fork.close().await.unwrap();
 
     let stores: Vec<PathBuf> = fs::read_dir(tmp.path().join(".falsim"))
@@ -620,14 +648,21 @@ async fn replace_node_and_rewind_over_grpc() {
         .unwrap();
     client.advance_ms(250).await.unwrap();
 
-    let cp_before = client.checkpoint(Some("before-replace")).await.unwrap().checkpoint;
+    let cp_before = client
+        .checkpoint(Some("before-replace"))
+        .await
+        .unwrap()
+        .checkpoint;
     let res = client.replace_node("srv").await.unwrap();
     assert_eq!(res.boot_count, 2);
     assert_eq!(res.incarnation, 1);
     client.advance_ms(250).await.unwrap();
 
     let lines = client.logs("srv").await.unwrap().lines;
-    let boots: Vec<&String> = lines.iter().filter(|l| l.starts_with("REP_BOOT ")).collect();
+    let boots: Vec<&String> = lines
+        .iter()
+        .filter(|l| l.starts_with("REP_BOOT "))
+        .collect();
     assert!(boots.len() >= 2, "{lines:?}");
     let last = boots.last().unwrap();
     assert!(last.contains("sentinel=absent"), "{last}");
@@ -645,7 +680,10 @@ async fn replace_node_and_rewind_over_grpc() {
         .filter(|l| l.starts_with("REP_BOOT "))
         .collect();
     let last_rewound = boots_rewound.last().unwrap();
-    assert!(last_rewound.contains("sentinel=inc-0-boot-1"), "{last_rewound}");
+    assert!(
+        last_rewound.contains("sentinel=inc-0-boot-1"),
+        "{last_rewound}"
+    );
     assert!(last_rewound.contains("env_inc=0"), "{last_rewound}");
     client.close().await.unwrap();
 }
@@ -725,7 +763,10 @@ async fn heterogeneous_mixed_version_explore_over_grpc() {
         .await
         .unwrap();
     assert_eq!(report["errors"].as_u64().unwrap_or(0), 0, "{report}");
-    assert!(report["total_branches"].as_u64().unwrap_or(0) >= 4, "{report}");
+    assert!(
+        report["total_branches"].as_u64().unwrap_or(0) >= 4,
+        "{report}"
+    );
     let probes: Vec<&str> = report["probes"]
         .as_array()
         .unwrap()
@@ -739,7 +780,10 @@ async fn heterogeneous_mixed_version_explore_over_grpc() {
         "mixed.v1_max",
         "mixed.v2_max",
     ] {
-        assert!(probes.contains(&expected), "missing {expected} in {probes:?}");
+        assert!(
+            probes.contains(&expected),
+            "missing {expected} in {probes:?}"
+        );
     }
     assert!(report["features"].as_u64().unwrap_or(0) > 0, "{report}");
     client.close().await.unwrap();
@@ -793,9 +837,15 @@ async fn export_replay_minimize_branch_meta_and_inspect_keep_alive() {
         }))
         .await
         .unwrap();
-    assert_eq!(exp["reproducer_path"], repro_path.to_string_lossy().as_ref());
+    assert_eq!(
+        exp["reproducer_path"],
+        repro_path.to_string_lossy().as_ref()
+    );
     assert!(repro_path.is_file());
-    let rec_id = exp["recorded_run_id"].as_str().expect("recorded_run_id").to_owned();
+    let rec_id = exp["recorded_run_id"]
+        .as_str()
+        .expect("recorded_run_id")
+        .to_owned();
 
     let show_out = run_cmd(
         Command::new(&bin)
@@ -815,7 +865,10 @@ async fn export_replay_minimize_branch_meta_and_inspect_keep_alive() {
     let original_store = stores[0].canonicalize().unwrap();
     let original_store_str = original_store.to_string_lossy().into_owned();
     assert_eq!(
-        client.show_cluster(Some(&original_store_str)).await.unwrap()["id"],
+        client
+            .show_cluster(Some(&original_store_str))
+            .await
+            .unwrap()["id"],
         rec_id
     );
 
@@ -903,7 +956,10 @@ async fn event_feed_ordering_deadline_restore_and_abandoned_monitor() {
         client.wait_exit(Some("driver"), None).await.unwrap();
         let result = client.finish(None).await.unwrap();
         assert_eq!(result["verdict"], "passed", "{result}");
-        let rep = client.replay(result["id"].as_str(), Some("every")).await.unwrap();
+        let rep = client
+            .replay(result["id"].as_str(), Some("every"))
+            .await
+            .unwrap();
         ensure_replay_ok(&rep, "event-feed-race replay");
         client.close().await.unwrap();
     }
@@ -970,7 +1026,9 @@ async fn event_feed_ordering_deadline_restore_and_abandoned_monitor() {
         assert_eq!(result["verdict"], expected_verdict, "{result}");
         if mode == "abandon" {
             assert!(
-                result.to_string().contains("without finalizing registered properties"),
+                result
+                    .to_string()
+                    .contains("without finalizing registered properties"),
                 "{result}"
             );
         }
@@ -1047,9 +1105,115 @@ async fn recovery_checked_readback_and_warm_cache() {
             explore_params["warm_cache"] = json!(true);
             explore_params["sample_ms"] = json!(100);
             let report = client.explore(explore_params).await.unwrap();
-            assert_eq!(report["warm_cache_hit"].as_bool().unwrap_or(false), cached, "{report}");
+            assert_eq!(
+                report["warm_cache_hit"].as_bool().unwrap_or(false),
+                cached,
+                "{report}"
+            );
             assert_eq!(report[verdict], 1, "{report}");
         }
         client.close().await.unwrap();
     }
+}
+
+#[tokio::test]
+async fn fork_callbacks_run_and_replay_over_grpc() {
+    let Some(_guest) = require_kvm_and_guest() else {
+        return;
+    };
+    let Some(cc) = find_c_compiler(false) else {
+        eprintln!("skipped: requires C compiler");
+        return;
+    };
+
+    let tmp = TempDir::new("fork-callbacks-e2e");
+    let root = tmp.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let guest_bin = root.join("fork_callbacks_guest");
+    run_cmd(
+        Command::new(&cc)
+            .args(["-static", "-O2", "-o"])
+            .arg(&guest_bin)
+            .arg(fixtures_dir().join("fork_callbacks_guest.c")),
+    );
+
+    let mut ids: Vec<String> = Vec::new();
+    let mut traces: Vec<String> = Vec::new();
+
+    for (entry_name, workers) in [("first.rs", 1u32), ("second.rs", 2u32), ("first.rs", 2u32)] {
+        let entry = tmp.path().join(entry_name);
+        fs::write(&entry, "").unwrap();
+
+        let mut client = GrpcClient::start_in(tmp.path(), &[]).await.unwrap();
+        let start_params = json!({
+            "name": "callbacks",
+            "entry_point": entry_name,
+            "stop_when": "all",
+            "epoch": 1_700_000_000,
+            "nodes": [
+                {
+                    "name": "peer",
+                    "role": "driver",
+                    "command": ["/falsim/tools/bin/sleep", "1"],
+                },
+                {
+                    "name": "svc",
+                    "role": "service",
+                    "root": root,
+                    "mem_mib": 256,
+                    "command": ["/fork_callbacks_guest"],
+                }
+            ]
+        });
+        let run = client
+            .run_fork_tree(proto::RunForkTreeRequest {
+                start_params_json: Some(start_params.to_string()),
+                cache_key: None,
+                branches_override_json: None,
+                max_workers: Some(workers),
+                max_depth: None,
+                timeout_ms: None,
+                wall_timeout_ms: None,
+                keyframes: Some(true),
+                echo: Some(false),
+            })
+            .await
+            .unwrap();
+        assert_eq!(run["verdict"], "passed", "{run}");
+        assert_eq!(run["reports"], json!([[[2, 2], [0, 2]]]), "{run}");
+        let root_id = run["root_cluster_id"]
+            .as_str()
+            .expect("root_cluster_id")
+            .to_owned();
+        let shown = client.show_cluster(Some(&root_id)).await.unwrap();
+        let trace_hash = shown["trace_hash"].as_str().expect("trace_hash").to_owned();
+        ids.push(root_id);
+        traces.push(trace_hash);
+        client.close().await.unwrap();
+    }
+
+    assert_ne!(
+        ids[0], ids[1],
+        "distinct entry_point must produce distinct cluster IDs"
+    );
+    assert_eq!(
+        ids[0], ids[2],
+        "same entry_point with 1 vs 2 workers must match"
+    );
+    assert!(!traces[0].is_empty());
+    let unique_traces: std::collections::BTreeSet<&str> =
+        traces.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique_traces.len(),
+        1,
+        "expected identical trace hashes: {traces:?}"
+    );
+
+    let mut reader = GrpcClient::start_in(tmp.path(), &[]).await.unwrap();
+    let unique_ids: std::collections::BTreeSet<&str> = ids.iter().map(String::as_str).collect();
+    for recording in unique_ids {
+        let rep = reader.replay(Some(recording), Some("every")).await.unwrap();
+        ensure_replay_ok(&rep, &format!("fork callbacks replay {recording}"));
+    }
+    reader.close().await.unwrap();
 }

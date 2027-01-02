@@ -1,5 +1,5 @@
-import type { ClusterManifest } from "./types";
-import { formatNs } from "./utils";
+import type { ClusterManifest } from "./types.ts";
+import { formatNs } from "./utils.ts";
 
 export interface SessionJournalEntry {
   id: string;
@@ -15,12 +15,27 @@ export function exportJournalAsTypeScriptSdk(
   entries: SessionJournalEntry[],
   specPath?: string,
 ): string {
-  const lines: string[] = [
-    'import { Cluster } from "falsim";',
-    "",
-    `await using c = new Cluster({ specPath: ${JSON.stringify(specPath || "<spec.json>")} });`,
-    "await c.start();",
-  ];
+  const target = specPath?.trim() || "<spec.json>";
+  const isCompose = /\.(?:ya?ml)$/i.test(target);
+  const lines: string[] = isCompose
+    ? [
+        'import { Cluster } from "falsim";',
+        "",
+        "await using c = new Cluster();",
+        `await c.loadCompose(${JSON.stringify(target)});`,
+        "await c.start();",
+      ]
+    : [
+        'import fs from "node:fs";',
+        'import path from "node:path";',
+        'import { Cluster, type ClusterSpecFile } from "falsim";',
+        "",
+        `const specPath = ${JSON.stringify(target)};`,
+        'const spec = JSON.parse(fs.readFileSync(specPath, "utf8")) as ClusterSpecFile;',
+        "await using c = new Cluster();",
+        "c.applySpec(spec, { baseDir: path.dirname(path.resolve(specPath)) });",
+        "await c.start();",
+      ];
   const calls = entries.map((e) => e.sdkLine).filter(Boolean) as string[];
   if (calls.length === 0) {
     lines.push("await c.advance({ ms: 500 });");

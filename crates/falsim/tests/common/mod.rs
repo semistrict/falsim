@@ -32,10 +32,8 @@ pub struct TempDir(pub PathBuf);
 impl TempDir {
     pub fn new(tag: &str) -> Self {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "falsim-e2e-{tag}-{}-{seq}",
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("falsim-e2e-{tag}-{}-{seq}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
@@ -145,7 +143,9 @@ pub fn require_kvm_and_guest() -> Option<GuestEnv> {
 
 pub fn run_cmd(cmd: &mut Command) -> Output {
     let desc = format!("{cmd:?}");
-    let out = cmd.output().unwrap_or_else(|e| panic!("failed to run {desc}: {e}"));
+    let out = cmd
+        .output()
+        .unwrap_or_else(|e| panic!("failed to run {desc}: {e}"));
     if !out.status.success() {
         panic!(
             "command failed ({}): {desc}\nSTDOUT:\n{}\nSTDERR:\n{}",
@@ -269,7 +269,10 @@ impl GrpcClient {
         .await
     }
 
-    pub async fn start_from_snapshot(&mut self, req: proto::StartFromSnapshotRequest) -> Result<Value> {
+    pub async fn start_from_snapshot(
+        &mut self,
+        req: proto::StartFromSnapshotRequest,
+    ) -> Result<Value> {
         self.json_unary("/falsim.cluster.v1.ClusterService/StartFromSnapshot", req)
             .await
     }
@@ -329,11 +332,7 @@ impl GrpcClient {
         .await
     }
 
-    pub async fn replay(
-        &mut self,
-        cluster: Option<&str>,
-        machine: Option<&str>,
-    ) -> Result<Value> {
+    pub async fn replay(&mut self, cluster: Option<&str>, machine: Option<&str>) -> Result<Value> {
         self.json_unary(
             "/falsim.cluster.v1.ClusterService/Replay",
             proto::ReplayRequest {
@@ -435,12 +434,19 @@ impl GrpcClient {
         .await
     }
 
-    pub async fn set_disk_faults(&mut self, req: proto::SetDiskFaultsRequest) -> Result<proto::ClusterTimeResponse> {
+    pub async fn set_disk_faults(
+        &mut self,
+        req: proto::SetDiskFaultsRequest,
+    ) -> Result<proto::ClusterTimeResponse> {
         self.unary("/falsim.cluster.v1.ClusterService/SetDiskFaults", req)
             .await
     }
 
-    pub async fn stall_disk(&mut self, node: &str, duration_ms: u64) -> Result<proto::UntilResponse> {
+    pub async fn stall_disk(
+        &mut self,
+        node: &str,
+        duration_ms: u64,
+    ) -> Result<proto::UntilResponse> {
         self.unary(
             "/falsim.cluster.v1.ClusterService/StallDisk",
             proto::StallDiskRequest {
@@ -528,7 +534,10 @@ impl GrpcClient {
         .await
     }
 
-    pub async fn remove_clusters(&mut self, clusters: Vec<String>) -> Result<proto::RemoveClustersResponse> {
+    pub async fn remove_clusters(
+        &mut self,
+        clusters: Vec<String>,
+    ) -> Result<proto::RemoveClustersResponse> {
         self.unary(
             "/falsim.cluster.v1.ClusterService/RemoveClusters",
             proto::RemoveClustersRequest { clusters },
@@ -551,11 +560,7 @@ impl GrpcClient {
         .await
     }
 
-    pub async fn replay_reproducer(
-        &mut self,
-        path: &Path,
-        record: bool,
-    ) -> Result<Value> {
+    pub async fn replay_reproducer(&mut self, path: &Path, record: bool) -> Result<Value> {
         self.json_unary(
             "/falsim.cluster.v1.ClusterService/ReplayReproducer",
             proto::ReplayReproducerRequest {
@@ -718,10 +723,7 @@ pub fn check_f64_near(actual: f64, expected: f64, label: &str) {
 }
 
 pub fn signal_entries(resp: &Value) -> &[Value] {
-    resp["signals"]
-        .as_array()
-        .map(Vec::as_slice)
-        .unwrap_or(&[])
+    resp["signals"].as_array().map(Vec::as_slice).unwrap_or(&[])
 }
 
 pub fn require_linux_c_and_erofs() -> Option<(PathBuf, PathBuf)> {
