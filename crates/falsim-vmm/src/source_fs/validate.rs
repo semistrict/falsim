@@ -82,6 +82,29 @@ impl SourceConfig {
         }
         Ok(())
     }
+
+    /// Verifies each recorded source layer in `keys` and marks the full
+    /// ancestor chain for garbage collection.
+    pub fn visit_layers(
+        database: &Path,
+        keys: &[Hash],
+        mut mark: impl FnMut(Hash),
+    ) -> Result<()> {
+        let mut unique = BTreeSet::new();
+        unique.extend(keys.iter().copied());
+        for key in unique {
+            let layer = Layer::child(database, key, true)?;
+            layer.verify()?;
+            for schema in &layer.schemas[1..] {
+                mark(layer.sql.query_row(
+                    &format!("SELECT root FROM {schema}.source_branches WHERE branch_id=1"),
+                    [],
+                    |r| r.get(0),
+                )?);
+            }
+        }
+        Ok(())
+    }
 }
 
 fn validate(db: &Layer, read_only: &[bool], input: bool) -> Result<()> {

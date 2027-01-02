@@ -3953,7 +3953,7 @@ pub use verification::{FailureVerification, ShardVerification};
 mod warm_cache;
 pub(crate) use warm_cache::{has_warm_roots, scan_warm_roots};
 
-const WARM_ROOT_CACHE_VERSION: u32 = 1;
+const WARM_ROOT_CACHE_VERSION: u32 = 2;
 static WARM_ROOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3969,6 +3969,10 @@ struct WarmRootMeta {
     failed_assertions: Vec<Vec<falsim_trace::verdict::FailedAssertion>>,
     lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
     node_slice_ns: Vec<u64>,
+    #[serde(default)]
+    node_source_roots: Vec<Option<falsim_store::Hash>>,
+    #[serde(default)]
+    node_source_inputs: Vec<Option<falsim_store::Hash>>,
     #[serde(default)]
     guidance: Vec<GuidanceBranchObs>,
     #[serde(default)]
@@ -4128,8 +4132,8 @@ fn seal_input_file(
                     format!("writing sealed input {}", tmp_path.display())
                 })?;
             }
-            out.sync_all()
-                .with_context(|| format!("syncing sealed input {}", tmp_path.display()))?;
+            out.flush()
+                .with_context(|| format!("flushing sealed input {}", tmp_path.display()))?;
             if *verify.finalize().as_bytes() != hash {
                 bail!(
                     "input file {} changed while sealing for warm-root cache",
@@ -4412,14 +4416,21 @@ fn warm_root_cache_key_with_signal(
 }
 
 /// Publish the observer state and keyframe atomically after flushing all
-/// referenced pages to the shared store.
+/// referenced pages and VirtioFS observed input layers to the shared store.
 fn save_warm_root(
     cluster: &mut Cluster,
     root_observer: &InMemoryJudgeObserver,
     always_sample: bool,
+    node_source_roots: &[Option<falsim_store::Hash>],
     dir: &Path,
     cache_key: &str,
 ) -> Result<()> {
+    cluster
+        .commit_source_inputs()
+        .context("committing warm-root VirtioFS inputs")?;
+    let node_source_inputs = cluster
+        .source_inputs()
+        .context("reading warm-root VirtioFS inputs")?;
     let mut store = falsim_store::Store::open(&cluster_chunks_dir(dir))
         .context("opening warm-root page store")?;
     let node_parents = vec![None; root_observer.statuses.len()];
@@ -4440,6 +4451,8 @@ fn save_warm_root(
         failed_assertions: root_observer.failed_assertions.clone(),
         lifecycle_resets: root_observer.lifecycle_resets.clone(),
         node_slice_ns: root_observer.node_slice_ns().to_vec(),
+        node_source_roots: node_source_roots.to_vec(),
+        node_source_inputs,
         guidance: root_observer.guidance.values().cloned().collect(),
         properties: root_observer.properties.clone(),
         edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
@@ -4562,7 +4575,7 @@ impl falsim_vmm::snapshot::Pages for TrackingReadPages<'_> {
 /// distinguishing cache integrity failures from host/hypervisor runtime errors
 /// (#3023, #3035, #3037).
 fn load_warm_root(
-    config: ClusterConfig,
+    mut config: ClusterConfig,
     entry_dir: &Path,
     expected_key: &str,
     edge_buckets: EdgeBuckets,
@@ -4581,6 +4594,48 @@ fn load_warm_root(
     let (meta, mut kf) =
         warm_cache::decode(expected_key, &observer, &keyframe, Some(node_meta.len()))
             .map_err(WarmRootLoadError::Corrupt)?;
+    // Verify and rebind VirtioFS source inputs before restoring so host edits
+    // trigger a clean cache miss and each worker starts on its own branch.
+    for (node_cfg, (saved_root, saved_inputs)) in config.nodes.iter_mut().zip(
+        meta.node_source_roots
+            .iter()
+            .zip(meta.node_source_inputs.iter()),
+    ) {
+        match (
+            node_cfg.config.sources.as_mut(),
+            saved_root,
+            saved_inputs,
+        ) {
+            (None, None, None) => {}
+            (Some(sources), Some(s_root), Some(s_inputs)) => {
+                if sources.root != *s_root {
+                    return Err(WarmRootLoadError::Corrupt(anyhow!(
+                        "warm-root VirtioFS boot root mismatch"
+                    )));
+                }
+                match sources.matches_snapshot(*s_root, *s_inputs) {
+                    Ok(true) => {
+                        let mut rebound = sources.clone().with_inputs(*s_inputs);
+                        rebound
+                            .start_branch()
+                            .map_err(WarmRootLoadError::Runtime)?;
+                        *sources = rebound;
+                    }
+                    Ok(false) => {
+                        return Err(WarmRootLoadError::Corrupt(anyhow!(
+                            "warm-root VirtioFS host inputs changed"
+                        )));
+                    }
+                    Err(e) => return Err(classify_cache_io_err(e)),
+                }
+            }
+            _ => {
+                return Err(WarmRootLoadError::Corrupt(anyhow!(
+                    "warm-root VirtioFS source metadata mismatch"
+                )));
+            }
+        }
+    }
     // Rebind cached disk snapshots from the publisher's original path to the
     // caller's current verified base disk path after confirming matching BLAKE3
     // digests (#3035).
@@ -4734,6 +4789,11 @@ impl WarmCluster {
                 .map_err(WarmRootLoadError::into_anyhow);
         }
         crate::cluster_session::branch_sources(&mut config)?;
+        let node_source_roots: Vec<Option<falsim_store::Hash>> = config
+            .nodes
+            .iter()
+            .map(|n| n.config.sources.as_ref().map(|s| s.root))
+            .collect();
         let stop_when = config.stop_when;
         let node_meta: Vec<(String, NodeRole)> = config
             .nodes
@@ -4797,7 +4857,14 @@ impl WarmCluster {
         if let Some((parent, key)) = save_warm_root_target {
             // Best-effort cache publication using the exact immutable inputs
             // sealed by the coordinator before worker spawn (#3022).
-            let _ = save_warm_root(&mut cluster, &root_observer, always_sample, parent, key);
+            let _ = save_warm_root(
+                &mut cluster,
+                &root_observer,
+                always_sample,
+                &node_source_roots,
+                parent,
+                key,
+            );
         }
         let root = cluster.checkpoint()?;
         let root_ns = cluster.cluster_ns();
@@ -10379,17 +10446,26 @@ impl ExplorePool {
             .iter()
             .any(|n| n.config.cpu == CpuModel::Host)
             || falsim_vmm::host_cpu_fingerprint().is_ok();
-        // The warm-root cache stores VM state without VirtioFS observed input
-        // roots; when any node mounts host sources, warm each worker from its
-        // own branch so every worker has the input inodes its guest observed.
+        // Source mounts store observed input layers in their entry database;
+        // reuse the persistent warm-root cache only when every node's source
+        // database matches that entry directory so GC keeps them live.
         let has_sources = base_config
             .nodes
             .iter()
             .any(|n| n.config.sources.is_some());
+        let sources_match_cache = !has_sources
+            || warm_cache_dir.as_ref().is_some_and(|dir| {
+                let expected_db = cluster_db_path(dir);
+                base_config
+                    .nodes
+                    .iter()
+                    .filter_map(|n| n.config.sources.as_ref())
+                    .all(|s| s.database() == expected_db)
+            });
         let cache_plan = if (root_until_ns > 0 || warm_until_signal.is_some())
             && can_key_host_cpu
-            && !has_sources
-            && (warm_cache_dir.is_some() || count > 1)
+            && sources_match_cache
+            && (warm_cache_dir.is_some() || (!has_sources && count > 1))
         {
             let scratch_parent = base_config
                 .nodes
@@ -11450,6 +11526,8 @@ pub struct MinimizedReproducer {
     pub warm_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub warm_until_signal: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_cache_entry: Option<String>,
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub quiesce_ms: u64,
     #[serde(default, skip_serializing_if = "is_zero_u32")]
@@ -11756,8 +11834,9 @@ fn prepare_verified_reproducer_template(
     guest: &Guest,
     repro: &MinimizedReproducer,
     effective_timeout: Option<Duration>,
-) -> Result<(PreparedClusterTemplate, ClusterConfig, u64, Option<u64>)> {
+) -> Result<(PreparedClusterTemplate, ClusterConfig, u64, Option<u64>, bool)> {
     repro.validate()?;
+    let mut used_frozen_override = false;
     let mut run_opts = ClusterRunOptions {
         seed: repro.seed,
         schedule: 0,
@@ -11781,6 +11860,15 @@ fn prepare_verified_reproducer_template(
     // If an original source root directory, disk_image, or mounted regular file
     // was rebuilt or removed after export, fall back to its frozen copy and
     // verify its exact BLAKE3 hash before starting (#1570).
+    let mut hashed_files: HashMap<PathBuf, Option<String>> = HashMap::new();
+    let mut hash_cached = |path: &Path| -> Result<Option<String>> {
+        if let Some(existing) = hashed_files.get(path) {
+            return Ok(existing.clone());
+        }
+        let h = hash_regular_file_blake3(path)?;
+        hashed_files.insert(path.to_path_buf(), h.clone());
+        Ok(h)
+    };
     for (node_spec, expected) in spec_to_prepare.nodes.iter_mut().zip(&repro.node_inputs) {
         for exp_mount in &expected.source_mounts {
             let Some(mount_spec) = node_spec
@@ -11799,7 +11887,7 @@ fn prepare_verified_reproducer_template(
             } else {
                 spec_dir.join(&mount_spec.source)
             };
-            let orig_hash = hash_regular_file_blake3(&orig_path)?;
+            let orig_hash = hash_cached(&orig_path)?;
             let logical = PathBuf::from(&exp_mount.canonical_source);
             if orig_hash.as_deref() == Some(exp_mount.blake3_hash.as_str()) {
                 run_opts.source_mount_overrides.insert(
@@ -11812,8 +11900,9 @@ fn prepare_verified_reproducer_template(
                 );
             } else {
                 let pinned_path = PathBuf::from(&exp_mount.pinned_path);
-                let pinned_hash = hash_regular_file_blake3(&pinned_path)?;
+                let pinned_hash = hash_cached(&pinned_path)?;
                 if pinned_hash.as_deref() == Some(exp_mount.blake3_hash.as_str()) {
+                    used_frozen_override = true;
                     run_opts.source_mount_overrides.insert(
                         (node_spec.name.clone(), exp_mount.target.clone()),
                         crate::cluster::SourceMountOverride {
@@ -11942,7 +12031,101 @@ fn prepare_verified_reproducer_template(
         let q = apply_quiesce_faults(&mut base_cfg, root_until_ns, repro.quiesce_ms)?;
         (root_until_ns, q)
     };
-    Ok((template, base_cfg, boot_until_ns, quiesce_at_ns))
+    Ok((
+        template,
+        base_cfg,
+        boot_until_ns,
+        quiesce_at_ns,
+        used_frozen_override,
+    ))
+}
+
+fn resolve_repro_home(home: &Home, repro: &MinimizedReproducer) -> Home {
+    if let Some(entry) = repro.warm_cache_entry.as_deref()
+        && !entry.is_empty()
+        && !entry.contains('/')
+        && !entry.contains('\\')
+        && entry != "."
+        && entry != ".."
+    {
+        let cand = home.clusters().join(entry);
+        if let Ok(scoped) = home.for_recording(&cand)
+            && scoped.entry_dir().is_some()
+        {
+            return scoped;
+        }
+    }
+    home.clone()
+}
+
+fn boot_or_load_repro_warm(
+    home: &Home,
+    template: &PreparedClusterTemplate,
+    base_cfg: ClusterConfig,
+    boot_until_ns: u64,
+    repro: &MinimizedReproducer,
+    used_frozen_override: bool,
+) -> Result<(WarmCluster, u64, Option<EphemeralWarmDir>)> {
+    let can_key_host_cpu = !base_cfg
+        .nodes
+        .iter()
+        .any(|n| n.config.cpu == CpuModel::Host)
+        || falsim_vmm::host_cpu_fingerprint().is_ok();
+    if !used_frozen_override
+        && can_key_host_cpu
+        && (boot_until_ns > 0 || repro.warm_until_signal.is_some())
+        && let Ok(warm_dir) = warm_cache::prepare(home, template)
+    {
+        let expected_db = cluster_db_path(&warm_dir);
+        let sources_match = base_cfg
+            .nodes
+            .iter()
+            .filter_map(|n| n.config.sources.as_ref())
+            .all(|s| s.database() == expected_db);
+        if sources_match {
+            let scratch_parent = base_cfg
+                .nodes
+                .iter()
+                .find_map(|n| n.config.disk_dir.clone())
+                .unwrap_or_else(std::env::temp_dir);
+            if let Ok(scratch_path) = create_private_unique_dir(&scratch_parent, "falsim-warm-root")
+            {
+                let scratch = EphemeralWarmDir(scratch_path);
+                if let Ok((sealed_cfg, key)) = seal_config_and_cache_key(
+                    &scratch.0,
+                    &base_cfg,
+                    boot_until_ns,
+                    repro.warm_until_signal.as_deref(),
+                ) && let Ok(gate) = std::fs::File::open(&warm_dir)
+                    && gate.lock_shared().is_ok()
+                    && warm_cache::generation(&warm_dir, &key)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    && let Ok((warm, step)) = load_warm_root(
+                        sealed_cfg,
+                        &warm_dir,
+                        &key,
+                        EdgeBuckets::default(),
+                        Vec::new(),
+                    )
+                {
+                    return Ok((warm, step, Some(scratch)));
+                }
+            }
+        }
+    }
+    let (warm, step) = WarmCluster::boot(
+        base_cfg,
+        boot_until_ns,
+        repro.warm_until_signal.as_deref(),
+        EdgeBuckets::default(),
+        Vec::new(),
+        None,
+        None,
+        Vec::new(),
+    )?;
+    Ok((warm, step, None))
 }
 
 fn repro_expected_outcome(repro: &MinimizedReproducer) -> BranchOutcome {
@@ -11985,17 +12168,16 @@ pub fn replay_minimized_reproducer(
 ) -> Result<BranchOutcome> {
     let effective_timeout =
         wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
-    let (_template, base_cfg, boot_until_ns, quiesce_at_ns) =
-        prepare_verified_reproducer_template(home, guest, repro, effective_timeout)?;
-    let (mut warm, _root_step) = WarmCluster::boot(
+    let effective_home = resolve_repro_home(home, repro);
+    let (template, base_cfg, boot_until_ns, quiesce_at_ns, used_frozen_override) =
+        prepare_verified_reproducer_template(&effective_home, guest, repro, effective_timeout)?;
+    let (mut warm, _root_step, _ephemeral_dir) = boot_or_load_repro_warm(
+        &effective_home,
+        &template,
         base_cfg,
         boot_until_ns,
-        repro.warm_until_signal.as_deref(),
-        EdgeBuckets::default(),
-        Vec::new(),
-        None,
-        None,
-        Vec::new(),
+        repro,
+        used_frozen_override,
     )?;
     if let Some(q) = quiesce_at_ns
         && warm.root_ns >= q
@@ -12046,17 +12228,16 @@ pub fn replay_minimized_reproducer_with_record(
 ) -> Result<ReplayReproducerReport> {
     let effective_timeout =
         wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
-    let (template, base_cfg, boot_until_ns, quiesce_at_ns) =
-        prepare_verified_reproducer_template(home, guest, repro, effective_timeout)?;
-    let (mut warm, _root_step) = WarmCluster::boot(
+    let effective_home = resolve_repro_home(home, repro);
+    let (template, base_cfg, boot_until_ns, quiesce_at_ns, used_frozen_override) =
+        prepare_verified_reproducer_template(&effective_home, guest, repro, effective_timeout)?;
+    let (mut warm, _root_step, _ephemeral_dir) = boot_or_load_repro_warm(
+        &effective_home,
+        &template,
         base_cfg,
         boot_until_ns,
-        repro.warm_until_signal.as_deref(),
-        EdgeBuckets::default(),
-        Vec::new(),
-        None,
-        None,
-        Vec::new(),
+        repro,
+        used_frozen_override,
     )?;
     let actual_root_ns = warm.root_ns;
     if let Some(q) = quiesce_at_ns
@@ -12193,11 +12374,12 @@ pub fn minimize_reproducer_artifact_with_progress(
     let min_started = Instant::now();
     let effective_timeout =
         wall_timeout.or_else(|| repro.wall_timeout_ms.map(Duration::from_millis));
-    let (template, base_cfg, boot_until_ns, quiesce_at_ns) =
-        prepare_verified_reproducer_template(home, guest, repro, effective_timeout)?;
+    let effective_home = resolve_repro_home(home, repro);
+    let (template, base_cfg, boot_until_ns, quiesce_at_ns, used_frozen_override) =
+        prepare_verified_reproducer_template(&effective_home, guest, repro, effective_timeout)?;
 
     let workers = jobs.max(1);
-    let _in_use = home.in_use()?;
+    let _in_use = effective_home.in_use()?;
     let mut pool = ExplorePool::spawn_with_signal_and_options(
         &base_cfg,
         boot_until_ns,
@@ -12205,8 +12387,8 @@ pub fn minimize_reproducer_artifact_with_progress(
         workers,
         EdgeBuckets::default(),
         Vec::new(),
-        (boot_until_ns > 0 || repro.warm_until_signal.is_some())
-            .then(|| warm_cache::prepare(home, &template))
+        (!used_frozen_override && (boot_until_ns > 0 || repro.warm_until_signal.is_some()))
+            .then(|| warm_cache::prepare(&effective_home, &template))
             .transpose()?,
     )?;
     let actual_root_ns = pool.root_ns();
@@ -14495,12 +14677,22 @@ fn record_failing_lineage(
     {
         base_prep.manifest.network_json = serde_json::to_value(&base_prep.cluster_config.network)?;
     }
-    let mut session = crate::cluster_session::ClusterSession::start_prepared(
-        home.clone(),
-        base_prep,
-        Keyframes::Take,
-        false,
-    )?;
+    let mut session = if has_warm_prefix {
+        crate::cluster_session::ClusterSession::start_prepared_with_dirty_log(
+            home.clone(),
+            base_prep,
+            Keyframes::Skip,
+            false,
+            DirtyLog::Off,
+        )?
+    } else {
+        crate::cluster_session::ClusterSession::start_prepared(
+            home.clone(),
+            base_prep,
+            Keyframes::Take,
+            false,
+        )?
+    };
     session.set_explore_compat(true);
     let mut stopped = false;
     if let Some(sig) = warm_until_signal {
@@ -14520,6 +14712,9 @@ fn record_failing_lineage(
             }
             stopped = true;
         }
+    }
+    if has_warm_prefix {
+        session.enable_dirty_log_and_keyframes()?;
     }
     let started = Instant::now();
     let deadline = wall_timeout.map(|d| started + d);
@@ -14691,10 +14886,7 @@ pub fn explore_cluster_spec(
     let edge_node_mask = opts.sancov_filter.resolve_node_mask(&base_cfg.nodes)?;
     let workers = opts.jobs.max(1).min(effective_max_branches.max(1));
     let _in_use = home.in_use()?;
-    // The exploration cache stores VM state but has no observed input roots.
-    // Keep in-memory checkpoints and warm each worker from its own checkout.
-    let has_sources = base_cfg.nodes.iter().any(|node| node.config.sources.is_some());
-    let warm_cache_dir = (opts.warm_cache && has_warm_prefix && !has_sources)
+    let warm_cache_dir = (opts.warm_cache && has_warm_prefix)
         .then(|| warm_cache::prepare(home, &template))
         .transpose()?;
     let mut pool = ExplorePool::spawn_with_signal_and_options(
@@ -15022,6 +15214,11 @@ pub fn explore_cluster_spec(
         None
     };
 
+    let warm_cache_entry = home
+        .entry_dir()
+        .and_then(|d| d.file_name())
+        .and_then(|n| n.to_str())
+        .map(str::to_owned);
     if let (Some(out_path), Some(min_fail), Some(node_inputs)) = (
         opts.minimize_out.as_ref(),
         minimized_failure.as_mut(),
@@ -15039,6 +15236,7 @@ pub fn explore_cluster_spec(
             spec_source: spec_source.to_string(),
             warm_ms: effective_warm_ms,
             warm_until_signal: opts.warm_until_signal.clone(),
+            warm_cache_entry: warm_cache_entry.clone(),
             quiesce_ms: opts.quiesce_ms,
             edge_pause_ppm: opts.edge_pause_ppm,
             edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
@@ -15086,6 +15284,7 @@ pub fn explore_cluster_spec(
                 spec_source: spec_source.to_string(),
                 warm_ms: effective_warm_ms,
                 warm_until_signal: opts.warm_until_signal.clone(),
+                warm_cache_entry,
                 quiesce_ms: opts.quiesce_ms,
                 edge_pause_ppm: opts.edge_pause_ppm,
                 edge_pause_adaptive: opts.edge_pause_mode.is_adaptive(),
@@ -19183,6 +19382,7 @@ mod tests {
             spec_source: "demo.toml".into(),
             warm_ms: 50,
             warm_until_signal: None,
+            warm_cache_entry: None,
             quiesce_ms: 0,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
@@ -19802,6 +20002,8 @@ mod tests {
             failed_assertions: vec![Vec::new()],
             lifecycle_resets: Vec::new(),
             node_slice_ns: vec![0],
+            node_source_roots: vec![None],
+            node_source_inputs: vec![None],
             guidance: Vec::new(),
             properties: BTreeMap::new(),
             edge_pauses: 0,
@@ -19836,7 +20038,7 @@ mod tests {
         // An absent row is a miss. The empty table contributes no GC roots.
         expect_corrupt("reading warm-root keyframe");
         assert!(!has_warm_roots(&bad).unwrap());
-        assert!(scan_warm_roots(&bad).unwrap().0.is_empty());
+        assert!(scan_warm_roots(&bad).unwrap().hashes.is_empty());
 
         let reject = |expected: &str| {
             expect_corrupt(expected);
@@ -19867,6 +20069,17 @@ mod tests {
         wrong_nodes.statuses = vec![None, None];
         reset_entry(&wrong_nodes, bad_kf_bytes);
         reject("warm-root metadata node count mismatch");
+
+        let mut wrong_src_len = good_meta.clone();
+        wrong_src_len.node_source_roots = vec![];
+        reset_entry(&wrong_src_len, bad_kf_bytes);
+        reject("warm-root metadata node count mismatch");
+
+        let mut unpaired_src = good_meta.clone();
+        unpaired_src.node_source_roots = vec![Some([7u8; 32])];
+        unpaired_src.node_source_inputs = vec![None];
+        reset_entry(&unpaired_src, bad_kf_bytes);
+        reject("warm-root VirtioFS source metadata mismatch");
 
         reset_entry(&good_meta, b"other-kf-bytes");
         reject("warm-root keyframe digest mismatch");
@@ -21013,6 +21226,7 @@ mod tests {
             spec_source: "legacy.json".into(),
             warm_ms: 10,
             warm_until_signal: None,
+            warm_cache_entry: None,
             quiesce_ms: 0,
             edge_pause_ppm: 50_000,
             edge_pause_adaptive: false,

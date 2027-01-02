@@ -1676,6 +1676,10 @@ impl SourceConfig {
         Ok(())
     }
 
+    pub fn database(&self) -> &Path {
+        &self.database
+    }
+
     pub fn inputs(&self) -> Result<Hash> {
         self.flush_inputs()?;
         match self.branch {
@@ -4006,6 +4010,62 @@ mod tests {
 
         drop((source, recorded));
         Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn visit_layers_marks_warm_root_chains_and_rejects_corrupt_layers() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-visit-layers-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mount_dir = dir.join("runtime");
+        fs::create_dir_all(&mount_dir)?;
+        let cfg_file = mount_dir.join("hello.txt");
+        fs::write(&cfg_file, b"warm-data")?;
+
+        let db = init_source_db(&dir)?;
+        let source = SourceConfig::prepare(db.clone(), &[(mount_dir.clone(), true)], 0, 0)?;
+        let boot_root = source.root;
+        let mut root = boot_root;
+        let child_id = lookup(&source, &mut root, 3, "hello.txt")?;
+        let mut req = vec![0u8; 80];
+        req[4] = 15; // FUSE_READ
+        req[16..24].copy_from_slice(&child_id.to_le_bytes());
+        req[56..60].copy_from_slice(&9u32.to_le_bytes());
+        let resp = source.request(&mut root, &req, Timestamp::default())?.unwrap();
+        assert_eq!(&resp[16..], b"warm-data");
+        let sealed_inputs = source.inputs()?;
+        assert_ne!(sealed_inputs, boot_root);
+        drop(source);
+
+        // `visit_layers` starting from the sealed inputs layer must mark BOTH
+        // `sealed_inputs` and its ancestor `boot_root` so GC retains them.
+        let mut live = falsim_store::PageSet::default();
+        SourceConfig::visit_layers(&db, &[sealed_inputs], |h| {
+            live.insert(h);
+        })?;
+        assert!(live.contains(&sealed_inputs));
+        assert!(live.contains(&boot_root));
+        Objects::sweep(&db, &live)?;
+
+        // After GC, the retained layers still verify and open cleanly.
+        let mut live_after = falsim_store::PageSet::default();
+        SourceConfig::visit_layers(&db, &[sealed_inputs], |h| {
+            live_after.insert(h);
+        })?;
+        assert_eq!(live, live_after);
+
+        // Corrupting the sealed layer on disk must make `visit_layers` fail
+        // closed (matching GC fail-closed discipline).
+        let layer_file = falsim_store::source::layer_path(&db, &sealed_inputs);
+        let mut bytes = fs::read(&layer_file)?;
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xff;
+        fs::write(&layer_file, bytes)?;
+        assert!(SourceConfig::visit_layers(&db, &[sealed_inputs], |_| {}).is_err());
+
         fs::remove_dir_all(dir)?;
         Ok(())
     }

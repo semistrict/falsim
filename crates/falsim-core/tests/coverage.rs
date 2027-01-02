@@ -1475,6 +1475,7 @@ fn minimized_reproducer_replays_from_exported_artifact_with_overrides() {
         spec_source,
         warm_ms: 10,
         warm_until_signal: None,
+        warm_cache_entry: None,
         quiesce_ms: 0,
         edge_pause_ppm: 0,
         edge_pause_adaptive: false,

@@ -2126,16 +2126,43 @@ impl ClusterSession {
     /// prepared [`PreparedCluster`].
     pub fn start_prepared(
         home: Home,
-        mut prepared: PreparedCluster,
+        prepared: PreparedCluster,
         keyframes_mode: Keyframes,
         echo: bool,
     ) -> Result<ClusterSession> {
-        branch_sources(&mut prepared.cluster_config)?;
         // Always enable KVM dirty logging in interactive sessions so `snapshot()`
         // and periodic keyframes work seamlessly on demand.
-        let dirty_log = DirtyLog::On;
+        Self::start_prepared_with_dirty_log(home, prepared, keyframes_mode, echo, DirtyLog::On)
+    }
+
+    pub(crate) fn start_prepared_with_dirty_log(
+        home: Home,
+        mut prepared: PreparedCluster,
+        keyframes_mode: Keyframes,
+        echo: bool,
+        dirty_log: DirtyLog,
+    ) -> Result<ClusterSession> {
+        branch_sources(&mut prepared.cluster_config)?;
         let cluster = Cluster::boot(prepared.cluster_config.clone(), dirty_log)?;
         Self::from_cluster(home, prepared, keyframes_mode, echo, cluster)
+    }
+
+    /// Switches a fast-booting session from `DirtyLog::Off` + `Keyframes::Skip`
+    /// to `DirtyLog::On` + `Keyframes::Take` and captures a full keyframe at the
+    /// current boundary.
+    pub(crate) fn enable_dirty_log_and_keyframes(&mut self) -> Result<()> {
+        self.cluster.enable_dirty_log()?;
+        if self.store.is_none() {
+            let chunks = cluster_chunks_dir(&self.tree_dir);
+            self.store = Some(Store::open(&chunks)?);
+        }
+        self.keyframes_mode = Keyframes::Take;
+        self.capture_keyframe_now()?;
+        self.next_kf_ns = self
+            .cluster
+            .cluster_ns()
+            .saturating_add(CLUSTER_KEYFRAME_INTERVAL_NS);
+        Ok(())
     }
 
     fn from_cluster(

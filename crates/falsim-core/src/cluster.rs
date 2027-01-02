@@ -1808,9 +1808,12 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
             }
         }
     }
-    let (warm_hashes, warm_images) = crate::explore::scan_warm_roots(dir)?;
-    local_hashes.extend(warm_hashes);
-    images.extend(warm_images);
+    let warm = crate::explore::scan_warm_roots(dir)?;
+    local_hashes.extend(warm.hashes);
+    images.extend(warm.images);
+    if !warm.sources.is_empty() {
+        falsim_vmm::source_fs::SourceConfig::visit_layers(&db_path, &warm.sources, &mut mark)?;
+    }
     local_hashes.extend(db.blob_chunk_hashes()?);
     crate::session_db::verify_pages_present_in_chunks_dir(
         &local_hashes,
@@ -4893,11 +4896,7 @@ impl ClusterRun {
         } else {
             load_cluster_keyframes(&self.dir, &self.manifest)?
         };
-        let dirty_log = if compare == CompareMachine::Never || recorded_keyframes.is_empty() {
-            DirtyLog::Off
-        } else {
-            DirtyLog::On
-        };
+        let _ = compare;
         let excluded_counter_pages: Vec<Option<Range<usize>>> = cfg
             .nodes
             .iter()
@@ -4917,17 +4916,23 @@ impl ClusterRun {
                     .context("the run has no keyframe at or before that step")
             })
             .transpose()?;
-        let mut cluster = if let Some((index, _)) = start {
+        let (mut cluster, mut dirty_log_enabled) = if let Some((index, _)) = start {
             let store = Store::open(&crate::session_db::cluster_chunks_dir(&self.dir))?;
-            Cluster::restore(
-                cfg,
-                &recorded_keyframes[..=index],
-                &crate::keyframes::ReadPages(&store),
-                &expected_traces,
-                DirtyLog::On,
-            )?
+            (
+                Cluster::restore(
+                    cfg,
+                    &recorded_keyframes[..=index],
+                    &crate::keyframes::ReadPages(&store),
+                    &expected_traces,
+                    DirtyLog::On,
+                )?,
+                true,
+            )
         } else {
-            Cluster::boot(cfg, dirty_log)?
+            // Boot in huge-page DirtyLog::Off mode to avoid 4 KiB NPT page-fault
+            // storms during boot; dirty logging is enabled right before the first
+            // compared keyframe is captured.
+            (Cluster::boot(cfg, DirtyLog::Off)?, false)
         };
         let mut compared = Vec::new();
         let mut observer = ReplayObserver {
@@ -5038,6 +5043,10 @@ impl ClusterRun {
                     CompareMachine::Last => (None, vec![None; node_count]),
                     CompareMachine::Never => unreachable!(),
                 };
+                if !dirty_log_enabled {
+                    cluster.enable_dirty_log()?;
+                    dirty_log_enabled = true;
+                }
                 let mut hash_pages = crate::state::HashPages;
                 let actual = cluster.keyframe(&mut hash_pages, parent_step, &parents)?;
                 apply_cluster_keyframe_memory(
