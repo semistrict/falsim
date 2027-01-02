@@ -2,8 +2,23 @@
 
 This example tests an unmodified 3-node [`etcd` v3.5.21](https://etcd.io/) Raft
 cluster (pinned by multi-arch OCI digest) backed by crash-consistent ext4
-VirtIO-blk disks. A single Rust test file, [`tests/etcd.rs`](tests/etcd.rs),
-exercises all four guided exploration capabilities together:
+VirtIO-blk disks. Support boilerplate lives under `src/` so the test file stays
+focused on Falsim verification:
+
+- [`tests/etcd.rs`](tests/etcd.rs): the Falsim test suite, typed operations,
+  held-reply recovery alternatives, disposable audits, LTL properties, and
+  `replay-repro` verification.
+- [`src/client.rs`](src/client.rs): async etcd v3 HTTP JSON gateway client
+  (`EtcdClient`, quorum leader discovery, KV/maintenance calls, and proxied
+  `PUT` handles).
+- [`src/proxy.rs`](src/proxy.rs): async `hyper` HTTP/1.1 reverse proxy on the
+  `proxy` node that parks committed `POST /v3/kv/put` replies at
+  `sim::response_point_async`.
+- [`src/cluster.rs`](src/cluster.rs): 3-node etcd + proxy + driver
+  `ClusterSpecFile` topology and runtime directory lookup.
+
+Together, [`tests/etcd.rs`](tests/etcd.rs) exercises all four guided
+exploration capabilities:
 
 1. **Typed operations (`sim::operations_async`)**: drives `Put`, `Delete`, and
    `Compact` against the warm, already-elected cluster and shrinks failing

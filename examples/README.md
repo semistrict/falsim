@@ -126,7 +126,8 @@ mounts both the Python worker and the guest SDK.
 
 The [3-node etcd example](etcd-rust/README.md) tests an unmodified `etcd`
 v3.5.21 Raft cluster (pinned by multi-arch OCI digest) on crash-consistent ext4
-disks from one Rust test file. It combines typed `sim::operations`, a tiny
+disks, separating the etcd HTTP client, proxy, and cluster setup under `src/`
+from the Falsim tests in `tests/etcd.rs`. It combines typed `sim::operations`, a tiny
 HTTP/1.1 proxy holding committed write replies at `sim::response_point`,
 explicit recovery branching with `sim::explore_alternatives`, disposable
 compact/defrag/restart checks with `sim::audit_map`, and streaming temporal
