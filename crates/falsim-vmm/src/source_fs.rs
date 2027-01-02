@@ -527,15 +527,17 @@ fn content_stamp(meta: &fs::Metadata) -> Hash {
     *key.finalize().as_bytes()
 }
 
-/// Verifies an open [`PinnedMountFile`] before serving a guest read.
+/// Verifies an open [`PinnedMountFile`] before serving a guest read or
+/// first metadata observation.
 ///
 /// Returns `Ok(true)` when the full stat fingerprint (including `ctime`) still
-/// matches (allowing fast cached block hits). Returns `Ok(false)` when `ctime`
-/// changed because the unmodified inode was unlinked or renamed away from
-/// `actual_path` (callers re-verify cached block bytes against the open FD).
-/// Fails closed if `(dev, ino, len, mtime)` changed or if `ctime` changed while
-/// `actual_path` still points to the same linked `(dev, ino)` (catching
-/// timestamp-preserving in-place edits).
+/// matches (allowing fast cached block hits). Returns `Ok(false)` ONLY when
+/// `ctime` changed because the unmodified inode was confirmed unlinked
+/// (`nlink == 0`), missing at `actual_path` (`NotFound`), or replaced by a
+/// different `(dev, ino)` at `actual_path`. Any lookup error other than
+/// `NotFound` (such as `EACCES` or `EIO`), any `(dev, ino, len, mtime)` change,
+/// or any `ctime` change while `actual_path` still points to the same linked
+/// `(dev, ino)` fails closed.
 fn verify_pinned_file_for_read(pinned: &PinnedMountFile) -> Result<bool> {
     let fd_meta = pinned.file.metadata()?;
     ensure!(
@@ -546,15 +548,31 @@ fn verify_pinned_file_for_read(pinned: &PinnedMountFile) -> Result<bool> {
     if stamp(&fd_meta) == pinned.fingerprint {
         return Ok(true);
     }
-    if fd_meta.nlink() > 0
-        && let Ok(path_meta) = fs::symlink_metadata(&pinned.actual_path)
-        && path_meta.dev() == fd_meta.dev()
-        && path_meta.ino() == fd_meta.ino()
-    {
-        anyhow::bail!(
-            "mounted source file changed during run: {}",
-            pinned.binding_path.display()
-        );
+    if fd_meta.nlink() > 0 {
+        match fs::symlink_metadata(&pinned.actual_path) {
+            Ok(path_meta)
+                if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() =>
+            {
+                anyhow::bail!(
+                    "mounted source file changed during run: {}",
+                    pinned.binding_path.display()
+                );
+            }
+            Ok(_) => {
+                // Confirmed replacement at `actual_path` (different dev/ino).
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                // Confirmed unlink or rename away from `actual_path`.
+            }
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "verifying pinned source path {}",
+                        pinned.actual_path.display()
+                    )
+                });
+            }
+        }
     }
     Ok(false)
 }
@@ -1760,6 +1778,30 @@ impl SourceConfig {
         self.pinned_file_times = other.pinned_file_times.clone();
     }
 
+    fn verify_pinned_meta(&self, id: u64, meta: &fs::Metadata, path: &Path) -> Result<()> {
+        if let Some(&expected_content) = self.pinned_file_stamps.get(&id) {
+            ensure!(
+                content_stamp(meta) == expected_content
+                    && self
+                        .pinned_file_full_stamps
+                        .get(&id)
+                        .is_none_or(|&expected| stamp(meta) == expected),
+                "mounted source file changed during run: {}",
+                path.display()
+            );
+        }
+        Ok(())
+    }
+
+    /// Persists any same-process in-memory observed input layer to its on-disk
+    /// working file (`input-<id>-<epoch>`) and clears the in-memory writer so
+    /// an out-of-process child worker promoted from this local node sees all
+    /// prior observations and writes incrementally to the same working file.
+    #[cfg(any(target_os = "macos", test))]
+    pub(crate) fn materialize_for_worker_handoff(&self) -> Result<()> {
+        self.flush_inputs()
+    }
+
     /// Re-opens every read-only regular-file mount pinned by
     /// `pinned_file_stamps` after deserializing a `SourceConfig` in an
     /// out-of-process worker, verifying each file's `source_paths` binding and
@@ -1789,17 +1831,8 @@ impl SourceConfig {
                 "expected regular source file at {}",
                 path.display()
             );
-            let actual_content_stamp = content_stamp(&fd_meta);
+            self.verify_pinned_meta(id, &fd_meta, &path)?;
             let actual_full_stamp = stamp(&fd_meta);
-            ensure!(
-                actual_content_stamp == expected_content_stamp
-                    && self
-                        .pinned_file_full_stamps
-                        .get(&id)
-                        .is_none_or(|&expected| actual_full_stamp == expected),
-                "mounted source file changed during run: {}",
-                path.display()
-            );
             let times = self
                 .pinned_file_times
                 .get(&id)
@@ -1819,7 +1852,7 @@ impl SourceConfig {
                     actual_path: path,
                     file,
                     fingerprint: actual_full_stamp,
-                    content_fingerprint: actual_content_stamp,
+                    content_fingerprint: expected_content_stamp,
                     len: fd_meta.len(),
                     mode: fd_meta.mode(),
                     times,
@@ -2574,11 +2607,7 @@ impl SourceConfig {
                 } else if origin.relative.is_empty()
                     && let Some(pinned) = self.pinned_files.get(&origin.input)
                 {
-                    ensure!(
-                        content_stamp(&pinned.file.metadata()?) == pinned.content_fingerprint,
-                        "mounted source file changed during run: {}",
-                        pinned.binding_path.display()
-                    );
+                    let _ = verify_pinned_file_for_read(pinned)?;
                     (pinned.times, pinned.len)
                 } else {
                     let path = self.input_path(catalog, &input)?;
@@ -2588,18 +2617,8 @@ impl SourceConfig {
                         "expected regular file at {}",
                         path.display()
                     );
-                    if origin.relative.is_empty()
-                        && let Some(&expected_stamp) = self.pinned_file_stamps.get(&origin.input)
-                    {
-                        ensure!(
-                            content_stamp(&meta) == expected_stamp
-                                && self
-                                    .pinned_file_full_stamps
-                                    .get(&origin.input)
-                                    .is_none_or(|&expected| stamp(&meta) == expected),
-                            "mounted source file changed during run: {}",
-                            path.display()
-                        );
+                    if origin.relative.is_empty() {
+                        self.verify_pinned_meta(origin.input, &meta, &path)?;
                     }
                     let pinned =
                         pinned_mount_digest(catalog, &self.root, input.mount)?.is_some();
@@ -2789,7 +2808,7 @@ impl SourceConfig {
                     if entry.path != path {
                         return false;
                     }
-                    if entry.pinned && pinned {
+                    if entry.pinned && pinned && !self.pinned_file_stamps.contains_key(&id) {
                         return true;
                     }
                     let Ok(path_meta) = fs::symlink_metadata(&path) else {
@@ -2805,6 +2824,10 @@ impl SourceConfig {
                 });
                 let (host, fingerprint, was_cached_pinned) = if let Some(entry) = cached.take() {
                     let is_pinned = entry.pinned && pinned;
+                    if self.pinned_file_stamps.contains_key(&id) {
+                        let fd_meta = entry.file.metadata()?;
+                        self.verify_pinned_meta(id, &fd_meta, &path)?;
+                    }
                     (entry.file, entry.fingerprint, is_pinned)
                 } else {
                     let host = open_file(&path)
@@ -2815,17 +2838,7 @@ impl SourceConfig {
                         "expected regular source file at {}",
                         path.display()
                     );
-                    if let Some(&expected_stamp) = self.pinned_file_stamps.get(&id) {
-                        ensure!(
-                            content_stamp(&meta) == expected_stamp
-                                && self
-                                    .pinned_file_full_stamps
-                                    .get(&id)
-                                    .is_none_or(|&expected| stamp(&meta) == expected),
-                            "mounted source file changed during run: {}",
-                            path.display()
-                        );
-                    }
+                    self.verify_pinned_meta(id, &meta, &path)?;
                     let fingerprint = stamp(&meta);
                     (host, fingerprint, false)
                 };
@@ -2840,12 +2853,8 @@ impl SourceConfig {
                             )
                         })?;
                 }
-                if let Some(&expected_stamp) = self.pinned_file_stamps.get(&id) {
-                    ensure!(
-                        content_stamp(&host.metadata()?) == expected_stamp,
-                        "mounted source file changed during run: {}",
-                        path.display()
-                    );
+                if self.pinned_file_stamps.contains_key(&id) {
+                    self.verify_pinned_meta(id, &host.metadata()?, &path)?;
                 } else if !was_cached_pinned {
                     ensure!(
                         stamp(&host.metadata()?) == fingerprint,
@@ -4817,6 +4826,141 @@ mod tests {
         );
 
         drop((cfg, incomplete));
+        Objects::sweep(&db, &Default::default())?;
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn worker_handoff_materializes_ephemeral_inputs_and_pinned_verify_is_strict() -> Result<()> {
+        let dir = std::env::temp_dir()
+            .canonicalize()?
+            .join(format!("falsim-source-r2-fixes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let sub = dir.join("sub");
+        fs::create_dir_all(&sub)?;
+        let fa = dir.join("a");
+        let fb = dir.join("b");
+        let fc = dir.join("c");
+        fs::write(&fa, b"FILE_A_BYTES")?;
+        fs::write(&fb, b"FILE_B_BYTES")?;
+        fs::write(&fc, b"FILE_C_BYTES")?;
+
+        // 1. Finding #2: local ephemeral read A -> materialize_for_worker_handoff
+        // -> child worker reads B and commits -> sealed inputs contain A and B.
+        let db = init_source_db(&dir)?;
+        let mut parent = SourceConfig::prepare(
+            db.clone(),
+            &[(fa.clone(), false), (fb.clone(), false)],
+            0,
+            0,
+        )?;
+        parent.set_ephemeral_inputs(true);
+        let mut proot = parent.root;
+        assert_eq!(io(&parent, &mut proot, 0, 12, None)?, b"FILE_A_BYTES");
+        parent.materialize_for_worker_handoff()?;
+        let child: SourceConfig = bincode::deserialize(&bincode::serialize(&parent)?)?;
+        let mut croot = child.root;
+        let mut read_b = vec![0u8; 80];
+        read_b[4] = 15;
+        read_b[16] = 4;
+        read_b[56..60].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            &child.request(&mut croot, &read_b, Timestamp::default())?.unwrap()[16..],
+            b"FILE_B_BYTES"
+        );
+        child.commit_inputs()?;
+        fs::write(&fa, b"MUTATED_A___")?;
+        fs::write(&fb, b"MUTATED_B___")?;
+        let sealed = parent.inputs()?;
+        let replay = SourceConfig::recorded(db.clone(), parent.root).with_inputs(sealed);
+        let mut rroot = parent.root;
+        assert_eq!(io(&replay, &mut rroot, 0, 12, None)?, b"FILE_A_BYTES");
+        assert_eq!(
+            &replay.request(&mut rroot, &read_b, Timestamp::default())?.unwrap()[16..],
+            b"FILE_B_BYTES"
+        );
+
+        // Failed promotion after materialize_for_worker_handoff keeps parent's
+        // prior observation A and allows subsequent parent read C to accumulate.
+        fs::write(&fa, b"FILE_A_BYTES")?;
+        let mut p2 = SourceConfig::prepare(
+            db.clone(),
+            &[(fa.clone(), false), (fc.clone(), false)],
+            0,
+            0,
+        )?;
+        p2.set_ephemeral_inputs(true);
+        let mut p2root = p2.root;
+        assert_eq!(io(&p2, &mut p2root, 0, 12, None)?, b"FILE_A_BYTES");
+        p2.materialize_for_worker_handoff()?;
+        // Simulate worker spawn failure: parent continues reading C.
+        let mut read_c = vec![0u8; 80];
+        read_c[4] = 15;
+        read_c[16] = 4;
+        read_c[56..60].copy_from_slice(&12u32.to_le_bytes());
+        assert_eq!(
+            &p2.request(&mut p2root, &read_c, Timestamp::default())?.unwrap()[16..],
+            b"FILE_C_BYTES"
+        );
+        let sealed2 = p2.inputs()?;
+        let replay2 = SourceConfig::recorded(db.clone(), p2.root).with_inputs(sealed2);
+        let mut r2root = p2.root;
+        assert_eq!(io(&replay2, &mut r2root, 0, 12, None)?, b"FILE_A_BYTES");
+        assert_eq!(
+            &replay2.request(&mut r2root, &read_c, Timestamp::default())?.unwrap()[16..],
+            b"FILE_C_BYTES"
+        );
+
+        // 2. Finding #3: local first GETATTR fails closed on an mtime-preserving
+        // edit, matching the descriptor-less worker.
+        let getattr_bin = sub.join("getattr-bin");
+        fs::write(&getattr_bin, vec![b'G'; BLOCK])?;
+        let orig_mtime = fs::metadata(&getattr_bin)?.modified()?;
+        let gcfg = SourceConfig::prepare(db.clone(), &[(getattr_bin.clone(), true)], 0, 0)?;
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&getattr_bin)?;
+            f.write_all_at(b"X", 10)?;
+            f.flush()?;
+            f.set_modified(orig_mtime)?;
+        }
+        let mut getattr = vec![0u8; 40];
+        getattr[4] = 3; // FUSE_GETATTR
+        getattr[16] = 3;
+        let mut groot = gcfg.root;
+        let local_err = gcfg
+            .request(&mut groot, &getattr, Timestamp::default())
+            .expect_err("local first GETATTR must fail closed on mtime-preserving edit");
+        assert!(format!("{local_err:#}").contains("changed during run"));
+
+        // 3. Finding #4: EACCES on parent directory probe during ctime-drift
+        // verification must propagate as an error (not be treated as a rename).
+        let probe_bin = sub.join("probe-bin");
+        fs::write(&probe_bin, vec![b'P'; BLOCK * 2])?;
+        let probe_mtime = fs::metadata(&probe_bin)?.modified()?;
+        let mut pcfg = SourceConfig::prepare(db.clone(), &[(probe_bin.clone(), true)], 0, 0)?;
+        pcfg.set_ephemeral_inputs(true);
+        let mut proberoot = pcfg.root;
+        assert_eq!(io(&pcfg, &mut proberoot, 0, 4, None)?, b"PPPP");
+        {
+            let mut f = fs::OpenOptions::new().write(true).open(&probe_bin)?;
+            f.write_all_at(b"Q", BLOCK as u64)?;
+            f.flush()?;
+            f.set_modified(probe_mtime)?;
+        }
+        // Make parent dir unsearchable (`0o000`) when not running as root.
+        // SAFETY: `geteuid` has no preconditions and never fails.
+        if unsafe { libc::geteuid() } != 0 {
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o000))?;
+            let probe_res = io(&pcfg, &mut proberoot, BLOCK as u64, 4, None);
+            fs::set_permissions(&sub, fs::Permissions::from_mode(0o755))?;
+            assert!(
+                probe_res.is_err(),
+                "EACCES on pinned path verification must fail closed, not assume rename"
+            );
+        }
+
+        drop((parent, child, replay, p2, replay2, gcfg, pcfg));
         Objects::sweep(&db, &Default::default())?;
         fs::remove_dir_all(dir)?;
         Ok(())

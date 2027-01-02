@@ -825,6 +825,20 @@ impl crate::Observer for PreMountObserver {
 const HOT_COLD_REPROTECT_THRESHOLD: u8 = 8;
 
 /// The guest RAM page that holds the physical address `gpa`.
+fn validated_shared_page(shared: Option<u64>, ram_len: usize) -> Result<Option<Page>> {
+    let Some(gpa) = shared else {
+        return Ok(None);
+    };
+    let off = gpa
+        .checked_sub(RAM_BASE)
+        .context("keyframe shared page address is outside guest RAM")?;
+    anyhow::ensure!(
+        off < ram_len as u64,
+        "keyframe shared page address {gpa:#x} exceeds guest RAM"
+    );
+    Ok(Some((off / PAGE_SIZE as u64) as Page))
+}
+
 fn page_of(gpa: Option<u64>) -> Option<Page> {
     gpa.and_then(|gpa| gpa.checked_sub(RAM_BASE))
         .map(|offset| (offset as usize / PAGE_SIZE) as Page)
@@ -2127,6 +2141,7 @@ impl Machine {
             anyhow::bail!("a machine that booted cannot be restored in place");
         }
         self.validate_state(&last.cpu, &last.irqchips, &last.devices)?;
+        let saved_shared_page = validated_shared_page(last.devices.shared, self.dev.ram.len())?;
         let _ = self.dirty_pages()?;
 
         let mut written = self.checkpoints.since.clone();
@@ -2136,7 +2151,7 @@ impl Machine {
         written.union_with(&self.dev.keyframe_dirty_pages);
         written.extend_u32(self.shared_page());
         written.extend_u32(self.swcount_page());
-        written.extend_u32(page_of(last.devices.shared));
+        written.extend_u32(saved_shared_page);
 
         let ram_pages = self.dev.ram.len() / PAGE_SIZE;
         let new = crate::snapshot::final_pages(chain.iter().copied(), ram_pages)?;
@@ -2176,6 +2191,7 @@ impl Machine {
             anyhow::bail!("a machine that booted cannot be restored in place");
         }
         self.validate_state(&last.cpu, &last.irqchips, &last.devices)?;
+        let saved_shared_page = validated_shared_page(last.devices.shared, self.dev.ram.len())?;
         // Draining the hypervisor dirty log appends into `self.checkpoints.since`
         // and `self.dev.keyframe_dirty_pages`, so if staging fails or is
         // discarded, the next delta keyframe still captures every modified page (#1128).
@@ -2188,7 +2204,7 @@ impl Machine {
         written.union_with(&self.dev.keyframe_dirty_pages);
         written.extend_u32(self.shared_page());
         written.extend_u32(self.swcount_page());
-        written.extend_u32(page_of(last.devices.shared));
+        written.extend_u32(saved_shared_page);
 
         let ram_pages = self.dev.ram.len() / PAGE_SIZE;
         let new = crate::snapshot::final_pages(chain.iter().copied(), ram_pages)?;
@@ -2949,5 +2965,21 @@ mod tests {
         assert!(bm.to_vec().is_empty());
         bm.insert(5);
         assert_eq!(bm.to_vec(), vec![5]);
+    }
+
+    #[test]
+    fn validated_shared_page_rejects_out_of_bounds_addresses() {
+        let ram_len = 16 * PAGE_SIZE;
+        assert_eq!(validated_shared_page(None, ram_len).unwrap(), None);
+        assert_eq!(
+            validated_shared_page(Some(RAM_BASE + 3 * PAGE_SIZE as u64), ram_len).unwrap(),
+            Some(3)
+        );
+        if let Some(below) = RAM_BASE.checked_sub(1) {
+            assert!(validated_shared_page(Some(below), ram_len).is_err());
+        }
+        assert!(validated_shared_page(Some(RAM_BASE + ram_len as u64), ram_len).is_err());
+        let huge = RAM_BASE.saturating_add(u64::from(u32::MAX).saturating_mul(PAGE_SIZE as u64));
+        assert!(validated_shared_page(Some(huge), ram_len).is_err());
     }
 }

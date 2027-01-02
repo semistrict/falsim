@@ -5977,6 +5977,12 @@ impl LiveNode {
             if matches!(self.backend, NodeBackend::Local(Some(_)))
                 || self.local_slot_held_for_restart
             {
+                if let Some(fs) = &self.cfg.config.sources {
+                    fs.materialize_for_worker_handoff()?;
+                }
+                if let Some(fs) = &cfg.sources {
+                    fs.materialize_for_worker_handoff()?;
+                }
                 let xfer = if let Some(d) = &self.disk {
                     let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
                     {
@@ -6615,6 +6621,9 @@ impl LiveNode {
             if let Some((rw, tpl_meta)) = self.restart_worker.take().filter(|(_, m)| {
                 m.disk_cap == disk_cap && m.sched_fuzz_ppm == template_cfg.sched_fuzz_ppm
             }) {
+                if let Some(fs) = &self.cfg.config.sources {
+                    fs.materialize_for_worker_handoff()?;
+                }
                 let clear_disk = if let Some(d) = &self.disk {
                     let tmp = TempDiskTransferFile::new(self.cfg.config.disk_dir.as_deref())?;
                     {

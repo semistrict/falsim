@@ -1193,7 +1193,7 @@ impl Machine {
             if let Some(shadow) = &self.shadow
                 && let Err(e) = shadow.slots_changed()
             {
-                let _ = crate::apply_kvm_dax_mappings(
+                if let Err(rb_err) = crate::apply_kvm_dax_mappings(
                     &self.vm,
                     &mut self.dax_slots,
                     self.dirty_log,
@@ -1205,7 +1205,14 @@ impl Machine {
                     self.dev.ram.len(),
                     &next_dax,
                     &prev_dax,
-                );
+                ) {
+                    let msg = format!(
+                        "{}: restoring KVM DAX mappings after shadow refresh error ({e:#}) failed: {rb_err:#}",
+                        crate::checkpoint::REWIND_ROLLBACK_FAILED_MARKER
+                    );
+                    self.dev.poisoned = Some(msg.clone());
+                    return Err(e.context(msg));
+                }
                 return Err(e);
             }
             self.checkpoints.dirty_log_synced = false;
