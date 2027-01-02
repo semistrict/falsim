@@ -554,12 +554,31 @@ fn copy_and_hash_to_unlinked(
     Ok((dst, off, *hasher.finalize().as_bytes()))
 }
 
+#[cfg(unix)]
+type BaseFileStamp = (u64, u64, u64, i64, i64, i64, i64);
+
+#[cfg(unix)]
+fn base_file_stamp(meta: &fs::Metadata) -> BaseFileStamp {
+    use std::os::unix::fs::MetadataExt;
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.len(),
+        meta.mtime(),
+        meta.mtime_nsec(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+    )
+}
+
 #[derive(Debug)]
 struct BaseDisk {
     path: PathBuf,
     file: File,
     len: u64,
     hash: [u8; 32],
+    #[cfg(unix)]
+    open_stamp: Option<BaseFileStamp>,
 }
 
 impl BaseDisk {
@@ -571,11 +590,13 @@ impl BaseDisk {
         let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let file = File::open(&canonical)
             .with_context(|| format!("opening read-only disk base image {}", canonical.display()))?;
-        let hash = hash_open_file(&canonical, &file)?;
-        let len = file
+        let meta = file
             .metadata()
-            .with_context(|| format!("stat disk base image {}", canonical.display()))?
-            .len();
+            .with_context(|| format!("stat disk base image {}", canonical.display()))?;
+        let len = meta.len();
+        #[cfg(unix)]
+        let open_stamp = Some(base_file_stamp(&meta));
+        let hash = hash_open_file(&canonical, &file)?;
 
         if let Some(expected) = expected_hash
             && hash != expected
@@ -592,7 +613,34 @@ impl BaseDisk {
             file,
             len,
             hash,
+            #[cfg(unix)]
+            open_stamp,
         }))
+    }
+
+    fn verify_unchanged(&self) -> Result<()> {
+        #[cfg(unix)]
+        if let Some(expected) = self.open_stamp {
+            let fd_meta = self
+                .file
+                .metadata()
+                .with_context(|| format!("stat base disk image {}", self.path.display()))?;
+            let actual = base_file_stamp(&fd_meta);
+            if actual != expected {
+                // `rename`/`chmod` bumps `ctime` without altering bytes; if
+                // size and mtime still match, re-hash the open FD so renames
+                // keep working while in-place edits with forged mtime still fail.
+                let same_size_and_mtime =
+                    actual.2 == expected.2 && actual.3 == expected.3 && actual.4 == expected.4;
+                if !same_size_and_mtime || hash_open_file(&self.path, &self.file)? != self.hash {
+                    bail!(
+                        "base disk image {} changed on disk during run (size, mtime, or ctime differs from open)",
+                        self.path.display()
+                    );
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Wraps an already-verified private unlinked base descriptor without
@@ -610,6 +658,8 @@ impl BaseDisk {
             file,
             len,
             hash,
+            #[cfg(unix)]
+            open_stamp: None,
         })
     }
 
@@ -2588,9 +2638,19 @@ impl VirtualDisk {
         self.reclaim_free_tail();
     }
 
+    /// Verifies that any read-only base disk image opened in place still has
+    /// the same inode, size, mtime, and ctime as when opened.
+    pub fn verify_base_unchanged(&self) -> Result<()> {
+        if let Some(base) = &self.base {
+            base.verify_unchanged()?;
+        }
+        Ok(())
+    }
+
     /// Captures a compact, content-addressed [`DiskSnapshot`] by streaming
     /// committed and dirty 4 KiB blocks into `pages` in 1 MiB batches.
     pub fn snapshot_to_pages(&self, pages: &mut dyn Pages) -> Result<DiskSnapshot> {
+        self.verify_base_unchanged()?;
         let mut committed_hashes = Vec::with_capacity(self.committed.len() as usize);
         let mut batch_keys: Vec<u64> = Vec::with_capacity(SNAPSHOT_BATCH_BLOCKS);
         let mut batch_buf: Vec<[u8; BLOCK_SIZE]> = Vec::with_capacity(SNAPSHOT_BATCH_BLOCKS);
@@ -2994,6 +3054,7 @@ impl VirtualDisk {
     /// file in bounded memory (#1015, #1016, #1025, #1071, #1072, #1073, #1075,
     /// #1158).
     pub fn export_transfer_file(&self, path: &Path) -> Result<()> {
+        self.verify_base_unchanged()?;
         // Count live committed/dirty mappings and compacted overlay length in
         // one O(1)-memory pass so arbitrarily large disks (16 GiB+) never
         // allocate monolithic header vectors (#1158).
@@ -4748,6 +4809,28 @@ mod tests {
             fs::read_dir(&spill).unwrap().next().is_none(),
             "BaseDisk::open must not leave copied base files in spill_dir"
         );
+        disk.verify_base_unchanged().unwrap();
+
+        // Mutating the base image in place during a run must fail verification,
+        // snapshots, and transfers with an error naming the base image path.
+        fs::write(&base_path, vec![99u8; BLOCK_SIZE * 2]).unwrap();
+        let err = disk
+            .verify_base_unchanged()
+            .expect_err("mid-run base edit must fail verify_base_unchanged");
+        assert!(
+            err.to_string().contains("base.img"),
+            "expected error naming base.img, got: {err:#}"
+        );
+        let mut pages = MemPages::default();
+        let snap_err = disk
+            .snapshot_to_pages(&mut pages)
+            .expect_err("mid-run base edit must fail snapshot_to_pages");
+        assert!(snap_err.to_string().contains("base.img"), "{snap_err:#}");
+        let xfer = dir.join("xfer.bin");
+        let xfer_err = disk
+            .export_transfer_file(&xfer)
+            .expect_err("mid-run base edit must fail export_transfer_file");
+        assert!(xfer_err.to_string().contains("base.img"), "{xfer_err:#}");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -2569,6 +2569,16 @@ impl Machine {
             .and_then(|d| d.lock().ok().map(|g| g.stats()))
     }
 
+    pub fn verify_base_disk(&self) -> Result<()> {
+        if let Some(d) = &self.dev.disk {
+            let guard = d
+                .lock()
+                .map_err(|_| anyhow::anyhow!("virtual disk lock poisoned"))?;
+            guard.verify_base_unchanged()?;
+        }
+        Ok(())
+    }
+
     /// Clones the in-memory I/O and context-switch trace encoders so an
     /// in-progress interactive snapshot can restore pending/staged switch
     /// batches that have not yet been flushed to the trace.

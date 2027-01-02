@@ -4271,6 +4271,7 @@ impl ClusterSession {
         if self.finished {
             bail!("cluster session is already finished");
         }
+        self.cluster.verify_base_disks()?;
 
         if self.keyframes_mode == Keyframes::Take {
             self.capture_keyframe_now()?;

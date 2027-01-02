@@ -3909,6 +3909,7 @@ impl WarmCluster {
             trial.observed.mismatch = true;
         }
         trial.observed.virtual_endpoint = self.stop_when == StopWhen::All;
+        self.cluster.verify_base_disks()?;
         let source_inputs = if !failure_reasons.is_empty() {
             self.cluster.commit_source_inputs()?;
             self.cluster.source_inputs()?

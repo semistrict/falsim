@@ -4223,6 +4223,7 @@ impl ClusterRun {
             None
         };
 
+        cluster.verify_base_disks()?;
         let identical = node_diffs.is_empty() && net_diff.is_none() && machine_diff.is_none();
         let result = ClusterReplayed {
             identical,

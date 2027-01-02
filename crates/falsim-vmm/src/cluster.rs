@@ -1096,6 +1096,7 @@ enum WorkerReq {
     EnableDirtyLog,
     DisableDirtyLog,
     CommitSourceInputs,
+    VerifyBaseDisk,
     Checkpoint(bool),
     RollbackCheckpoint {
         id: Option<CheckpointId>,
@@ -2367,6 +2368,13 @@ fn worker_loop(
                 };
                 WorkerResp::ResultUnit(res)
             }
+            WorkerReq::VerifyBaseDisk => {
+                let res = match machine.as_ref() {
+                    Some(m) => m.verify_base_disk(),
+                    None => Ok(()),
+                };
+                WorkerResp::ResultUnit(res)
+            }
             WorkerReq::Checkpoint(continuation) => {
                 let res = (|| -> Result<(Option<CheckpointId>, Option<u64>)> {
                     let cp_id = match machine.as_mut() {
@@ -2960,6 +2968,7 @@ mod proc_worker {
         EnableDirtyLog,
         DisableDirtyLog,
         CommitSourceInputs,
+        VerifyBaseDisk,
         Checkpoint(bool),
         RollbackCheckpoint {
             id: Option<CheckpointId>,
@@ -3405,6 +3414,7 @@ mod proc_worker {
                 WorkerReq::EnableDirtyLog => WireReq::EnableDirtyLog,
                 WorkerReq::DisableDirtyLog => WireReq::DisableDirtyLog,
                 WorkerReq::CommitSourceInputs => WireReq::CommitSourceInputs,
+                WorkerReq::VerifyBaseDisk => WireReq::VerifyBaseDisk,
                 WorkerReq::Checkpoint(continuation) => WireReq::Checkpoint(continuation),
                 WorkerReq::RollbackCheckpoint {
                     id,
@@ -4176,6 +4186,13 @@ mod proc_worker {
                 WireReq::CommitSourceInputs => {
                     let res = match if vm_live { machine.as_ref() } else { None } {
                         Some(m) => m.commit_source_inputs(),
+                        None => Ok(()),
+                    };
+                    WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
+                }
+                WireReq::VerifyBaseDisk => {
+                    let res = match if vm_live { machine.as_ref() } else { None } {
+                        Some(m) => m.verify_base_disk(),
                         None => Ok(()),
                     };
                     WireResp::ResultUnit(res.map_err(|e| format!("{e:#}")))
@@ -8673,6 +8690,7 @@ impl Cluster {
         if self.dirty_log != DirtyLog::On {
             bail!("Cluster::checkpoint requires DirtyLog::On");
         }
+        self.verify_base_disks()?;
         let mut first_err: Option<anyhow::Error> = None;
         let mut any_promotion_poisoned = false;
         let mut dispatched: Vec<usize> = Vec::new();
@@ -12980,6 +12998,30 @@ impl Cluster {
         deadline: Option<Instant>,
     ) -> Result<ClusterOutcome> {
         self.run_with_deadline(obs, until_ns, deadline.map(crate::Deadline::At))
+    }
+
+    /// Verifies that no live node's read-only base disk image was modified,
+    /// replaced, or removed on disk since it was opened.
+    pub fn verify_base_disks(&mut self) -> Result<()> {
+        for (idx, node) in self.nodes.iter_mut().enumerate() {
+            if node.cfg.config.disk_image.is_none() {
+                continue;
+            }
+            match &mut node.backend {
+                NodeBackend::Local(Some(m)) => m.verify_base_disk()?,
+                NodeBackend::Local(None) => {}
+                NodeBackend::Worker(w) => w.send(WorkerReq::VerifyBaseDisk).and_then(|()| {
+                    match w.recv() {
+                        Ok(WorkerResp::ResultUnit(r)) => r,
+                        Ok(_) => Err(anyhow!(
+                            "unexpected response to VerifyBaseDisk from node {idx}"
+                        )),
+                        Err(e) => Err(e),
+                    }
+                })?,
+            }
+        }
+        Ok(())
     }
 
     /// Commits any buffered VirtioFS input transactions on both local machines
