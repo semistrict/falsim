@@ -304,6 +304,17 @@ impl Frontier {
             .sum()
     }
 
+    pub(super) fn has_pending_for(&self, wid: usize) -> bool {
+        self.pending.get(&wid).is_some_and(|s| !s.is_empty())
+    }
+
+    /// Drops any pending alternatives owned by a worker that is leaving the
+    /// search loop so sibling workers waiting on `stop_on_failure` alternatives
+    /// cannot deadlock when an owner exits early.
+    pub(super) fn abandon_worker(&mut self, wid: usize) {
+        self.pending.remove(&wid);
+    }
+
     pub(super) fn observe(
         &mut self,
         wid: usize,
