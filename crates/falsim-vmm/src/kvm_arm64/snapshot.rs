@@ -853,6 +853,16 @@ impl Machine {
     }
 
     pub(crate) fn state(&self) -> Result<(CpuState, Vec<Vec<u8>>, DeviceState)> {
+        self.state_inner(true)
+    }
+
+    pub(crate) fn state_without_flushing_fs(
+        &self,
+    ) -> Result<(CpuState, Vec<Vec<u8>>, DeviceState)> {
+        self.state_inner(false)
+    }
+
+    fn state_inner(&self, flush_fs: bool) -> Result<(CpuState, Vec<Vec<u8>>, DeviceState)> {
         let devices = DeviceState {
             now: self.dev.clock.now,
             deadline: self.dev.clock.deadline,
@@ -861,7 +871,17 @@ impl Machine {
             step: self.dev.step,
             branches: self.branches(),
             virtio: crate::virtio_mmio::VirtioDevicesSnapshot {
-                fs: self.virtio_fs.as_ref().map(crate::virtio_fs::VirtioFs::snapshot).transpose()?,
+                fs: self
+                    .virtio_fs
+                    .as_ref()
+                    .map(|vfs| {
+                        if flush_fs {
+                            vfs.snapshot()
+                        } else {
+                            Ok(vfs.snapshot_without_flush())
+                        }
+                    })
+                    .transpose()?,
                 net: self
                     .virtio_net
                     .as_ref()
@@ -1106,12 +1126,32 @@ impl Machine {
         flush_res
     }
 
+    pub(crate) fn apply_state_rollback(
+        &mut self,
+        cpu: &CpuState,
+        irqchips: &[Vec<u8>],
+        devices: &DeviceState,
+    ) -> Result<()> {
+        self.apply_state_inner(cpu, irqchips, devices, None, false)
+    }
+
     pub(crate) fn apply_state_with_shared(
         &mut self,
         cpu: &CpuState,
         irqchips: &[Vec<u8>],
         devices: &DeviceState,
         validated_shared: Option<crate::checkpoint::ValidatedSharedPage>,
+    ) -> Result<()> {
+        self.apply_state_inner(cpu, irqchips, devices, validated_shared, true)
+    }
+
+    fn apply_state_inner(
+        &mut self,
+        cpu: &CpuState,
+        irqchips: &[Vec<u8>],
+        devices: &DeviceState,
+        validated_shared: Option<crate::checkpoint::ValidatedSharedPage>,
+        reset_fs_sources: bool,
     ) -> Result<()> {
         self.validate_state(cpu, irqchips, devices)?;
         // Flush stale Stage-1 TLB entries cached under this VMID before
@@ -1250,13 +1290,6 @@ impl Machine {
             )?;
             self.checkpoints.dirty_log_synced = false;
         }
-        if let Some(vfs) = self.virtio_fs.as_mut() {
-            if let Some(saved) = d.virtio.fs.as_ref() {
-                vfs.restore_from(saved);
-            } else {
-                vfs.reset();
-            }
-        }
         if let Some(vnet) = self.virtio_net.as_mut() {
             if let Some(snap) = d.virtio.net.as_ref() {
                 vnet.restore(snap);
@@ -1363,12 +1396,13 @@ impl Machine {
                 }
                 Ok(())
             };
-            if let Some(vfs) = self.virtio_fs.as_ref() {
+            if self.virtio_fs.is_some() {
+                let fs_irq = d.virtio.fs.as_ref().is_some_and(|s| s.irq_pending());
                 sync_spi(
                     &self.vm,
                     &mut self.asserted_virtio_spis,
                     VIRTIO_FS_SPI_INTID,
-                    vfs.irq_pending(),
+                    fs_irq,
                     !restored_gic || d.virtio.fs.is_none(),
                 )?;
             }
@@ -1451,6 +1485,13 @@ impl Machine {
                     rng.irq_pending(),
                     !restored_gic || d.virtio.rng.is_none(),
                 )?;
+            }
+        }
+        if let Some(vfs) = self.virtio_fs.as_mut() {
+            if let Some(saved) = d.virtio.fs.as_ref() {
+                vfs.restore_from_with_reset(saved, reset_fs_sources);
+            } else {
+                vfs.reset();
             }
         }
         Ok(())

@@ -404,7 +404,7 @@ pub(super) fn save(
     db: &mut Layer,
     next: u64,
     changes: Changes,
-    batch: &[(Hash, Vec<u8>)],
+    batch: &[(Hash, Arc<[u8]>)],
 ) -> Result<Hash> {
     // The machine identity follows logical edits, independent of physical
     // database names, row ids, and when snapshots happened during replay.
@@ -422,7 +422,7 @@ pub(super) fn save(
     let tx = db.sql.savepoint()?;
     for (i, (checksum, data)) in batch.iter().enumerate() {
         tx.prepare_cached("INSERT INTO source_objects VALUES(1,?,?,?)")?
-            .execute(params![first_blob + i as u64, checksum, data])?;
+            .execute(params![first_blob + i as u64, checksum, data.as_ref()])?;
     }
     for (id, node) in changes {
         node.save(&tx, id)?;
@@ -436,7 +436,7 @@ pub(super) fn save(
         db.clear_local_blocks();
     }
     for (i, (_, data)) in batch.iter().enumerate() {
-        db.cache_local_block(first_blob + i as u64, Arc::from(data.as_slice()));
+        db.cache_local_block(first_blob + i as u64, data.clone());
     }
     db.next_blob += batch.len() as u64;
     db.state.next = next;

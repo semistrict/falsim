@@ -109,6 +109,27 @@ fn connect(path: &Path, write: bool) -> Result<Connection> {
     .with_context(|| format!("opening VirtioFS database {}", path.display()))?;
     conn.busy_timeout(Duration::from_secs(30))?;
     conn.set_prepared_statement_cache_capacity(128);
+    if write {
+        // `falsim.sqlite` runs in WAL mode; `synchronous=NORMAL` is crash-safe
+        // without forcing a per-commit WAL fsync on every checkpoint head update.
+        conn.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON; PRAGMA synchronous=NORMAL",
+        )?;
+    } else {
+        conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON")?;
+    }
+    Ok(conn)
+}
+
+fn connect_in_memory() -> Result<Connection> {
+    OPENS.set(OPENS.get() + 1);
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
+        | OpenFlags::SQLITE_OPEN_CREATE
+        | OpenFlags::SQLITE_OPEN_URI
+        | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let conn = Connection::open_in_memory_with_flags(flags)
+        .context("opening in-memory VirtioFS database")?;
+    conn.set_prepared_statement_cache_capacity(128);
     conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA foreign_keys=ON")?;
     Ok(conn)
 }
@@ -254,6 +275,28 @@ impl Objects {
         if updates.is_empty() {
             return restore();
         }
+        // Fast path: when every branch head already points at the target root
+        // and no on-disk working file exists for its current epoch (the common
+        // case for in-memory ephemeral branch inputs), skip opening a SQLite
+        // write transaction and avoid per-rewind catalog fsyncs.
+        {
+            let ro = Self::open(db, false)?;
+            let mut needs_write = false;
+            for &(id, key) in updates {
+                ensure!(
+                    layer_path(db, &key).is_file(),
+                    "missing VirtioFS restore layer"
+                );
+                let old = ro.cursor(id)?;
+                if old.root != key || working(db, id, old.epoch).try_exists()? {
+                    needs_write = true;
+                }
+            }
+            if !needs_write {
+                drop(ro);
+                return restore();
+            }
+        }
         let store = Self::open(db, true)?;
         let mut previous = Vec::with_capacity(updates.len());
         for &(id, key) in updates {
@@ -396,6 +439,7 @@ const MAX_PARENTS: usize = 8;
 pub struct Layer {
     pub sql: Connection,
     file: Option<tempfile::NamedTempFile>,
+    in_memory: bool,
     db: PathBuf,
     pub state: Info,
     pub key: Hash,
@@ -415,30 +459,34 @@ pub struct Layer {
 
 impl Drop for Layer {
     fn drop(&mut self) {
-        if self.commit_on_drop && !self.sql.is_autocommit() {
+        if self.commit_on_drop && !self.in_memory && !self.sql.is_autocommit() {
             let _ = self.sql.execute_batch("COMMIT");
         }
     }
 }
 
 impl Layer {
-    fn empty(db: &Path, replay: bool) -> Result<Self> {
-        let file = if replay {
-            tempfile::NamedTempFile::new()?
+    fn empty(db: &Path, in_memory: bool) -> Result<Self> {
+        let (sql, file) = if in_memory {
+            let sql = connect_in_memory()?;
+            sql.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA cache_size=-4096")?;
+            (sql, None)
         } else {
             fs::create_dir_all(directory(db))?;
-            tempfile::Builder::new()
+            let file = tempfile::Builder::new()
                 .prefix("delta-")
-                .tempfile_in(directory(db))?
+                .tempfile_in(directory(db))?;
+            let sql = connect(file.path(), true)?;
+            sql.execute_batch(
+                "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-4096",
+            )?;
+            (sql, Some(file))
         };
-        let sql = connect(file.path(), true)?;
-        sql.execute_batch(
-            "PRAGMA journal_mode=MEMORY; PRAGMA synchronous=OFF; PRAGMA cache_size=-4096",
-        )?;
         sql.execute_batch(SCHEMA)?;
         Ok(Self {
             sql,
-            file: Some(file),
+            file,
+            in_memory,
             db: db.into(),
             state: Info {
                 parent: None,
@@ -481,6 +529,16 @@ impl Layer {
         Ok(layer)
     }
 
+    /// Opens an ephemeral child layer backed by an in-memory SQLite database.
+    /// No files are created on disk unless [`Self::seal`] or
+    /// [`Self::materialize_to_working`] is called.
+    pub fn child_in_memory(db: &Path, key: Hash) -> Result<Self> {
+        let mut layer = Self::empty(db, true)?;
+        layer.attach(key)?;
+        layer.init()?;
+        Ok(layer)
+    }
+
     pub fn inputs(db: &Path, id: i64, head: Head) -> Result<Self> {
         Self::open_inputs(db, id, head, false)
     }
@@ -490,6 +548,24 @@ impl Layer {
     /// layer) before sealing via [`Objects::head`].
     pub fn inputs_writer(db: &Path, id: i64, head: Head) -> Result<Self> {
         Self::open_inputs(db, id, head, true)
+    }
+
+    /// Opens an in-memory input observation writer for a same-process owned
+    /// branch when no on-disk working file exists yet for `(id, head.epoch)`.
+    /// Falls back to the existing on-disk working file if one was already
+    /// materialized for this epoch.
+    pub fn inputs_writer_in_memory(db: &Path, id: i64, head: Head) -> Result<Self> {
+        if working(db, id, head.epoch).try_exists()? {
+            return Self::open_inputs(db, id, head, true);
+        }
+        let mut layer = Self::child_in_memory(db, head.root)?;
+        layer.sql.execute_batch("BEGIN")?;
+        layer.commit_on_drop = true;
+        Ok(layer)
+    }
+
+    pub fn is_in_memory(&self) -> bool {
+        self.in_memory
     }
 
     fn open_inputs(db: &Path, id: i64, head: Head, open_tx: bool) -> Result<Self> {
@@ -516,6 +592,7 @@ impl Layer {
             db: db.into(),
             state,
             file: None,
+            in_memory: false,
             key: head.root,
             schemas: vec!["main".into()],
             schema_roots: vec![None],
@@ -531,6 +608,47 @@ impl Layer {
             layer.commit_on_drop = true;
         }
         Ok(layer)
+    }
+
+    fn copy_main_to_temp(&self) -> Result<tempfile::NamedTempFile> {
+        let dir = directory(&self.db);
+        fs::create_dir_all(&dir)?;
+        let mut file = tempfile::Builder::new()
+            .prefix("delta-mem-")
+            .tempfile_in(&dir)?;
+        let serialized = self.sql.serialize(rusqlite::DatabaseName::Main)?;
+        use std::io::Write;
+        file.write_all(&serialized)?;
+        Ok(file)
+    }
+
+    /// Persists an in-memory input writer to its on-disk working path
+    /// (`input-<id>-<epoch>`) via an atomic temp file rename without journal
+    /// fsyncs. File-backed layers simply commit their open transaction.
+    pub fn materialize_to_working(&self, id: i64, epoch: i64, reopen_tx: bool) -> Result<()> {
+        if !self.in_memory {
+            return if reopen_tx {
+                self.commit_and_begin()
+            } else {
+                self.commit()
+            };
+        }
+        if !self.sql.is_autocommit() {
+            self.sql.execute_batch("COMMIT")?;
+        }
+        let tmp = self.copy_main_to_temp()?;
+        let dest = working(&self.db, id, epoch);
+        if let Err(err) = tmp.persist(&dest) {
+            if reopen_tx {
+                let _ = self.sql.execute_batch("BEGIN");
+            }
+            return Err(err.error)
+                .with_context(|| format!("publishing VirtioFS working layer {}", dest.display()));
+        }
+        if reopen_tx {
+            self.sql.execute_batch("BEGIN")?;
+        }
+        Ok(())
     }
 
     pub fn commit(&self) -> Result<()> {
@@ -663,8 +781,19 @@ impl Layer {
             let out = self.flatten()?;
             return out.seal(Some(key));
         }
+        if !self.sql.is_autocommit() {
+            self.sql.execute_batch("COMMIT")?;
+        }
         seal(&self.sql, self.state, key)?;
-        self.publish(key)?;
+        if self.in_memory {
+            let target = layer_path(&self.db, &key);
+            if !target.is_file() {
+                let tmp = self.copy_main_to_temp()?;
+                publish(tmp.path(), &target)?;
+            }
+        } else {
+            self.publish(key)?;
+        }
         Ok(key)
     }
 
@@ -882,9 +1011,10 @@ impl Objects {
             if item
                 .file_name()
                 .to_str()
-                .is_some_and(|name| name.starts_with("input-"))
+                .is_some_and(|name| name.starts_with("input-") || name.starts_with("delta-mem-"))
             {
-                // A rewind can leave an empty working file in an old epoch.
+                // A rewind or interrupted materialization can leave a working
+                // or temp file behind.
                 fs::remove_file(path)?;
                 continue;
             }

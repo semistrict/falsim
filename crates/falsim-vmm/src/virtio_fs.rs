@@ -195,22 +195,31 @@ impl VirtioFs {
         if let Some(fs) = &self.sources {
             fs.flush(self.source_root.as_ref().context("missing VirtioFS root")?)?;
         }
+        Ok(self.snapshot_without_flush())
+    }
+
+    /// Captures VirtIO-FS device state without flushing in-memory SQLite layers
+    /// to disk (used for rewind rollback backups where live layers remain intact
+    /// unless `apply_state` commits a new `VirtioFs` state).
+    pub(crate) fn snapshot_without_flush(&self) -> Self {
         let mut saved = self.clone();
         saved.sources = None;
-        Ok(saved)
+        saved
     }
 
     pub fn source_root(&self) -> Option<falsim_store::Hash> {
         self.source_root
     }
 
-    pub(crate) fn restore_from(&mut self, saved: &Self) {
+    pub(crate) fn restore_from_with_reset(&mut self, saved: &Self, reset_sources: bool) {
         // A saved device can select a root, but never a database path.
-        // Drop cached SQLite layers so a rewound or fast-restarted VM re-reads
-        // the latest shared input branch state instead of reusing stale
-        // next_inode / next_blob counters across crash-restarts.
+        // Drop cached SQLite layers on normal restores/rewinds so a rewound or
+        // fast-restarted VM re-reads the latest shared input branch state
+        // instead of reusing stale next_inode / next_blob counters.
         let sources = self.sources.take();
-        if let Some(fs) = &sources {
+        if reset_sources
+            && let Some(fs) = &sources
+        {
             fs.reset();
         }
         *self = saved.clone();

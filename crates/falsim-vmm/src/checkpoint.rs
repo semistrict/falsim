@@ -1758,8 +1758,8 @@ impl Machine {
         // Snapshot current CPU/device/stop state BEFORE touching breakpoints or
         // applying target state, so any error during state capture, breakpoint
         // removal, or target apply leaves the live machine completely intact
-        // without copying guest RAM (#3020).
-        let (old_cpu, old_irqchips, old_devices) = self.state()?;
+        // without copying guest RAM or flushing discarded VirtIO-FS layers (#3020).
+        let (old_cpu, old_irqchips, old_devices) = self.state_without_flushing_fs()?;
         let old_stop = self.dev.stop;
         let old_tx_queue = self.dev.tx_queue.clone();
         let old_tx_pending = self.dev.tx_pending.clone();
@@ -1870,7 +1870,9 @@ impl Machine {
             // `apply_state` clears `monitor_dirty_pages` (#8002, #8018).
             let mut drained_dax: Vec<usize> =
                 self.dev.monitor_dirty_pages.iter().copied().collect();
-            let mut rb_err = self.apply_state(&old_cpu, &old_irqchips, &old_devices).err();
+            let mut rb_err = self
+                .apply_state_rollback(&old_cpu, &old_irqchips, &old_devices)
+                .err();
             drained_dax.extend(self.dev.monitor_dirty_pages.iter().copied());
             self.dev.stop = old_stop;
             self.dev.tx_queue = old_tx_queue;

@@ -19,5 +19,5 @@ zstd = "0.13"
 diesel = { version = "2", default-features = false, features = ["sqlite", "returning_clauses_for_sqlite_3_35"] }
 diesel_migrations = { version = "2", default-features = false, features = ["sqlite"] }
 libsqlite3-sys = { version = "0.30", features = ["bundled"] }
-rusqlite = "0.32.1"
+rusqlite = { version = "0.32.1", features = ["serialize"] }
 tempfile = "3.27.0"

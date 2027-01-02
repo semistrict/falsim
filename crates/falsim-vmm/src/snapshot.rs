@@ -521,6 +521,19 @@ impl Machine {
 
     /// The vCPU's state, the interrupt controllers' and the monitor's.
     pub(crate) fn state(&self) -> Result<(CpuState, Vec<Vec<u8>>, DeviceState)> {
+        self.state_inner(true)
+    }
+
+    /// Captures state for rewind rollback without flushing in-memory VirtIO-FS
+    /// layers that the rewind is about to discard (and that stay untouched if
+    /// `apply_state` fails before its infallible tail).
+    pub(crate) fn state_without_flushing_fs(
+        &self,
+    ) -> Result<(CpuState, Vec<Vec<u8>>, DeviceState)> {
+        self.state_inner(false)
+    }
+
+    fn state_inner(&self, flush_fs: bool) -> Result<(CpuState, Vec<Vec<u8>>, DeviceState)> {
         let mut irqchips = Vec::new();
         for id in IRQCHIPS {
             let mut chip = kvm_irqchip {
@@ -538,7 +551,17 @@ impl Machine {
             step: self.dev.step,
             branches: self.branches(),
             virtio: crate::virtio_mmio::VirtioDevicesSnapshot {
-                fs: self.virtio_fs.as_ref().map(crate::virtio_fs::VirtioFs::snapshot).transpose()?,
+                fs: self
+                    .virtio_fs
+                    .as_ref()
+                    .map(|vfs| {
+                        if flush_fs {
+                            vfs.snapshot()
+                        } else {
+                            Ok(vfs.snapshot_without_flush())
+                        }
+                    })
+                    .transpose()?,
                 net: self
                     .virtio_net
                     .as_ref()
@@ -771,7 +794,16 @@ impl Machine {
         irqchips: &[Vec<u8>],
         devices: &DeviceState,
     ) -> Result<()> {
-        self.apply_state_with_shared(cpu, irqchips, devices, None)
+        self.apply_state_inner(cpu, irqchips, devices, None, true)
+    }
+
+    pub(crate) fn apply_state_rollback(
+        &mut self,
+        cpu: &CpuState,
+        irqchips: &[Vec<u8>],
+        devices: &DeviceState,
+    ) -> Result<()> {
+        self.apply_state_inner(cpu, irqchips, devices, None, false)
     }
 
     pub(crate) fn apply_state_with_shared(
@@ -780,6 +812,17 @@ impl Machine {
         irqchips: &[Vec<u8>],
         devices: &DeviceState,
         validated_shared: Option<crate::checkpoint::ValidatedSharedPage>,
+    ) -> Result<()> {
+        self.apply_state_inner(cpu, irqchips, devices, validated_shared, true)
+    }
+
+    fn apply_state_inner(
+        &mut self,
+        cpu: &CpuState,
+        irqchips: &[Vec<u8>],
+        devices: &DeviceState,
+        validated_shared: Option<crate::checkpoint::ValidatedSharedPage>,
+        reset_fs_sources: bool,
     ) -> Result<()> {
         self.validate_state(cpu, irqchips, devices)?;
         // The vCPU, in the order Firecracker restores it: the MSRs after
@@ -1009,17 +1052,10 @@ impl Machine {
             self.checkpoints.dirty_log_synced = false;
         }
         let fast_virtio = self.dev.fast_virtio;
-        if let Some(vfs) = self.virtio_fs.as_mut() {
-            if let Some(saved) = d.virtio.fs.as_ref() {
-                vfs.restore_from(saved);
-            } else {
-                vfs.reset();
-            }
+        if self.virtio_fs.is_some() {
+            let fs_irq = d.virtio.fs.as_ref().is_some_and(|s| s.irq_pending());
             self.vm
-                .set_irq_line(
-                    crate::layout::VIRTIO_FS_IRQ,
-                    !fast_virtio && vfs.irq_pending(),
-                )
+                .set_irq_line(crate::layout::VIRTIO_FS_IRQ, !fast_virtio && fs_irq)
                 .context("restoring virtio-fs IRQ line")?;
         }
         if let Some(net) = self.virtio_net.as_mut() {
@@ -1155,6 +1191,15 @@ impl Machine {
         self.crossing = None;
         self.exception_trap = None;
         self.reset_preemption()?;
+        // Commit VirtIO-FS state last (infallible) so any earlier KVM ioctl
+        // error leaves live in-memory VirtIO-FS layers untouched for rollback.
+        if let Some(vfs) = self.virtio_fs.as_mut() {
+            if let Some(saved) = d.virtio.fs.as_ref() {
+                vfs.restore_from_with_reset(saved, reset_fs_sources);
+            } else {
+                vfs.reset();
+            }
+        }
         Ok(())
     }
 }
