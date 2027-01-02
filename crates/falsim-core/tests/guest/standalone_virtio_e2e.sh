@@ -5,10 +5,19 @@ set -eu
 # and that legacy /dev/falsim-console is backed by /dev/hvc0.
 test -c /dev/hvc0
 test -c /dev/hwrng
-test ! -e /dev/vsock
 test -c /dev/falsim-console
 test -c /dev/sysgenid
 test -c /dev/userfaultfd
+
+# Linux can register /dev/vsock without a transport. Check the actual bus
+# for VIRTIO_ID_VSOCK (19), including devices with no matching guest driver.
+for device in /sys/bus/virtio/devices/*/device; do
+    read -r id < "$device"
+    if [ "$((id))" -eq 19 ]; then
+        echo "FAIL: unexpected virtio-vsock at $device"
+        exit 1
+    fi
+done
 
 URAND_HEX=$(dd if=/dev/urandom bs=32 count=1 2>/dev/null | od -An -tx1 | tr -d ' \n')
 echo "STANDALONE_URAND_HEX=$URAND_HEX"
