@@ -1,7 +1,5 @@
 //! 3-node etcd v3.5.21 + proxy + driver cluster specification for Falsim.
 
-use std::path::{Path, PathBuf};
-
 use falsim_test::ClusterSpecFile;
 use falsim_test::spec::{NetworkSpecFile, NodeSpecFile};
 
@@ -13,20 +11,6 @@ pub const ETCD_IMAGE: &str = "quay.io/coreos/etcd:v3.5.21@sha256:a3ccd299377af4b
 
 /// Member names of the 3-node etcd Raft cluster.
 pub const ETCD_NODES: [&str; 3] = ["etcd1", "etcd2", "etcd3"];
-
-/// Locates the shared `runtime/` directory bundled into `/app` on guest nodes.
-pub fn locate_runtime_dir() -> PathBuf {
-    for candidate in [
-        PathBuf::from("runtime"),
-        PathBuf::from("examples/etcd-rust/runtime"),
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime"),
-    ] {
-        if candidate.is_dir() {
-            return candidate;
-        }
-    }
-    PathBuf::from("runtime")
-}
 
 fn etcd_node_spec(name: &str, clock_skew_ms: i64) -> NodeSpecFile {
     NodeSpecFile {
@@ -75,7 +59,7 @@ pub fn spec(mode: &str) -> ClusterSpecFile {
                 name: "proxy".into(),
                 mem_mib: Some(128),
                 env: vec![format!("{}=1", proxy::ENV_VAR)],
-                entrypoint: Some(vec!["/app/.falsim-test".into()]),
+                entrypoint: Some(vec!["/.falsim-test".into()]),
                 command: vec![
                     "--exact".into(),
                     "reply_proxy".into(),

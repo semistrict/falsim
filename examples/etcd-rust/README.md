@@ -15,7 +15,7 @@ focused on Falsim verification:
   `proxy` node that parks committed `POST /v3/kv/put` replies at
   `sim::response_point_async`.
 - [`src/cluster.rs`](src/cluster.rs): 3-node etcd + proxy + driver
-  `ClusterSpecFile` topology and runtime directory lookup.
+  `ClusterSpecFile` topology.
 
 Together, [`tests/etcd.rs`](tests/etcd.rs) exercises all four guided
 exploration capabilities:

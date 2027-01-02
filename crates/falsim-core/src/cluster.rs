@@ -57,7 +57,7 @@ pub(crate) const CLUSTER_KEYFRAME_INTERVAL_NS: u64 = 500_000_000;
 const CKF_MAGIC: &[u8; 8] = b"flckeyf\0";
 /// Current `.ckf` cluster keyframe format version. Storage formats are unstable
 /// and only exact-version keyframes are accepted.
-pub(crate) const CKF_VERSION: u32 = 18;
+pub(crate) const CKF_VERSION: u32 = 19;
 
 /// Error returned when a persisted cluster manifest, keyframe, or saved
 /// snapshot carries a format version newer than this build supports.
@@ -220,6 +220,18 @@ pub fn fast_restart_enabled() -> bool {
     )
 }
 
+/// Host path and logical identity override for one node's VirtioFS mount
+/// (used when replaying a reproducer from content-addressed frozen files).
+#[derive(Clone, Debug)]
+pub struct SourceMountOverride {
+    pub actual_path: PathBuf,
+    pub binding_path: PathBuf,
+    pub times: Option<[i64; 4]>,
+}
+
+/// Map of `(node_name, mount_target)` to [`SourceMountOverride`].
+pub type SourceMountOverrides = BTreeMap<(String, String), SourceMountOverride>;
+
 /// Options controlling how a cluster spec is resolved and executed.
 #[derive(Clone, Debug)]
 pub struct ClusterRunOptions {
@@ -249,6 +261,9 @@ pub struct ClusterRunOptions {
     /// perturbation rate in parts per million (`0..=1_000_000`). When `None`,
     /// uses `spec.sched_fuzz_ppm` (which defaults to `0`).
     pub sched_fuzz_ppm: Option<u32>,
+    /// Per-(node_name, mount_target) host overrides used when replaying a
+    /// reproducer from content-addressed frozen copies of mounted regular files.
+    pub source_mount_overrides: SourceMountOverrides,
 }
 
 impl Default for ClusterRunOptions {
@@ -277,6 +292,7 @@ impl Default for ClusterRunOptions {
             parent: None,
             fast_restart: None,
             sched_fuzz_ppm: None,
+            source_mount_overrides: BTreeMap::new(),
         }
     }
 }
@@ -971,9 +987,12 @@ pub(crate) fn scan_cluster_dir_assets(dir: &Path) -> Result<ClusterAssets> {
             collect_keyframe_live_assets(kf, &mut local_hashes, &mut images)?;
         }
     }
-    let (warm_hashes, warm_images) = crate::explore::scan_warm_roots(dir)?;
-    local_hashes.extend(warm_hashes);
-    images.extend(warm_images);
+    let warm = crate::explore::scan_warm_roots(dir)?;
+    local_hashes.extend(warm.hashes);
+    images.extend(warm.images);
+    if !warm.sources.is_empty() {
+        falsim_vmm::source_fs::SourceConfig::visit_layers(&db_path, &warm.sources, &mut mark)?;
+    }
     local_hashes.extend(db.blob_chunk_hashes()?);
     crate::session_db::verify_pages_present_in_chunks_dir(
         &local_hashes,
@@ -1228,6 +1247,44 @@ impl PreparedClusterTemplate {
     /// Prepared base cluster ID hashing all resolved node specs and images.
     pub fn base_id(&self) -> &RunId {
         &self.base.id
+    }
+
+    /// Freezes read-only regular-file VirtioFS mounts on each node into
+    /// content-addressed copies under `dest_dir` so exported reproducers keep
+    /// working after the original binaries are rebuilt or deleted.
+    pub fn freeze_source_mounts(
+        &self,
+        dest_dir: &Path,
+    ) -> Result<Vec<Vec<(String, falsim_vmm::source_fs::FrozenSourceFile)>>> {
+        let mut per_node = Vec::with_capacity(self.base.cluster_config.nodes.len());
+        for (node_cfg, node_manifest) in self
+            .base
+            .cluster_config
+            .nodes
+            .iter()
+            .zip(&self.base.manifest.nodes)
+        {
+            let mut frozen = Vec::new();
+            if let (Some(sources), Some(tree)) =
+                (&node_cfg.config.sources, &node_manifest.spec.job.sources)
+            {
+                for item in sources.freeze_regular_mounts(dest_dir)? {
+                    let target = tree
+                        .mounts
+                        .get(item.mount_index)
+                        .map(|m| m.target.clone())
+                        .with_context(|| {
+                            format!(
+                                "node {:?}: frozen source mount index {} out of range",
+                                node_manifest.name, item.mount_index
+                            )
+                        })?;
+                    frozen.push((target, item));
+                }
+            }
+            per_node.push(frozen);
+        }
+        Ok(per_node)
     }
 
     fn effective_nemesis(&self, schedule: u64, nemesis_enabled: bool) -> Option<NemesisConfig> {
@@ -1632,12 +1689,75 @@ fn source_bindings(
     Ok(inputs)
 }
 
+fn source_bindings_with_overrides(
+    n: &falsim_trace::cluster::NodeSpecFile,
+    spec_dir: &Path,
+    overrides: &SourceMountOverrides,
+) -> Result<Vec<falsim_vmm::source_fs::SourceBinding>> {
+    let mut inputs = Vec::with_capacity(n.mounts.len());
+    let mut targets: Vec<&Path> = Vec::new();
+    if (n.disk_mib.is_some() || n.disk_image.is_some()) && n.disk_mount.as_deref() != Some("") {
+        targets.push(Path::new(n.disk_mount.as_deref().unwrap_or("/data")));
+    }
+    for m in &n.mounts {
+        let target = Path::new(&m.target);
+        if m.source.as_os_str().is_empty()
+            || !target.is_absolute()
+            || m.target[1..]
+                .split('/')
+                .any(|p| matches!(p, "" | "." | "..") || p.contains('\0'))
+            || targets
+                .iter()
+                .any(|p| target.starts_with(p) || p.starts_with(target))
+            || n.files
+                .iter()
+                .any(|f| Path::new(&f.path).starts_with(target) || target.starts_with(&f.path))
+            || ["/dev", "/sys", "/proc"]
+                .iter()
+                .any(|p| target.starts_with(p))
+        {
+            bail!(
+                "node {:?}: invalid or overlapping VirtioFS target {:?}",
+                n.name,
+                m.target
+            );
+        }
+        targets.push(target);
+        let (actual_path, binding_path, times_override) =
+            if let Some(ov) = overrides.get(&(n.name.clone(), m.target.clone())) {
+                (
+                    ov.actual_path.clone(),
+                    Some(ov.binding_path.clone()),
+                    ov.times,
+                )
+            } else {
+                (spec_dir.join(&m.source), None, None)
+            };
+        let meta = fs::symlink_metadata(&actual_path)
+            .with_context(|| format!("stat {}", actual_path.display()))?;
+        anyhow::ensure!(
+            meta.is_file() || meta.is_dir(),
+            "source mount must be a file or directory"
+        );
+        inputs.push(falsim_vmm::source_fs::SourceBinding {
+            actual_path,
+            binding_path,
+            read_only: m.read_only,
+            follow_external_symlinks: m.follow_external_symlinks,
+            times_override,
+        });
+    }
+
+    Ok(inputs)
+}
+
 fn prepare_sources(
     home: &Home,
     n: &falsim_trace::cluster::NodeSpecFile,
     spec_dir: &Path,
     uid: u32,
     gid: u32,
+    overrides: &SourceMountOverrides,
 ) -> Result<(
     Option<falsim_init::SourceTree>,
     Option<falsim_vmm::source_fs::SourceConfig>,
@@ -1645,11 +1765,12 @@ fn prepare_sources(
     if n.mounts.is_empty() {
         return Ok((None, None));
     }
-    let inputs = source_bindings(n, spec_dir)?;
+    let inputs = source_bindings_with_overrides(n, spec_dir, overrides)?;
     let dir = crate::cluster_session::recording_dir(home)?;
     let db = crate::session_db::cluster_db_path(&dir);
     crate::session_db::SessionDb::create(&db, "fork_tree")?;
-    let config = falsim_vmm::source_fs::SourceConfig::prepare(db, &inputs, uid, gid)?;
+    let config =
+        falsim_vmm::source_fs::SourceConfig::prepare_with_bindings(db, &inputs, uid, gid)?;
     let tree = falsim_init::SourceTree {
         root: config.root,
         mounts: n
@@ -2331,7 +2452,8 @@ pub fn prepare_cluster(
                 track_procs: o.track_procs.clone(),
             })
             .collect();
-        let (sources, source_config) = prepare_sources(home, n, spec_dir, uid, gid)?;
+        let (sources, source_config) =
+            prepare_sources(home, n, spec_dir, uid, gid, &opts.source_mount_overrides)?;
         let job = Job {
             program: None,
             argv,
@@ -3842,11 +3964,6 @@ impl ClusterRun {
         } else {
             load_cluster_keyframes(&self.dir, &self.manifest)?
         };
-        let dirty_log = if compare == CompareMachine::Never || recorded_keyframes.is_empty() {
-            DirtyLog::Off
-        } else {
-            DirtyLog::On
-        };
         let excluded_counter_pages: Vec<Option<Range<usize>>> = cfg
             .nodes
             .iter()
@@ -3866,17 +3983,23 @@ impl ClusterRun {
                     .context("the run has no keyframe at or before that step")
             })
             .transpose()?;
-        let mut cluster = if let Some((index, _)) = start {
+        let (mut cluster, mut dirty_log_enabled) = if let Some((index, _)) = start {
             let store = Store::open(&crate::session_db::cluster_chunks_dir(&self.dir))?;
-            Cluster::restore(
-                cfg,
-                &recorded_keyframes[..=index],
-                &crate::keyframes::ReadPages(&store),
-                &expected_traces,
-                DirtyLog::On,
-            )?
+            (
+                Cluster::restore(
+                    cfg,
+                    &recorded_keyframes[..=index],
+                    &crate::keyframes::ReadPages(&store),
+                    &expected_traces,
+                    DirtyLog::On,
+                )?,
+                true,
+            )
         } else {
-            Cluster::boot(cfg, dirty_log)?
+            // Boot in huge-page DirtyLog::Off mode to avoid 4 KiB NPT page-fault
+            // storms during boot; dirty logging is enabled right before the first
+            // compared keyframe is captured.
+            (Cluster::boot(cfg, DirtyLog::Off)?, false)
         };
         let mut compared = Vec::new();
         let mut observer = ReplayObserver {
@@ -3987,6 +4110,10 @@ impl ClusterRun {
                     CompareMachine::Last => (None, vec![None; node_count]),
                     CompareMachine::Never => unreachable!(),
                 };
+                if !dirty_log_enabled {
+                    cluster.enable_dirty_log()?;
+                    dirty_log_enabled = true;
+                }
                 let mut hash_pages = crate::state::HashPages;
                 let actual = cluster.keyframe(&mut hash_pages, parent_step, &parents)?;
                 apply_cluster_keyframe_memory(
@@ -4096,6 +4223,7 @@ impl ClusterRun {
             None
         };
 
+        cluster.verify_base_disks()?;
         let identical = node_diffs.is_empty() && net_diff.is_none() && machine_diff.is_none();
         let result = ClusterReplayed {
             identical,
@@ -6848,6 +6976,7 @@ impl ClusterRun {
             None,
             deadline,
         )?;
+        cluster.verify_base_disks()?;
         let wall_ms = started.elapsed().as_millis() as u64;
 
         let mut failure_reasons = Vec::new();
@@ -6949,6 +7078,7 @@ impl ClusterRun {
                     break out;
                 }
             };
+            cluster.verify_base_disks()?;
             drop(cluster);
 
             if !needs_full_session {

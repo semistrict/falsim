@@ -1275,6 +1275,13 @@ impl Machine {
         &self.config
     }
 
+    pub fn commit_source_inputs(&self) -> Result<()> {
+        if let Some(vfs) = &self.virtio_fs {
+            vfs.commit_inputs()?;
+        }
+        Ok(())
+    }
+
     pub fn ram_pages(&self) -> usize {
         self.dev.ram.len() / PAGE_SIZE
     }
@@ -1342,6 +1349,16 @@ impl Machine {
             .disk
             .as_ref()
             .and_then(|d| d.lock().ok().map(|g| g.stats()))
+    }
+
+    pub fn verify_base_disk(&self) -> Result<()> {
+        if let Some(d) = &self.dev.disk {
+            let guard = d
+                .lock()
+                .map_err(|_| anyhow::anyhow!("virtual disk lock poisoned"))?;
+            guard.verify_base_unchanged()?;
+        }
+        Ok(())
     }
 
     pub fn encoders(

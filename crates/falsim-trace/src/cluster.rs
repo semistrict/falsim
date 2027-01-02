@@ -448,6 +448,12 @@ pub struct SourceMount {
     pub target: String,
     #[serde(default)]
     pub read_only: bool,
+    /// When true, symlinks whose targets escape the mount root (such as Bazel
+    /// runfiles) are materialized as regular files/directories in `source_fs`
+    /// (falling back to raw symlinks if dangling or cyclic). Defaults to false
+    /// so user mounts preserve symlinks for the guest to resolve.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_external_symlinks: bool,
 }
 
 /// An inline file written into a node's filesystem before its command starts.

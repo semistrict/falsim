@@ -40,8 +40,6 @@ CREATE TABLE source_inodes (
     mode INTEGER NOT NULL,
     uid INTEGER NOT NULL,
     gid INTEGER NOT NULL,
-    atime INTEGER NOT NULL,
-    atime_ns INTEGER NOT NULL CHECK (atime_ns BETWEEN 0 AND 999999999),
     mtime INTEGER NOT NULL,
     mtime_ns INTEGER NOT NULL CHECK (mtime_ns BETWEEN 0 AND 999999999),
     ctime INTEGER NOT NULL,

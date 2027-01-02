@@ -6048,11 +6048,13 @@ fn source_mount_forks_reopen_without_the_checkout() {
             source: "src".into(),
             target: "/source".into(),
             read_only: false,
+            follow_external_symlinks: false,
         },
         SourceMount {
             source: "fixed".into(),
             target: "/fixed".into(),
             read_only: true,
+            follow_external_symlinks: false,
         },
     ];
     let opts = ClusterRunOptions {

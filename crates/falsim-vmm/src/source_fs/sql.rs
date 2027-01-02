@@ -5,16 +5,22 @@ use rusqlite::{OptionalExtension, params};
 
 // Keep the projection explicit so the request path can skip per-column
 // name searches, independent of the SQLite table's physical column order.
-const INODE_FIELDS: &str = "inode,mount,read_only,mode,uid,gid,atime,atime_ns,mtime,mtime_ns,ctime,ctime_ns,origin,relative,captured,size,base,observed,target,listed,eof";
+const INODE_FIELDS: &str = "inode,mount,read_only,mode,uid,gid,mtime,mtime_ns,ctime,ctime_ns,origin,relative,captured,size,base,observed,target,listed,eof";
 
 impl Inode {
     pub(super) fn row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let mode: u32 = row.get(3)?;
-        let origin = if let Some(input) = row.get(12)? {
+        let external_target = if (mode & 0o170000) == LINK {
+            None
+        } else {
+            row.get(16)?
+        };
+        let origin = if let Some(input) = row.get(10)? {
             Some(Origin {
                 input,
-                relative: row.get(13)?,
-                captured: row.get(14)?,
+                relative: row.get(11)?,
+                captured: row.get(12)?,
+                external_target,
             })
         } else {
             None
@@ -23,37 +29,33 @@ impl Inode {
         let data = match mode & 0o170000 {
             REG => Data::File(FileData {
                 id,
-                len: row.get(15)?,
-                base: row.get(16)?,
-                observed: row.get(17)?,
+                len: row.get(13)?,
+                base: row.get(14)?,
+                observed: row.get(15)?,
                 ..Default::default()
             }),
             DIR => Data::Directory(Directory {
                 id,
                 listing: Listing {
                     id,
-                    count: row.get(19)?,
-                    eof: row.get(20)?,
+                    count: row.get(17)?,
+                    eof: row.get(18)?,
                     ..Default::default()
                 },
                 ..Default::default()
             }),
-            LINK => Data::Link(row.get(18)?),
+            LINK => Data::Link(row.get(16)?),
             _ => return Err(rusqlite::Error::InvalidQuery),
         };
         Ok(Self {
             times: Times {
-                access: Timestamp {
+                modified: Timestamp {
                     seconds: row.get(6)?,
                     nanos: row.get(7)?,
                 },
-                modified: Timestamp {
+                changed: Timestamp {
                     seconds: row.get(8)?,
                     nanos: row.get(9)?,
-                },
-                changed: Timestamp {
-                    seconds: row.get(10)?,
-                    nanos: row.get(11)?,
                 },
             },
             origin,
@@ -133,10 +135,13 @@ impl Inode {
                     }
                 }
             }
-            Data::Link(bytes) => target = Some(bytes),
+            Data::Link(bytes) => target = Some(bytes.as_slice()),
+        }
+        if target.is_none() {
+            target = origin.and_then(|o| o.external_target.as_deref());
         }
         sql.prepare_cached(
-            "INSERT OR REPLACE INTO source_inodes VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "INSERT OR REPLACE INTO source_inodes VALUES(1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
         )?
         .execute(params![
             id,
@@ -145,8 +150,6 @@ impl Inode {
             self.mode,
             self.uid,
             self.gid,
-            self.times.access.seconds,
-            self.times.access.nanos,
             self.times.modified.seconds,
             self.times.modified.nanos,
             self.times.changed.seconds,
@@ -259,11 +262,33 @@ impl Listing {
         }
         anyhow::bail!("missing source listing")
     }
-    pub(super) fn matches(&self, db: &Layer, path: &Path, pinned: bool) -> Result<bool> {
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "Listing::matches needs mount context and symlink policy to mirror HostCursor::open"
+    )]
+    pub(super) fn matches(
+        &self,
+        db: &Layer,
+        path: &Path,
+        mount_root: Option<PathBuf>,
+        dir_relative: String,
+        parent_external: bool,
+        follow_external: bool,
+        pinned: bool,
+    ) -> Result<bool> {
         if self.count == 0 && !self.eof {
             return Ok(true);
         }
-        let mut cursor = HostCursor::open(self.id, open_file(path)?, pinned)?;
+        let mut cursor = HostCursor::open(
+            self.id,
+            open_file(path)?,
+            path.to_path_buf(),
+            mount_root,
+            dir_relative,
+            parent_external,
+            follow_external,
+            pinned,
+        )?;
         for cookie in 1..=self.count {
             let (name, kind, _) = self.entry(db, cookie)?;
             if cursor.next_host()? != Some((name, kind)) {
@@ -387,10 +412,17 @@ pub(super) fn save(
     h.update(&db.key).update(&next.to_le_bytes());
     bincode::serialize_into(&mut h, &changes)?;
     let key = *h.finalize().as_bytes();
+    let invalidates_local = changes.values().any(|node| {
+        matches!(
+            &node.data,
+            Data::File(f) if f.cut.is_some() || !f.local.is_empty()
+        )
+    });
+    let first_blob = db.next_blob;
     let tx = db.sql.savepoint()?;
     for (i, (checksum, data)) in batch.iter().enumerate() {
         tx.prepare_cached("INSERT INTO source_objects VALUES(1,?,?,?)")?
-            .execute(params![db.next_blob + i as u64, checksum, data])?;
+            .execute(params![first_blob + i as u64, checksum, data])?;
     }
     for (id, node) in changes {
         node.save(&tx, id)?;
@@ -400,6 +432,12 @@ pub(super) fn save(
             .execute([next])?;
     }
     tx.commit()?;
+    if invalidates_local {
+        db.clear_local_blocks();
+    }
+    for (i, (_, data)) in batch.iter().enumerate() {
+        db.cache_local_block(first_blob + i as u64, Arc::from(data.as_slice()));
+    }
     db.next_blob += batch.len() as u64;
     db.state.next = next;
     db.key = key;

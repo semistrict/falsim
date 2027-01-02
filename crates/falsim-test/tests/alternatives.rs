@@ -187,7 +187,17 @@ fn worker_error_preserves_sibling() -> Result<()> {
 fn missing_and_minimized() -> Result<()> {
     let temp = tempfile::tempdir()?;
     for case in ["short", "lost"] {
-        let output = Command::new(std::env::current_exe()?)
+        // For the local `lost` case, run from an ephemeral copy of the test
+        // binary so we can verify `replay-repro` after rebuilding or deleting
+        // the original executable without touching the cargo target binary.
+        let ephemeral_bin = (case == "lost").then(|| temp.path().join("ephemeral-alternatives"));
+        let exe = if let Some(copy_path) = &ephemeral_bin {
+            fs::copy(std::env::current_exe()?, copy_path)?;
+            copy_path.clone()
+        } else {
+            std::env::current_exe()?
+        };
+        let output = Command::new(&exe)
             .args(["--exact", "acknowledged_write", "--ignored", "--nocapture"])
             .env("ALTERNATIVES_CASE", case)
             .env("TMPDIR", temp.path())
@@ -267,7 +277,7 @@ fn missing_and_minimized() -> Result<()> {
                 .output()?;
             assert!(!rejected.status.success());
             assert!(String::from_utf8_lossy(&rejected.stderr).contains("before minimization"));
-            let output = Command::new(bin)
+            let output = Command::new(&bin)
                 .args(["replay-repro", "--json"])
                 .arg(&repro)
                 .output()?;
@@ -276,6 +286,84 @@ fn missing_and_minimized() -> Result<()> {
                 "{}",
                 String::from_utf8_lossy(&output.stderr)
             );
+            // Verify reproducer resilience when the mounted binary is rebuilt
+            // or deleted (`cargo clean`), and fail-closed rejection when both
+            // the original binary and the frozen copy are gone.
+            if let Some(copy_path) = &ephemeral_bin {
+                let mounts = data["node_inputs"][0]["source_mounts"]
+                    .as_array()
+                    .expect("frozen source_mounts recorded in repro.json");
+                assert!(
+                    mounts.iter().any(|m| m["target"] == "/.falsim-test"),
+                    "expected /.falsim-test in source_mounts: {mounts:?}"
+                );
+                // 1. Rebuild (different bytes at original path): reproduces from frozen copy.
+                fs::write(copy_path, b"rebuilt-different-binary")?;
+                let rebuilt = Command::new(&bin)
+                    .args(["replay-repro", "--json"])
+                    .arg(&repro)
+                    .output()?;
+                assert!(
+                    rebuilt.status.success(),
+                    "replay-repro after rebuild failed: {}",
+                    String::from_utf8_lossy(&rebuilt.stderr)
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&rebuilt.stdout)?["reproduced"],
+                    true
+                );
+
+                // 2. Rebuilt + frozen copy missing: MUST fail closed (never "reproduced": false).
+                let mut unpinned = data.clone();
+                for node in unpinned["node_inputs"].as_array_mut().unwrap() {
+                    if let Some(arr) = node["source_mounts"].as_array_mut() {
+                        for m in arr {
+                            m["pinned_path"] =
+                                json!(temp.path().join("missing-frozen-copy").display().to_string());
+                        }
+                    }
+                }
+                let unpinned_path = repro.with_file_name("unpinned.json");
+                fs::write(&unpinned_path, serde_json::to_vec(&unpinned)?)?;
+                let changed_err = Command::new(&bin)
+                    .args(["replay-repro", "--json"])
+                    .arg(&unpinned_path)
+                    .output()?;
+                assert!(!changed_err.status.success());
+                let changed_stderr = String::from_utf8_lossy(&changed_err.stderr);
+                assert!(
+                    changed_stderr.contains("changed since export"),
+                    "expected fail-closed changed error, got: {changed_stderr}"
+                );
+
+                // 3. Deleted (`cargo clean`): reproduces from frozen copy.
+                fs::remove_file(copy_path)?;
+                let deleted = Command::new(&bin)
+                    .args(["replay-repro", "--json"])
+                    .arg(&repro)
+                    .output()?;
+                assert!(
+                    deleted.status.success(),
+                    "replay-repro after binary removal failed: {}",
+                    String::from_utf8_lossy(&deleted.stderr)
+                );
+                assert_eq!(
+                    serde_json::from_slice::<Value>(&deleted.stdout)?["reproduced"],
+                    true
+                );
+
+                // 4. Deleted + frozen copy missing: MUST fail closed.
+                let removed_err = Command::new(&bin)
+                    .args(["replay-repro", "--json"])
+                    .arg(&unpinned_path)
+                    .output()?;
+                assert!(!removed_err.status.success());
+                let removed_stderr = String::from_utf8_lossy(&removed_err.stderr);
+                assert!(
+                    removed_stderr.contains("was removed since export"),
+                    "expected fail-closed removed error, got: {removed_stderr}"
+                );
+            }
             output.stdout
         };
         assert_eq!(
