@@ -970,6 +970,10 @@ struct PostBootState {
     edge_pause_ppm: u32,
     edge_pause_adaptive: bool,
     point_probes: Vec<u64>,
+    #[serde(default)]
+    point_sym_ids: Vec<u32>,
+    #[serde(default)]
+    static_symbols: u32,
     incarnation: u32,
     coverage_carry: Option<Box<Coverage>>,
 }
@@ -1154,6 +1158,8 @@ enum WorkerReq {
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
         point_probes: Vec<u64>,
+        point_sym_ids: Vec<u32>,
+        static_symbols: u32,
         incarnation: u32,
         coverage_carry: Option<Box<Coverage>>,
         deadline: Option<Instant>,
@@ -1176,6 +1182,8 @@ enum WorkerReq {
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
         point_probes: Vec<u64>,
+        point_sym_ids: Vec<u32>,
+        static_symbols: u32,
         incarnation: u32,
         coverage_carry: Option<Box<Coverage>>,
         clear_disk: bool,
@@ -1398,11 +1406,19 @@ fn apply_post_restart_coverage_state(
     edge_pause_ppm: u32,
     edge_pause_adaptive: bool,
     point_probes: &[u64],
+    point_sym_ids: &[u32],
+    static_symbols: u32,
     incarnation: u32,
     coverage_carry: Option<&Coverage>,
 ) -> Result<Option<Box<Coverage>>> {
     if coverage_enabled {
         m.write_coverage_region(crate::coverage::HDR_BUGGIFY_ENABLED, &buggify.encode())?;
+        if static_symbols > 0 {
+            m.write_coverage_region(
+                crate::coverage::HDR_STATIC_SYMBOLS,
+                &static_symbols.to_le_bytes(),
+            )?;
+        }
         if edge_pause_ppm > 0 || edge_pause_adaptive {
             let clamped = edge_pause_ppm.min(1_000_000);
             let mode: u32 = u32::from(edge_pause_adaptive);
@@ -1415,8 +1431,9 @@ fn apply_post_restart_coverage_state(
                 &mode.to_le_bytes(),
             )?;
         }
-        if !point_probes.is_empty() {
-            let encoded = crate::coverage::encode_point_probes(point_probes);
+        if !point_probes.is_empty() || !point_sym_ids.is_empty() {
+            let encoded =
+                crate::coverage::encode_point_probes_with_ids(point_probes, point_sym_ids);
             m.write_coverage_region(crate::coverage::HDR_POINT_PROBES_COUNT, &encoded)?;
         }
         if incarnation > 0 {
@@ -1445,8 +1462,8 @@ fn apply_post_restart_coverage_state(
                     &region[crate::coverage::HDR_NAMES_USED..crate::coverage::HDR_NAMES_USED + 4],
                 )?;
                 m.write_coverage_region(
-                    crate::coverage::SITES_OFFSET,
-                    &region[crate::coverage::SITES_OFFSET..sites_end],
+                    crate::coverage::SYM_SITES_OFFSET,
+                    &region[crate::coverage::SYM_SITES_OFFSET..sites_end],
                 )?;
             }
             updated_carry = Some(Box::new(next_carry));
@@ -1658,6 +1675,8 @@ impl RestartTemplate {
         edge_pause_ppm: u32,
         edge_pause_adaptive: bool,
         point_probes: &[u64],
+        point_sym_ids: &[u32],
+        static_symbols: u32,
         incarnation: u32,
         coverage_carry: Option<&Coverage>,
         deadline: Option<Instant>,
@@ -1754,6 +1773,8 @@ impl RestartTemplate {
                 edge_pause_ppm,
                 edge_pause_adaptive,
                 point_probes,
+                point_sym_ids,
+                static_symbols,
                 incarnation,
                 coverage_carry,
             )?;
@@ -1839,6 +1860,8 @@ fn worker_loop(
                             pb.edge_pause_ppm,
                             pb.edge_pause_adaptive,
                             &pb.point_probes,
+                            &pb.point_sym_ids,
+                            pb.static_symbols,
                             pb.incarnation,
                             pb.coverage_carry.as_deref(),
                         )?
@@ -1884,6 +1907,8 @@ fn worker_loop(
                 edge_pause_ppm,
                 edge_pause_adaptive,
                 point_probes,
+                point_sym_ids,
+                static_symbols,
                 incarnation,
                 coverage_carry,
                 deadline,
@@ -1902,6 +1927,8 @@ fn worker_loop(
                             edge_pause_ppm,
                             edge_pause_adaptive,
                             &point_probes,
+                            &point_sym_ids,
+                            static_symbols,
                             incarnation,
                             coverage_carry.as_deref(),
                             deadline,
@@ -3006,6 +3033,8 @@ mod proc_worker {
             edge_pause_ppm: u32,
             edge_pause_adaptive: bool,
             point_probes: Vec<u64>,
+            point_sym_ids: Vec<u32>,
+            static_symbols: u32,
             incarnation: u32,
             coverage_carry: Option<Box<Coverage>>,
             clear_disk: bool,
@@ -3477,6 +3506,8 @@ mod proc_worker {
                     edge_pause_ppm,
                     edge_pause_adaptive,
                     point_probes,
+                    point_sym_ids,
+                    static_symbols,
                     incarnation,
                     coverage_carry,
                     clear_disk,
@@ -3491,6 +3522,8 @@ mod proc_worker {
                     edge_pause_ppm,
                     edge_pause_adaptive,
                     point_probes,
+                    point_sym_ids,
+                    static_symbols,
                     incarnation,
                     coverage_carry,
                     clear_disk,
@@ -3708,6 +3741,8 @@ mod proc_worker {
                                 pb.edge_pause_ppm,
                                 pb.edge_pause_adaptive,
                                 &pb.point_probes,
+                                &pb.point_sym_ids,
+                                pb.static_symbols,
                                 pb.incarnation,
                                 pb.coverage_carry.as_deref(),
                             )?
@@ -4484,6 +4519,8 @@ mod proc_worker {
                     edge_pause_ppm,
                     edge_pause_adaptive,
                     point_probes,
+                    point_sym_ids,
+                    static_symbols,
                     incarnation,
                     coverage_carry,
                     clear_disk,
@@ -4511,6 +4548,8 @@ mod proc_worker {
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
                                 &point_probes,
+                                &point_sym_ids,
+                                static_symbols,
                                 incarnation,
                                 coverage_carry.as_deref(),
                             )?;
@@ -4826,6 +4865,7 @@ struct LiveNode {
     #[cfg(target_os = "macos")]
     node_idx: usize,
     cfg: ClusterNodeConfig,
+    upfront_symbols: Arc<crate::coverage::UpfrontCovSymbols>,
     backend: NodeBackend,
     /// Monotonic VM-instance generation of the active machine/worker (#1348).
     vm_gen: u64,
@@ -5433,9 +5473,10 @@ impl LiveNode {
     fn live_coverage(&self) -> Result<Option<Coverage>> {
         let region = self.read_coverage_region()?;
         let syscalls = self.read_syscall_coverage_raw()?;
-        Ok(Coverage::parse_with_syscalls(
+        Ok(Coverage::parse_with_syscalls_and_symbols(
             region.as_deref(),
             syscalls.as_deref(),
+            &self.upfront_symbols,
         ))
     }
 
@@ -5444,15 +5485,20 @@ impl LiveNode {
     fn live_coverage_control(&self) -> Result<Option<Coverage>> {
         match &self.backend {
             NodeBackend::Local(Some(m)) => m.with_coverage_slices(|region, syscalls| {
-                Coverage::parse_control_with_syscalls(region, syscalls)
+                Coverage::parse_control_with_syscalls_and_symbols(
+                    region,
+                    syscalls,
+                    &self.upfront_symbols,
+                )
             }),
             NodeBackend::Local(None) => Ok(None),
             NodeBackend::Worker(_) => {
                 let region = self.read_coverage_region()?;
                 let syscalls = self.read_syscall_coverage_raw()?;
-                Ok(Coverage::parse_control_with_syscalls(
+                Ok(Coverage::parse_control_with_syscalls_and_symbols(
                     region.as_deref(),
                     syscalls.as_deref(),
+                    &self.upfront_symbols,
                 ))
             }
         }
@@ -5554,10 +5600,20 @@ impl LiveNode {
         )
     }
 
-    /// Writes the active dynamic synchronous probe point hashes into the
-    /// node's coverage region header.
+    /// Writes `HDR_STATIC_SYMBOLS` into the node's coverage region when up-front
+    /// symbols are configured.
+    fn set_static_symbols(&mut self, count: u32) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        self.write_coverage_region(crate::coverage::HDR_STATIC_SYMBOLS, &count.to_le_bytes())
+    }
+
+    /// Writes the active dynamic synchronous probe point hashes and `SymbolId`
+    /// bitmap into the node's coverage region header.
     fn set_point_probes(&mut self, hashes: &[u64]) -> Result<()> {
-        let encoded = crate::coverage::encode_point_probes(hashes);
+        let encoded =
+            crate::coverage::encode_point_probes_with_symbols(hashes, &self.upfront_symbols);
         self.write_coverage_region(crate::coverage::HDR_POINT_PROBES_COUNT, &encoded)
     }
 
@@ -5953,6 +6009,8 @@ impl LiveNode {
                     post_boot.edge_pause_ppm,
                     post_boot.edge_pause_adaptive,
                     &post_boot.point_probes,
+                    &post_boot.point_sym_ids,
+                    post_boot.static_symbols,
                     post_boot.incarnation,
                     post_boot.coverage_carry.as_deref(),
                 )?
@@ -6457,6 +6515,12 @@ impl LiveNode {
         let _ = has_cluster_checkpoints;
         let next_sched_fuzz_carry = self.sched_fuzz_events()?;
         let effective_carry = carry_override.or_else(|| self.coverage_carry.clone());
+        let static_symbols = self.upfront_symbols.static_count();
+        let point_sym_ids: Vec<u32> = point_probes
+            .iter()
+            .filter(|&&h| h != 0)
+            .filter_map(|&h| self.upfront_symbols.id_for_hash(h))
+            .collect();
         if !self.cfg.config.fast_restart {
             self.boot_fresh(
                 cold_cfg,
@@ -6469,6 +6533,8 @@ impl LiveNode {
                     edge_pause_ppm,
                     edge_pause_adaptive,
                     point_probes: point_probes.to_vec(),
+                    point_sym_ids,
+                    static_symbols,
                     incarnation: next_incarnation,
                     coverage_carry: effective_carry,
                 },
@@ -6538,6 +6604,8 @@ impl LiveNode {
                     edge_pause_ppm,
                     edge_pause_adaptive,
                     point_probes: point_probes.to_vec(),
+                    point_sym_ids: point_sym_ids.clone(),
+                    static_symbols,
                     incarnation: next_incarnation,
                     coverage_carry: effective_carry.clone(),
                     clear_disk,
@@ -6596,6 +6664,8 @@ impl LiveNode {
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
                                 point_probes,
+                                &point_sym_ids,
+                                static_symbols,
                                 next_incarnation,
                                 effective_carry.as_deref(),
                                 deadline,
@@ -6643,6 +6713,8 @@ impl LiveNode {
                             edge_pause_ppm,
                             edge_pause_adaptive,
                             point_probes,
+                            &point_sym_ids,
+                            static_symbols,
                             next_incarnation,
                             effective_carry.as_deref(),
                             deadline,
@@ -6692,6 +6764,8 @@ impl LiveNode {
                         edge_pause_ppm,
                         edge_pause_adaptive,
                         point_probes: point_probes.to_vec(),
+                        point_sym_ids: point_sym_ids.clone(),
+                        static_symbols,
                         incarnation: next_incarnation,
                         coverage_carry: effective_carry.clone(),
                         deadline,
@@ -6770,6 +6844,8 @@ impl LiveNode {
                                 edge_pause_ppm,
                                 edge_pause_adaptive,
                                 point_probes: point_probes.to_vec(),
+                                point_sym_ids: point_sym_ids.clone(),
+                                static_symbols,
                                 incarnation: next_incarnation,
                                 coverage_carry: effective_carry.clone(),
                                 clear_disk: disk_cap.is_none(),
@@ -6941,6 +7017,8 @@ impl LiveNode {
                                     edge_pause_ppm,
                                     edge_pause_adaptive,
                                     point_probes: point_probes.to_vec(),
+                                    point_sym_ids: point_sym_ids.clone(),
+                                    static_symbols,
                                     incarnation: next_incarnation,
                                     coverage_carry: effective_carry.clone(),
                                     clear_disk,
@@ -7017,6 +7095,8 @@ impl LiveNode {
                         edge_pause_ppm,
                         edge_pause_adaptive,
                         point_probes: point_probes.to_vec(),
+                        point_sym_ids,
+                        static_symbols,
                         incarnation: next_incarnation,
                         coverage_carry: effective_carry,
                     },
@@ -7480,6 +7560,7 @@ fn reboot_seed(base_seed: u64, boot_count: u32) -> [u8; 32] {
 /// Multi-VM deterministic cluster.
 pub struct Cluster {
     config: ClusterConfig,
+    upfront_symbols: Arc<crate::coverage::UpfrontCovSymbols>,
     dirty_log: DirtyLog,
     nodes: Vec<LiveNode>,
     switch: NetSwitch,
@@ -7981,11 +8062,15 @@ impl Cluster {
                 };
                 let mut live_cfg = node_cfg.clone();
                 live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
+                let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+                    falsim_trace::SymbolTable::from_known(&config.network.symbols),
+                ));
                 nodes.push(LiveNode {
                     startup: None,
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
                     cfg: live_cfg,
+                    upfront_symbols,
                     backend: NodeBackend::Worker(worker),
                     vm_gen: 1,
                     next_vm_gen: 2,
@@ -8062,11 +8147,15 @@ impl Cluster {
                 let meta = NodeMeta::from_machine(&m);
                 let mut live_cfg = node_cfg.clone();
                 live_cfg.config.sched_fuzz_ppm = sched_fuzz_ppm;
+                let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+                    falsim_trace::SymbolTable::from_known(&config.network.symbols),
+                ));
                 nodes.push(LiveNode {
                     startup: None,
                     #[cfg(target_os = "macos")]
                     node_idx: idx,
                     cfg: live_cfg,
+                    upfront_symbols,
                     backend: NodeBackend::Local(Some(Box::new(m))),
                     vm_gen: 1,
                     next_vm_gen: 2,
@@ -8113,9 +8202,13 @@ impl Cluster {
             }
         }
 
+        let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+            falsim_trace::SymbolTable::from_known(&config.network.symbols),
+        ));
         let switch = NetSwitch::new(config.network.clone());
         let mut cluster = Cluster {
             config,
+            upfront_symbols,
             dirty_log,
             nodes,
             switch,
@@ -8127,6 +8220,7 @@ impl Cluster {
             next_checkpoint_id: 0,
             poisoned: None,
         };
+        cluster.push_static_symbols()?;
         cluster.push_buggify()?;
         cluster.push_edge_pause_ppm()?;
         cluster.push_point_probes()?;
@@ -8263,10 +8357,14 @@ impl Cluster {
                 live_cfg.base_seed = last.node_base_seeds[idx];
                 let active_schedule = last.node_schedules[idx].clone();
                 let fast_restart = live_cfg.config.fast_restart;
+                let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+                    falsim_trace::SymbolTable::from_known(&last.switch_config.symbols),
+                ));
                 let mut live = LiveNode {
                     startup: None,
                     node_idx: idx,
                     cfg: live_cfg,
+                    upfront_symbols,
                     backend: NodeBackend::Worker(worker),
                     vm_gen,
                     next_vm_gen,
@@ -8312,6 +8410,9 @@ impl Cluster {
             }
 
             let net_cfg = last.switch_config.clone();
+            let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+                falsim_trace::SymbolTable::from_known(&net_cfg.symbols),
+            ));
             let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
             let mut total_replacements = 0u64;
             for (idx, last_nk) in last.nodes.iter().enumerate() {
@@ -8325,6 +8426,7 @@ impl Cluster {
             switch.set_dynamic_faults(last.dynamic_faults.clone());
             let cluster = Cluster {
                 config,
+                upfront_symbols,
                 dirty_log,
                 nodes,
                 switch,
@@ -8428,11 +8530,15 @@ impl Cluster {
             live_cfg.base_seed = last.node_base_seeds[idx];
             let active_schedule = last.node_schedules[idx].clone();
             let fast_restart = live_cfg.config.fast_restart;
+            let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+                falsim_trace::SymbolTable::from_known(&last.switch_config.symbols),
+            ));
             let mut live = LiveNode {
                 startup: None,
                 #[cfg(target_os = "macos")]
                 node_idx: idx,
                 cfg: live_cfg,
+                upfront_symbols,
                 backend,
                 vm_gen,
                 next_vm_gen,
@@ -8483,6 +8589,9 @@ impl Cluster {
         }
 
         let net_cfg = last.switch_config.clone();
+        let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+            falsim_trace::SymbolTable::from_known(&net_cfg.symbols),
+        ));
         let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
         let mut total_replacements = 0u64;
         for (idx, last_nk) in last.nodes.iter().enumerate() {
@@ -8496,6 +8605,7 @@ impl Cluster {
         switch.set_dynamic_faults(last.dynamic_faults.clone());
         let cluster = Cluster {
             config,
+            upfront_symbols,
             dirty_log,
             nodes,
             switch,
@@ -11780,6 +11890,11 @@ impl Cluster {
         self.switch.nemesis_enabled()
     }
 
+    /// Up-front canonical symbol table shared between host and guest.
+    pub fn upfront_symbols(&self) -> &crate::coverage::UpfrontCovSymbols {
+        &self.upfront_symbols
+    }
+
     pub fn buggify_enabled(&self) -> bool {
         self.switch.buggify_enabled()
     }
@@ -12105,6 +12220,21 @@ impl Cluster {
         Ok(total)
     }
 
+    /// Writes `HDR_STATIC_SYMBOLS` into every live node's coverage region when
+    /// up-front symbols are configured (leaving zero-configured runs untouched).
+    fn push_static_symbols(&mut self) -> Result<()> {
+        let count = self.upfront_symbols.static_count();
+        if count == 0 {
+            return Ok(());
+        }
+        for node in &mut self.nodes {
+            if node.read_coverage_region()?.is_some() {
+                node.set_static_symbols(count)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Writes the switch's BUGGIFY settings into every live node's coverage
     /// region, which the guests' BUGGIFY calls read.
     fn push_buggify(&mut self) -> Result<()> {
@@ -12116,21 +12246,34 @@ impl Cluster {
     }
 
     /// Forces the BUGGIFY site of name hash `hash` on or off on every node
-    /// whose guests have already called it, as an exploration's mutation
-    /// does. Returns how many nodes had the site.
+    /// (directly in `SYM_SITES[id]` for up-front symbols, and in `SITES` where
+    /// guests have already claimed the hash slot). Returns how many nodes were updated.
     pub fn force_buggify_site(&mut self, hash: u64, active: bool) -> Result<usize> {
         let state = if active {
             crate::coverage::STATE_ACTIVE
         } else {
             crate::coverage::STATE_INACTIVE
         };
+        let sym_off = self
+            .upfront_symbols
+            .id_for_hash(hash)
+            .and_then(crate::coverage::sym_site_offset);
         let mut forced = 0;
         for node in &mut self.nodes {
             let Some(region) = node.read_coverage_region()? else {
                 continue;
             };
+            let mut node_forced = false;
+            if let Some(off) = sym_off {
+                let kind = region[off + crate::coverage::SITE_KIND] | crate::coverage::KIND_BUGGIFY;
+                node.write_coverage_region(off + crate::coverage::SITE_KIND, &[kind, state])?;
+                node_forced = true;
+            }
             if let Some(off) = crate::coverage::site_offset(&region, hash) {
                 node.write_coverage_region(off + crate::coverage::SITE_STATE, &[state])?;
+                node_forced = true;
+            }
+            if node_forced {
                 forced += 1;
             }
         }
@@ -13511,6 +13654,12 @@ impl Cluster {
                         let mut observed = Vec::with_capacity(reply.probes.published.len());
                         let mut fault_events = Vec::with_capacity(reply.probes.published.len());
                         for sp in &reply.probes.published {
+                            let mut ev = sp.event;
+                            if let Some(sym_id) = ev.symbol_id
+                                && self.upfront_symbols.name_for(sym_id.as_u32()).is_some()
+                            {
+                                ev.hash = self.upfront_symbols.probe_hash_for(sym_id.as_u32());
+                            }
                             let (start_ns, delayed) = match sp.from_pending_slot {
                                 Some(slot) => {
                                     let claim_start = prev_pending
@@ -13522,11 +13671,11 @@ impl Cluster {
                                 None => (slice_start_ns, false),
                             };
                             observed.push(ObservedSliceProbe {
-                                event: sp.event,
+                                event: ev,
                                 start_ns,
                                 delayed,
                             });
-                            fault_events.push(sp.event);
+                            fault_events.push(ev);
                         }
                         obs.slice_probes(idx, boot_count, slice_cns, &observed);
                         self.switch.schedule_probe_faults(slice_cns, &fault_events);
@@ -14714,6 +14863,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             node_idx: 0,
             cfg: node_cfg,
+            upfront_symbols: Arc::new(crate::coverage::UpfrontCovSymbols::empty()),
             backend: NodeBackend::Local(None),
             vm_gen: 1,
             next_vm_gen: 2,
@@ -14759,6 +14909,7 @@ mod tests {
         };
         Cluster {
             config: cluster_cfg,
+            upfront_symbols: Arc::new(crate::coverage::UpfrontCovSymbols::empty()),
             dirty_log: DirtyLog::On,
             nodes: vec![node],
             switch: NetSwitch::new(net_cfg),
@@ -15067,6 +15218,7 @@ mod tests {
         };
         Cluster {
             config: cluster_cfg,
+            upfront_symbols: Arc::new(crate::coverage::UpfrontCovSymbols::empty()),
             dirty_log: DirtyLog::On,
             nodes: vec![node0, node1],
             switch: NetSwitch::new(net_cfg),
@@ -15088,6 +15240,7 @@ mod tests {
             #[cfg(target_os = "macos")]
             node_idx: idx,
             cfg: dummy_node_cfg(name),
+            upfront_symbols: Arc::new(crate::coverage::UpfrontCovSymbols::empty()),
             backend,
             vm_gen: 1,
             next_vm_gen: 2,

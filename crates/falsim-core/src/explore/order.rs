@@ -413,6 +413,7 @@ mod tests {
         ObservedSliceProbe {
             event: Event {
                 hash,
+                symbol_id: None,
                 bucket,
                 time_ns,
             },
@@ -425,6 +426,7 @@ mod tests {
         ObservedSliceProbe {
             event: Event {
                 hash,
+                symbol_id: None,
                 bucket,
                 time_ns,
             },

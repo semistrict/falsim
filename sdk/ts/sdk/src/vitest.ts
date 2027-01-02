@@ -13,6 +13,7 @@ import {
   resolveWorkloadDefinition,
 } from "./runner.js";
 import { activeVitest, loadVitest } from "./vitestRuntime.js";
+import { normalizeSymbols } from "./symbols.js";
 import {
   ClusterError,
   type ForkBranchResult,
@@ -241,6 +242,7 @@ export function resolveSnapshotCacheSpec(
       nemesisEnabled: clusterOpts.nemesisEnabled ?? null,
       buggify: clusterOpts.buggify ?? false,
       triggerProbes: clusterOpts.triggerProbes ?? [],
+      symbols: normalizeSymbols(clusterOpts.symbols),
       keyframes: clusterOpts.keyframes ?? false,
       cpu: clusterOpts.cpu ?? "",
       clock: clusterOpts.clock ?? "",

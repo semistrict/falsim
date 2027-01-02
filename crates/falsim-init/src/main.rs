@@ -850,7 +850,7 @@ fn default_libvoidstar(root: &Path, env: &[(String, String)]) -> Result<()> {
 }
 
 /// Reads the permanent node replacement incarnation counter (`HDR_NODE_INCARNATION`,
-/// offset 116) from `/dev/falsim-cov` (or `/dev/falsum-cov`) if a valid v3
+/// offset 116) from `/dev/falsim-cov` (or `/dev/falsum-cov`) if a valid v4
 /// coverage region is present. Invoked right before spawning the guest process
 /// (after `Mark::PreMount`) so both fast-restart template rewinds and cold boots
 /// expose the updated `FALSIM_NODE_INCARNATION` environment variable.
@@ -858,7 +858,7 @@ fn read_node_incarnation() -> Option<u32> {
     use std::os::fd::AsRawFd;
 
     const COV_MAGIC: [u8; 4] = *b"FCOV";
-    const COV_VERSION: u32 = 3;
+    const COV_VERSION: u32 = 4;
     const COV_VERSION_OFF: usize = 4;
     const COV_INCARNATION_OFF: usize = 116;
     const PAGE_LEN: usize = 4096;

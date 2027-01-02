@@ -36,7 +36,7 @@ use falsim_vmm::snapshot::ZERO_PAGE;
 use crate::cluster::{
     CLUSTER_KEYFRAME_INTERVAL_NS, ClusterRun, ClusterRunOptions, PreparedCluster,
     compute_cluster_id, compute_node_parents, config_from_manifest, decode_keyframe,
-    encode_keyframe, format_reason, judge_cluster_node, pack_bgr0_frame, parse_role,
+    encode_keyframe, format_reason, pack_bgr0_frame, parse_role,
     parse_stop_when, prepare_cluster, write_bgr0_image,
 };
 use crate::home::{Guest, Home};
@@ -2242,6 +2242,10 @@ impl ClusterSession {
         Ok(serviced)
     }
 
+    pub(crate) fn upfront_symbol_name(&self, id: u32) -> Option<&str> {
+        self.cluster.upfront_symbols().name_for(id)
+    }
+
     pub fn node_names(&self) -> &[String] {
         &self.node_names
     }
@@ -2337,13 +2341,14 @@ impl ClusterSession {
             let status = self.recorder.statuses[idx];
             let trace = self.node_trace(&nm.name)?;
             let crashed_by_fault = self.cluster.node_is_crashed(idx);
-            let node_verdict = judge_cluster_node(
+            let node_verdict = crate::cluster::judge_cluster_node_with_symbols(
                 role,
                 stop_when,
                 self.last_stop,
                 status,
                 crashed_by_fault,
                 &trace,
+                self.cluster.upfront_symbols().table(),
             );
             if let Verdict::Failed {
                 reasons: node_reasons,
@@ -4309,7 +4314,15 @@ impl ClusterSession {
             {
                 Verdict::judge(stop, status, &nm.spec.job.outputs, &trace)
             } else {
-                judge_cluster_node(role, stop_when, outcome.stop, status, no.crashed, &trace)
+                crate::cluster::judge_cluster_node_with_symbols(
+                    role,
+                    stop_when,
+                    outcome.stop,
+                    status,
+                    no.crashed,
+                    &trace,
+                    self.cluster.upfront_symbols().table(),
+                )
             };
             if let Verdict::Failed { reasons } = &node_verdict {
                 for r in reasons {

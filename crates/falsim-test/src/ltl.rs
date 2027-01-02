@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 pub use falsim_trace::ltl::*;
+pub use falsim_trace::symbol::SymbolId;
 
 /// One deterministically ordered event delivered by `POST /sim/feed`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -117,6 +118,16 @@ impl GuestMonitor {
     /// Clone a monitor only to use the copy in another fork: copies report to
     /// the host as the same monitor.
     pub fn new(node_names: Vec<String>, properties: Vec<LtlProperty>) -> Self {
+        Self::new_with_symbols(node_names, &[], properties)
+    }
+
+    /// Builds a guest monitor pre-seeded with up-front canonical `symbols`
+    /// (`SymbolId(0..symbols.len())`).
+    pub fn new_with_symbols(
+        node_names: Vec<String>,
+        symbols: &[String],
+        properties: Vec<LtlProperty>,
+    ) -> Self {
         let registered_meta = properties
             .iter()
             .map(|p| {
@@ -133,7 +144,7 @@ impl GuestMonitor {
             self_node: node_names.first().cloned(),
             fail_fast: properties.iter().map(|p| p.fail_fast).collect(),
             queued_violations: vec![0; properties.len()],
-            monitor: LtlMonitor::new(node_names, properties, true),
+            monitor: LtlMonitor::new_with_symbols(node_names, symbols, properties, true),
             registered_meta,
             registration: unique_name(),
             cursor_seq: 0,
@@ -166,7 +177,9 @@ impl GuestMonitor {
         properties: Vec<LtlProperty>,
     ) -> Result<Self> {
         let meta = crate::sim::meta().context("reading /meta for GuestMonitor")?;
-        let mut mon = Self::new(node_names_from_meta(&meta), properties).named(registration);
+        let symbols = symbols_from_meta(&meta);
+        let mut mon = Self::new_with_symbols(node_names_from_meta(&meta), &symbols, properties)
+            .named(registration);
         mon.register()?;
         Ok(mon)
     }
@@ -179,7 +192,9 @@ impl GuestMonitor {
         let meta = crate::sim::meta_async()
             .await
             .context("reading /meta for GuestMonitor")?;
-        let mut mon = Self::new(node_names_from_meta(&meta), properties).named(registration);
+        let symbols = symbols_from_meta(&meta);
+        let mut mon = Self::new_with_symbols(node_names_from_meta(&meta), &symbols, properties)
+            .named(registration);
         mon.register_async().await?;
         Ok(mon)
     }
@@ -190,7 +205,8 @@ impl GuestMonitor {
     /// because nothing finishes it. Use [`GuestMonitor::start_named`] to retry.
     pub fn start(properties: Vec<LtlProperty>) -> Result<Self> {
         let meta = crate::sim::meta().context("reading /meta for GuestMonitor")?;
-        let mut mon = Self::new(node_names_from_meta(&meta), properties);
+        let symbols = symbols_from_meta(&meta);
+        let mut mon = Self::new_with_symbols(node_names_from_meta(&meta), &symbols, properties);
         mon.register()?;
         Ok(mon)
     }
@@ -200,7 +216,8 @@ impl GuestMonitor {
         let meta = crate::sim::meta_async()
             .await
             .context("reading /meta for GuestMonitor")?;
-        let mut mon = Self::new(node_names_from_meta(&meta), properties);
+        let symbols = symbols_from_meta(&meta);
+        let mut mon = Self::new_with_symbols(node_names_from_meta(&meta), &symbols, properties);
         mon.register_async().await?;
         Ok(mon)
     }
@@ -252,6 +269,39 @@ impl GuestMonitor {
         value: impl Serialize,
     ) -> Result<u64> {
         let request = self.observation(node, key, serde_json::to_value(value)?);
+        if let Some(request) = request {
+            let resp = crate::sim::call_async("observe", request).await?;
+            self.accept_observation(&resp)?;
+        }
+        self.poll_async().await?;
+        self.ensure_consumed()
+    }
+
+    /// Emits one structured observation addressed by canonical [`crate::SymbolDef`]
+    /// key (`key_id`) and optional numeric `node_id`.
+    pub fn observe_id(
+        &mut self,
+        node_id: Option<u32>,
+        key: crate::SymbolDef,
+        value: impl Serialize,
+    ) -> Result<u64> {
+        let request = self.observation_id(node_id, key, serde_json::to_value(value)?);
+        if let Some(request) = request {
+            let resp = crate::sim::call("observe", request)?;
+            self.accept_observation(&resp)?;
+        }
+        self.poll()?;
+        self.ensure_consumed()
+    }
+
+    /// Async version of [`GuestMonitor::observe_id`].
+    pub async fn observe_id_async(
+        &mut self,
+        node_id: Option<u32>,
+        key: crate::SymbolDef,
+        value: impl Serialize,
+    ) -> Result<u64> {
+        let request = self.observation_id(node_id, key, serde_json::to_value(value)?);
         if let Some(request) = request {
             let resp = crate::sim::call_async("observe", request).await?;
             self.accept_observation(&resp)?;
@@ -451,6 +501,20 @@ impl GuestMonitor {
     /// its id, which is how the host recognizes the retry.
     fn observation(&mut self, node: Option<&str>, key: &str, value: Value) -> Option<Value> {
         let request = json!({ "node": node, "key": key, "value": value });
+        self.stage_observation_request(request)
+    }
+
+    fn observation_id(
+        &mut self,
+        node_id: Option<u32>,
+        key: crate::SymbolDef,
+        value: Value,
+    ) -> Option<Value> {
+        let request = json!({ "node_id": node_id, "key_id": key.id, "value": value });
+        self.stage_observation_request(request)
+    }
+
+    fn stage_observation_request(&mut self, request: Value) -> Option<Value> {
         let pending = match self.unconfirmed.take() {
             Some(pending) if pending.request == request => pending,
             _ => {
@@ -690,6 +754,18 @@ fn node_names_from_meta(meta: &Value) -> Vec<String> {
         }
     }
     names
+}
+
+fn symbols_from_meta(meta: &Value) -> Vec<String> {
+    meta.get("symbols")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn apply_feed_event(monitor: &mut LtlMonitor, ev: &FeedEvent) {

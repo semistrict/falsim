@@ -19,6 +19,7 @@ import {
   type Duration,
 } from "./duration.js";
 import { normalizeEbpfSpecs, type EbpfInput, type EbpfSpec } from "./ebpf.js";
+import { normalizeSymbols, type SymbolsInput } from "./symbols.js";
 import { AsyncGrpcClient, type TunnelReader, type TunnelWriter } from "./grpcClient.js";
 import * as hid from "./hid.js";
 import {
@@ -653,6 +654,7 @@ export interface ClusterOptions {
   nemesisEnabled?: boolean;
   buggify?: boolean;
   triggerProbes?: readonly string[];
+  symbols?: SymbolsInput;
   ebpf?: EbpfInput;
   corpusIn?: PathInput;
   corpusOut?: PathInput;
@@ -787,6 +789,7 @@ export class Cluster<TNodeName extends string = string> {
   private nemesisEnabled?: boolean;
   private buggifyConfig?: boolean;
   private triggerProbes: string[];
+  private symbols: string[];
   private ebpfSpecs: EbpfSpec[];
   private corpusIn?: string;
   private corpusOut?: string;
@@ -870,6 +873,7 @@ export class Cluster<TNodeName extends string = string> {
     this.nemesisEnabled = opts.nemesisEnabled;
     this.buggifyConfig = opts.buggify;
     this.triggerProbes = opts.triggerProbes ? opts.triggerProbes.map(String) : [];
+    this.symbols = normalizeSymbols(opts.symbols);
     this.ebpfSpecs = normalizeEbpfSpecs(opts.ebpf);
     this.corpusIn = opts.corpusIn !== undefined ? this.hostPath(opts.corpusIn) : undefined;
     this.corpusOut = opts.corpusOut !== undefined ? this.hostPath(opts.corpusOut) : undefined;
@@ -1267,6 +1271,7 @@ export class Cluster<TNodeName extends string = string> {
       spec.nemesis = { ...(this.nemesisConfig as NemesisSpecFile) };
     }
     if (this.triggerProbes.length > 0) spec.trigger_probes = [...this.triggerProbes];
+    if (this.symbols.length > 0) spec.symbols = [...this.symbols];
     if (this.ebpfSpecs.length > 0) spec.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
     if (this.corpusIn !== undefined) spec.corpus_in = this.corpusIn;
     if (this.corpusOut !== undefined) spec.corpus_out = this.corpusOut;
@@ -1497,6 +1502,9 @@ export class Cluster<TNodeName extends string = string> {
     const stagedTriggerProbes = Array.isArray(spec.trigger_probes)
       ? spec.trigger_probes.map(String)
       : [...this.triggerProbes];
+    const stagedSymbols = Array.isArray(spec.symbols)
+      ? normalizeSymbols(spec.symbols.map(String))
+      : [...this.symbols];
     const stagedEbpf = Array.isArray(spec.ebpf)
       ? normalizeEbpfSpecs(spec.ebpf as EbpfInput)
       : [...this.ebpfSpecs];
@@ -1562,6 +1570,7 @@ export class Cluster<TNodeName extends string = string> {
     this.sliceUs = stagedSliceUs;
     this.schedFuzzPpm = stagedSchedFuzzPpm;
     this.triggerProbes = stagedTriggerProbes;
+    this.symbols = stagedSymbols;
     this.ebpfSpecs = stagedEbpf;
     this.corpusIn = stagedCorpusIn;
     this.corpusOut = stagedCorpusOut;
@@ -1632,6 +1641,7 @@ export class Cluster<TNodeName extends string = string> {
       params.fault_window_until_ms = Math.trunc(this.faultWindowUntilMs);
     }
     if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
+    if (this.symbols.length > 0) params.symbols = [...this.symbols];
     if (this.ebpfSpecs.length > 0) params.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
     if (this.nemesisEnabled !== undefined) params.nemesis_enabled = Boolean(this.nemesisEnabled);
     if (this.buggifyConfig !== undefined) params.buggify = Boolean(this.buggifyConfig);
@@ -3014,6 +3024,7 @@ export class Cluster<TNodeName extends string = string> {
       if (this.faults.length > 0) params.faults = this.faults;
       if (this.nemesisConfig !== undefined) params.nemesis = this.nemesisConfig;
       if (this.triggerProbes.length > 0) params.spec_trigger_probes = [...this.triggerProbes];
+      if (this.symbols.length > 0) params.symbols = [...this.symbols];
       if (this.ebpfSpecs.length > 0) params.ebpf = this.ebpfSpecs.map((e) => ({ ...e }));
       if (this.corpusIn !== undefined) params.spec_corpus_in = this.hostPath(this.corpusIn);
       if (this.corpusOut !== undefined) params.spec_corpus_out = this.hostPath(this.corpusOut);

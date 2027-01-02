@@ -49,9 +49,9 @@
 #define VS_LINE_MAX 4096u
 
 #define VS_COV_SIZE (4u << 20)
-#define VS_COV_CONTROL_LEN 0x28000u
+#define VS_COV_CONTROL_LEN 0x30000u
 #define VS_COV_MAGIC 0x564f4346u /* "FCOV" */
-#define VS_COV_VERSION 3u
+#define VS_COV_VERSION 4u
 #define VS_COV_BUGGIFY_SEED 24u
 #define VS_COV_SANCOV_MODULES 44u
 #define VS_COV_COUNTERS_USED 64u

@@ -772,6 +772,7 @@ mod tests {
         let site = |hash, kind, hits| Site {
             hash,
             name: None,
+            symbol_id: None,
             kind,
             state: 0,
             calls: 0,
@@ -801,6 +802,7 @@ mod tests {
         let site = |hash, hits| Site {
             hash,
             name: None,
+            symbol_id: None,
             kind: KIND_PROBE,
             state: 0,
             calls: 0,

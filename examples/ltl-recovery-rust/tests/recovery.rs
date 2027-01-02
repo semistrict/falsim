@@ -8,27 +8,46 @@
 use std::time::Duration;
 
 use falsim_test::ltl::{
-    GuestMonitor, LtlProperty, LtlPropertyStatus, SnapshotView, always, eventually_within, named,
-    pure, thunk,
+    GuestMonitor, LtlProperty, LtlPropertyStatus, SnapshotView, SymbolId, always,
+    eventually_within, named, pure, thunk,
 };
-use falsim_test::{Explore, Result, Suite, sdk, sim};
+use falsim_test::{Explore, Result, Suite, define_symbols, sdk, sim};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+
+define_symbols! {
+    mod sym {
+        ACK_WRITE = "ack_write",
+        WRITER_LOST = "writer_lost",
+        RECOVERED_COMMIT = "recovered_commit",
+        LTL_NOOP = "ltl-noop",
+        LTL_RECOVERED = "ltl-recovered",
+        LTL_LOST_WRITE = "ltl-lost-write",
+    }
+}
+
+const SYM_ACK_WRITE: SymbolId = SymbolId::from_u32(sym::ACK_WRITE.id);
+const SYM_WRITER_LOST: SymbolId = SymbolId::from_u32(sym::WRITER_LOST.id);
+const SYM_RECOVERED_COMMIT: SymbolId = SymbolId::from_u32(sym::RECOVERED_COMMIT.id);
 
 fn recovery_property(driver_node: String) -> LtlProperty {
     LtlProperty::new(
         "ack_write_recovers_after_writer_loss",
         always(move |s: &SnapshotView<'_>| {
-            let node = driver_node.clone();
-            if let Some(commit_id) = s.obs_i64(&node, "ack_write") {
-                named("writer_lost", s.obs_bool(&node, "writer_lost") == Some(true)).implies(
-                    eventually_within(
-                        Duration::from_millis(300),
-                        thunk("commit_recovered", move |s: &SnapshotView<'_>| {
-                            s.obs_i64(&node, "recovered_commit") == Some(commit_id)
-                        }),
-                    ),
+            let Some(node_id) = s.symbol(&driver_node) else {
+                return pure(true);
+            };
+            if let Some(commit_id) = s.obs_i64_id(node_id, SYM_ACK_WRITE) {
+                named(
+                    "writer_lost",
+                    s.obs_bool_id(node_id, SYM_WRITER_LOST) == Some(true),
                 )
+                .implies(eventually_within(
+                    Duration::from_millis(300),
+                    thunk("commit_recovered", move |s: &SnapshotView<'_>| {
+                        s.obs_i64_id(node_id, SYM_RECOVERED_COMMIT) == Some(commit_id)
+                    }),
+                ))
             } else {
                 pure(true)
             }
@@ -38,7 +57,7 @@ fn recovery_property(driver_node: String) -> LtlProperty {
     .scenario("writer_loss_after_ack_write")
 }
 
-#[falsim_test::test(Suite::from_path("services.json"))]
+#[falsim_test::test(Suite::from_path("services.json").symbols(sym::ALL))]
 fn fork_with_pending_obligation() -> Result<()> {
     let driver = sim::meta()?["node"]
         .as_str()
@@ -46,9 +65,9 @@ fn fork_with_pending_obligation() -> Result<()> {
         .to_string();
     let mut monitor = GuestMonitor::start(vec![recovery_property(driver).fail_fast(false)])?;
 
-    monitor.observe(None, "ack_write", 42)?;
+    monitor.observe_id(None, sym::ACK_WRITE, 42)?;
     sim::call("partition", json!({ "a": ["peer"], "symmetric": true }))?;
-    monitor.observe(None, "writer_lost", true)?;
+    monitor.observe_id(None, sym::WRITER_LOST, true)?;
     assert!(monitor.next_deadline_ns().is_some());
 
     let outcomes = sim::fork_map(&["recover", "violate_after_heal"], |mode| -> String {
@@ -57,7 +76,7 @@ fn fork_with_pending_obligation() -> Result<()> {
         match *mode {
             "recover" => {
                 branch_mon
-                    .observe(None, "recovered_commit", 42)
+                    .observe_id(None, sym::RECOVERED_COMMIT, 42)
                     .expect("observe recovered commit");
                 let res = branch_mon.finish().expect("finish recovering branch");
                 assert_eq!(res[0].status, LtlPropertyStatus::Pass);
@@ -65,7 +84,7 @@ fn fork_with_pending_obligation() -> Result<()> {
             }
             "violate_after_heal" => {
                 branch_mon
-                    .observe(None, "recovered_commit", 0)
+                    .observe_id(None, sym::RECOVERED_COMMIT, 0)
                     .expect("observe lost write");
                 while !branch_mon.has_violation() {
                     let deadline = branch_mon
@@ -87,7 +106,7 @@ fn fork_with_pending_obligation() -> Result<()> {
     assert_eq!(outcomes, ["PASS", "FAIL:ack_write_recovers_after_writer_loss"]);
 
     sim::call("heal", json!({}))?;
-    monitor.observe(None, "recovered_commit", 42)?;
+    monitor.observe_id(None, sym::RECOVERED_COMMIT, 42)?;
     let res = monitor.finish()?;
     assert_eq!(res[0].status, LtlPropertyStatus::Pass);
     Ok(())
@@ -110,6 +129,7 @@ fn seeds() -> Vec<Vec<RecoveryOp>> {
 
 #[falsim_test::test(
     Suite::from_path("services.json")
+        .symbols(sym::ALL)
         .seed(42)
         .explore(Explore::new(6).operations().minimize(16))
 )]
@@ -121,9 +141,9 @@ fn guided_recovery_failure() -> Result<()> {
         .to_string();
     let mut monitor = GuestMonitor::start(vec![recovery_property(driver)])?;
 
-    monitor.observe(None, "ack_write", 42)?;
+    monitor.observe_id(None, sym::ACK_WRITE, 42)?;
     sim::call("partition", json!({ "a": ["peer"], "symmetric": true }))?;
-    monitor.observe(None, "writer_lost", true)?;
+    monitor.observe_id(None, sym::WRITER_LOST, true)?;
 
     let mut healed = false;
     let mut recovered = false;
@@ -132,20 +152,20 @@ fn guided_recovery_failure() -> Result<()> {
             RecoveryOp::Noop => {
                 let next_tick = monitor.cluster_ns().saturating_add(10_000_000);
                 monitor.wait_next(Some(next_tick))?;
-                sdk::probe!("ltl-noop");
+                sdk::probe_id(sym::LTL_NOOP);
             }
             RecoveryOp::HealAndRecover => {
                 sim::call("heal", json!({}))?;
-                monitor.observe(None, "recovered_commit", 42)?;
+                monitor.observe_id(None, sym::RECOVERED_COMMIT, 42)?;
                 healed = true;
                 recovered = true;
-                sdk::probe!("ltl-recovered");
+                sdk::probe_id(sym::LTL_RECOVERED);
             }
             RecoveryOp::HealAndLoseWrite => {
                 sim::call("heal", json!({}))?;
-                monitor.observe(None, "recovered_commit", 0)?;
+                monitor.observe_id(None, sym::RECOVERED_COMMIT, 0)?;
                 healed = true;
-                sdk::probe!("ltl-lost-write");
+                sdk::probe_id(sym::LTL_LOST_WRITE);
             }
         }
     }
@@ -159,7 +179,7 @@ fn guided_recovery_failure() -> Result<()> {
         }
     } else if !healed {
         sim::call("heal", json!({}))?;
-        monitor.observe(None, "recovered_commit", 42)?;
+        monitor.observe_id(None, sym::RECOVERED_COMMIT, 42)?;
     }
 
     let _ = monitor.finish()?;

@@ -25,8 +25,9 @@ use anyhow::{Context, Result, bail, ensure};
 use etcd_rust::client::EtcdClient;
 use etcd_rust::cluster::{self, ETCD_NODES};
 use etcd_rust::proxy::{self, PutReplyHit, REPLY_SITE};
+use etcd_rust::symbols::sym;
 use falsim_test::ltl::{
-    GuestMonitor, LtlProperty, LtlPropertyStatus, SnapshotEvent, SnapshotView, always,
+    GuestMonitor, LtlProperty, LtlPropertyStatus, SnapshotEvent, SnapshotView, SymbolId, always,
     eventually_within, named, pure, thunk,
 };
 use falsim_test::{
@@ -41,6 +42,8 @@ const HANDOFF_KEY: &str = "handoff";
 const PROP_RECOVERY: &str = "committed_write_recovers_after_fault";
 const PROP_MONOTONIC: &str = "monotonic_read_revision";
 const SCENARIO_MONOTONIC: &str = "etcd_monotonic_reads";
+const SYM_COMMITTED_REV: SymbolId = SymbolId::from_u32(sym::COMMITTED_REV.id);
+const SYM_READ_REV: SymbolId = SymbolId::from_u32(sym::READ_REV.id);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 enum EtcdOp {
@@ -149,7 +152,7 @@ fn is_driver_read_event(s: &SnapshotView<'_>) -> bool {
     s.current_node() == "driver"
         && matches!(
             s.current_event(),
-            Some(SnapshotEvent::ObsUpdate { key, .. }) if key == "read_rev"
+            Some(SnapshotEvent::ObsUpdate { key, .. }) if key == sym::READ_REV.name
         )
 }
 
@@ -159,7 +162,10 @@ fn ltl_properties() -> Vec<LtlProperty> {
     let recovery = LtlProperty::new(
         PROP_RECOVERY,
         always(|s: &SnapshotView<'_>| {
-            let Some(rev) = s.obs_i64("driver", "committed_rev") else {
+            let Some(driver_id) = s.symbol("driver") else {
+                return pure(true);
+            };
+            let Some(rev) = s.obs_i64_id(driver_id, SYM_COMMITTED_REV) else {
                 return pure(true);
             };
             let fault = named("node_crashed", s.node_crashed(None))
@@ -170,7 +176,8 @@ fn ltl_properties() -> Vec<LtlProperty> {
                     "post_fault_read_serves_committed_rev",
                     move |s: &SnapshotView<'_>| {
                         is_driver_read_event(s)
-                            && s.obs_i64("driver", "read_rev").is_some_and(|r| r >= rev)
+                            && s.obs_i64_id(driver_id, SYM_READ_REV)
+                                .is_some_and(|r| r >= rev)
                     },
                 ),
             ))
@@ -189,14 +196,18 @@ fn ltl_properties() -> Vec<LtlProperty> {
             if !is_driver_read_event(s) {
                 return pure(true);
             }
-            let Some(r1) = s.obs_i64("driver", "read_rev") else {
+            let Some(driver_id) = s.symbol("driver") else {
+                return pure(true);
+            };
+            let Some(r1) = s.obs_i64_id(driver_id, SYM_READ_REV) else {
                 return pure(true);
             };
             always(thunk(
                 "read_rev_non_decreasing",
                 move |s: &SnapshotView<'_>| {
                     !is_driver_read_event(s)
-                        || s.obs_i64("driver", "read_rev").is_none_or(|r2| r2 >= r1)
+                        || s.obs_i64_id(driver_id, SYM_READ_REV)
+                            .is_none_or(|r2| r2 >= r1)
                 },
             ))
         }),
@@ -239,7 +250,7 @@ async fn read_all_keys(
     let mut out = BTreeMap::new();
     for k in keys {
         let (val, rev) = client.get(candidates, k, false, deadline).await?;
-        monitor.observe_async(None, "read_rev", rev).await?;
+        monitor.observe_id_async(None, sym::READ_REV, rev).await?;
         out.insert(k.clone(), val);
     }
     Ok(out)
@@ -267,9 +278,9 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                 all_keys.insert(key.clone());
                 model.insert(key, Some(val));
                 monitor
-                    .observe_async(None, "committed_rev", latest_rev)
+                    .observe_id_async(None, sym::COMMITTED_REV, latest_rev)
                     .await?;
-                sdk::probe!("etcd-put");
+                sdk::probe_id(sym::ETCD_PUT);
             }
             EtcdOp::Delete { key } => {
                 let rev = client.delete(&ETCD_NODES, &key, op_deadline).await?;
@@ -277,9 +288,9 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                 all_keys.insert(key.clone());
                 model.insert(key, None);
                 monitor
-                    .observe_async(None, "committed_rev", latest_rev)
+                    .observe_id_async(None, sym::COMMITTED_REV, latest_rev)
                     .await?;
-                sdk::probe!("etcd-delete");
+                sdk::probe_id(sym::ETCD_DELETE);
             }
             EtcdOp::Compact => {
                 if latest_rev > compacted_rev {
@@ -288,7 +299,7 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                         .compact(&leader.node, latest_rev, op_deadline)
                         .await?;
                     compacted_rev = latest_rev;
-                    sdk::probe!("etcd-compact");
+                    sdk::probe_id(sym::ETCD_COMPACT);
                 }
             }
         }
@@ -306,7 +317,8 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
         .copied()
         .filter(|&n| n != leader.node)
         .collect();
-    let arm = sim::arm_response_async("proxy", REPLY_SITE, json!({ "key": HANDOFF_KEY })).await?;
+    let arm =
+        sim::arm_response_id_async("proxy", sym::REPLY_SITE, json!({ "key": HANDOFF_KEY })).await?;
     let in_flight = client.spawn_proxied_put(&leader.node, HANDOFF_KEY, "committed-1");
 
     let poll_deadline = Instant::now() + Duration::from_secs(10);
@@ -336,9 +348,9 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
     all_keys.insert(HANDOFF_KEY.into());
     model.insert(HANDOFF_KEY.into(), Some("committed-1".into()));
     monitor
-        .observe_async(None, "committed_rev", latest_rev)
+        .observe_id_async(None, sym::COMMITTED_REV, latest_rev)
         .await?;
-    sdk::probe!("etcd-reply-parked");
+    sdk::probe_id(sym::ETCD_REPLY_PARKED);
 
     // 3. Branch every recovery fate from that exact live checkpoint.
     let action = sim::explore_alternatives_async(&[
@@ -357,11 +369,11 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
             let (val, rev) = client
                 .get(&ETCD_NODES, HANDOFF_KEY, false, read_deadline)
                 .await?;
-            sdk::always!(
+            sdk::always_id!(
                 val.as_deref() == Some("committed-1") && rev >= latest_rev,
-                "delivered-write-readable"
+                sym::DELIVERED_WRITE_READABLE
             );
-            monitor.observe_async(None, "read_rev", rev).await?;
+            monitor.observe_id_async(None, sym::READ_REV, rev).await?;
 
             // 4. Disposable guided audit: compare live reads (including deleted
             //    keys so resurrection is detectable) against a copy that
@@ -460,12 +472,12 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                     bail!("audit variant {variant} ran no ReadAll")
                 })
                 .await?;
-            sdk::always!(results[0].value == model, "audit-live-matches-model");
-            sdk::always!(
+            sdk::always_id!(results[0].value == model, sym::AUDIT_LIVE_MATCHES_MODEL);
+            sdk::always_id!(
                 results[0].value == results[1].value,
-                "audit-compact-restart-preserves-kv"
+                sym::AUDIT_COMPACT_RESTART_PRESERVES_KV
             );
-            sdk::probe!("etcd-audit-ok");
+            sdk::probe_id(sym::ETCD_AUDIT_OK);
         }
         RecoveryAction::SuppressAndCrashLeader => {
             arm.resolve_async(ResponseAction::Suppress).await?;
@@ -496,11 +508,11 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
             let (val, rev) = client
                 .get(&others, HANDOFF_KEY, false, fault_deadline)
                 .await?;
-            sdk::always!(
+            sdk::always_id!(
                 val.as_deref() == Some("committed-1") && rev >= latest_rev,
-                "crashed-leader-write-survives"
+                sym::CRASHED_LEADER_WRITE_SURVIVES
             );
-            monitor.observe_async(None, "read_rev", rev).await?;
+            monitor.observe_id_async(None, sym::READ_REV, rev).await?;
             ensure!(
                 monitor.next_deadline_ns().is_none(),
                 "expected recovery obligation to be discharged after majority read"
@@ -515,7 +527,7 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                     Instant::now() + Duration::from_secs(15),
                 )
                 .await?;
-            sdk::probe!("etcd-crash-recovered");
+            sdk::probe_id(sym::ETCD_CRASH_RECOVERED);
         }
         RecoveryAction::SuppressAndPartitionLeader => {
             arm.resolve_async(ResponseAction::Suppress).await?;
@@ -546,12 +558,12 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
             let (survived_val, survived_rev) = client
                 .get(&others, HANDOFF_KEY, false, fault_deadline)
                 .await?;
-            sdk::always!(
+            sdk::always_id!(
                 survived_val.as_deref() == Some("committed-1") && survived_rev >= latest_rev,
-                "partitioned-leader-write-survives"
+                sym::PARTITIONED_LEADER_WRITE_SURVIVES
             );
             monitor
-                .observe_async(None, "read_rev", survived_rev)
+                .observe_id_async(None, sym::READ_REV, survived_rev)
                 .await?;
             ensure!(
                 monitor.next_deadline_ns().is_none(),
@@ -564,7 +576,9 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                 .put(&others, HANDOFF_KEY, "committed-2", fault_deadline)
                 .await?;
             ensure!(rev2 > latest_rev, "expected newer revision on majority");
-            monitor.observe_async(None, "committed_rev", rev2).await?;
+            monitor
+                .observe_id_async(None, sym::COMMITTED_REV, rev2)
+                .await?;
             let (maj_val, maj_rev) = client
                 .get(&others, HANDOFF_KEY, false, fault_deadline)
                 .await?;
@@ -572,7 +586,9 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                 maj_val.as_deref() == Some("committed-2") && maj_rev >= rev2,
                 "majority must serve committed-2 at rev >= {rev2}"
             );
-            monitor.observe_async(None, "read_rev", maj_rev).await?;
+            monitor
+                .observe_id_async(None, sym::READ_REV, maj_rev)
+                .await?;
 
             // Probe the isolated old leader directly:
             // - Serializable (`serializable: true`): the isolated old leader
@@ -604,10 +620,12 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                     "expected isolated {} to serve stale committed-1 at rev {held_rev} (< {maj_rev}), got {stale_val:?} at {stale_rev}",
                     leader.node
                 );
-                monitor.observe_async(None, "read_rev", stale_rev).await?;
-                sdk::always!(
+                monitor
+                    .observe_id_async(None, sym::READ_REV, stale_rev)
+                    .await?;
+                sdk::always_id!(
                     stale_val.as_deref() == Some("committed-2") && stale_rev >= maj_rev,
-                    "partitioned-read-not-stale"
+                    sym::PARTITIONED_READ_NOT_STALE
                 );
             } else {
                 let isolated_res = client
@@ -628,16 +646,16 @@ async fn run_etcd_workload(serializable: bool) -> Result<()> {
                     .get(&others, HANDOFF_KEY, false, fault_deadline)
                     .await?;
                 monitor
-                    .observe_async(None, "read_rev", observed_rev)
+                    .observe_id_async(None, sym::READ_REV, observed_rev)
                     .await?;
-                sdk::always!(
+                sdk::always_id!(
                     val.as_deref() == Some("committed-2") && observed_rev >= maj_rev,
-                    "partitioned-read-not-stale"
+                    sym::PARTITIONED_READ_NOT_STALE
                 );
             }
 
             sim::call_async("heal", json!({})).await?;
-            sdk::probe!("etcd-partition-recovered");
+            sdk::probe_id(sym::ETCD_PARTITION_RECOVERED);
         }
     }
 

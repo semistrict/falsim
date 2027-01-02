@@ -7,6 +7,8 @@
  */
 
 import fs from "node:fs";
+import { hasStaticSymbol } from "./cov.js";
+import type { SymbolDef } from "./symbols.js";
 
 /** Candidate mark device paths in priority order (node first, then nested VM). */
 export const MARK_DEVICES = ["/dev/falsim", "/falsim/mark"] as const;
@@ -127,6 +129,25 @@ export function sometimes(cond: boolean, id: string): boolean {
  */
 export function unreachable(id: string, message?: string): void {
   sayOnce(`unreachable ${id}`, () => withMessage(`unreachable ${id}`, message));
+}
+
+function markSymbolToken(sym: SymbolDef): string {
+  return hasStaticSymbol(sym.id) ? `#${sym.id}` : sym.name;
+}
+
+/** Asserts `cond` addressed by canonical `SymbolDef`. */
+export function alwaysId(cond: boolean, sym: SymbolDef, message?: string): boolean {
+  return always(cond, markSymbolToken(sym), message);
+}
+
+/** Records a `sometimes` check addressed by canonical `SymbolDef`. */
+export function sometimesId(cond: boolean, sym: SymbolDef): boolean {
+  return sometimes(cond, markSymbolToken(sym));
+}
+
+/** Marks an unreachable branch addressed by canonical `SymbolDef`. */
+export function unreachableId(sym: SymbolDef, message?: string): void {
+  unreachable(markSymbolToken(sym), message);
 }
 
 /**

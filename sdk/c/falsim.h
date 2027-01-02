@@ -215,9 +215,9 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
 #define FALSIM_VM_COV_DEVICE "/falsim/cov"
 #define FALSIM_COV_SIZE (4u << 20)
 /* The header, the tables, the heap and the event log; the counter space follows. */
-#define FALSIM_COV_CONTROL_LEN 0x28000u
+#define FALSIM_COV_CONTROL_LEN 0x30000u
 #define FALSIM_COV_MAGIC 0x564f4346u /* "FCOV" */
-#define FALSIM_COV_VERSION 3u
+#define FALSIM_COV_VERSION 4u
 #define FALSIM_COV_BUGGIFY_ENABLED 8
 #define FALSIM_COV_BUGGIFY_ACTIVATE_PPM 12
 #define FALSIM_COV_BUGGIFY_FIRE_PPM 16
@@ -233,18 +233,22 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
 #define FALSIM_COV_NOW_NS 72
 #define FALSIM_COV_EVENTS_USED 80
 #define FALSIM_COV_NODE_INCARNATION 116
+#define FALSIM_COV_STATIC_SYMBOLS 120
 #define FALSIM_COV_STATE_SLOTS 32u
 #define FALSIM_COV_STATE_ACTIVE 128u
 #define FALSIM_COV_STATE_SLOTS_OFFSET 160u
 #define FALSIM_COV_MAX_POINT_PROBES 16u
 #define FALSIM_COV_POINT_PROBES_COUNT 416u
 #define FALSIM_COV_POINT_PROBES_OFFSET 424u
-#define FALSIM_COV_EVENTS_OFFSET 0x10000u
+#define FALSIM_COV_POINT_SYM_BITMAP_OFFSET 552u
+#define FALSIM_COV_EVENTS_OFFSET 0x18000u
 #define FALSIM_COV_EVENT_SIZE 24u
 #define FALSIM_COV_EVENTS 4096u
 #define FALSIM_EV_HASH 0
 #define FALSIM_EV_TIME 8
 #define FALSIM_EV_BUCKET 16
+#define FALSIM_EV_FLAGS 17
+#define FALSIM_EV_FLAG_SYMBOL_ID 1u
 #define FALSIM_COV_MODULES_OFFSET 0x800u
 #define FALSIM_COV_MODULE_SIZE 32u
 #define FALSIM_COV_MODULES 64u
@@ -255,10 +259,12 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
 #define FALSIM_MODULE_CLAIMING 0u
 #define FALSIM_MODULE_READY 1u
 #define FALSIM_MODULE_NO_ROOM 2u
-#define FALSIM_COV_SITES_OFFSET 0x1000u
+#define FALSIM_COV_SYM_SITES_OFFSET 0x1000u
+#define FALSIM_COV_SYM_SITES 1024u
+#define FALSIM_COV_SITES_OFFSET 0x9000u
 #define FALSIM_COV_SITE_SIZE 32u
 #define FALSIM_COV_SITES 1024u
-#define FALSIM_COV_NAMES_OFFSET 0x9000u
+#define FALSIM_COV_NAMES_OFFSET 0x11000u
 #define FALSIM_COV_NAMES_LEN 0x7000u
 #define FALSIM_COV_COUNTERS_OFFSET FALSIM_COV_CONTROL_LEN
 #define FALSIM_COV_COUNTERS_LEN (FALSIM_COV_SIZE - FALSIM_COV_CONTROL_LEN)
@@ -272,10 +278,21 @@ static inline void falsim_test_end(const char *name, enum falsim_result result)
 #define FALSIM_KIND_BUGGIFY 2u
 #define FALSIM_KIND_MAX 4u
 #define FALSIM_MAX_HASH_SALT 0x4d41585f50524f42ull
+#define FALSIM_SYMBOL_DRAW_SALT 0x53594d424f4c4944ull
 #define FALSIM_STATE_UNDRAWN 0u
 #define FALSIM_STATE_INACTIVE 1u
 #define FALSIM_STATE_ACTIVE 2u
 #define FALSIM_NO_NAME 0xffffffffu
+
+struct falsim_symbol {
+	uint32_t id;
+	const char *name;
+};
+
+static inline uint64_t falsim_symbol_draw_key(uint32_t id)
+{
+	return ((uint64_t)id + 1ull) ^ FALSIM_SYMBOL_DRAW_SALT;
+}
 
 /* The region's control, mapped once per program; NULL outside Falsim. */
 static inline unsigned char *falsim_cov(void)
@@ -457,7 +474,8 @@ static inline unsigned char *falsim_site_cached(unsigned char *cov, unsigned cha
  * claims a slot, writes the time and the bucket, and the hash last, which
  * marks the slot filled. A full log takes nothing; its count says so.
  */
-static inline void falsim_cov_event(unsigned char *cov, uint64_t hash, unsigned char bucket)
+static inline void falsim_cov_event_flagged(unsigned char *cov, uint64_t key, unsigned char bucket,
+					    unsigned char flags)
 {
 	uint32_t i = __atomic_fetch_add(falsim_cov_u32(cov, FALSIM_COV_EVENTS_USED), 1,
 					__ATOMIC_RELAXED);
@@ -470,7 +488,161 @@ static inline void falsim_cov_event(unsigned char *cov, uint64_t hash, unsigned 
 			 __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_NOW_NS), __ATOMIC_RELAXED),
 			 __ATOMIC_RELAXED);
 	__atomic_store_n(e + FALSIM_EV_BUCKET, bucket, __ATOMIC_RELAXED);
-	__atomic_store_n(falsim_cov_u64(e, FALSIM_EV_HASH), hash, __ATOMIC_RELEASE);
+	__atomic_store_n(e + FALSIM_EV_FLAGS, flags, __ATOMIC_RELAXED);
+	__atomic_store_n(falsim_cov_u64(e, FALSIM_EV_HASH), key, __ATOMIC_RELEASE);
+}
+
+static inline void falsim_cov_event(unsigned char *cov, uint64_t hash, unsigned char bucket)
+{
+	falsim_cov_event_flagged(cov, hash, bucket, 0u);
+}
+
+static inline int falsim_has_static_symbol(uint32_t id)
+{
+	unsigned char *cov = falsim_cov();
+
+	if (!cov)
+		return 0;
+	return id < __atomic_load_n(falsim_cov_u32(cov, FALSIM_COV_STATIC_SYMBOLS),
+				    __ATOMIC_RELAXED);
+}
+
+static inline void falsim_maybe_symbol_point(unsigned char *cov, uint32_t id)
+{
+	if (id >= FALSIM_COV_SYM_SITES)
+		return;
+	uint64_t word = __atomic_load_n(
+		falsim_cov_u64(cov, FALSIM_COV_POINT_SYM_BITMAP_OFFSET + (id >> 6) * 8u),
+		__ATOMIC_RELAXED);
+
+	if (word & (1ull << (id & 63u)))
+		falsim_point();
+}
+
+static inline unsigned char *falsim_sym_site(unsigned char *cov, uint32_t id, const char *name,
+					     unsigned kind)
+{
+	if (id >= FALSIM_COV_SYM_SITES) {
+		__atomic_fetch_add(falsim_cov_u32(cov, FALSIM_COV_SITES_FULL), 1, __ATOMIC_RELAXED);
+		return NULL;
+	}
+	unsigned char *e = cov + FALSIM_COV_SYM_SITES_OFFSET + id * FALSIM_COV_SITE_SIZE;
+	uint32_t static_count =
+		__atomic_load_n(falsim_cov_u32(cov, FALSIM_COV_STATIC_SYMBOLS), __ATOMIC_RELAXED);
+
+	if (id >= static_count && name && *name) {
+		uint64_t expected = 0;
+
+		if (__atomic_compare_exchange_n(falsim_cov_u64(e, 0), &expected, 1ull, 0,
+						__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			falsim_site_name(cov, e, name);
+	}
+	__atomic_fetch_or(e + FALSIM_SITE_KIND, (unsigned char)kind, __ATOMIC_RELAXED);
+	return e;
+}
+
+static inline void falsim_probe_id(struct falsim_symbol sym)
+{
+	unsigned char *cov = falsim_cov();
+
+	if (!cov)
+		return;
+	falsim_maybe_symbol_point(cov, sym.id);
+	unsigned char *e = falsim_sym_site(cov, sym.id, sym.name, FALSIM_KIND_PROBE);
+
+	if (!e)
+		return;
+	uint64_t was = __atomic_fetch_add(falsim_cov_u64(e, FALSIM_SITE_HITS), 1, __ATOMIC_RELAXED);
+	unsigned char bucket = falsim_bucket(was + 1);
+
+	if (bucket != falsim_bucket(was))
+		falsim_cov_event_flagged(cov, (uint64_t)sym.id + 1ull, bucket,
+					 FALSIM_EV_FLAG_SYMBOL_ID);
+}
+
+static inline void falsim_probe_max_id(struct falsim_symbol sym, uint64_t value)
+{
+	unsigned char *cov = falsim_cov();
+
+	if (!cov)
+		return;
+	unsigned char *e = falsim_sym_site(cov, sym.id, sym.name, FALSIM_KIND_MAX);
+
+	if (!e)
+		return;
+	uint64_t now = __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_NOW_NS), __ATOMIC_RELAXED);
+	uint64_t *hits = falsim_cov_u64(e, FALSIM_SITE_HITS);
+	uint64_t *calls = falsim_cov_u64(e, FALSIM_SITE_CALLS);
+	uint64_t cur = __atomic_load_n(hits, __ATOMIC_RELAXED);
+
+	while (value > cur) {
+		if (__atomic_compare_exchange_n(hits, &cur, value, 0, __ATOMIC_RELAXED,
+						__ATOMIC_RELAXED)) {
+			uint64_t ts = __atomic_load_n(calls, __ATOMIC_RELAXED);
+
+			while (now > ts &&
+			       !__atomic_compare_exchange_n(calls, &ts, now, 0, __ATOMIC_RELAXED,
+							    __ATOMIC_RELAXED))
+				;
+			__atomic_store_n(e + FALSIM_SITE_STATE, 1u, __ATOMIC_RELEASE);
+			return;
+		}
+	}
+	if (cur == 0 && __atomic_load_n(e + FALSIM_SITE_STATE, __ATOMIC_ACQUIRE) == 0) {
+		uint64_t ts = __atomic_load_n(calls, __ATOMIC_RELAXED);
+
+		if (ts == 0)
+			(void)__atomic_compare_exchange_n(calls, &ts, now, 0, __ATOMIC_RELAXED,
+							  __ATOMIC_RELAXED);
+		__atomic_store_n(e + FALSIM_SITE_STATE, 1u, __ATOMIC_RELEASE);
+	}
+}
+
+static inline int falsim_buggify_id(struct falsim_symbol sym, long ppm)
+{
+	unsigned char *cov = falsim_cov();
+
+	if (!cov || !__atomic_load_n(falsim_cov_u32(cov, FALSIM_COV_BUGGIFY_ENABLED),
+				     __ATOMIC_ACQUIRE))
+		return 0;
+	unsigned char *e = falsim_sym_site(cov, sym.id, sym.name, FALSIM_KIND_BUGGIFY);
+
+	if (!e)
+		return 0;
+	uint64_t key = falsim_symbol_draw_key(sym.id);
+	uint64_t seed = __atomic_load_n(falsim_cov_u64(cov, FALSIM_COV_BUGGIFY_SEED),
+					__ATOMIC_RELAXED);
+	unsigned char state = __atomic_load_n(e + FALSIM_SITE_STATE, __ATOMIC_ACQUIRE);
+
+	if (state == FALSIM_STATE_UNDRAWN) {
+		uint32_t activate = __atomic_load_n(
+			falsim_cov_u32(cov, FALSIM_COV_BUGGIFY_ACTIVATE_PPM), __ATOMIC_RELAXED);
+		unsigned char drawn = falsim_draw(seed, key, 0) % 1000000 < activate ?
+					      FALSIM_STATE_ACTIVE :
+					      FALSIM_STATE_INACTIVE;
+
+		if (__atomic_compare_exchange_n(e + FALSIM_SITE_STATE, &state, drawn, 0,
+						__ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+			state = drawn;
+	}
+	if (state != FALSIM_STATE_ACTIVE)
+		return 0;
+	uint64_t call =
+		__atomic_add_fetch(falsim_cov_u64(e, FALSIM_SITE_CALLS), 1, __ATOMIC_RELAXED);
+
+	if (ppm < 0)
+		ppm = (long)__atomic_load_n(falsim_cov_u32(cov, FALSIM_COV_BUGGIFY_FIRE_PPM),
+					    __ATOMIC_RELAXED);
+	return falsim_draw(seed, key, call) % 1000000 < (uint64_t)ppm;
+}
+
+static inline const char *falsim_mark_symbol_token(struct falsim_symbol sym, char buf[16])
+{
+	if (falsim_has_static_symbol(sym.id)) {
+		snprintf(buf, 16, "#%u", sym.id);
+		return buf;
+	}
+	return sym.name;
 }
 
 static inline void falsim_maybe_probe_point(unsigned char *cov, uint64_t hash)
@@ -705,5 +877,97 @@ static inline void falsim_state_clear(unsigned slot)
 		static unsigned char *falsim_site_;                                    \
 		falsim_buggify_at(&falsim_site_, id, falsim_hash(id), -1);             \
 	})
+
+#define FALSIM_PROBE_ID(sym) falsim_probe_id(sym)
+#define FALSIM_PROBE_MAX_ID(sym, val) falsim_probe_max_id((sym), (uint64_t)(val))
+#define FALSIM_PROBE_MIN_ID(sym, val) falsim_probe_max_id((sym), UINT64_MAX - (uint64_t)(val))
+#define FALSIM_BUGGIFY_ID(sym) falsim_buggify_id((sym), -1)
+#define FALSIM_BUGGIFY_ID_WITH_PROB(sym, p)                                            \
+	falsim_buggify_id((sym), (long)((p) * 1000000.0 + 0.5))
+
+static inline void falsim_say_id(const char *kind, const char *tok, const char *fmt, ...)
+{
+	int fd = falsim_fd();
+
+	if (fd < 0)
+		return;
+	char line[FALSIM_LINE_MAX];
+	int n = snprintf(line, sizeof line - 1, FALSIM_PREFIX "%s %s", kind, tok);
+
+	if (n < 0)
+		return;
+	if (n > (int)sizeof line - 2)
+		n = sizeof line - 2;
+
+	if (fmt[0] != '\0' && n < (int)sizeof line - 3) {
+		va_list ap;
+		int start = n + 1;
+
+		line[n] = ' ';
+		va_start(ap, fmt);
+		int m = vsnprintf(line + start, sizeof line - 1 - start, fmt, ap);
+		va_end(ap);
+		if (m > 0) {
+			n = start + m;
+			if (n > (int)sizeof line - 2)
+				n = sizeof line - 2;
+			for (char *c = line + start; c < line + n; c++) {
+				if (*c == '\n')
+					*c = ' ';
+			}
+		}
+	}
+	line[n++] = '\n';
+	(void)!write(fd, line, n);
+}
+
+#define FALSIM_ALWAYS_ID(cond, sym, ...)                                               \
+	do {                                                                           \
+		static int falsim_sent_;                                               \
+		char falsim_sym_buf_[16];                                              \
+		if (cond) {                                                            \
+			if (falsim_first(&falsim_sent_, FALSIM_SENT_PASS))             \
+				falsim_say_id(                                         \
+					"always pass",                                 \
+					falsim_mark_symbol_token((sym),                \
+								 falsim_sym_buf_),     \
+					"");                                           \
+		} else if (falsim_first(&falsim_sent_, FALSIM_SENT_FAIL)) {            \
+			falsim_say_id("always fail",                                   \
+				      falsim_mark_symbol_token((sym),                  \
+							       falsim_sym_buf_),       \
+				      "" __VA_ARGS__);                                 \
+		}                                                                      \
+	} while (0)
+
+#define FALSIM_SOMETIMES_ID(cond, sym)                                                 \
+	do {                                                                           \
+		static int falsim_sent_;                                               \
+		char falsim_sym_buf_[16];                                              \
+		if (cond) {                                                            \
+			if (falsim_first(&falsim_sent_, FALSIM_SENT_PASS))             \
+				falsim_say_id(                                         \
+					"sometimes hit",                               \
+					falsim_mark_symbol_token((sym),                \
+								 falsim_sym_buf_),     \
+					"");                                           \
+		} else if (falsim_first(&falsim_sent_, FALSIM_SENT_FAIL)) {            \
+			falsim_say_id("sometimes miss",                                \
+				      falsim_mark_symbol_token((sym),                  \
+							       falsim_sym_buf_),       \
+				      "");                                             \
+		}                                                                      \
+	} while (0)
+
+#define FALSIM_UNREACHABLE_ID(sym, ...)                                                \
+	do {                                                                           \
+		static int falsim_sent_;                                               \
+		char falsim_sym_buf_[16];                                              \
+		if (falsim_first(&falsim_sent_, FALSIM_SENT_FAIL))                     \
+			falsim_say_id("unreachable",                                   \
+				      falsim_mark_symbol_token((sym),                  \
+							       falsim_sym_buf_),       \
+				      "" __VA_ARGS__);                                 \
+	} while (0)
 
 #endif

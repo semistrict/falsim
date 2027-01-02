@@ -1,8 +1,17 @@
 //! A credit copied to a second replica must still count only once on recovery.
 use std::collections::{BTreeMap, BTreeSet};
 
-use falsim_test::{Explore, Result, Suite, sdk, sim};
+use falsim_test::{Explore, Result, Suite, define_symbols, sdk, sim};
 use serde::{Deserialize, Serialize};
+
+define_symbols! {
+    mod sym {
+        REPLICATED = "replicated",
+        LIVE_BALANCE = "live-balance",
+        REPLICA_ARRIVES_FIRST = "replica-arrives-first",
+        CREDIT_COUNTED_ONCE = "credit-counted-once",
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 enum Op {
@@ -60,11 +69,14 @@ fn check(recovery: fn([Journal; 2]) -> u32) -> Result<()> {
             }
             Op::Replicate => {
                 replica.clone_from(&primary);
-                sdk::probe!("replicated");
+                sdk::probe_id(sym::REPLICATED);
             }
             Op::Read => {
                 let balance: u32 = primary.iter().map(|(_, amount)| amount).sum();
-                sdk::always!(balance == expected.values().sum::<u32>(), "live-balance");
+                sdk::always_id!(
+                    balance == expected.values().sum::<u32>(),
+                    sym::LIVE_BALANCE
+                );
             }
         }
         sdk::state_tag(0, replica.len() as u64);
@@ -73,19 +85,20 @@ fn check(recovery: fn([Journal; 2]) -> u32) -> Result<()> {
 
     // Rebuild solely from the two journals, in either arrival order.
     let mut journals = [primary, replica];
-    if sdk::buggify!("replica-arrives-first") {
+    if sdk::buggify_id(sym::REPLICA_ARRIVES_FIRST, None) {
         journals.reverse();
     }
     let balance = recovery(journals);
-    sdk::always!(
+    sdk::always_id!(
         balance == expected.values().sum::<u32>(),
-        "credit-counted-once"
+        sym::CREDIT_COUNTED_ONCE
     );
     Ok(())
 }
 
 fn campaign(branches: usize) -> Suite {
     Suite::default()
+        .symbols(sym::ALL)
         .seed(42)
         .explore(Explore::new(branches).operations().buggify().minimize(32))
 }

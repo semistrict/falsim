@@ -30,6 +30,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::symbol::{SymbolId, SymbolTable};
 use crate::Event;
 
 /// The word every SDK mark has after the prefix all marks share.
@@ -375,10 +376,31 @@ pub struct SdkPropertyEvent {
     pub condition: bool,
 }
 
+fn resolve_symbol_token(raw: String, symbols: &SymbolTable) -> String {
+    if let Some(rest) = raw.strip_prefix('#')
+        && !rest.is_empty()
+        && rest.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(id) = rest.parse::<u32>()
+        && let Some(name) = symbols.resolve(SymbolId::from_u32(id))
+    {
+        return name.to_owned();
+    }
+    raw
+}
+
 /// Single-authority parser for campaign-level property catalog & evaluation
 /// events across native `falsim-sdk 1` marks and Antithesis `antithesis_assert`
 /// JSONL lines (including `hit: false` startup catalog declarations).
 pub fn parse_property_event(text: &str) -> Option<SdkPropertyEvent> {
+    parse_property_event_with_symbols(text, &SymbolTable::new())
+}
+
+/// Like [`parse_property_event`], resolving `#<symbol_id>` numeric IDs against
+/// `symbols`.
+pub fn parse_property_event_with_symbols(
+    text: &str,
+    symbols: &SymbolTable,
+) -> Option<SdkPropertyEvent> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('{') {
         let root: Value = serde_json::from_str(trimmed).ok()?;
@@ -438,7 +460,7 @@ pub fn parse_property_event(text: &str) -> Option<SdkPropertyEvent> {
         });
     }
 
-    match SdkMark::parse(text)? {
+    match SdkMark::parse_with_symbols(text, symbols)? {
         SdkMark::Always { id, held, .. } => Some(SdkPropertyEvent {
             id,
             kind: PropertyKind::Always,
@@ -506,6 +528,35 @@ pub fn parse_antithesis_signal(text: &str) -> Option<(String, String)> {
 }
 
 impl SdkMark {
+    /// Resolves any `#<symbol_id>` numeric ID token in this mark against
+    /// `symbols`, leaving unknown or non-numeric IDs untouched.
+    pub fn resolve_symbols(self, symbols: &SymbolTable) -> Self {
+        if symbols.is_empty() {
+            return self;
+        }
+        match self {
+            SdkMark::Always { id, held, message } => SdkMark::Always {
+                id: resolve_symbol_token(id, symbols),
+                held,
+                message,
+            },
+            SdkMark::Sometimes { id, hit } => SdkMark::Sometimes {
+                id: resolve_symbol_token(id, symbols),
+                hit,
+            },
+            SdkMark::Unreachable { id, message } => SdkMark::Unreachable {
+                id: resolve_symbol_token(id, symbols),
+                message,
+            },
+            other => other,
+        }
+    }
+
+    /// Parses a mark line and resolves `#<symbol_id>` IDs against `symbols`.
+    pub fn parse_with_symbols(text: &str, symbols: &SymbolTable) -> Option<SdkMark> {
+        Self::parse(text).map(|m| m.resolve_symbols(symbols))
+    }
+
     /// The mark a line of text is, or None when it is not an SDK mark of
     /// this version or is not well formed.
     pub fn parse(text: &str) -> Option<SdkMark> {
@@ -630,6 +681,16 @@ impl Event {
         }
     }
 
+    /// Like [`Self::sdk_mark`], resolving `#<symbol_id>` IDs against `symbols`.
+    pub fn sdk_mark_with_symbols(&self, symbols: &SymbolTable) -> Option<SdkMark> {
+        match &self.kind {
+            crate::EventKind::Mark { text } if self.pid != falsim_init::INIT_PID => {
+                SdkMark::parse_with_symbols(text, symbols)
+            }
+            _ => None,
+        }
+    }
+
     /// The Antithesis lifecycle or custom event signal `(name, payload)` this
     /// event is, if a process other than init wrote one to `/dev/falsim`.
     pub fn antithesis_signal(&self) -> Option<(String, String)> {
@@ -662,6 +723,16 @@ impl Event {
             _ => None,
         }
     }
+
+    /// Like [`Self::property_event`], resolving `#<symbol_id>` IDs against `symbols`.
+    pub fn property_event_with_symbols(&self, symbols: &SymbolTable) -> Option<SdkPropertyEvent> {
+        match &self.kind {
+            crate::EventKind::Mark { text } if self.pid != falsim_init::INIT_PID => {
+                parse_property_event_with_symbols(text, symbols)
+            }
+            _ => None,
+        }
+    }
 }
 
 impl crate::Trace {
@@ -674,7 +745,18 @@ impl crate::Trace {
     /// Every assertion the job made with the Falsim SDK and broke, in
     /// step order, each in its words.
     pub fn failed_assertions(&self) -> Vec<crate::verdict::FailedAssertion> {
-        self.sdk_marks()
+        self.failed_assertions_with_symbols(&SymbolTable::new())
+    }
+
+    /// Like [`Self::failed_assertions`], resolving `#<symbol_id>` IDs against
+    /// `symbols`.
+    pub fn failed_assertions_with_symbols(
+        &self,
+        symbols: &SymbolTable,
+    ) -> Vec<crate::verdict::FailedAssertion> {
+        self.events
+            .iter()
+            .filter_map(|e| Some((e, e.sdk_mark_with_symbols(symbols)?)))
             .filter(|(_, mark)| mark.is_failed_assertion())
             .map(|(e, mark)| crate::verdict::FailedAssertion {
                 step: e.step,

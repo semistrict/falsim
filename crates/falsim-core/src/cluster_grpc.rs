@@ -892,6 +892,8 @@ struct StartParams {
     faults: Vec<FaultSpecFile>,
     nemesis: Option<NemesisSpecFile>,
     #[serde(default)]
+    symbols: Vec<String>,
+    #[serde(default)]
     ebpf: Vec<EbpfSpec>,
     nodes: Vec<NodeStartParams>,
 }
@@ -1062,6 +1064,8 @@ struct ExploreParams {
     trigger_probes: Vec<String>,
     #[serde(default)]
     spec_trigger_probes: Vec<String>,
+    #[serde(default)]
+    symbols: Vec<String>,
 }
 
 fn resolve_oci_image_ref(raw: String, defaults: &ServeDefaults) -> String {
@@ -1155,6 +1159,7 @@ fn start_params_into_spec(
         nemesis: p.nemesis,
         corpus_in: None,
         corpus_out: None,
+        symbols: p.symbols,
         trigger_probes: Vec::new(),
         ebpf: p.ebpf,
         nodes: p
@@ -1311,6 +1316,7 @@ fn explore_inline_spec(params: &mut ExploreParams, defaults: &ServeDefaults) -> 
             .spec_corpus_out
             .take()
             .map(|p| resolve_path(p, defaults)),
+        symbols: std::mem::take(&mut params.symbols),
         trigger_probes: std::mem::take(&mut params.spec_trigger_probes),
         ebpf: std::mem::take(&mut params.ebpf),
         nodes: std::mem::take(&mut params.nodes)

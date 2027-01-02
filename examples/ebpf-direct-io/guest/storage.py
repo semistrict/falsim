@@ -4,8 +4,8 @@ Writes aligned 4 KiB blocks to ``/data/store.bin`` on an ext4 VirtIO-blk disk
 using ``O_DIRECT`` so writes bypass the Linux page cache:
 
 - ``bug``: round 3 omits ``O_DIRECT`` (buffered write -> caught by Falsim eBPF).
-- ``buggify``: uses ``buggify("buffered_fallback", 0.35)`` so guided exploration
-  searches branches until one trips the buffered fallback.
+- ``buggify``: uses ``buggify_id(SYM_BUFFERED_FALLBACK, ..., 0.35)`` so guided
+  exploration searches branches until one trips the buffered fallback.
 - ``fix``: every open uses ``O_DIRECT`` (zero buffered writes).
 
 The TypeScript example defines declarative hooks. The Rust example supplies
@@ -20,10 +20,12 @@ import os
 import sys
 import time
 
-from cov_helper import buggify, state_tag
+from cov_helper import buggify_id, state_tag
 
 BLOCK_SIZE = 4096
 STORE_PATH = "/data/store.bin"
+SYM_BUFFERED_FALLBACK = 0
+SYM_BUFFERED_FALLBACK_NAME = "buffered_fallback"
 
 
 def emit_setup_complete() -> None:
@@ -65,7 +67,9 @@ def main() -> int:
             if mode == "bug":
                 use_direct = r != 3
             elif mode == "buggify":
-                use_direct = not buggify("buffered_fallback", 0.35)
+                use_direct = not buggify_id(
+                    SYM_BUFFERED_FALLBACK, SYM_BUFFERED_FALLBACK_NAME, 0.35
+                )
             else:
                 use_direct = True
 

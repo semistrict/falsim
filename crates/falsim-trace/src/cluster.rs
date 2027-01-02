@@ -144,6 +144,12 @@ pub struct ClusterSpecFile {
     /// to save the exploration corpus to. Overridden by `--corpus-out`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub corpus_out: Option<PathBuf>,
+    /// Up-front canonical symbol names shared between host and guest
+    /// (`SymbolId(0..symbols.len())`). Used for direct-indexed `/dev/falsim-cov`
+    /// probes/BUGGIFY sites, numeric `/dev/falsim` marks, `POST /signal/id/<id>`,
+    /// and `POST /sim/*` guest control payloads.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<String>,
     /// Optional probe names (exact, `*` glob, or `"syscall:<name>"`) that
     /// trigger high-priority targeted fault forks during `falsim explore`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

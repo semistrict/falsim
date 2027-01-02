@@ -33,6 +33,33 @@ pub fn arm_response(node: &str, site: &str, filter: impl Serialize) -> Result<Re
     )?)?)
 }
 
+fn arm_id(node: &str, site: crate::SymbolDef, filter: impl Serialize) -> Result<Value> {
+    Ok(json!({"action":"arm", "node":node, "site_id":site.id, "filter":serde_json::to_value(filter)?}))
+}
+
+/// Hold the first response on `node` at canonical [`crate::SymbolDef`] `site`.
+pub fn arm_response_id(
+    node: &str,
+    site: crate::SymbolDef,
+    filter: impl Serialize,
+) -> Result<ResponseArm> {
+    Ok(serde_json::from_value(call(
+        "intervention",
+        arm_id(node, site, filter)?,
+    )?)?)
+}
+
+/// Async version of [`arm_response_id`].
+pub async fn arm_response_id_async(
+    node: &str,
+    site: crate::SymbolDef,
+    filter: impl Serialize,
+) -> Result<ResponseArm> {
+    Ok(serde_json::from_value(
+        call_async("intervention", arm_id(node, site, filter)?).await?,
+    )?)
+}
+
 /// Async version of [arm_response].
 pub async fn arm_response_async(
     node: &str,
@@ -101,6 +128,32 @@ pub fn response_point(site: &str, context: impl Serialize) -> Result<bool> {
     let (send, wait) = delivery(call("intervention", point(site, context)?)?)?;
     if let Some(duration) = wait {
         std::thread::sleep(duration);
+    }
+    Ok(send)
+}
+
+fn point_id(site: crate::SymbolDef, context: impl Serialize) -> Result<Value> {
+    Ok(json!({"action":"point","site_id":site.id,"context":serde_json::to_value(context)?}))
+}
+
+/// Call after success, before sending a reply, addressed by canonical
+/// [`crate::SymbolDef`] `site`.
+pub fn response_point_id(site: crate::SymbolDef, context: impl Serialize) -> Result<bool> {
+    let (send, wait) = delivery(call("intervention", point_id(site, context)?)?)?;
+    if let Some(duration) = wait {
+        std::thread::sleep(duration);
+    }
+    Ok(send)
+}
+
+/// Async version of [`response_point_id`].
+pub async fn response_point_id_async(
+    site: crate::SymbolDef,
+    context: impl Serialize,
+) -> Result<bool> {
+    let (send, wait) = delivery(call_async("intervention", point_id(site, context)?).await?)?;
+    if let Some(duration) = wait {
+        tokio::time::sleep(duration).await;
     }
     Ok(send)
 }

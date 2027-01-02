@@ -14,7 +14,7 @@ import path from "node:path";
 import { describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { BranchConfig, DiskFaults, Nemesis } from "../dist/index.js";
+import { BranchConfig, Cluster, DiskFaults, Nemesis, defineSymbols } from "../dist/index.js";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..", "..", "..", "..");
@@ -174,5 +174,22 @@ describe("surface parity contract", () => {
     });
     const combined = new Set([...Object.keys(bc.toWire()), ...BRANCH_CONFIG_RUST_ONLY_FIELDS]);
     assert.deepEqual(combined, rustFields);
+  });
+
+  test("Cluster symbols flow through toSpec and applySpec with fail-closed validation", () => {
+    const SYM = defineSymbols({
+      bootOk: "boot-ok",
+      sentClogged: "sent-clogged",
+    } as const);
+    const c = new Cluster({ name: "sym-test", symbols: SYM });
+    c.addNode("n1", ["/bin/true"]);
+    const spec = c.toSpec();
+    assert.deepEqual(spec.symbols, ["boot-ok", "sent-clogged"]);
+
+    const c2 = new Cluster({ name: "sym-restore" });
+    c2.applySpec(spec);
+    assert.deepEqual(c2.toSpec().symbols, ["boot-ok", "sent-clogged"]);
+
+    assert.throws(() => new Cluster({ name: "dup", symbols: ["a", "a"] }), /duplicate symbol/);
   });
 });

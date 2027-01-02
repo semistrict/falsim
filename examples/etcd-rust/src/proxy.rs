@@ -19,12 +19,13 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 use crate::client::parse_i64_field;
+use crate::symbols::sym;
 
 /// Environment variable set on the `proxy` guest node to enable `reply_proxy`.
 pub const ENV_VAR: &str = "ETCD_REPLY_PROXY";
 
 /// Falsim response-point site name for parked etcd `PUT` replies.
-pub const REPLY_SITE: &str = "etcd.put.reply";
+pub const REPLY_SITE: &str = sym::REPLY_SITE.name;
 
 /// Context published to the driver when a committed `PUT` reply is held.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -89,7 +90,7 @@ async fn proxy_request(
         // Park after etcd committed the write to Raft and before returning
         // `200 OK` to the client. Returning Err aborts the connection without
         // writing any HTTP response bytes.
-        if !sim::response_point_async(REPLY_SITE, ctx)
+        if !sim::response_point_id_async(sym::REPLY_SITE, ctx)
             .await
             .map_err(io::Error::other)?
         {

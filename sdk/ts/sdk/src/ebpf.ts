@@ -24,6 +24,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { hostPath } from "./paths.js";
+import type { SymbolDef } from "./symbols.js";
 import type { PathInput } from "./types.js";
 
 declare const EBPF_SCOPE: unique symbol;
@@ -690,15 +691,23 @@ export function shr<TLhs extends EbpfExprInput, TRhs extends EbpfExprInput>(
 // Actions / statements
 // ---------------------------------------------------------------------------
 
-export function probe(name: string): EbpfStmt<"any"> {
-  return { kind: "probe", name };
+function symbolName(input: string | SymbolDef): string {
+  return typeof input === "string" ? input : input.name;
+}
+
+export function probe(name: string | SymbolDef): EbpfStmt<"any"> {
+  return { kind: "probe", name: symbolName(name) };
 }
 
 export function probeMax<TVal extends EbpfExprInput>(
-  name: string,
+  name: string | SymbolDef,
   value: TVal,
 ): EbpfStmt<ScopeOf<TVal>> {
-  return { kind: "probe_max", name, value: toWireExpr(value) } as EbpfStmt<ScopeOf<TVal>>;
+  return {
+    kind: "probe_max",
+    name: symbolName(name),
+    value: toWireExpr(value),
+  } as EbpfStmt<ScopeOf<TVal>>;
 }
 
 export function stateSet<TVal extends EbpfExprInput>(
@@ -715,11 +724,11 @@ export function stateClear(slot: number): EbpfStmt<"any"> {
 }
 
 export function fail<TArgs extends readonly EbpfExprInput[]>(
-  id: string,
+  id: string | SymbolDef,
   msg = "",
   ...args: TArgs
 ): EbpfStmt<TupleScope<TArgs>> {
-  const out: EbpfStmt<EbpfScope> = { kind: "fail", id, msg };
+  const out: EbpfStmt<EbpfScope> = { kind: "fail", id: symbolName(id), msg };
   if (args.length > 0) {
     out.args = args.map(toWireExpr);
   }

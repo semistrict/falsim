@@ -7,10 +7,10 @@
  * kfuncs callable from tracing, kprobe, uprobe, tracepoint, and raw_tp eBPF
  * programs:
  *
- *   - bpf_falsim_probe(name__str) / bpf_falsim_probe_buf(name, name__sz)
- *   - bpf_falsim_probe_max(name__str, val) / bpf_falsim_probe_max_buf(name, name__sz, val)
+ *   - bpf_falsim_probe(name__str) / bpf_falsim_probe_buf(name, name__sz) / bpf_falsim_probe_id(symbol_id)
+ *   - bpf_falsim_probe_max(name__str, val) / bpf_falsim_probe_max_buf(name, name__sz, val) / bpf_falsim_probe_max_id(symbol_id, val)
  *   - bpf_falsim_state_set(slot, val) / bpf_falsim_state_clear(slot)
- *   - bpf_falsim_fail(id__str, msg__str) / bpf_falsim_fail_buf(id__str, msg, msg__sz)
+ *   - bpf_falsim_fail(id__str, msg__str) / bpf_falsim_fail_buf(id__str, msg, msg__sz) / bpf_falsim_fail_id(symbol_id, msg__str) / bpf_falsim_fail_id_buf(symbol_id, msg, msg__sz)
  *   - bpf_falsim_point(void)
  *
  * Concurrency: userspace maps the same backing RAM shared via /dev/falsim-cov
@@ -43,11 +43,11 @@
 
 /*
  * Coverage region ABI constants matching crates/falsim-vmm/src/coverage.rs
- * and sdk/c/falsim.h (layout version 3).
+ * and sdk/c/falsim.h (layout version 4).
  */
-#define FALSIM_COV_CONTROL_LEN		0x28000U
+#define FALSIM_COV_CONTROL_LEN		0x30000U
 #define FALSIM_COV_MAGIC		0x564f4346U	/* "FCOV" */
-#define FALSIM_COV_VERSION		3U
+#define FALSIM_COV_VERSION		4U
 
 #define FALSIM_COV_HDR_MAGIC		0U
 #define FALSIM_COV_HDR_VERSION		4U
@@ -56,16 +56,19 @@
 #define FALSIM_COV_HDR_NAMES_FULL	40U
 #define FALSIM_COV_HDR_NOW_NS		72U
 #define FALSIM_COV_HDR_EVENTS_USED	80U
+#define FALSIM_COV_HDR_STATIC_SYMBOLS	120U
 #define FALSIM_COV_STATE_SLOTS		32U
 #define FALSIM_COV_HDR_STATE_ACTIVE	128U
 #define FALSIM_COV_HDR_STATE_SLOTS	160U
 
-#define FALSIM_COV_SITES_OFFSET		0x1000U
+#define FALSIM_COV_SYM_SITES_OFFSET	0x1000U
+#define FALSIM_COV_SYM_SITES		1024U
+#define FALSIM_COV_SITES_OFFSET		0x9000U
 #define FALSIM_COV_SITE_SIZE		32U
 #define FALSIM_COV_SITES		1024U
-#define FALSIM_COV_NAMES_OFFSET		0x9000U
+#define FALSIM_COV_NAMES_OFFSET		0x11000U
 #define FALSIM_COV_NAMES_LEN		0x7000U
-#define FALSIM_COV_EVENTS_OFFSET	0x10000U
+#define FALSIM_COV_EVENTS_OFFSET	0x18000U
 #define FALSIM_COV_EVENT_SIZE		24U
 #define FALSIM_COV_EVENTS		4096U
 
@@ -80,6 +83,8 @@
 #define FALSIM_EV_HASH			0U
 #define FALSIM_EV_TIME			8U
 #define FALSIM_EV_BUCKET		16U
+#define FALSIM_EV_FLAGS			17U
+#define FALSIM_EV_FLAG_SYMBOL_ID	1U
 
 #define FALSIM_KIND_PROBE		1U
 #define FALSIM_KIND_MAX			4U
@@ -94,6 +99,8 @@
 
 static_assert(sizeof(atomic_t) == sizeof(u32));
 static_assert(sizeof(atomic64_t) == sizeof(u64));
+static_assert(FALSIM_COV_SYM_SITES_OFFSET + FALSIM_COV_SYM_SITES * FALSIM_COV_SITE_SIZE ==
+	      FALSIM_COV_SITES_OFFSET);
 static_assert(FALSIM_COV_SITES_OFFSET + FALSIM_COV_SITES * FALSIM_COV_SITE_SIZE ==
 	      FALSIM_COV_NAMES_OFFSET);
 static_assert(FALSIM_COV_NAMES_OFFSET + FALSIM_COV_NAMES_LEN ==
@@ -219,7 +226,7 @@ static notrace u8 *falsim_cov_site(u8 *cov, u64 hash, const char *name,
 	return NULL;
 }
 
-static notrace void falsim_cov_log_event(u8 *cov, u64 hash, u8 bucket)
+static notrace void falsim_cov_log_event(u8 *cov, u64 key, u8 bucket, u8 flags)
 {
 	u32 cur = (u32)atomic_read((atomic_t *)(cov + FALSIM_COV_HDR_EVENTS_USED));
 	u32 idx;
@@ -237,7 +244,69 @@ static notrace void falsim_cov_log_event(u8 *cov, u64 hash, u8 bucket)
 	now = READ_ONCE(*(const u64 *)(cov + FALSIM_COV_HDR_NOW_NS));
 	WRITE_ONCE(*(u64 *)(ev + FALSIM_EV_TIME), now);
 	WRITE_ONCE(*(u8 *)(ev + FALSIM_EV_BUCKET), bucket);
-	smp_store_release((u64 *)(ev + FALSIM_EV_HASH), hash);
+	WRITE_ONCE(*(u8 *)(ev + FALSIM_EV_FLAGS), flags);
+	smp_store_release((u64 *)(ev + FALSIM_EV_HASH), key);
+}
+
+static notrace int falsim_cov_record_probe_id(u32 symbol_id)
+{
+	u8 *cov = READ_ONCE(falsim_cov_base);
+	u8 *e;
+	u64 was;
+	u8 b;
+
+	if (!cov)
+		return -ENODEV;
+	if (symbol_id >= FALSIM_COV_SYM_SITES)
+		return -EINVAL;
+
+	e = cov + FALSIM_COV_SYM_SITES_OFFSET + symbol_id * FALSIM_COV_SITE_SIZE;
+	falsim_u8_fetch_or(e + FALSIM_SITE_KIND, FALSIM_KIND_PROBE);
+	was = (u64)atomic64_fetch_add_relaxed(
+		1, (atomic64_t *)(e + FALSIM_SITE_HITS));
+	b = falsim_cov_bucket(was + 1);
+	if (b != falsim_cov_bucket(was))
+		falsim_cov_log_event(cov, (u64)symbol_id + 1ULL, b,
+				     FALSIM_EV_FLAG_SYMBOL_ID);
+	return 0;
+}
+
+static notrace int falsim_cov_record_probe_max_id(u32 symbol_id, u64 val)
+{
+	u8 *cov = READ_ONCE(falsim_cov_base);
+	u8 *e;
+	u64 cur, now, ts;
+	u64 *hits;
+	u64 *calls;
+
+	if (!cov)
+		return -ENODEV;
+	if (symbol_id >= FALSIM_COV_SYM_SITES)
+		return -EINVAL;
+
+	e = cov + FALSIM_COV_SYM_SITES_OFFSET + symbol_id * FALSIM_COV_SITE_SIZE;
+	falsim_u8_fetch_or(e + FALSIM_SITE_KIND, FALSIM_KIND_MAX);
+
+	now = READ_ONCE(*(const u64 *)(cov + FALSIM_COV_HDR_NOW_NS));
+	hits = (u64 *)(e + FALSIM_SITE_HITS);
+	calls = (u64 *)(e + FALSIM_SITE_CALLS);
+	cur = READ_ONCE(*hits);
+	while (val > cur) {
+		if (try_cmpxchg(hits, &cur, val)) {
+			ts = READ_ONCE(*calls);
+			while (now > ts && !try_cmpxchg(calls, &ts, now))
+				;
+			smp_store_release((u8 *)(e + FALSIM_SITE_STATE), (u8)1);
+			return 0;
+		}
+	}
+	if (cur == 0 && smp_load_acquire((u8 *)(e + FALSIM_SITE_STATE)) == 0) {
+		ts = READ_ONCE(*calls);
+		if (ts == 0)
+			try_cmpxchg(calls, &ts, now);
+		smp_store_release((u8 *)(e + FALSIM_SITE_STATE), (u8)1);
+	}
+	return 0;
 }
 
 static notrace int falsim_cov_record_probe(const char *name, size_t max_len)
@@ -267,7 +336,7 @@ static notrace int falsim_cov_record_probe(const char *name, size_t max_len)
 		1, (atomic64_t *)(e + FALSIM_SITE_HITS));
 	b = falsim_cov_bucket(was + 1);
 	if (b != falsim_cov_bucket(was))
-		falsim_cov_log_event(cov, hash, b);
+		falsim_cov_log_event(cov, hash, b, 0U);
 	return 0;
 }
 
@@ -396,7 +465,91 @@ static notrace int falsim_bpf_emit_fail(const char *id, size_t id_max,
 	return falsim_emit_trylock_mark(pid, tid, line, pos);
 }
 
+static notrace int falsim_bpf_emit_fail_id(u32 symbol_id, const char *msg,
+					   size_t msg_max)
+{
+	char line[sizeof(FALSIM_BPF_FAIL_PREFIX) + 12 + 1 +
+		  FALSIM_BPF_FAIL_MSG_MAX + 1];
+	char digits[10];
+	size_t pos, dlen = 0, msg_len, i;
+	u32 val = symbol_id, pid, tid;
+
+	if (!falsim_running)
+		return -ENODEV;
+
+	pos = sizeof(FALSIM_BPF_FAIL_PREFIX) - 1;
+	memcpy(line, FALSIM_BPF_FAIL_PREFIX, pos);
+	line[pos++] = '#';
+	do {
+		digits[dlen++] = (char)('0' + (val % 10U));
+		val /= 10U;
+	} while (val > 0 && dlen < sizeof(digits));
+	while (dlen > 0)
+		line[pos++] = digits[--dlen];
+
+	msg_len = (msg && msg_max) ?
+		  strnlen(msg, min_t(size_t, msg_max, FALSIM_BPF_FAIL_MSG_MAX)) : 0;
+	if (msg_len) {
+		line[pos++] = ' ';
+		for (i = 0; i < msg_len; i++) {
+			unsigned char c = (unsigned char)msg[i];
+
+			if (c == '\n' || c == '\r' || c < 0x20 || c >= 0x7f)
+				line[pos++] = ' ';
+			else
+				line[pos++] = (char)c;
+		}
+	}
+	line[pos++] = '\n';
+
+	pid = (current && current->tgid != 1) ? (u32)current->tgid : 0U;
+	tid = current ? (u32)current->pid : 0U;
+	return falsim_emit_trylock_mark(pid, tid, line, pos);
+}
+
 __bpf_kfunc_start_defs();
+
+/**
+ * bpf_falsim_probe_id() - Record a direct-indexed SymbolId probe hit in /dev/falsim-cov.
+ * @symbol_id: Up-front canonical SymbolId index (0..1023).
+ */
+__bpf_kfunc notrace int bpf_falsim_probe_id(u32 symbol_id)
+{
+	return falsim_cov_record_probe_id(symbol_id);
+}
+
+/**
+ * bpf_falsim_probe_max_id() - Record a direct-indexed SymbolId max-probe value.
+ * @symbol_id: Up-front canonical SymbolId index (0..1023).
+ * @val: Observed unsigned 64-bit value.
+ */
+__bpf_kfunc notrace int bpf_falsim_probe_max_id(u32 symbol_id, u64 val)
+{
+	return falsim_cov_record_probe_max_id(symbol_id, val);
+}
+
+/**
+ * bpf_falsim_fail_id() - Report an invariant violation addressed by SymbolId.
+ * @symbol_id: Up-front canonical SymbolId index.
+ * @msg__str: Constant NUL-terminated detail message (may be "").
+ */
+__bpf_kfunc notrace int bpf_falsim_fail_id(u32 symbol_id, const char *msg__str)
+{
+	return falsim_bpf_emit_fail_id(symbol_id, msg__str,
+				       FALSIM_BPF_FAIL_MSG_MAX);
+}
+
+/**
+ * bpf_falsim_fail_id_buf() - Report a SymbolId violation with a dynamic message.
+ * @symbol_id: Up-front canonical SymbolId index.
+ * @msg: BPF stack or map buffer holding a formatted message.
+ * @msg__sz: Buffer length in bytes (stops at the first NUL byte if shorter).
+ */
+__bpf_kfunc notrace int bpf_falsim_fail_id_buf(u32 symbol_id, const char *msg,
+					       u32 msg__sz)
+{
+	return falsim_bpf_emit_fail_id(symbol_id, msg, msg__sz);
+}
 
 /**
  * bpf_falsim_probe() - Record a named probe hit in /dev/falsim-cov.
@@ -533,6 +686,10 @@ __bpf_kfunc notrace int bpf_falsim_point(void)
 
 __bpf_kfunc_end_defs();
 
+NOKPROBE_SYMBOL(bpf_falsim_probe_id);
+NOKPROBE_SYMBOL(bpf_falsim_probe_max_id);
+NOKPROBE_SYMBOL(bpf_falsim_fail_id);
+NOKPROBE_SYMBOL(bpf_falsim_fail_id_buf);
 NOKPROBE_SYMBOL(bpf_falsim_probe);
 NOKPROBE_SYMBOL(bpf_falsim_probe_buf);
 NOKPROBE_SYMBOL(bpf_falsim_probe_max);
@@ -544,6 +701,10 @@ NOKPROBE_SYMBOL(bpf_falsim_fail_buf);
 NOKPROBE_SYMBOL(bpf_falsim_point);
 
 BTF_KFUNCS_START(falsim_kfunc_ids)
+BTF_ID_FLAGS(func, bpf_falsim_probe_id, KF_SPINLOCK_SAFE)
+BTF_ID_FLAGS(func, bpf_falsim_probe_max_id, KF_SPINLOCK_SAFE)
+BTF_ID_FLAGS(func, bpf_falsim_fail_id)
+BTF_ID_FLAGS(func, bpf_falsim_fail_id_buf)
 BTF_ID_FLAGS(func, bpf_falsim_probe, KF_SPINLOCK_SAFE)
 BTF_ID_FLAGS(func, bpf_falsim_probe_buf, KF_SPINLOCK_SAFE)
 BTF_ID_FLAGS(func, bpf_falsim_probe_max, KF_SPINLOCK_SAFE)

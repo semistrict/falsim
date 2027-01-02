@@ -13,6 +13,7 @@ import { codegenComposeFile } from "./composeCodegen.js";
 import { registerComposeImportHook } from "./composeLoader.js";
 import { durationToMs } from "./duration.js";
 import { normalizeEbpfSpecs } from "./ebpf.js";
+import { normalizeSymbols } from "./symbols.js";
 import type { NodeHandle } from "./node.js";
 import { ClusterError } from "./types.js";
 import {
@@ -256,6 +257,10 @@ export async function configureClusterFromWorkload(
     applyServiceOverrides(cluster, spec, composeDef.services);
     if (composeDef.name) {
       spec.name = composeDef.name;
+    }
+    if (composeDef.symbols !== undefined) {
+      const existing = Array.isArray(spec.symbols) ? (spec.symbols as string[]) : [];
+      spec.symbols = normalizeSymbols([...existing, ...normalizeSymbols(composeDef.symbols)]);
     }
     if (composeDef.ebpf !== undefined) {
       const existing = Array.isArray(spec.ebpf) ? (spec.ebpf as unknown[]) : [];

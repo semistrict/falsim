@@ -2,12 +2,13 @@ import assert from "node:assert/strict";
 import dgram from "node:dgram";
 import { on, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { buggify, meta, probe, sim } from "falsim/guest";
+import { buggifyId, meta, probeId, sim } from "falsim/guest";
+import { BUGGIFY_SITES, SYM } from "./symbols.ts";
 
 const info = await meta();
 const socket = dgram.createSocket("udp4");
 const deadline = AbortSignal.timeout(20_000);
-probe("boot-ok");
+probeId(SYM.bootOk);
 
 async function echo() {
   assert.equal(info.zone, "az-b");
@@ -16,7 +17,7 @@ async function echo() {
   for await (const [data, peer] of packets) {
     const msg = data.toString();
     if (msg === "done") return;
-    if (msg !== "ready") probe("udp-recv");
+    if (msg !== "ready") probeId(SYM.udpRecv);
     socket.send(data, peer.port, peer.address);
   }
 }
@@ -45,11 +46,10 @@ async function testFaults() {
       ["n2", "az-b", "us-east"],
     ],
   );
-  const sites = Array.from({ length: 24 }, (_, i) => `site-${i}`);
-  const active = sites.filter((site) => buggify(site, 1));
-  assert.ok(active.length > 0 && active.length < sites.length);
+  const active = BUGGIFY_SITES.filter((site) => buggifyId(site, 1));
+  assert.ok(active.length > 0 && active.length < BUGGIFY_SITES.length);
   assert.equal((await sim.setBuggify(false)).buggify_enabled, false);
-  assert.equal(buggify(active[0], 1), false);
+  assert.equal(buggifyId(active[0], 1), false);
   const { n1: coverage } = (await sim.coverage("n1")).nodes as Record<
     string,
     Record<string, unknown>
@@ -76,7 +76,7 @@ async function testFaults() {
   await sim.network.clogLink("n1", "n2", 5000);
   await send("msg-1");
   await send("msg-2");
-  probe("sent-clogged");
+  probeId(SYM.sentClogged);
   await sleep(200);
   assert.deepEqual(replies, ["ready"]);
   const stats = (await sim.status()).stats as { dropped_frames: number; clogs: number };

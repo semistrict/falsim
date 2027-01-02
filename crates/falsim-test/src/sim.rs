@@ -14,8 +14,9 @@ mod audit;
 pub use audit::{AuditVariant, Observation, audit, audit_async, audit_map, audit_map_async};
 mod response;
 pub use response::{
-    ResponseAction, ResponseArm, ResponseMatch, arm_response, arm_response_async, response_point,
-    response_point_async,
+    ResponseAction, ResponseArm, ResponseMatch, arm_response, arm_response_async, arm_response_id,
+    arm_response_id_async, response_point, response_point_async, response_point_id,
+    response_point_id_async,
 };
 
 const MAX_RESPONSE: usize = 32 << 20;
@@ -145,6 +146,16 @@ pub async fn signal_async(name: &str, payload: Value) -> Result<Value> {
     request_async(&signal_path(name), Some(payload)).await
 }
 
+/// Emit a signal addressed by canonical up-front [`crate::SymbolDef`].
+pub fn signal_id(sym: crate::SymbolDef, payload: Value) -> Result<Value> {
+    request(&format!("/signal/id/{}", sym.id), Some(payload))
+}
+
+/// Async version of [`signal_id`].
+pub async fn signal_id_async(sym: crate::SymbolDef, payload: Value) -> Result<Value> {
+    request_async(&format!("/signal/id/{}", sym.id), Some(payload)).await
+}
+
 /// Invoke a guest control operation, e.g. `call("status", json!({}))`.
 pub fn call(op: &str, payload: Value) -> Result<Value> {
     request(&format!("/sim/{op}"), Some(payload))
@@ -213,6 +224,33 @@ pub async fn observe_async(node: Option<&str>, key: &str, value: impl Serialize)
     let mut body = json!({ "key": key, "value": serde_json::to_value(value)? });
     if let Some(n) = node {
         body["node"] = json!(n);
+    }
+    call_async("observe", body).await
+}
+
+/// Emit one structured observation addressed by canonical [`crate::SymbolDef`]
+/// key and optional numeric `node_id`.
+pub fn observe_id(
+    node_id: Option<u32>,
+    key: crate::SymbolDef,
+    value: impl Serialize,
+) -> Result<Value> {
+    let mut body = json!({ "key_id": key.id, "value": serde_json::to_value(value)? });
+    if let Some(id) = node_id {
+        body["node_id"] = json!(id);
+    }
+    call("observe", body)
+}
+
+/// Async version of [`observe_id`].
+pub async fn observe_id_async(
+    node_id: Option<u32>,
+    key: crate::SymbolDef,
+    value: impl Serialize,
+) -> Result<Value> {
+    let mut body = json!({ "key_id": key.id, "value": serde_json::to_value(value)? });
+    if let Some(id) = node_id {
+        body["node_id"] = json!(id);
     }
     call_async("observe", body).await
 }

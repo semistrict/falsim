@@ -1338,43 +1338,34 @@ mod tests {
         let cov_size = 4u64 << 20;
         let empty = BTreeMap::new();
 
-        // 4 KiB and 16 KiB hosts split at exact COUNTERS_OFFSET (0x28000).
-        for align in [4096u64, 16384u64] {
+        // 4 KiB, 16 KiB, and 64 KiB hosts split at exact COUNTERS_OFFSET (0x30000).
+        for align in [4096u64, 16384u64, 65536u64] {
             let segs = dax_slot_segments_for(cov_size, &empty, align);
             assert_eq!(
                 segs,
                 vec![
                     DaxSlotSegment {
                         moffset: 0,
-                        len: 0x28000,
+                        len: 0x30000,
                         foffset: 0,
                         dirty_log: true,
                     },
                     DaxSlotSegment {
-                        moffset: 0x28000,
-                        len: cov_size - 0x28000,
-                        foffset: 0x28000,
+                        moffset: 0x30000,
+                        len: cov_size - 0x30000,
+                        foffset: 0x30000,
                         dirty_log: false,
                     },
                 ]
             );
         }
 
-        // 64 KiB hosts align the split up to 0x30000 so memslots remain host-page aligned.
-        let segs_64k = dax_slot_segments_for(cov_size, &empty, 65536);
-        assert_eq!(segs_64k.len(), 2);
-        assert_eq!((segs_64k[0].len, segs_64k[0].dirty_log), (0x30000, true));
-        assert_eq!(
-            (segs_64k[1].moffset, segs_64k[1].foffset, segs_64k[1].dirty_log),
-            (0x30000, 0x30000, false)
-        );
-
-        // Non-identity remap straddling 0x28000 splits cleanly at backing 0x28000.
+        // Non-identity remap straddling 0x30000 splits cleanly at backing 0x30000.
         let mut mappings = BTreeMap::new();
         mappings.insert(
             0x10_0000,
             DaxMapping {
-                foffset: 0x20000,
+                foffset: 0x28000,
                 len: 0x20000,
             },
         );
@@ -1386,9 +1377,9 @@ mod tests {
             assert_eq!(s.moffset, cursor);
             cursor += s.len;
             if s.dirty_log {
-                assert!(s.foffset + s.len <= 0x28000);
+                assert!(s.foffset + s.len <= 0x30000);
             } else {
-                assert!(s.foffset >= 0x28000);
+                assert!(s.foffset >= 0x30000);
             }
         }
         assert!(

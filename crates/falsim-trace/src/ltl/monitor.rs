@@ -97,7 +97,18 @@ impl LtlMonitor {
         properties: Vec<LtlProperty>,
         stop_on_first_violation: bool,
     ) -> Self {
-        let mut snapshot = ClusterSnapshot::with_nodes(&node_names);
+        Self::new_with_symbols(node_names, &[], properties, stop_on_first_violation)
+    }
+
+    /// Build a live streaming monitor whose snapshot symbol table is pre-seeded
+    /// with up-front canonical `upfront_symbols` (`0..upfront_symbols.len()`).
+    pub fn new_with_symbols(
+        node_names: Vec<String>,
+        upfront_symbols: &[String],
+        properties: Vec<LtlProperty>,
+        stop_on_first_violation: bool,
+    ) -> Self {
+        let mut snapshot = ClusterSnapshot::with_nodes_and_symbols(&node_names, upfront_symbols);
         let node_ids: Vec<SymbolId> = node_names
             .iter()
             .map(|name| snapshot.symbols.intern(name))

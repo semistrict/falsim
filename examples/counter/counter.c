@@ -21,6 +21,8 @@
 #define THREADS 2
 #define HITS 10
 
+static const struct falsim_symbol SYM_HITS_ADD_UP = { 0, "hits-add-up" };
+
 static atomic_long hits;
 
 /* The race: the count read here is stale by the time it is stored. */
@@ -53,7 +55,8 @@ int main(void)
 
 	long total = atomic_load(&hits);
 	printf("%ld hits, expected %ld\n", total, expected);
-	FALSIM_ALWAYS(total == expected, "hits-add-up", "%ld hits, expected %ld", total, expected);
+	FALSIM_ALWAYS_ID(total == expected, SYM_HITS_ADD_UP, "%ld hits, expected %ld", total,
+			 expected);
 	falsim_test_end(TEST, total == expected ? FALSIM_PASS : FALSIM_FAIL);
 	return total == expected ? 0 : 1;
 }

@@ -11,6 +11,7 @@ import net from "node:net";
 import { isDeepStrictEqual } from "node:util";
 import { setTimeout as sleep } from "node:timers/promises";
 import { deserialize, serialize } from "node:v8";
+import type { SymbolDef } from "./symbols.js";
 
 export const DEFAULT_CONTROL_URL = "http://falsim";
 
@@ -29,12 +30,14 @@ export class GuestError extends Error {
 
 export interface GuestMeta {
   node: string;
+  node_id?: number;
   ip: string;
   role?: string;
   zone?: string | null;
   rack?: string | null;
   dc?: string | null;
   buggify?: boolean;
+  symbols?: string[];
   nodes: Array<Record<string, unknown>>;
   peers?: Array<Record<string, unknown>>;
   [key: string]: unknown;
@@ -397,11 +400,42 @@ export class GuestClient {
     }
     return JSON.parse(res.body.toString("utf8")) as Record<string, unknown>;
   }
+
+  /** Emits a one-way signal addressed by canonical `SymbolDef` via `POST /signal/id/<id>`. */
+  async signalId(
+    sym: SymbolDef,
+    payload?: unknown,
+    opts: { timeoutMs?: number | null } = {},
+  ): Promise<Record<string, unknown>> {
+    const { body, contentType } = encodePayload(payload);
+    const res = await httpRequest(this.baseUrl, "POST", `/signal/id/${sym.id}`, {
+      body,
+      contentType,
+      timeoutMs: opts.timeoutMs ?? 30_000,
+    });
+    if (res.status !== 200) {
+      throw new GuestError(
+        `POST /signal/id/${sym.id} failed (${res.status}): ${res.body.toString("utf8")}`,
+      );
+    }
+    return JSON.parse(res.body.toString("utf8")) as Record<string, unknown>;
+  }
 }
 
 /** Fetches this guest node's identity and peer list from `http://falsim/meta`. */
 export async function meta(opts: ControlCallOptions = {}): Promise<GuestMeta> {
   return new GuestClient(opts.baseUrl ?? DEFAULT_CONTROL_URL).meta({
+    timeoutMs: opts.timeoutMs,
+  });
+}
+
+/** Emits a one-way signal addressed by canonical `SymbolDef` via `http://falsim/signal/id/<id>`. */
+export async function signalId(
+  sym: SymbolDef,
+  payload?: unknown,
+  opts: ControlCallOptions = {},
+): Promise<Record<string, unknown>> {
+  return new GuestClient(opts.baseUrl ?? DEFAULT_CONTROL_URL).signalId(sym, payload, {
     timeoutMs: opts.timeoutMs,
   });
 }
@@ -884,6 +918,19 @@ export class GuestSimClient {
     return results[0]!;
   }
 
+  /** Hold one matching service reply addressed by canonical `SymbolDef` `site`. */
+  async armResponseId(node: string, site: SymbolDef, filter: ResponseContext): Promise<number> {
+    checkResponseContext(filter);
+    const { id } = await this.call<{ id: number }>("intervention", {
+      action: "arm",
+      node,
+      site_id: site.id,
+      filter,
+    });
+    if (!Number.isInteger(id) || id < 0) throw new GuestError("invalid response arm");
+    return id;
+  }
+
   /** Hold one matching service reply in a guided branch. */
   async armResponse(node: string, site: string, filter: ResponseContext): Promise<number> {
     checkResponseContext(filter);
@@ -906,6 +953,21 @@ export class GuestSimClient {
 
   async resolveResponse(id: number, decision: ResponseAction): Promise<void> {
     await this.call("intervention", { action: "resolve", id, decision });
+  }
+
+  /** After committing the operation, send its reply only if this returns true (by `SymbolDef`). */
+  async responsePointId(site: SymbolDef, context: ResponseContext): Promise<boolean> {
+    checkResponseContext(context);
+    const { decision } = await this.call<{ decision: ResponseAction }>(
+      "intervention",
+      { action: "point", site_id: site.id, context },
+      { timeoutMs: null },
+    );
+    if (decision === "deliver" || decision === "suppress") return decision === "deliver";
+    if (!Number.isInteger(decision?.delay_ms) || decision.delay_ms < 1 || decision.delay_ms > 60000)
+      throw new GuestError("invalid response decision");
+    await sleep(decision.delay_ms);
+    return true;
   }
 
   /** After committing the operation, send its reply only if this returns true. */
@@ -1312,6 +1374,19 @@ export class GuestSimClient {
   ): Promise<{ ok: true; seq: number; cluster_ns: number }> {
     const body: Record<string, unknown> = { key, value: value ?? null };
     if (opts.node !== undefined) body.node = opts.node;
+    if (opts.id !== undefined) body.id = opts.id;
+    return this.call("observe", body);
+  }
+
+  /** Adds one observation addressed by canonical `SymbolDef` (`key_id`) and optional `nodeId`. */
+  observeId(
+    key: SymbolDef,
+    value: unknown,
+    opts: { node?: string; nodeId?: number; id?: string } = {},
+  ): Promise<{ ok: true; seq: number; cluster_ns: number }> {
+    const body: Record<string, unknown> = { key_id: key.id, value: value ?? null };
+    if (opts.nodeId !== undefined) body.node_id = opts.nodeId;
+    else if (opts.node !== undefined) body.node = opts.node;
     if (opts.id !== undefined) body.id = opts.id;
     return this.call("observe", body);
   }

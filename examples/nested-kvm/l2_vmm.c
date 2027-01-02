@@ -281,6 +281,8 @@ struct l2_virtio_fs {
     uint64_t cov_size;
     uint8_t *l1_cov;
     uint8_t *l2_cov;
+    uint64_t merged_sym_calls[1024];
+    uint64_t merged_sym_hits[1024];
     uint64_t merged_calls[1024];
     uint64_t merged_hits[1024];
     uint32_t merged_events;
@@ -318,26 +320,70 @@ static uint8_t *l2_gpa_ptr(uint8_t *ram, uint64_t ram_size, uint64_t gpa, size_t
 static void l2_sync_cov(struct l2_virtio_fs *vfs) {
     enum {
         RCOV_MAGIC = 0x564f4346U, /* "FCOV" little-endian */
+        RCOV_VERSION = 4U,
         HDR_NAMES_USED = 32,
         HDR_COUNTERS_USED = 64,
         HDR_EVENTS_USED = 80,
-        SITES_OFFSET = 0x1000,
+        SYM_SITES_OFFSET = 0x1000,
+        SITES_OFFSET = 0x9000,
         SITE_SIZE = 32,
         SITES = 1024,
-        NAMES_OFFSET = 0x9000,
+        NAMES_OFFSET = 0x11000,
         NAMES_LEN = 0x7000,
-        EVENTS_OFFSET = 0x10000,
+        EVENTS_OFFSET = 0x18000,
         EVENT_SIZE = 24,
         EVENTS = 4096,
-        COUNTERS_OFFSET = 0x28000,
+        COUNTERS_OFFSET = 0x30000,
     };
     if (vfs->direct_cov || !vfs->l1_cov || !vfs->l2_cov || vfs->cov_size < COUNTERS_OFFSET) {
         return;
     }
     uint8_t *l1 = vfs->l1_cov;
     const uint8_t *l2 = vfs->l2_cov;
-    if (rd32(l1) != RCOV_MAGIC || rd32(l2) != RCOV_MAGIC) {
+    if (rd32(l1) != RCOV_MAGIC || rd32(l2) != RCOV_MAGIC ||
+        rd32(l1 + 4) != RCOV_VERSION || rd32(l2 + 4) != RCOV_VERSION) {
         return;
+    }
+
+    /* Merge direct-indexed SymbolId site table increments. */
+    for (size_t i = 0; i < SITES; i++) {
+        const uint8_t *s2 = l2 + SYM_SITES_OFFSET + i * SITE_SIZE;
+        uint64_t tag = rd64(s2 + 0);
+        if (tag == 0) continue;
+        uint64_t calls = rd64(s2 + 16);
+        uint64_t hits = rd64(s2 + 24);
+        if (calls <= vfs->merged_sym_calls[i] && hits <= vfs->merged_sym_hits[i]) continue;
+
+        uint64_t delta_calls = calls > vfs->merged_sym_calls[i] ? calls - vfs->merged_sym_calls[i] : 0;
+        uint64_t delta_hits = hits > vfs->merged_sym_hits[i] ? hits - vfs->merged_sym_hits[i] : 0;
+        uint8_t *s1 = l1 + SYM_SITES_OFFSET + i * SITE_SIZE;
+        if (rd64(s1 + 0) == 0) {
+            uint32_t n_off2 = rd32(s2 + 8);
+            uint16_t n_len = rd16(s2 + 12);
+            uint32_t n_off1 = 0xffffffffU;
+            uint32_t used = rd32(l1 + HDR_NAMES_USED);
+            if (n_len > 0 && n_off2 <= NAMES_LEN && n_len <= NAMES_LEN - n_off2 &&
+                used <= NAMES_LEN && n_len <= NAMES_LEN - used) {
+                n_off1 = used;
+                memcpy(l1 + NAMES_OFFSET + n_off1, l2 + NAMES_OFFSET + n_off2, n_len);
+                wr32(l1 + HDR_NAMES_USED, used + n_len);
+            } else {
+                n_len = 0;
+            }
+            wr32(s1 + 8, n_off1);
+            wr16(s1 + 12, n_len);
+            s1[14] = s2[14];
+            s1[15] = s2[15];
+            wr64(s1 + 16, delta_calls);
+            wr64(s1 + 24, delta_hits);
+            __atomic_store_n((uint64_t *)(s1 + 0), tag, __ATOMIC_RELEASE);
+        } else {
+            s1[14] |= s2[14];
+            wr64(s1 + 16, rd64(s1 + 16) + delta_calls);
+            wr64(s1 + 24, rd64(s1 + 24) + delta_hits);
+        }
+        vfs->merged_sym_calls[i] = calls;
+        vfs->merged_sym_hits[i] = hits;
     }
 
     /* Merge site table increments without clobbering existing L1 sites. */
@@ -646,14 +692,19 @@ static void l2_vfs_write(struct l2_virtio_fs *vfs, uint16_t off, uint32_t val,
             bool direct = vfs->direct_cov;
             uint64_t cb = vfs->cov_base, cs = vfs->cov_size;
             uint8_t *l1 = vfs->l1_cov, *l2 = vfs->l2_cov;
+            uint64_t msc[1024], msh[1024];
             uint64_t mc[1024], mh[1024];
             uint32_t me = vfs->merged_events;
+            memcpy(msc, vfs->merged_sym_calls, sizeof(msc));
+            memcpy(msh, vfs->merged_sym_hits, sizeof(msh));
             memcpy(mc, vfs->merged_calls, sizeof(mc));
             memcpy(mh, vfs->merged_hits, sizeof(mh));
             memset(vfs, 0, sizeof(*vfs));
             vfs->enabled = true; vfs->direct_cov = direct;
             vfs->cov_base = cb; vfs->cov_size = cs;
             vfs->l1_cov = l1; vfs->l2_cov = l2;
+            memcpy(vfs->merged_sym_calls, msc, sizeof(msc));
+            memcpy(vfs->merged_sym_hits, msh, sizeof(msh));
             memcpy(vfs->merged_calls, mc, sizeof(mc));
             memcpy(vfs->merged_hits, mh, sizeof(mh));
             vfs->merged_events = me;

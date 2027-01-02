@@ -17,13 +17,14 @@
 
 import fs from "node:fs";
 import { point } from "./marks.js";
+import type { SymbolDef } from "./symbols.js";
 
 export const COV_DEVICES = ["/dev/falsim-cov", "/falsim/cov"] as const;
 
-export const CONTROL_LEN = 0x28000;
+export const CONTROL_LEN = 0x30000;
 /** Little-endian `"FCOV"`. */
 export const MAGIC = 0x564f4346;
-export const VERSION = 3;
+export const VERSION = 4;
 
 export const HDR_MAGIC = 0;
 export const HDR_VERSION = 4;
@@ -37,19 +38,23 @@ export const HDR_NAMES_FULL = 40;
 export const HDR_NOW_NS = 72;
 export const HDR_EVENTS_USED = 80;
 export const HDR_NODE_INCARNATION = 116;
+export const HDR_STATIC_SYMBOLS = 120;
 export const STATE_SLOTS = 32;
 export const HDR_STATE_ACTIVE = 128;
 export const HDR_STATE_SLOTS = 160;
 export const MAX_POINT_PROBES = 16;
 export const HDR_POINT_PROBES_COUNT = 416;
 export const HDR_POINT_PROBES = 424;
+export const HDR_POINT_SYM_BITMAP = 552;
 
-export const SITES_OFFSET = 0x1000;
+export const SYM_SITES_OFFSET = 0x1000;
+export const SYM_SITES = 1024;
+export const SITES_OFFSET = 0x9000;
 export const SITE_SIZE = 32;
 export const SITES = 1024;
-export const NAMES_OFFSET = 0x9000;
+export const NAMES_OFFSET = 0x11000;
 export const NAMES_LEN = 0x7000;
-export const EVENTS_OFFSET = 0x10000;
+export const EVENTS_OFFSET = 0x18000;
 export const EVENT_SIZE = 24;
 export const EVENTS = 4096;
 
@@ -64,12 +69,15 @@ export const SITE_HITS = 24;
 export const EV_HASH = 0;
 export const EV_TIME = 8;
 export const EV_BUCKET = 16;
+export const EV_FLAGS = 17;
+export const EV_FLAG_SYMBOL_ID = 1;
 
 export const KIND_PROBE = 1;
 export const KIND_BUGGIFY = 2;
 export const KIND_MAX = 4;
 
 export const MAX_HASH_SALT = 0x4d41585f50524f42n;
+export const SYMBOL_DRAW_SALT = 0x53594d424f4c4944n;
 
 export const STATE_UNDRAWN = 0;
 export const STATE_INACTIVE = 1;
@@ -105,6 +113,11 @@ export function nameHash(name: string): bigint {
 export function maxHash(name: string): bigint {
   const h = (nameHash(name) ^ MAX_HASH_SALT) & MASK_64;
   return h === 0n ? 1n : h;
+}
+
+/** Deterministic BUGGIFY draw key for a direct-indexed `SymbolDef`. */
+export function symbolDrawKey(id: number): bigint {
+  return ((BigInt(id >>> 0) + 1n) ^ SYMBOL_DRAW_SALT) & MASK_64;
 }
 
 /**
@@ -344,7 +357,7 @@ export class CoverageRegion {
     this.backing.writeU32(entryOffset + SITE_NAME_OFF, off);
   }
 
-  private logEvent(hash: bigint, bucketBit: number): void {
+  private logEvent(hash: bigint, bucketBit: number, flags = 0): void {
     const i = this.backing.readU32(HDR_EVENTS_USED);
     this.backing.writeU32(HDR_EVENTS_USED, i + 1);
     if (i >= EVENTS) {
@@ -353,8 +366,117 @@ export class CoverageRegion {
     const e = EVENTS_OFFSET + i * EVENT_SIZE;
     this.backing.writeU64(e + EV_TIME, this.backing.readU64(HDR_NOW_NS));
     this.backing.writeU8(e + EV_BUCKET, bucketBit);
-    // Write hash last so the monitor sees a completed slot.
+    this.backing.writeU8(e + EV_FLAGS, flags);
+    // Write key last so the monitor sees a completed slot.
     this.backing.writeU64(e + EV_HASH, hash);
+  }
+
+  hasStaticSymbol(id: number): boolean {
+    return Number.isInteger(id) && id >= 0 && id < this.backing.readU32(HDR_STATIC_SYMBOLS);
+  }
+
+  private isSymbolPointProbe(id: number): boolean {
+    if (!Number.isInteger(id) || id < 0 || id >= SYM_SITES) {
+      return false;
+    }
+    const word = this.backing.readU64(HDR_POINT_SYM_BITMAP + (id >> 6) * 8);
+    return (word & (1n << BigInt(id & 63))) !== 0n;
+  }
+
+  private symEntry(sym: SymbolDef, kind: number): number {
+    const id = sym.id;
+    if (!Number.isInteger(id) || id < 0 || id >= SYM_SITES) {
+      this.backing.writeU32(HDR_SITES_FULL, this.backing.readU32(HDR_SITES_FULL) + 1);
+      return -1;
+    }
+    const offset = SYM_SITES_OFFSET + id * SITE_SIZE;
+    if (!this.hasStaticSymbol(id) && sym.name.length > 0 && this.backing.readU64(offset) === 0n) {
+      this.backing.writeU64(offset, 1n);
+      this.storeName(offset, sym.name);
+    }
+    const curKind = this.backing.readU8(offset + SITE_KIND);
+    if ((curKind & kind) === 0) {
+      this.backing.writeU8(offset + SITE_KIND, curKind | kind);
+    }
+    return offset;
+  }
+
+  probeId(sym: SymbolDef): void {
+    if (this.isSymbolPointProbe(sym.id)) {
+      point();
+    }
+    const offset = this.symEntry(sym, KIND_PROBE);
+    if (offset < 0) {
+      return;
+    }
+    const was = this.backing.readU64(offset + SITE_HITS);
+    const next = (was + 1n) & MASK_64;
+    this.backing.writeU64(offset + SITE_HITS, next);
+    const b = bucket(next);
+    if (b !== bucket(was)) {
+      this.logEvent(BigInt(sym.id) + 1n, b, EV_FLAG_SYMBOL_ID);
+    }
+  }
+
+  probeMaxId(sym: SymbolDef, value: number | bigint): void {
+    const raw = typeof value === "bigint" ? value : BigInt(Math.trunc(value));
+    const val = raw < 0n ? 0n : raw > MASK_64 ? MASK_64 : raw;
+    const offset = this.symEntry(sym, KIND_MAX);
+    if (offset < 0) {
+      return;
+    }
+    const now = this.backing.readU64(HDR_NOW_NS);
+    const cur = this.backing.readU64(offset + SITE_HITS);
+    if (val > cur) {
+      this.backing.writeU64(offset + SITE_HITS, val);
+      const ts = this.backing.readU64(offset + SITE_CALLS);
+      if (now > ts) {
+        this.backing.writeU64(offset + SITE_CALLS, now);
+      }
+      this.backing.writeU8(offset + SITE_STATE, 1);
+    } else if (cur === 0n && this.backing.readU8(offset + SITE_STATE) === 0) {
+      if (this.backing.readU64(offset + SITE_CALLS) === 0n) {
+        this.backing.writeU64(offset + SITE_CALLS, now);
+      }
+      this.backing.writeU8(offset + SITE_STATE, 1);
+    }
+  }
+
+  probeMinId(sym: SymbolDef, value: number | bigint): void {
+    const raw = typeof value === "bigint" ? value : BigInt(Math.trunc(value));
+    const val = raw < 0n ? 0n : raw > MASK_64 ? MASK_64 : raw;
+    this.probeMaxId(sym, MASK_64 - val);
+  }
+
+  buggifyId(sym: SymbolDef, p?: number): boolean {
+    if (this.backing.readU32(HDR_BUGGIFY_ENABLED) === 0) {
+      return false;
+    }
+    const offset = this.symEntry(sym, KIND_BUGGIFY);
+    if (offset < 0) {
+      return false;
+    }
+    const key = symbolDrawKey(sym.id);
+    const seed = this.backing.readU64(HDR_BUGGIFY_SEED);
+    let state = this.backing.readU8(offset + SITE_STATE);
+    if (state === STATE_UNDRAWN) {
+      const activate = BigInt(this.backing.readU32(HDR_BUGGIFY_ACTIVATE_PPM));
+      state = buggifyDraw(seed, key, 0n) % PPM < activate ? STATE_ACTIVE : STATE_INACTIVE;
+      this.backing.writeU8(offset + SITE_STATE, state);
+    }
+    if (state !== STATE_ACTIVE) {
+      return false;
+    }
+    const call = (this.backing.readU64(offset + SITE_CALLS) + 1n) & MASK_64;
+    this.backing.writeU64(offset + SITE_CALLS, call);
+    let ppm: bigint;
+    if (p === undefined || p < 0) {
+      ppm = BigInt(this.backing.readU32(HDR_BUGGIFY_FIRE_PPM));
+    } else {
+      const clamped = Math.min(1.0, p);
+      ppm = BigInt(Math.floor(clamped * 1_000_000 + 0.5));
+    }
+    return buggifyDraw(seed, key, call) % PPM < ppm;
   }
 
   private isPointProbe(hash: bigint): boolean {
@@ -537,6 +659,35 @@ function getRegion(): CoverageRegion | null {
     }
   }
   return globalRegion;
+}
+
+/** Returns whether `id` was registered up-front by the host in `HDR_STATIC_SYMBOLS`. */
+export function hasStaticSymbol(id: number): boolean {
+  return getRegion()?.hasStaticSymbol(id) ?? false;
+}
+
+/** Direct O(1) probe hit on a canonical up-front `SymbolDef`. */
+export function probeId(sym: SymbolDef): void {
+  getRegion()?.probeId(sym);
+}
+
+/** Direct O(1) continuous progress max-probe on a canonical `SymbolDef`. */
+export function probeMaxId(sym: SymbolDef, value: number | bigint): void {
+  getRegion()?.probeMaxId(sym, value);
+}
+
+/** Direct O(1) continuous progress min-probe on a canonical `SymbolDef`. */
+export function probeMinId(sym: SymbolDef, value: number | bigint): void {
+  getRegion()?.probeMinId(sym, value);
+}
+
+/** Direct O(1) BUGGIFY decision on a canonical `SymbolDef`. */
+export function buggifyId(sym: SymbolDef, p?: number): boolean {
+  const region = getRegion();
+  if (!region) {
+    return false;
+  }
+  return region.buggifyId(sym, p);
 }
 
 /** Counts a hit of the coverage probe `name` (`CODE_PROBE`). */

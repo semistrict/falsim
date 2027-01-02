@@ -1230,11 +1230,16 @@ fn initial_worker_symbols(
     warm_until_signal: Option<&str>,
 ) -> SymbolTable {
     let mut symbols = SymbolTable::with_capacity(
-        config.nodes.len()
+        config.network.symbols.len()
+            + config.nodes.len()
             + config.network.probe_faults.len()
             + config.network.signal_faults.len()
             + usize::from(warm_until_signal.is_some()),
     );
+    // Preserve up-front `spec.symbols` at exact indices `0..symbols.len()`.
+    for sym in &config.network.symbols {
+        let _ = symbols.intern(sym);
+    }
     for node in &config.nodes {
         let _ = symbols.intern(&node.name);
     }
@@ -1807,8 +1812,9 @@ impl Sampler {
                 if let Some((mask, vals)) = Coverage::read_raw_state_slots(region_bytes) {
                     active_states.push((node_idx, mask, vals));
                 }
-                let valid = Coverage::scan_raw_sites(
+                let valid = Coverage::scan_raw_sites_with_symbols(
                     region_bytes,
+                    cluster.upfront_symbols(),
                     |hash, live_hits| {
                         let total_hits = carry
                             .and_then(|c| c.sites.get(&hash))
@@ -2516,6 +2522,17 @@ impl WarmGuestControl<'_> {
 }
 
 impl crate::guest_control::GuestControlTarget for WarmGuestControl<'_> {
+    fn node_name_by_id(&self, id: u32) -> Option<String> {
+        self.node_names.get(id as usize).cloned()
+    }
+
+    fn symbol_name_by_id(&self, id: u32) -> Option<String> {
+        self.cluster
+            .upfront_symbols()
+            .name_for(id)
+            .map(str::to_owned)
+    }
+
     fn node_zones(&self) -> Result<Vec<(String, Option<String>)>> {
         let ctrl = &self.cluster.switch_config().control_nodes;
         Ok(self
@@ -16430,6 +16447,7 @@ mod tests {
             &[falsim_vmm::cluster::ObservedSliceProbe {
                 event: falsim_vmm::coverage::Event {
                     hash: 11,
+                    symbol_id: None,
                     bucket: 1,
                     time_ns: 60,
                 },
@@ -16444,6 +16462,7 @@ mod tests {
             &[falsim_vmm::cluster::ObservedSliceProbe {
                 event: falsim_vmm::coverage::Event {
                     hash: 22,
+                    symbol_id: None,
                     bucket: 1,
                     time_ns: 80,
                 },
@@ -17405,6 +17424,7 @@ mod tests {
                     falsim_vmm::coverage::Site {
                         hash: h,
                         name: None,
+                        symbol_id: None,
                         kind: KIND_BUGGIFY,
                         state: STATE_ACTIVE,
                         calls: 1,
@@ -17831,6 +17851,7 @@ mod tests {
             nemesis: None,
             corpus_in: None,
             corpus_out: None,
+            symbols: Vec::new(),
             trigger_probes: Vec::new(),
             ebpf: Vec::new(),
             nodes: vec![falsim_trace::cluster::NodeSpecFile {
@@ -17952,11 +17973,13 @@ mod tests {
         let mut c0 = Coverage::default();
         c0.events.push(Event {
             hash: 100,
+            symbol_id: None,
             bucket: 1,
             time_ns: 10_000_000,
         });
         c0.events.push(Event {
             hash: 200,
+            symbol_id: None,
             bucket: 1,
             time_ns: 120_000_000,
         });
@@ -17964,11 +17987,13 @@ mod tests {
         let mut c1 = Coverage::default();
         c1.events.push(Event {
             hash: 200,
+            symbol_id: None,
             bucket: 1,
             time_ns: 40_000_000,
         });
         c1.events.push(Event {
             hash: 100,
+            symbol_id: None,
             bucket: 1,
             time_ns: 100_000_000,
         });
@@ -17977,6 +18002,7 @@ mod tests {
         let mut c2 = Coverage::default();
         c2.events.push(Event {
             hash: 300,
+            symbol_id: None,
             bucket: 1,
             time_ns: 300_000_000,
         });
@@ -18008,11 +18034,13 @@ mod tests {
         let mut c0 = Coverage::default();
         c0.events.push(Event {
             hash: 500,
+            symbol_id: None,
             bucket: 1,
             time_ns: 10_000_000,
         });
         c0.events.push(Event {
             hash: 100,
+            symbol_id: None,
             bucket: 1,
             time_ns: 10_000_000,
         });
@@ -18020,6 +18048,7 @@ mod tests {
         let mut c1 = Coverage::default();
         c1.events.push(Event {
             hash: 900,
+            symbol_id: None,
             bucket: 1,
             time_ns: 20_000_000,
         });
@@ -18056,6 +18085,7 @@ mod tests {
         let mut live0 = Coverage::default();
         live0.events.push(Event {
             hash: 100,
+            symbol_id: None,
             bucket: 1,
             time_ns: 18_000_000,
         });
@@ -18081,12 +18111,14 @@ mod tests {
         let mut r0 = Coverage::default();
         r0.events.push(Event {
             hash: 111,
+            symbol_id: None,
             bucket: 1,
             time_ns: 50_000_000,
         });
         let mut r1 = Coverage::default();
         r1.events.push(Event {
             hash: 222,
+            symbol_id: None,
             bucket: 1,
             time_ns: 50_000_000,
         });
@@ -19158,6 +19190,7 @@ mod tests {
             nemesis: None,
             corpus_in: None,
             corpus_out: None,
+            symbols: Vec::new(),
             trigger_probes: Vec::new(),
             ebpf: Vec::new(),
             nodes: Vec::new(),
@@ -24223,6 +24256,7 @@ mod tests {
             &[falsim_vmm::cluster::ObservedSliceProbe {
                 event: falsim_vmm::coverage::Event {
                     hash: 101,
+                    symbol_id: None,
                     bucket: 1,
                     time_ns: 12_000_000,
                 },
@@ -24237,6 +24271,7 @@ mod tests {
             &[falsim_vmm::cluster::ObservedSliceProbe {
                 event: falsim_vmm::coverage::Event {
                     hash: 202,
+                    symbol_id: None,
                     bucket: 1,
                     time_ns: 17_000_000,
                 },
@@ -24290,6 +24325,7 @@ mod tests {
                 falsim_vmm::cluster::ObservedSliceProbe {
                     event: falsim_vmm::coverage::Event {
                         hash: 301,
+                        symbol_id: None,
                         bucket: 1,
                         time_ns: 12_000_000,
                     },
@@ -24299,6 +24335,7 @@ mod tests {
                 falsim_vmm::cluster::ObservedSliceProbe {
                     event: falsim_vmm::coverage::Event {
                         hash: 302,
+                        symbol_id: None,
                         bucket: 1,
                         time_ns: 12_000_000,
                     },

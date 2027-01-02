@@ -17,6 +17,7 @@
 
 use std::collections::BTreeMap;
 
+use falsim_trace::{SymbolId, SymbolTable};
 use serde::{Deserialize, Serialize};
 
 /// Virtual MAC address of the switch-resident coordinator endpoint.
@@ -188,20 +189,32 @@ pub(crate) struct ControlPlane {
     pub(crate) recovery_at_ns: Option<u64>,
     ip: Option<[u8; 4]>,
     nodes: Vec<ControlNodeMeta>,
+    symbols: SymbolTable,
     host_bridge: bool,
     state: ControlPlaneState,
 }
 
 impl ControlPlane {
+    #[cfg(test)]
     pub(crate) fn new(
         ip: Option<[u8; 4]>,
         nodes: Vec<ControlNodeMeta>,
+        buggify_enabled: bool,
+    ) -> ControlPlane {
+        Self::with_symbols(ip, nodes, SymbolTable::new(), buggify_enabled)
+    }
+
+    pub(crate) fn with_symbols(
+        ip: Option<[u8; 4]>,
+        nodes: Vec<ControlNodeMeta>,
+        symbols: SymbolTable,
         buggify_enabled: bool,
     ) -> ControlPlane {
         ControlPlane {
             recovery_at_ns: None,
             ip,
             nodes,
+            symbols,
             host_bridge: false,
             state: ControlPlaneState {
                 buggify_enabled,
@@ -210,15 +223,26 @@ impl ControlPlane {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn restore(
         ip: Option<[u8; 4]>,
         nodes: Vec<ControlNodeMeta>,
+        state: ControlPlaneState,
+    ) -> ControlPlane {
+        Self::restore_with_symbols(ip, nodes, SymbolTable::new(), state)
+    }
+
+    pub(crate) fn restore_with_symbols(
+        ip: Option<[u8; 4]>,
+        nodes: Vec<ControlNodeMeta>,
+        symbols: SymbolTable,
         state: ControlPlaneState,
     ) -> ControlPlane {
         ControlPlane {
             recovery_at_ns: None,
             ip,
             nodes,
+            symbols,
             host_bridge: false,
             state,
         }
@@ -819,6 +843,48 @@ impl ControlPlane {
             ));
         }
 
+        if let Some(raw_id) = path_only.strip_prefix("/signal/id/") {
+            let trimmed = raw_id.trim_end_matches('/');
+            let Ok(sym_u32) = trimmed.parse::<u32>() else {
+                return HttpAction::Respond(format_http_response(
+                    400,
+                    "application/json",
+                    br#"{"ok":false,"error":"invalid numeric symbol id"}"#,
+                ));
+            };
+            let Some(resolved) = self.symbols.resolve(SymbolId::from_u32(sym_u32)) else {
+                let body = format!(
+                    r#"{{"ok":false,"error":"unknown signal symbol id {sym_u32}"}}"#
+                );
+                return HttpAction::Respond(format_http_response(
+                    400,
+                    "application/json",
+                    body.as_bytes(),
+                ));
+            };
+            let name = resolved.to_owned();
+            self.state.next_signal_seq += 1;
+            let seq = self.state.next_signal_seq;
+            out.signals.push(ControlSignal {
+                seq,
+                ns: now_ns,
+                node: src_node,
+                name: name.clone(),
+                payload: payload_str,
+                barrier: false,
+                conn_id: None,
+            });
+            let body = format!(
+                r#"{{"ok":true,"seq":{seq},"symbol_id":{sym_u32},"name":"{}","ns":{now_ns}}}"#,
+                json_escape(&name)
+            );
+            return HttpAction::Respond(format_http_response(
+                200,
+                "application/json",
+                body.as_bytes(),
+            ));
+        }
+
         if let Some(raw_name) = path_only.strip_prefix("/signal/") {
             let name = percent_decode(raw_name.trim_end_matches('/'));
             if !name.is_empty() {
@@ -972,11 +1038,11 @@ impl ControlPlane {
             if i > 0 {
                 peers.push(',');
             }
-            peers.push_str(&format_node_meta_obj(n, self.node_incarnation(i)));
+            peers.push_str(&format_node_meta_obj(i, n, self.node_incarnation(i)));
         }
         peers.push(']');
         let mut out = format!(
-            r#"{{"node":"{}","ip":"{}","control_ip":"{}","buggify":{}"#,
+            r#"{{"node":"{}","node_id":{src_node},"ip":"{}","control_ip":"{}","buggify":{}"#,
             json_escape(node_name),
             json_escape(node_ip),
             ctrl_ip_str,
@@ -997,14 +1063,26 @@ impl ControlPlane {
                 out.push_str(&format!(r#","dc":"{}""#, json_escape(d)));
             }
         }
+        if !self.symbols.is_empty() {
+            out.push_str(r#","symbols":["#);
+            for (i, sym) in self.symbols.as_slice().iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                out.push('"');
+                out.push_str(&json_escape(sym));
+                out.push('"');
+            }
+            out.push(']');
+        }
         out.push_str(&format!(r#","nodes":{peers}}}"#));
         out
     }
 }
 
-fn format_node_meta_obj(n: &ControlNodeMeta, incarnation: u32) -> String {
+fn format_node_meta_obj(id: usize, n: &ControlNodeMeta, incarnation: u32) -> String {
     let mut s = format!(
-        r#"{{"name":"{}","ip":"{}""#,
+        r#"{{"id":{id},"name":"{}","ip":"{}""#,
         json_escape(&n.name),
         json_escape(&n.ip)
     );
@@ -2035,5 +2113,73 @@ pub(crate) mod tests {
             }
         }
         assert!(got_413, "expected HTTP 413 for oversized incomplete request");
+    }
+
+    #[test]
+    fn meta_exposes_symbols_and_signal_id_resolves_or_rejects_fail_closed() {
+        let ctrl_ip = [10, 0, 0, 254];
+        let symbols = SymbolTable::from_known(["ready", "phase-two"]);
+        let mut cp = ControlPlane::with_symbols(
+            Some(ctrl_ip),
+            vec![
+                ControlNodeMeta {
+                    name: "n1".into(),
+                    ip: "10.0.0.1".into(),
+                    zone: None,
+                    rack: None,
+                    dc: None,
+                },
+                ControlNodeMeta {
+                    name: "n2".into(),
+                    ip: "10.0.0.2".into(),
+                    zone: None,
+                    rack: None,
+                    dc: None,
+                },
+            ],
+            symbols,
+            false,
+        );
+
+        let meta_json = cp.format_meta_json(1, ctrl_ip);
+        let parsed: serde_json::Value = serde_json::from_str(&meta_json).expect("valid meta JSON");
+        assert_eq!(parsed["node"], "n2");
+        assert_eq!(parsed["node_id"], 1);
+        assert_eq!(parsed["nodes"][0]["id"], 0);
+        assert_eq!(parsed["nodes"][1]["id"], 1);
+        assert_eq!(parsed["symbols"], serde_json::json!(["ready", "phase-two"]));
+
+        let mut out = ControlOutput::default();
+        let req_ok = HttpRequest {
+            path: "/signal/id/1".into(),
+            body: b"{\"ok\":true}".to_vec(),
+        };
+        let HttpAction::Respond(resp_ok) = cp.route_http(100, 0, ctrl_ip, 1, &req_ok, &mut out)
+        else {
+            panic!("expected immediate response");
+        };
+        assert!(String::from_utf8_lossy(&resp_ok).starts_with("HTTP/1.1 200"));
+        assert_eq!(out.signals.len(), 1);
+        assert_eq!(out.signals[0].name, "phase-two");
+
+        // Out-of-range and non-numeric symbol IDs fail closed with HTTP 400.
+        for bad_path in ["/signal/id/2", "/signal/id/999", "/signal/id/notanint"] {
+            let mut bad_out = ControlOutput::default();
+            let req_bad = HttpRequest {
+                path: bad_path.into(),
+                body: Vec::new(),
+            };
+            let HttpAction::Respond(resp_bad) =
+                cp.route_http(200, 0, ctrl_ip, 2, &req_bad, &mut bad_out)
+            else {
+                panic!("expected immediate 400 response");
+            };
+            assert!(
+                String::from_utf8_lossy(&resp_bad).starts_with("HTTP/1.1 400"),
+                "path={bad_path} resp={}",
+                String::from_utf8_lossy(&resp_bad)
+            );
+            assert!(bad_out.signals.is_empty());
+        }
     }
 }

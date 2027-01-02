@@ -154,6 +154,7 @@ fn l2_spec(name: &str, root: &Path, command: &str) -> ClusterSpecFile {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        symbols: Vec::new(),
         ebpf: Vec::new(),
         nodes: vec![
             NodeSpecFile {
@@ -932,6 +933,7 @@ fn nested_kvm_x86_full_linux_l2_nested_falsim() {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        symbols: Vec::new(),
         ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "l1".into(),

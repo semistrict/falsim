@@ -106,12 +106,21 @@ pub(crate) struct Controller(Vec<Gate>);
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 enum Request {
     Arm {
-        node: String,
-        site: String,
+        #[serde(default)]
+        node: Option<String>,
+        #[serde(default)]
+        node_id: Option<u32>,
+        #[serde(default)]
+        site: Option<String>,
+        #[serde(default)]
+        site_id: Option<u32>,
         filter: Value,
     },
     Point {
-        site: String,
+        #[serde(default)]
+        site: Option<String>,
+        #[serde(default)]
+        site_id: Option<u32>,
         context: Value,
     },
     Poll {
@@ -304,12 +313,38 @@ impl Controller {
             "only the driver may control a response gate"
         );
         match request {
-            Request::Arm { node, site, filter } => {
+            Request::Arm {
+                node,
+                node_id,
+                site,
+                site_id,
+                filter,
+            } => {
+                let (target, node) = match (node_id, node) {
+                    (Some(id), _) => {
+                        let idx = id as usize;
+                        let name = names.get(idx).cloned().context("unknown service node id")?;
+                        (idx, name)
+                    }
+                    (None, Some(name)) => {
+                        let idx = names
+                            .iter()
+                            .position(|n| n == &name)
+                            .context("unknown service node")?;
+                        (idx, name)
+                    }
+                    (None, None) => anyhow::bail!("arm requires `node` or `node_id`"),
+                };
+                let site = match (site_id, site) {
+                    (Some(id), _) => cluster
+                        .upfront_symbols()
+                        .name_for(id)
+                        .map(str::to_owned)
+                        .context("unknown intervention site symbol id")?,
+                    (None, Some(s)) => s,
+                    (None, None) => anyhow::bail!("arm requires `site` or `site_id`"),
+                };
                 validate(&site, &filter)?;
-                let target = names
-                    .iter()
-                    .position(|n| n == &node)
-                    .context("unknown service node")?;
                 ensure!(!is_driver(target), "arm a service node");
                 let id = self.0.len();
                 ensure!(id < MAX_ARMS, "too many interventions in this branch");
@@ -330,7 +365,20 @@ impl Controller {
                 });
                 Ok(Some(json!({"id":id})))
             }
-            Request::Point { site, context } => {
+            Request::Point {
+                site,
+                site_id,
+                context,
+            } => {
+                let site = match (site_id, site) {
+                    (Some(id), _) => cluster
+                        .upfront_symbols()
+                        .name_for(id)
+                        .map(str::to_owned)
+                        .context("unknown intervention site symbol id")?,
+                    (None, Some(s)) => s,
+                    (None, None) => anyhow::bail!("point requires `site` or `site_id`"),
+                };
                 validate(&site, &context)?;
                 let Some(gate) = self.0.iter_mut().find(|gate| {
                     let r = &gate.record;

@@ -1,9 +1,21 @@
 //! Both tests run the same mounted worker and replay every machine step.
 use falsim_test::{
-    Replay, Result, Suite,
+    Replay, Result, Suite, define_symbols,
     spec::ClusterManifest,
     verdict::{Reason, Verdict},
 };
+
+define_symbols! {
+    mod sym {
+        BUFFERED_FALLBACK = "buffered_fallback",
+        RUST_FSYNC = "rust_fsync",
+        BUFFERED_WRITE = "buffered_write",
+        BUFFERED_WRITE_BYTES = "buffered_write_bytes",
+        RUST_DIRECT_IO = "rust_direct_io",
+        COMM_UNAVAILABLE = "comm_unavailable",
+        RETVAL_UNAVAILABLE = "retval_unavailable",
+    }
+}
 
 #[falsim_test::ebpf]
 mod guard {
@@ -11,12 +23,20 @@ mod guard {
         macros::{fentry, fexit},
         programs::{FEntryContext, FExitContext},
     };
-    use falsim_ebpf::{always, current_comm, fail, probe, probe_max};
+    use falsim_ebpf::{always_id, current_comm, fail_id, probe_id, probe_max_id};
+
+    // Match the indices registered via `Suite::symbols(sym::ALL)`.
+    const SYM_RUST_FSYNC: u32 = 1;
+    const SYM_BUFFERED_WRITE: u32 = 2;
+    const SYM_BUFFERED_WRITE_BYTES: u32 = 3;
+    const SYM_RUST_DIRECT_IO: u32 = 4;
+    const SYM_COMM_UNAVAILABLE: u32 = 5;
+    const SYM_RETVAL_UNAVAILABLE: u32 = 6;
 
     #[inline(always)]
     fn is_worker() -> bool {
         let Ok(comm) = current_comm() else {
-            fail(c"comm_unavailable", c"cannot identify the writer");
+            fail_id(SYM_COMM_UNAVAILABLE, c"cannot identify the writer");
             return false;
         };
         comm[..8] == *b"python3\0"
@@ -25,7 +45,7 @@ mod guard {
     #[fentry(function = "ext4_sync_file")]
     pub fn record_sync(_: FEntryContext) -> u32 {
         if is_worker() {
-            probe(c"rust_fsync");
+            probe_id(SYM_RUST_FSYNC);
         }
         0
     }
@@ -37,16 +57,16 @@ mod guard {
         }
         // Aya uses bpf_get_func_ret, independent of the kernel's argument count.
         let Ok(written) = ctx.ret::<i64>() else {
-            fail(c"retval_unavailable", c"cannot read buffered write result");
+            fail_id(SYM_RETVAL_UNAVAILABLE, c"cannot read buffered write result");
             return 0;
         };
         if written > 0 {
-            probe(c"buffered_write");
-            probe_max(c"buffered_write_bytes", written as u64);
+            probe_id(SYM_BUFFERED_WRITE);
+            probe_max_id(SYM_BUFFERED_WRITE_BYTES, written as u64);
         }
-        always(
+        always_id(
             written <= 0,
-            c"rust_direct_io",
+            SYM_RUST_DIRECT_IO,
             c"buffered write reached the page cache",
         );
         0
@@ -55,6 +75,7 @@ mod guard {
 
 async fn record(mode: &str) -> Result<ClusterManifest> {
     Suite::from_path("../ebpf-direct-io/compose.yaml")
+        .symbols(sym::ALL)
         .node_command("storage", ["python3", "-B", "/build/storage.py", mode, "5"])
         .node_ebpf("storage", guard())
         .verify_replay(Replay::Every)

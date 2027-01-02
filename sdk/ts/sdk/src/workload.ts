@@ -15,6 +15,7 @@ import type { ClusterOptions, ExploreOptions } from "./cluster.js";
 import type { Duration } from "./duration.js";
 import type { EbpfInput } from "./ebpf.js";
 import { toPathString } from "./paths.js";
+import type { SymbolsInput } from "./symbols.js";
 import {
   BranchConfig,
   DiskFaults,
@@ -101,6 +102,8 @@ export interface WorkloadBaseOptions {
   nemesisEnabled?: boolean;
   buggify?: boolean;
   triggerProbes?: readonly string[];
+  /** Up-front canonical symbol table (`defineSymbols(...)` or ordered names) shared with guests. */
+  symbols?: SymbolsInput;
   /** Cluster-wide declarative eBPF programs attached by `falsim-init` on every node. */
   ebpf?: EbpfInput;
   keyframes?: boolean;
@@ -327,6 +330,7 @@ export function workloadToClusterOptions(def: WorkloadBaseOptions): ClusterOptio
     nemesisEnabled: def.nemesisEnabled,
     buggify: def.buggify,
     triggerProbes: def.triggerProbes,
+    symbols: def.symbols,
     ebpf: def.ebpf,
     keyframes: def.keyframes,
     echo: def.echo,

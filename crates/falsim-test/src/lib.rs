@@ -19,9 +19,11 @@ pub use anyhow::Result;
 #[doc(hidden)]
 pub use driver::__run;
 pub use falsim_sdk as sdk;
+pub use falsim_sdk::{SymbolDef, define_symbols};
 pub use falsim_test_macros::{ebpf, test};
 pub use falsim_trace::cluster as spec;
 pub use falsim_trace::ebpf;
+pub use falsim_trace::symbol::SymbolId;
 pub use falsim_trace::verdict;
 pub use spec::{ClusterSpecFile, ForkBranchResult, SourceMount};
 
@@ -111,6 +113,7 @@ pub struct Suite {
     runtime: Option<PathBuf>,
     mounts: Vec<(Option<String>, SourceMount)>,
     overrides: BTreeMap<String, NodeOverrides>,
+    symbols: Vec<String>,
     entry_point: Option<PathBuf>,
     seed: Option<u64>,
     schedule: Option<u64>,
@@ -179,6 +182,14 @@ impl Suite {
             .or_default()
             .ebpf
             .push(program);
+        self
+    }
+
+    /// Declare up-front canonical symbols (`SymbolId(0..len)`) shared between
+    /// host and guest (typically `sym::ALL` from `define_symbols!`).
+    pub fn symbols(mut self, symbols: impl IntoIterator<Item = impl AsRef<str>>) -> Self {
+        self.symbols
+            .extend(symbols.into_iter().map(|s| s.as_ref().to_owned()));
         self
     }
 
@@ -360,6 +371,13 @@ impl Suite {
             Some(Workload::Inline(spec)) => *spec,
             None => serde_json::from_value(json!({"name":"rust", "nodes":[]}))?,
         };
+        if !self.symbols.is_empty() {
+            for s in std::mem::take(&mut self.symbols) {
+                if !workload.symbols.contains(&s) {
+                    workload.symbols.push(s);
+                }
+            }
+        }
         for (name, overrides) in std::mem::take(&mut self.overrides) {
             let node = workload
                 .nodes

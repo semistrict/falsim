@@ -14,9 +14,9 @@ const DEVICES: [&str; 2] = ["/dev/falsim-cov", "/falsim/cov"];
 const SIZE: usize = 4 << 20;
 /// The header, the tables, the heap and the event log, which probes and
 /// BUGGIFY map.
-const CONTROL_LEN: usize = 0x28000;
+const CONTROL_LEN: usize = 0x30000;
 const MAGIC: u32 = u32::from_le_bytes(*b"FCOV");
-const VERSION: u32 = 3;
+const VERSION: u32 = 4;
 const BUGGIFY_ENABLED: usize = 8;
 const BUGGIFY_ACTIVATE_PPM: usize = 12;
 const BUGGIFY_FIRE_PPM: usize = 16;
@@ -55,6 +55,7 @@ const MODULE_NO_ROOM: u32 = 2;
 const NOW_NS: usize = 72;
 const EVENTS_USED: usize = 80;
 const NODE_INCARNATION: usize = 116;
+const STATIC_SYMBOLS: usize = 120;
 /// Number of zero-exit semantic state slots in the coverage region header.
 pub const STATE_SLOTS: usize = 32;
 const STATE_ACTIVE_OFFSET: usize = 128;
@@ -62,16 +63,21 @@ const STATE_SLOTS_OFFSET: usize = 160;
 const MAX_POINT_PROBES: usize = 16;
 const POINT_PROBES_COUNT: usize = 416;
 const POINT_PROBES_OFFSET: usize = 424;
-const EVENTS_OFFSET: usize = 0x10000;
+const POINT_SYM_BITMAP_OFFSET: usize = 552;
+const EVENTS_OFFSET: usize = 0x18000;
 const EVENT_SIZE: usize = 24;
 const EVENTS: u32 = 4096;
 const EV_HASH: usize = 0;
 const EV_TIME: usize = 8;
 const EV_BUCKET: usize = 16;
-const SITES_OFFSET: usize = 0x1000;
+const EV_FLAGS: usize = 17;
+const EV_FLAG_SYMBOL_ID: u8 = 1;
+const SYM_SITES_OFFSET: usize = 0x1000;
+pub const SYM_SITES: usize = 1024;
+const SITES_OFFSET: usize = 0x9000;
 const SITE_SIZE: usize = 32;
 const SITES: usize = 1024;
-const NAMES_OFFSET: usize = 0x9000;
+const NAMES_OFFSET: usize = 0x11000;
 const NAMES_LEN: usize = 0x7000;
 #[cfg_attr(not(feature = "sancov"), allow(dead_code))]
 const COUNTERS_OFFSET: usize = CONTROL_LEN;
@@ -88,10 +94,40 @@ pub const KIND_PROBE: u8 = 1;
 pub const KIND_BUGGIFY: u8 = 2;
 pub const KIND_MAX: u8 = 4;
 const MAX_HASH_SALT: u64 = 0x4d41_585f_5052_4f42;
+const SYMBOL_DRAW_SALT: u64 = 0x5359_4d42_4f4c_4944;
 const STATE_UNDRAWN: u8 = 0;
 const STATE_INACTIVE: u8 = 1;
 const STATE_ACTIVE: u8 = 2;
 const NO_NAME: u32 = u32::MAX;
+
+/// Compile-time up-front canonical symbol with dense `u32` ID (`0..1024`) and
+/// human-readable name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct SymbolDef {
+    pub id: u32,
+    pub name: &'static str,
+}
+
+impl SymbolDef {
+    pub const fn new(id: u32, name: &'static str) -> Self {
+        Self { id, name }
+    }
+
+    #[inline]
+    pub const fn id(self) -> u32 {
+        self.id
+    }
+
+    #[inline]
+    pub const fn name(self) -> &'static str {
+        self.name
+    }
+}
+
+/// Deterministic BUGGIFY draw key for a direct-indexed `SymbolDef`.
+pub const fn symbol_draw_key(id: u32) -> u64 {
+    (id as u64).wrapping_add(1) ^ SYMBOL_DRAW_SALT
+}
 
 /// A site's name hash: 64-bit FNV-1a, with 0 moved to 1. A `const fn`, so
 /// the macros hash at compile time.
@@ -465,10 +501,10 @@ fn maybe_probe_point(r: Region, hash: u64) {
     }
 }
 
-/// Logs probe `hash` entering `bucket` at the time the monitor last wrote:
-/// claims a slot, writes the time and the bucket, and the hash last, which
+/// Logs probe `key` entering `bucket` at the time the monitor last wrote:
+/// claims a slot, writes the time, bucket, and flags, and the key last, which
 /// marks the slot filled. A full log takes nothing; its count says so.
-fn log_event(r: Region, hash: u64, bucket: u8) {
+fn log_event_flagged(r: Region, key: u64, bucket: u8, flags: u8) {
     let i = r.u32(EVENTS_USED).fetch_add(1, Ordering::Relaxed);
     if i >= EVENTS {
         return;
@@ -477,7 +513,142 @@ fn log_event(r: Region, hash: u64, bucket: u8) {
     let now = r.u64(NOW_NS).load(Ordering::Relaxed);
     r.u64(e + EV_TIME).store(now, Ordering::Relaxed);
     r.u8(e + EV_BUCKET).store(bucket, Ordering::Relaxed);
-    r.u64(e + EV_HASH).store(hash, Ordering::Release);
+    r.u8(e + EV_FLAGS).store(flags, Ordering::Relaxed);
+    r.u64(e + EV_HASH).store(key, Ordering::Release);
+}
+
+fn log_event(r: Region, hash: u64, bucket: u8) {
+    log_event_flagged(r, hash, bucket, 0);
+}
+
+fn maybe_symbol_point(r: Region, id: u32) {
+    let word = r
+        .u64(POINT_SYM_BITMAP_OFFSET + ((id as usize) >> 6) * 8)
+        .load(Ordering::Relaxed);
+    if (word & (1u64 << (id & 63))) != 0 {
+        crate::point();
+    }
+}
+
+/// Returns `true` when the host pre-registered `id` up-front in
+/// `HDR_STATIC_SYMBOLS`.
+pub fn has_static_symbol(id: u32) -> bool {
+    let Some(r) = region() else {
+        return false;
+    };
+    id < r.u32(STATIC_SYMBOLS).load(Ordering::Relaxed)
+}
+
+fn sym_entry(r: Region, sym: SymbolDef, kind: u8) -> Option<usize> {
+    if (sym.id as usize) >= SYM_SITES {
+        r.u32(SITES_FULL).fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
+    let e = SYM_SITES_OFFSET + (sym.id as usize) * SITE_SIZE;
+    // Only copy the symbol's name into NAMES when the host did not register
+    // this symbol ID up-front (e.g. a standalone binary without a cluster spec).
+    if sym.id >= r.u32(STATIC_SYMBOLS).load(Ordering::Relaxed)
+        && !sym.name.is_empty()
+        && r.u64(e)
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    {
+        store_name(r, e, sym.name);
+    }
+    r.u8(e + SITE_KIND).fetch_or(kind, Ordering::Relaxed);
+    Some(e)
+}
+
+/// Direct O(1) probe hit on a canonical up-front [`SymbolDef`]. Zero string
+/// hashing, zero linear probing, and zero name-heap writes when registered
+/// up-front with the host.
+pub fn probe_id(sym: SymbolDef) {
+    let Some(r) = region() else {
+        return;
+    };
+    if (sym.id as usize) < SYM_SITES {
+        maybe_symbol_point(r, sym.id);
+    }
+    let Some(e) = sym_entry(r, sym, KIND_PROBE) else {
+        return;
+    };
+    let was = r.u64(e + SITE_HITS).fetch_add(1, Ordering::Relaxed);
+    let b = bucket(was + 1);
+    if b != bucket(was) {
+        log_event_flagged(r, u64::from(sym.id) + 1, b, EV_FLAG_SYMBOL_ID);
+    }
+}
+
+/// Direct O(1) continuous progress max-probe on a canonical [`SymbolDef`].
+pub fn probe_max_id(sym: SymbolDef, value: u64) {
+    let Some(r) = region() else {
+        return;
+    };
+    let Some(e) = sym_entry(r, sym, KIND_MAX) else {
+        return;
+    };
+    let now = r.u64(NOW_NS).load(Ordering::Relaxed);
+    let hits = r.u64(e + SITE_HITS);
+    let calls = r.u64(e + SITE_CALLS);
+    let cur = hits.load(Ordering::Relaxed);
+    if value > cur {
+        let prev = hits.fetch_max(value, Ordering::Relaxed);
+        if value > prev {
+            calls.fetch_max(now, Ordering::Relaxed);
+            r.u8(e + SITE_STATE).store(1, Ordering::Release);
+        }
+    } else if cur == 0 {
+        let state = r.u8(e + SITE_STATE);
+        if state.load(Ordering::Acquire) == 0 {
+            let _ = calls.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+            state.store(1, Ordering::Release);
+        }
+    }
+}
+
+/// Direct O(1) continuous progress min-probe on a canonical [`SymbolDef`].
+pub fn probe_min_id(sym: SymbolDef, value: u64) {
+    probe_max_id(sym, u64::MAX - value);
+}
+
+/// Direct O(1) BUGGIFY decision on a canonical [`SymbolDef`].
+pub fn buggify_id(sym: SymbolDef, ppm: Option<u32>) -> bool {
+    let Some(r) = region() else {
+        return false;
+    };
+    if r.u32(BUGGIFY_ENABLED).load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let Some(e) = sym_entry(r, sym, KIND_BUGGIFY) else {
+        return false;
+    };
+    let key = symbol_draw_key(sym.id);
+    let seed = r.u64(BUGGIFY_SEED).load(Ordering::Relaxed);
+    let state = r.u8(e + SITE_STATE);
+    let mut s = state.load(Ordering::Acquire);
+    if s == STATE_UNDRAWN {
+        let activate = r.u32(BUGGIFY_ACTIVATE_PPM).load(Ordering::Relaxed);
+        let drawn = if draw(seed, key, 0) % 1_000_000 < u64::from(activate) {
+            STATE_ACTIVE
+        } else {
+            STATE_INACTIVE
+        };
+        s = match state.compare_exchange(
+            STATE_UNDRAWN,
+            drawn,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => drawn,
+            Err(now) => now,
+        };
+    }
+    if s != STATE_ACTIVE {
+        return false;
+    }
+    let call = r.u64(e + SITE_CALLS).fetch_add(1, Ordering::Relaxed) + 1;
+    let ppm = ppm.unwrap_or_else(|| r.u32(BUGGIFY_FIRE_PPM).load(Ordering::Relaxed));
+    draw(seed, key, call) % 1_000_000 < u64::from(ppm)
 }
 
 /// The offset of the table entry for `hash`, made if new and marked as of

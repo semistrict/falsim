@@ -6,6 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use anyhow::{Result, bail};
+use falsim_trace::SymbolTable;
 use falsim_trace::ebpf::{
     EbpfAttach, EbpfBinOp, EbpfCmpOp, EbpfCond, EbpfExpr, EbpfHook, EbpfProgram, EbpfStmt,
 };
@@ -128,6 +129,8 @@ struct Layout {
     /// Frozen `.rodata` string pool (NUL-terminated, deduplicated).
     rodata: Vec<u8>,
     rodata_strings: BTreeMap<String, u32>,
+    /// Up-front canonical symbols enabling direct numeric `bpf_falsim_*_id` calls.
+    symbols: SymbolTable,
 }
 
 impl Layout {
@@ -141,9 +144,48 @@ impl Layout {
         self.rodata_strings.insert(s.to_string(), off);
         off
     }
+
+    fn symbol_id(&self, name: &str) -> Option<u32> {
+        let id = self.symbols.get(name)?.as_u32();
+        (id < falsim_vmm::coverage::SYM_SITES as u32).then_some(id)
+    }
+}
+
+/// Collects every probe, max-probe, and fail invariant identifier declared in
+/// `stmts` into `symbols` so declarative eBPF hooks compile directly to numeric
+/// `bpf_falsim_*_id` kfuncs.
+pub fn collect_stmt_symbols(stmts: &[EbpfStmt], symbols: &mut SymbolTable) {
+    for stmt in stmts {
+        match stmt {
+            EbpfStmt::Probe { name } | EbpfStmt::ProbeMax { name, .. } => {
+                if !name.is_empty() && !name.contains('\0') {
+                    let _ = symbols.intern(name);
+                }
+            }
+            EbpfStmt::Fail { id, .. } => {
+                if !id.is_empty() && !id.contains('\0') {
+                    let _ = symbols.intern(id);
+                }
+            }
+            EbpfStmt::When {
+                then_ops, else_ops, ..
+            } => {
+                collect_stmt_symbols(then_ops, symbols);
+                collect_stmt_symbols(else_ops, symbols);
+            }
+            _ => {}
+        }
+    }
 }
 
 pub fn compile_program(program: &EbpfProgram) -> Result<CompiledObject> {
+    compile_program_with_symbols(program, &SymbolTable::new())
+}
+
+pub fn compile_program_with_symbols(
+    program: &EbpfProgram,
+    symbols: &SymbolTable,
+) -> Result<CompiledObject> {
     if program.hooks.is_empty() {
         bail!("eBPF program must declare at least one hook");
     }
@@ -165,7 +207,10 @@ pub fn compile_program(program: &EbpfProgram) -> Result<CompiledObject> {
         validate_stmts(&hook.ops, is_fexit, &mut tracked_set, &mut counter_set)?;
     }
 
-    let mut layout = Layout::default();
+    let mut layout = Layout {
+        symbols: symbols.clone(),
+        ..Layout::default()
+    };
     let mut next_data_off: usize = 0;
 
     for proc_name in tracked_set {
@@ -962,16 +1007,26 @@ fn emit_stmts(a: &mut Asm, stmts: &[EbpfStmt], exit_lbl: Label, layout: &mut Lay
     for stmt in stmts {
         match stmt {
             EbpfStmt::Probe { name } => {
-                let off = layout.intern_str(name);
-                a.load_rodata_ptr(1, off);
-                a.call_kfunc("bpf_falsim_probe");
+                if let Some(sym_id) = layout.symbol_id(name) {
+                    a.mov64_imm(1, sym_id as i32);
+                    a.call_kfunc("bpf_falsim_probe_id");
+                } else {
+                    let off = layout.intern_str(name);
+                    a.load_rodata_ptr(1, off);
+                    a.call_kfunc("bpf_falsim_probe");
+                }
             }
             EbpfStmt::ProbeMax { name, value } => {
                 emit_expr(a, value, 0, layout);
                 a.mov64_reg(2, 0);
-                let off = layout.intern_str(name);
-                a.load_rodata_ptr(1, off);
-                a.call_kfunc("bpf_falsim_probe_max");
+                if let Some(sym_id) = layout.symbol_id(name) {
+                    a.mov64_imm(1, sym_id as i32);
+                    a.call_kfunc("bpf_falsim_probe_max_id");
+                } else {
+                    let off = layout.intern_str(name);
+                    a.load_rodata_ptr(1, off);
+                    a.call_kfunc("bpf_falsim_probe_max");
+                }
             }
             EbpfStmt::StateSet { slot, value } => {
                 emit_expr(a, value, 0, layout);
@@ -984,12 +1039,19 @@ fn emit_stmts(a: &mut Asm, stmts: &[EbpfStmt], exit_lbl: Label, layout: &mut Lay
                 a.call_kfunc("bpf_falsim_state_clear");
             }
             EbpfStmt::Fail { id, msg, args } => {
-                let id_off = layout.intern_str(id);
+                let sym_id = layout.symbol_id(id);
                 if args.is_empty() {
                     let msg_off = layout.intern_str(msg);
-                    a.load_rodata_ptr(1, id_off);
-                    a.load_rodata_ptr(2, msg_off);
-                    a.call_kfunc("bpf_falsim_fail");
+                    if let Some(sid) = sym_id {
+                        a.mov64_imm(1, sid as i32);
+                        a.load_rodata_ptr(2, msg_off);
+                        a.call_kfunc("bpf_falsim_fail_id");
+                    } else {
+                        let id_off = layout.intern_str(id);
+                        a.load_rodata_ptr(1, id_off);
+                        a.load_rodata_ptr(2, msg_off);
+                        a.call_kfunc("bpf_falsim_fail");
+                    }
                 } else {
                     for (i, arg) in args.iter().enumerate() {
                         emit_expr(a, arg, 0, layout);
@@ -1006,12 +1068,20 @@ fn emit_stmts(a: &mut Asm, stmts: &[EbpfStmt], exit_lbl: Label, layout: &mut Lay
                     a.mov64_imm(5, (args.len() * 8) as i32);
                     a.call_helper(BPF_FUNC_SNPRINTF);
 
-                    // bpf_falsim_fail_buf(id, fp - 176, 160)
-                    a.load_rodata_ptr(1, id_off);
-                    a.mov64_reg(2, 10);
-                    a.alu64_imm(BPF_ADD, 2, STACK_FAIL_MSG_OFF as i32);
-                    a.mov64_imm(3, FAIL_MSG_BUF_LEN);
-                    a.call_kfunc("bpf_falsim_fail_buf");
+                    if let Some(sid) = sym_id {
+                        a.mov64_imm(1, sid as i32);
+                        a.mov64_reg(2, 10);
+                        a.alu64_imm(BPF_ADD, 2, STACK_FAIL_MSG_OFF as i32);
+                        a.mov64_imm(3, FAIL_MSG_BUF_LEN);
+                        a.call_kfunc("bpf_falsim_fail_id_buf");
+                    } else {
+                        let id_off = layout.intern_str(id);
+                        a.load_rodata_ptr(1, id_off);
+                        a.mov64_reg(2, 10);
+                        a.alu64_imm(BPF_ADD, 2, STACK_FAIL_MSG_OFF as i32);
+                        a.mov64_imm(3, FAIL_MSG_BUF_LEN);
+                        a.call_kfunc("bpf_falsim_fail_buf");
+                    }
                 }
             }
             EbpfStmt::Point => {

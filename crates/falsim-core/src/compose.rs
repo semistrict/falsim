@@ -224,6 +224,7 @@ fn parse_compose_str_with_profiles(
         nemesis: x_cluster.nemesis,
         corpus_in: x_cluster.corpus_in,
         corpus_out: x_cluster.corpus_out,
+        symbols: x_cluster.symbols,
         trigger_probes: x_cluster.trigger_probes,
         ebpf: x_cluster.ebpf,
         nodes,
@@ -341,6 +342,8 @@ struct ComposeClusterFalsim {
     corpus_in: Option<PathBuf>,
     #[serde(default)]
     corpus_out: Option<PathBuf>,
+    #[serde(default)]
+    symbols: Vec<String>,
     #[serde(default)]
     trigger_probes: Vec<String>,
     #[serde(default)]

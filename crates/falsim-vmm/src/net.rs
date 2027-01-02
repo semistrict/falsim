@@ -438,6 +438,10 @@ pub struct NetSwitchConfig {
     /// Static node metadata served by `GET http://falsim/meta`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub control_nodes: Vec<crate::control::ControlNodeMeta>,
+    /// Up-front canonical symbol table shared between host and guest
+    /// (`SymbolId(0..symbols.len())`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub symbols: Vec<String>,
     /// Whether BUGGIFY starts on.
     #[serde(default)]
     pub buggify_enabled: bool,
@@ -487,6 +491,7 @@ impl Default for NetSwitchConfig {
             nemesis: None,
             control_ip: None,
             control_nodes: Vec::new(),
+            symbols: Vec::new(),
             buggify_enabled: false,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
@@ -1172,9 +1177,11 @@ impl NetSwitch {
             .as_ref()
             .map_or(u64::MAX, |n| n.tick_ns.max(1));
         let node_count = config.node_count;
-        let mut control = crate::control::ControlPlane::new(
+        let symbols = SymbolTable::from_known(&config.symbols);
+        let mut control = crate::control::ControlPlane::with_symbols(
             config.control_ip,
             config.control_nodes.clone(),
+            symbols,
             config.buggify_enabled,
         );
         control.recovery_at_ns = config.recovery_at_ns;
@@ -1265,9 +1272,11 @@ impl NetSwitch {
             .values()
             .map(|&inc| u64::from(inc))
             .sum();
-        let mut control = crate::control::ControlPlane::restore(
+        let symbols = SymbolTable::from_known(&config.symbols);
+        let mut control = crate::control::ControlPlane::restore_with_symbols(
             config.control_ip,
             config.control_nodes.clone(),
+            symbols,
             state.control,
         );
         control.recovery_at_ns = config.recovery_at_ns;
@@ -3659,6 +3668,7 @@ mod tests {
             nemesis: None,
             control_ip: None,
             control_nodes: Vec::new(),
+            symbols: Vec::new(),
             buggify_enabled: false,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
@@ -3840,6 +3850,7 @@ mod tests {
             nemesis: None,
             control_ip: None,
             control_nodes: Vec::new(),
+            symbols: Vec::new(),
             buggify_enabled: false,
             edge_pause_ppm: 0,
             edge_pause_adaptive: false,
@@ -4809,11 +4820,13 @@ mod tests {
         // Schedule faults on matching probe; ignore unmatched hashes and post-window events.
         let matching = crate::coverage::Event {
             hash: crate::coverage::name_hash(b"handoff_accepted"),
+            symbol_id: None,
             bucket: 1,
             time_ns: 25_000_000,
         };
         let other = crate::coverage::Event {
             hash: crate::coverage::name_hash(b"unrelated"),
+            symbol_id: None,
             bucket: 1,
             time_ns: 25_000_000,
         };

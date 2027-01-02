@@ -32,7 +32,10 @@
 
 pub mod cov;
 pub mod sim;
-pub use cov::{STATE_SLOTS, state_clear, state_tag, state_tag_str};
+pub use cov::{
+    STATE_SLOTS, SYM_SITES, SymbolDef, buggify_id, has_static_symbol, probe_id, probe_max_id,
+    probe_min_id, state_clear, state_tag, state_tag_str,
+};
 pub use sim::{DEFAULT_CONTROL_ADDR, HttpResponse, SimClient};
 
 use std::collections::BTreeSet;
@@ -198,6 +201,35 @@ pub fn guest_test<T: std::process::Termination>(
     code
 }
 
+/// Formats `sym` as `#<id>` when registered up-front with the host, else its
+/// string name so standalone runs remain readable without a cluster spec.
+fn mark_symbol_token(sym: SymbolDef) -> String {
+    if cov::has_static_symbol(sym.id) {
+        format!("#{}", sym.id)
+    } else {
+        sym.name.to_owned()
+    }
+}
+
+/// `cond` holds every time the program gets here, addressed by canonical
+/// [`SymbolDef`]. Returns `cond`.
+pub fn always_id(cond: bool, sym: SymbolDef, message: impl FnOnce() -> String) -> bool {
+    let tok = mark_symbol_token(sym);
+    always(cond, &tok, message)
+}
+
+/// Some run should make `cond` true here, addressed by canonical [`SymbolDef`].
+pub fn sometimes_id(cond: bool, sym: SymbolDef) -> bool {
+    let tok = mark_symbol_token(sym);
+    sometimes(cond, &tok)
+}
+
+/// No run should get here, addressed by canonical [`SymbolDef`].
+pub fn unreachable_id(sym: SymbolDef, message: impl FnOnce() -> String) {
+    let tok = mark_symbol_token(sym);
+    unreachable(&tok, message);
+}
+
 /// `always!(cond, "id")` or `always!(cond, "id", "format", args...)`.
 #[macro_export]
 macro_rules! always {
@@ -209,11 +241,30 @@ macro_rules! always {
     };
 }
 
+/// `always_id!(cond, sym)` or `always_id!(cond, sym, "format", args...)`.
+#[macro_export]
+macro_rules! always_id {
+    ($cond:expr, $sym:expr $(,)?) => {
+        $crate::always_id($cond, $sym, ::std::string::String::new)
+    };
+    ($cond:expr, $sym:expr, $($message:tt)+) => {
+        $crate::always_id($cond, $sym, || ::std::format!($($message)+))
+    };
+}
+
 /// `sometimes!(cond, "id")`.
 #[macro_export]
 macro_rules! sometimes {
     ($cond:expr, $id:expr $(,)?) => {
         $crate::sometimes($cond, $id)
+    };
+}
+
+/// `sometimes_id!(cond, sym)`.
+#[macro_export]
+macro_rules! sometimes_id {
+    ($cond:expr, $sym:expr $(,)?) => {
+        $crate::sometimes_id($cond, $sym)
     };
 }
 
@@ -226,5 +277,54 @@ macro_rules! unreachable {
     };
     ($id:expr, $($message:tt)+) => {
         $crate::unreachable($id, || ::std::format!($($message)+))
+    };
+}
+
+/// `unreachable_id!(sym)` or `unreachable_id!(sym, "format", args...)`.
+#[macro_export]
+macro_rules! unreachable_id {
+    ($sym:expr $(,)?) => {
+        $crate::unreachable_id($sym, ::std::string::String::new)
+    };
+    ($sym:expr, $($message:tt)+) => {
+        $crate::unreachable_id($sym, || ::std::format!($($message)+))
+    };
+}
+
+/// Declares an up-front canonical symbol table with dense compile-time
+/// [`SymbolDef`] IDs (`0, 1, 2, ...`) and an `ALL: &[&str]` slice to pass to
+/// `Suite::symbols` / `ClusterSpecFile::symbols`.
+#[macro_export]
+macro_rules! define_symbols {
+    (
+        $vis:vis mod $mod_name:ident {
+            $( $const_vis:vis const $name:ident = $lit:literal; )*
+        }
+    ) => {
+        $vis mod $mod_name {
+            #[allow(unused_imports)]
+            use $crate::SymbolDef;
+
+            $crate::define_symbols!(@items 0u32; $( $const_vis const $name = $lit; )*);
+
+            pub const ALL: &[&str] = &[ $( $lit ),* ];
+            pub const COUNT: usize = ALL.len();
+        }
+    };
+    (
+        $vis:vis mod $mod_name:ident {
+            $( $name:ident = $lit:literal ),* $(,)?
+        }
+    ) => {
+        $crate::define_symbols! {
+            $vis mod $mod_name {
+                $( pub const $name = $lit; )*
+            }
+        }
+    };
+    (@items $idx:expr;) => {};
+    (@items $idx:expr; $const_vis:vis const $name:ident = $lit:literal; $( $rest:tt )*) => {
+        $const_vis const $name: $crate::SymbolDef = $crate::SymbolDef::new($idx, $lit);
+        $crate::define_symbols!(@items ($idx + 1u32); $( $rest )*);
     };
 }

@@ -6,9 +6,9 @@ import mmap
 import os
 import struct
 
-_CONTROL_LEN = 0x28000
+_CONTROL_LEN = 0x30000
 _MAGIC = int.from_bytes(b"FCOV", "little")
-_VERSION = 3
+_VERSION = 4
 _BUGGIFY_ENABLED = 8
 _BUGGIFY_ACTIVATE_PPM = 12
 _BUGGIFY_FIRE_PPM = 16
@@ -16,13 +16,15 @@ _BUGGIFY_SEED = 24
 _NAMES_USED = 32
 _SITES_FULL = 36
 _NAMES_FULL = 40
+_STATIC_SYMBOLS = 120
 _STATE_SLOTS = 32
 _STATE_ACTIVE_OFFSET = 128
 _STATE_SLOTS_OFFSET = 160
-_SITES_OFFSET = 0x1000
+_SYM_SITES_OFFSET = 0x1000
+_SITES_OFFSET = 0x9000
 _SITE_SIZE = 32
 _SITES = 1024
-_NAMES_OFFSET = 0x9000
+_NAMES_OFFSET = 0x11000
 _NAMES_LEN = 0x7000
 _SITE_NAME_OFF = 8
 _SITE_NAME_LEN = 12
@@ -34,6 +36,7 @@ _STATE_UNDRAWN = 0
 _STATE_INACTIVE = 1
 _STATE_ACTIVE = 2
 _NO_NAME = 0xFFFFFFFF
+_SYMBOL_DRAW_SALT = 0x53594D424F4C4944
 _MASK = (1 << 64) - 1
 _U16 = struct.Struct("<H")
 _U32 = struct.Struct("<I")
@@ -126,6 +129,62 @@ def _claim_site(m: mmap.mmap, name: str, kind: int) -> tuple[int, int]:
     entry = (h, off)
     _SITES_CACHE[name] = entry
     return entry
+
+
+def _symbol_draw_key(sym_id: int) -> int:
+    return (sym_id ^ _SYMBOL_DRAW_SALT) & _MASK
+
+
+def _claim_symbol_site(m: mmap.mmap, sym_id: int, name: str | None, kind: int) -> int:
+    if not (0 <= sym_id < _SITES):
+        return -1
+    off = _SYM_SITES_OFFSET + sym_id * _SITE_SIZE
+    tag = sym_id + 1
+    if _U64.unpack_from(m, off)[0] == 0:
+        _U64.pack_into(m, off, tag)
+        static_count = _U32.unpack_from(m, _STATIC_SYMBOLS)[0]
+        if sym_id < static_count or not name:
+            _U16.pack_into(m, off + _SITE_NAME_LEN, 0)
+            _U32.pack_into(m, off + _SITE_NAME_OFF, _NO_NAME)
+        else:
+            name_bytes = name.encode("utf-8")[:0xFFFF]
+            used = _U32.unpack_from(m, _NAMES_USED)[0]
+            _U32.pack_into(m, _NAMES_USED, used + len(name_bytes))
+            if used <= _NAMES_LEN and len(name_bytes) <= _NAMES_LEN - used:
+                m[_NAMES_OFFSET + used : _NAMES_OFFSET + used + len(name_bytes)] = name_bytes
+                name_off = used
+            else:
+                _U32.pack_into(m, _NAMES_FULL, _U32.unpack_from(m, _NAMES_FULL)[0] + 1)
+                name_off = _NO_NAME
+            _U16.pack_into(m, off + _SITE_NAME_LEN, len(name_bytes))
+            _U32.pack_into(m, off + _SITE_NAME_OFF, name_off)
+    m[off + _SITE_KIND] |= kind
+    return off
+
+
+def buggify_id(sym_id: int, name: str | None = None, p: float | None = None) -> bool:
+    m = _open_region()
+    if m is None or _U32.unpack_from(m, _BUGGIFY_ENABLED)[0] == 0:
+        return False
+    off = _claim_symbol_site(m, sym_id, name, _KIND_BUGGIFY)
+    if off < 0:
+        return False
+    seed = _U64.unpack_from(m, _BUGGIFY_SEED)[0]
+    key = _symbol_draw_key(sym_id)
+    state = m[off + _SITE_STATE]
+    if state == _STATE_UNDRAWN:
+        act_ppm = _U32.unpack_from(m, _BUGGIFY_ACTIVATE_PPM)[0]
+        state = _STATE_ACTIVE if (_draw(seed, key, 0) % 1_000_000) < act_ppm else _STATE_INACTIVE
+        m[off + _SITE_STATE] = state
+    if state != _STATE_ACTIVE:
+        return False
+    calls = (_U64.unpack_from(m, off + _SITE_CALLS)[0] + 1) & _MASK
+    _U64.pack_into(m, off + _SITE_CALLS, calls)
+    if p is None or p < 0:
+        fire_ppm = _U32.unpack_from(m, _BUGGIFY_FIRE_PPM)[0]
+    else:
+        fire_ppm = int(min(1.0, p) * 1_000_000 + 0.5)
+    return (_draw(seed, key, calls) % 1_000_000) < fire_ppm
 
 
 def buggify(name: str, p: float | None = None) -> bool:

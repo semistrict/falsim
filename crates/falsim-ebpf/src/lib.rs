@@ -275,6 +275,10 @@ macro_rules! core_read {
 // Declared by guest/linux/falsim_bpf.c. The guest loader resolves these calls
 // by BTF name when loading the object.
 unsafe extern "C" {
+    fn bpf_falsim_probe_id(symbol_id: u32) -> i32;
+    fn bpf_falsim_probe_max_id(symbol_id: u32, value: u64) -> i32;
+    fn bpf_falsim_fail_id(symbol_id: u32, message: *const c_char) -> i32;
+    fn bpf_falsim_fail_id_buf(symbol_id: u32, message: *const c_char, message_sz: u32) -> i32;
     fn bpf_falsim_probe(name: *const c_char) -> i32;
     fn bpf_falsim_probe_buf(name: *const c_char, name_sz: u32) -> i32;
     fn bpf_falsim_probe_max(name: *const c_char, value: u64) -> i32;
@@ -284,6 +288,85 @@ unsafe extern "C" {
     fn bpf_falsim_fail(id: *const c_char, message: *const c_char) -> i32;
     fn bpf_falsim_fail_buf(id: *const c_char, message: *const c_char, message_sz: u32) -> i32;
     fn bpf_falsim_point() -> i32;
+}
+
+/// Record a direct-indexed `SymbolId` coverage probe (`0..1024`) with zero
+/// string scanning or hashing.
+#[inline(always)]
+pub fn probe_id(symbol_id: u32) -> i32 {
+    // SAFETY: scalar symbol ID validated in-kernel.
+    unsafe { bpf_falsim_probe_id(symbol_id) }
+}
+
+/// Record the largest value observed for a direct-indexed `SymbolId` max-probe.
+#[inline(always)]
+pub fn probe_max_id(symbol_id: u32, value: u64) -> i32 {
+    // SAFETY: scalar symbol ID and value validated in-kernel.
+    unsafe { bpf_falsim_probe_max_id(symbol_id, value) }
+}
+
+/// Report an invariant violation addressed by canonical `SymbolId`.
+#[inline(always)]
+pub fn fail_id(symbol_id: u32, message: &'static CStr) -> i32 {
+    // SAFETY: static NUL-terminated message string and scalar symbol ID.
+    unsafe { bpf_falsim_fail_id(symbol_id, message.as_ptr()) }
+}
+
+/// Report an invariant violation addressed by `SymbolId` with a dynamic buffer.
+#[inline(always)]
+pub fn fail_id_buf(symbol_id: u32, message: &[u8]) -> i32 {
+    // SAFETY: `message` is readable for `message.len()` bytes during the call.
+    unsafe { bpf_falsim_fail_id_buf(symbol_id, message.as_ptr().cast(), message.len() as u32) }
+}
+
+/// Report a `SymbolId` violation with a formatted `bpf_snprintf` message.
+#[inline(always)]
+pub fn fail_id_fmt<const N: usize>(symbol_id: u32, fmt: &'static CStr, args: &[u64; N]) -> i32 {
+    if N == 0 {
+        return fail_id(symbol_id, fmt);
+    }
+    let mut buf = MaybeUninit::<[u8; 160]>::uninit();
+    // SAFETY: `buf` is a 160-byte writable stack buffer, `fmt` is static `.rodata`,
+    // and `args` holds `N` `u64` values (`N * 8` bytes).
+    unsafe {
+        let n = aya_ebpf::helpers::generated::bpf_snprintf(
+            buf.as_mut_ptr().cast(),
+            160,
+            fmt.as_ptr().cast(),
+            args.as_ptr().cast_mut(),
+            (N * size_of::<u64>()) as u32,
+        );
+        if n < 0 {
+            bpf_falsim_fail_id(symbol_id, fmt.as_ptr())
+        } else {
+            bpf_falsim_fail_id_buf(symbol_id, buf.as_ptr().cast(), 160)
+        }
+    }
+}
+
+/// Fail the current branch addressed by canonical `SymbolId` if `condition` is false.
+#[inline(always)]
+pub fn always_id(condition: bool, symbol_id: u32, message: &'static CStr) -> i32 {
+    if condition {
+        0
+    } else {
+        fail_id(symbol_id, message)
+    }
+}
+
+/// Fail the current branch addressed by `SymbolId` with a formatted message.
+#[inline(always)]
+pub fn always_id_fmt<const N: usize>(
+    condition: bool,
+    symbol_id: u32,
+    fmt: &'static CStr,
+    args: &[u64; N],
+) -> i32 {
+    if condition {
+        0
+    } else {
+        fail_id_fmt(symbol_id, fmt, args)
+    }
 }
 
 /// Record a coverage event in the guest's shared probe table.

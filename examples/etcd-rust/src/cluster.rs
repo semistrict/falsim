@@ -6,6 +6,7 @@ use falsim_test::ClusterSpecFile;
 use falsim_test::spec::{NetworkSpecFile, NodeSpecFile};
 
 use crate::proxy;
+use crate::symbols::sym;
 
 /// Multi-arch manifest list for official `quay.io/coreos/etcd:v3.5.21`
 /// (resolves both `linux/amd64` and `linux/arm64`).
@@ -62,6 +63,7 @@ fn etcd_node_spec(name: &str, clock_skew_ms: i64) -> NodeSpecFile {
 pub fn spec(mode: &str) -> ClusterSpecFile {
     ClusterSpecFile {
         name: format!("etcd-{mode}"),
+        symbols: sym::ALL.iter().map(|s| (*s).to_owned()).collect(),
         network: NetworkSpecFile {
             latency_ms: Some(1),
             jitter_us: Some(200),

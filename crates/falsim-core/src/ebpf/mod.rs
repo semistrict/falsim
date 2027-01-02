@@ -11,6 +11,7 @@ pub mod rust_compile;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use falsim_trace::SymbolTable;
 use falsim_trace::ebpf::{CompiledEbpfObject, EbpfProgram, EbpfSpec};
 
 const MAX_COMM_LEN: usize = 15;
@@ -29,8 +30,30 @@ fn validate_track_procs(track_procs: &[String]) -> Result<()> {
 /// Compiles a declarative [`EbpfProgram`] IR directly into deterministic Linux
 /// BPF ELF64 bytes (`.bpf.o`).
 pub fn compile_program(program: &EbpfProgram) -> Result<Vec<u8>> {
-    let compiled = codegen::compile_program(program)?;
+    compile_program_with_symbols(program, &SymbolTable::new())
+}
+
+/// Compiles a declarative [`EbpfProgram`] IR using up-front canonical `symbols`
+/// so known probes, max-probes, and fail invariants emit direct numeric
+/// `bpf_falsim_*_id` kfunc calls with zero `.rodata` probe strings.
+pub fn compile_program_with_symbols(
+    program: &EbpfProgram,
+    symbols: &SymbolTable,
+) -> Result<Vec<u8>> {
+    let compiled = codegen::compile_program_with_symbols(program, symbols)?;
     Ok(elf::emit_elf64(&compiled))
+}
+
+/// Collects probe, max-probe, and invariant IDs from all declarative
+/// [`EbpfSpec::Program`] entries in `specs` into `symbols`.
+pub fn collect_spec_symbols(specs: &[EbpfSpec], symbols: &mut SymbolTable) {
+    for spec in specs {
+        if let EbpfSpec::Program(prog) = spec {
+            for hook in &prog.hooks {
+                codegen::collect_stmt_symbols(&hook.ops, symbols);
+            }
+        }
+    }
 }
 
 /// Validates that raw bytes are a structurally valid little-endian 64-bit
@@ -83,6 +106,17 @@ pub fn compile_spec(
     index: usize,
     cache_dir: &Path,
 ) -> Result<CompiledEbpfObject> {
+    compile_spec_with_symbols(spec, index, &SymbolTable::new(), cache_dir)
+}
+
+/// Like [`compile_spec`], lowering declarative eBPF probes and invariants
+/// present in `symbols` to direct numeric `bpf_falsim_*_id` kfuncs.
+pub fn compile_spec_with_symbols(
+    spec: &EbpfSpec,
+    index: usize,
+    symbols: &SymbolTable,
+    cache_dir: &Path,
+) -> Result<CompiledEbpfObject> {
     let path = format!("{}/{index}.bpf.o", falsim_init::EBPF_DIR);
     match spec {
         EbpfSpec::Program(prog) => {
@@ -90,7 +124,7 @@ pub fn compile_spec(
                 .name
                 .clone()
                 .unwrap_or_else(|| format!("ebpf-{index}"));
-            let elf = compile_program(prog)
+            let elf = compile_program_with_symbols(prog, symbols)
                 .with_context(|| format!("compiling declarative eBPF program {name:?}"))?;
             Ok(CompiledEbpfObject {
                 name,
@@ -138,10 +172,19 @@ pub fn compile_spec(
 
 /// Compiles a slice of [`EbpfSpec`] entries for one cluster node.
 pub fn compile_specs(specs: &[EbpfSpec], cache_dir: &Path) -> Result<Vec<CompiledEbpfObject>> {
+    compile_specs_with_symbols(specs, &SymbolTable::new(), cache_dir)
+}
+
+/// Like [`compile_specs`], using up-front `symbols` for direct numeric kfuncs.
+pub fn compile_specs_with_symbols(
+    specs: &[EbpfSpec],
+    symbols: &SymbolTable,
+    cache_dir: &Path,
+) -> Result<Vec<CompiledEbpfObject>> {
     specs
         .iter()
         .enumerate()
-        .map(|(i, s)| compile_spec(s, i, cache_dir))
+        .map(|(i, s)| compile_spec_with_symbols(s, i, symbols, cache_dir))
         .collect()
 }
 
@@ -362,5 +405,48 @@ mod tests {
         fake[16..18].copy_from_slice(&1u16.to_le_bytes());
         fake[18..20].copy_from_slice(&62u16.to_le_bytes());
         assert!(validate_raw_elf64(&fake).is_err());
+    }
+
+    #[test]
+    fn compile_program_with_symbols_lowers_to_numeric_id_kfuncs() {
+        let prog = EbpfProgram {
+            name: Some("sym-id-guard".into()),
+            track_procs: Vec::new(),
+            hooks: vec![EbpfHook {
+                attach: EbpfAttach::Fexit {
+                    func: "generic_perform_write".into(),
+                },
+                filter: None,
+                ops: vec![
+                    EbpfStmt::Probe {
+                        name: "buffered_write".into(),
+                    },
+                    EbpfStmt::ProbeMax {
+                        name: "buffered_write_bytes".into(),
+                        value: EbpfExpr::Retval,
+                    },
+                    EbpfStmt::Fail {
+                        id: "direct_io_violation".into(),
+                        msg: "bytes=%lld".into(),
+                        args: vec![EbpfExpr::Retval],
+                    },
+                ],
+            }],
+        };
+        let syms = SymbolTable::from_known([
+            "buffered_write",
+            "buffered_write_bytes",
+            "direct_io_violation",
+        ]);
+        let elf = compile_program_with_symbols(&prog, &syms).expect("compile with symbols");
+        validate_raw_elf64(&elf).expect("valid ELF64");
+        let haystack = String::from_utf8_lossy(&elf);
+        for kfunc in [
+            "bpf_falsim_probe_id",
+            "bpf_falsim_probe_max_id",
+            "bpf_falsim_fail_id_buf",
+        ] {
+            assert!(haystack.contains(kfunc), "compiled ELF missing {kfunc:?}");
+        }
     }
 }

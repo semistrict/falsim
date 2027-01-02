@@ -18,14 +18,15 @@
 //! (`sdk/c/falsim.h`, `sdk/rust`, `sdk/ts/guest`); a change
 //! bumps [`VERSION`].
 //!
-//! | Offset    | Size       | What                                            |
-//! | --------- | ---------- | ----------------------------------------------- |
-//! | `0x0000`  | 2 KiB      | Header (`HDR_*`)                                |
-//! | `0x0800`  | 2 KiB      | Module table: [`MODULES`] of [`MODULE_SIZE`]    |
-//! | `0x1000`  | 32 KiB     | Site table: [`SITES`] entries of [`SITE_SIZE`]  |
-//! | `0x9000`  | 28 KiB     | Name heap: site names, appended on first use    |
-//! | `0x10000` | 96 KiB     | Event log: [`EVENTS`] of [`EVENT_SIZE`]         |
-//! | `0x28000` | to the end | Counter space: modules' edge counters           |
+//! | Offset    | Size       | What                                                  |
+//! | --------- | ---------- | ----------------------------------------------------- |
+//! | `0x0000`  | 2 KiB      | Header (`HDR_*`)                                      |
+//! | `0x0800`  | 2 KiB      | Module table: [`MODULES`] of [`MODULE_SIZE`]          |
+//! | `0x1000`  | 32 KiB     | Symbol site table: [`SYM_SITES`] of [`SITE_SIZE`]     |
+//! | `0x9000`  | 32 KiB     | Hash site table: [`SITES`] of [`SITE_SIZE`]           |
+//! | `0x11000` | 28 KiB     | Name heap: site names, appended on first use          |
+//! | `0x18000` | 96 KiB     | Event log: [`EVENTS`] of [`EVENT_SIZE`]               |
+//! | `0x30000` | to the end | Counter space: modules' edge counters                 |
 //!
 //! The first [`CONTROL_LEN`] bytes are what probes and BUGGIFY use; the
 //! counter space after them is the sanitizer's.
@@ -64,14 +65,14 @@
 //! aliases, whatever the binary's size, until the counter space runs out,
 //! which [`HDR_MODULES_FULL`] counts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use falsim_trace::{SymbolId, SymbolTable};
 use serde::{Deserialize, Serialize};
 
 use crate::syscall_names::{errno_name, syscall_name};
 
-/// Bytes the coverage region takes at the top of guest RAM: 160 KiB of
+/// Bytes the coverage region takes at the top of guest RAM: 192 KiB of
 /// control and the rest counters, room for nearly four million edges.
 /// Pages no guest writes stay zero, cost nothing to checkpoint, and the
 /// monitor reads only the counter space modules have claimed.
@@ -80,7 +81,7 @@ pub const REGION_SIZE: u64 = 4 << 20;
 /// "FCOV", little-endian, at [`HDR_MAGIC`].
 pub const MAGIC: u32 = u32::from_le_bytes(*b"FCOV");
 /// The layout's version, at [`HDR_VERSION`].
-pub const VERSION: u32 = 3;
+pub const VERSION: u32 = 4;
 
 pub const HDR_MAGIC: usize = 0;
 pub const HDR_VERSION: usize = 4;
@@ -141,6 +142,10 @@ pub const HDR_EDGE_PAUSE_MODE: usize = 112;
 /// Only written by the monitor when non-zero so legacy recordings keep
 /// identical zero bytes at this offset.
 pub const HDR_NODE_INCARNATION: usize = 116;
+/// Number of up-front canonical symbols registered by the host (`0..=SYM_SITES`),
+/// `u32`. Guests addressing `SymbolId(id)` with `id < HDR_STATIC_SYMBOLS` skip
+/// writing names into `NAMES` because the host already knows their names.
+pub const HDR_STATIC_SYMBOLS: usize = 120;
 /// Number of zero-exit semantic state slots in the coverage region header.
 /// Guests tag distributed protocol phases (for example Draining, Fencing,
 /// Leader, Recovering) via `falsim_sdk::state_tag(slot, value)` with a plain
@@ -168,10 +173,16 @@ pub const HDR_POINT_PROBES_COUNT: usize = 416;
 /// (8-byte aligned at `424..552`) for which guest `probe!()` calls take a
 /// synchronous `point()` VM exit on targeted branches.
 pub const HDR_POINT_PROBES: usize = 424;
-/// Byte length of the contiguous `[count, pad, hashes...]` header block
-/// starting at [`HDR_POINT_PROBES_COUNT`].
+/// 1024-bit bitmap (`16 * u64`, 8-byte aligned at `552..680`) for O(1)
+/// synchronous `point()` arming of direct-indexed `SymbolId` probes in
+/// `SYM_SITES[0..SYM_SITES]`.
+pub const HDR_POINT_SYM_BITMAP: usize = 552;
+pub const POINT_SYM_BITMAP_WORDS: usize = SYM_SITES / 64;
+pub const POINT_SYM_BITMAP_LEN: usize = POINT_SYM_BITMAP_WORDS * 8;
+/// Byte length of the contiguous `[count, pad, hashes..., sym_bitmap...]`
+/// header block starting at [`HDR_POINT_PROBES_COUNT`].
 pub const POINT_PROBES_BLOCK_LEN: usize =
-    (HDR_POINT_PROBES - HDR_POINT_PROBES_COUNT) + MAX_POINT_PROBES * 8;
+    (HDR_POINT_SYM_BITMAP - HDR_POINT_PROBES_COUNT) + POINT_SYM_BITMAP_LEN;
 
 pub const MODULES_OFFSET: usize = 0x800;
 pub const MODULE_SIZE: usize = 32;
@@ -188,22 +199,33 @@ pub const MODULE_CLAIMING: u32 = 0;
 pub const MODULE_READY: u32 = 1;
 pub const MODULE_NO_ROOM: u32 = 2;
 
-pub const SITES_OFFSET: usize = 0x1000;
+/// Direct-indexed `SymbolId` site table (`SYM_SITES` entries of [`SITE_SIZE`]).
+/// Slot `id` (`0..SYM_SITES`) belongs to `SymbolId(id)` with zero hashing,
+/// zero linear probing, and zero runtime name-heap copies for up-front symbols.
+pub const SYM_SITES_OFFSET: usize = 0x1000;
+pub const SYM_SITES: usize = 1024;
+pub const SITES_OFFSET: usize = 0x9000;
 pub const SITE_SIZE: usize = 32;
 pub const SITES: usize = 1024;
-pub const NAMES_OFFSET: usize = 0x9000;
+pub const NAMES_OFFSET: usize = 0x11000;
 pub const NAMES_LEN: usize = 0x7000;
-pub const EVENTS_OFFSET: usize = 0x10000;
+pub const EVENTS_OFFSET: usize = 0x18000;
 pub const EVENT_SIZE: usize = 24;
 pub const EVENTS: usize = 4096;
-/// Offsets within an event: the probe's name hash (`u64`, written last),
-/// the time (`u64`) and the bucket's bit (`u8`).
+/// Offsets within an event: the probe's key (`u64`, written last: string hash
+/// when `EV_FLAGS == 0`, or `symbol_id + 1` when `EV_FLAGS & EV_FLAG_SYMBOL_ID != 0`),
+/// the time (`u64`), the bucket's bit (`u8`), and the flags byte (`u8`).
 pub const EV_HASH: usize = 0;
 pub const EV_TIME: usize = 8;
 pub const EV_BUCKET: usize = 16;
+pub const EV_FLAGS: usize = 17;
+/// Event flag bit indicating `EV_HASH` stores `symbol_id as u64 + 1`.
+pub const EV_FLAG_SYMBOL_ID: u8 = 1 << 0;
+/// Domain-separation salt mixed into a `SymbolId` BUGGIFY draw key.
+pub const SYMBOL_DRAW_SALT: u64 = 0x5359_4d42_4f4c_4944;
 /// The header, the tables, the heap and the event log: what probes and
 /// BUGGIFY map.
-pub const CONTROL_LEN: usize = 0x28000;
+pub const CONTROL_LEN: usize = 0x30000;
 pub const COUNTERS_OFFSET: usize = CONTROL_LEN;
 pub const COUNTERS_LEN: usize = REGION_SIZE as usize - COUNTERS_OFFSET;
 
@@ -244,17 +266,22 @@ pub const DEFAULT_FIRE_PPM: u32 = 250_000;
 const PPM: u64 = 1_000_000;
 
 const _: () = assert!(HDR_EVENTS_USED + 4 <= MODULES_OFFSET);
+const _: () = assert!(HDR_STATIC_SYMBOLS + 4 <= HDR_STATE_ACTIVE);
 const _: () = assert!(HDR_STATE_ACTIVE + STATE_SLOTS <= HDR_STATE_SLOTS);
 const _: () = assert!(HDR_STATE_SLOTS.is_multiple_of(8));
 const _: () = assert!(HDR_STATE_SLOTS + STATE_SLOTS * 8 <= HDR_POINT_PROBES_COUNT);
 const _: () = assert!(HDR_POINT_PROBES_COUNT.is_multiple_of(4));
 const _: () = assert!(HDR_POINT_PROBES.is_multiple_of(8));
 const _: () = assert!(HDR_POINT_PROBES_COUNT + 4 <= HDR_POINT_PROBES);
-const _: () = assert!(HDR_POINT_PROBES + MAX_POINT_PROBES * 8 <= MODULES_OFFSET);
-const _: () = assert!(MODULES_OFFSET + MODULES * MODULE_SIZE == SITES_OFFSET);
+const _: () = assert!(HDR_POINT_PROBES + MAX_POINT_PROBES * 8 == HDR_POINT_SYM_BITMAP);
+const _: () = assert!(HDR_POINT_SYM_BITMAP.is_multiple_of(8));
+const _: () = assert!(HDR_POINT_SYM_BITMAP + POINT_SYM_BITMAP_LEN <= MODULES_OFFSET);
+const _: () = assert!(MODULES_OFFSET + MODULES * MODULE_SIZE == SYM_SITES_OFFSET);
+const _: () = assert!(SYM_SITES_OFFSET + SYM_SITES * SITE_SIZE == SITES_OFFSET);
 const _: () = assert!(SITES_OFFSET + SITES * SITE_SIZE == NAMES_OFFSET);
 const _: () = assert!(NAMES_OFFSET + NAMES_LEN == EVENTS_OFFSET);
 const _: () = assert!(EVENTS_OFFSET + EVENTS * EVENT_SIZE == CONTROL_LEN);
+const _: () = assert!(CONTROL_LEN.is_multiple_of(65536));
 const _: () = assert!(MOD_STATE + 4 <= MODULE_SIZE);
 
 /// Checks whether any byte in a 64-byte slice has `counters[i] & !seen[i] != 0`.
@@ -427,6 +454,105 @@ pub const fn max_hash(name: &[u8]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+/// Deterministic BUGGIFY draw key for a direct-indexed `SymbolId(id)` site.
+pub const fn symbol_draw_key(id: u32) -> u64 {
+    (id as u64).wrapping_add(1) ^ SYMBOL_DRAW_SALT
+}
+
+/// Fallback canonical hash for a direct-indexed `SymbolId(id)` site whose name
+/// was not declared up-front and not written to the name heap.
+pub fn fallback_symbol_hash(id: u32, is_max: bool) -> u64 {
+    let label = format!("sym#{id}");
+    if is_max {
+        max_hash(label.as_bytes())
+    } else {
+        name_hash(label.as_bytes())
+    }
+}
+
+/// Precomputed up-front symbol lookup tables used on the host hot path to map
+/// direct-indexed guest `SYM_SITES[id]` slots to canonical names and site hashes
+/// with zero per-slice allocations.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct UpfrontCovSymbols {
+    table: SymbolTable,
+    probe_hashes: Vec<u64>,
+    max_hashes: Vec<u64>,
+    hash_to_id: HashMap<u64, u32>,
+}
+
+impl UpfrontCovSymbols {
+    /// Builds an empty up-front symbol table.
+    pub fn empty() -> Self {
+        Self::default()
+    }
+
+    /// Builds lookup tables from an up-front [`SymbolTable`].
+    pub fn from_table(table: SymbolTable) -> Self {
+        let cap = table.len().min(SYM_SITES);
+        let mut probe_hashes = Vec::with_capacity(cap);
+        let mut max_hashes = Vec::with_capacity(cap);
+        let mut hash_to_id = HashMap::with_capacity(cap * 2);
+        for (i, name) in table.as_slice().iter().take(cap).enumerate() {
+            let ph = name_hash(name.as_bytes());
+            let mh = max_hash(name.as_bytes());
+            probe_hashes.push(ph);
+            max_hashes.push(mh);
+            let id = i as u32;
+            hash_to_id.entry(ph).or_insert(id);
+            hash_to_id.entry(mh).or_insert(id);
+        }
+        Self {
+            table,
+            probe_hashes,
+            max_hashes,
+            hash_to_id,
+        }
+    }
+
+    /// Underlying canonical [`SymbolTable`].
+    #[inline]
+    pub fn table(&self) -> &SymbolTable {
+        &self.table
+    }
+
+    /// Number of up-front static symbols visible in `SYM_SITES` (`0..=SYM_SITES`).
+    #[inline]
+    pub fn static_count(&self) -> u32 {
+        self.probe_hashes.len() as u32
+    }
+
+    /// Resolves a direct-indexed `SymbolId(id)` to its up-front name, if any.
+    #[inline]
+    pub fn name_for(&self, id: u32) -> Option<&str> {
+        self.table.resolve(SymbolId::from_u32(id))
+    }
+
+    /// Returns the canonical probe/buggify site hash for `SYM_SITES[id]`.
+    #[inline]
+    pub fn probe_hash_for(&self, id: u32) -> u64 {
+        self.probe_hashes
+            .get(id as usize)
+            .copied()
+            .unwrap_or_else(|| fallback_symbol_hash(id, false))
+    }
+
+    /// Returns the canonical `KIND_MAX` site hash for `SYM_SITES[id]`.
+    #[inline]
+    pub fn max_hash_for(&self, id: u32) -> u64 {
+        self.max_hashes
+            .get(id as usize)
+            .copied()
+            .unwrap_or_else(|| fallback_symbol_hash(id, true))
+    }
+
+    /// Maps a canonical site hash back to its direct-indexed `SYM_SITES` slot.
+    #[inline]
+    pub fn id_for_hash(&self, hash: u64) -> Option<u32> {
+        self.hash_to_id.get(&hash).copied()
+    }
+}
+
 /// AFL's buckets of a hit count, one bit each: 1, 2, 3, 4-7, 8-15, 16-31,
 /// 32-127 and 128 or more. A count of 0 sets none. The SDKs compute the
 /// same to know when a probe's count enters a new one.
@@ -527,16 +653,25 @@ impl CoverageInfo {
 }
 
 /// The header bytes the monitor writes into a fresh region at boot: the
-/// magic, the version, and BUGGIFY off with FDB's default chances.
-pub fn boot_header() -> [u8; HDR_BUGGIFY_SEED + 8] {
-    let mut h = [0u8; HDR_BUGGIFY_SEED + 8];
+/// magic, the version, BUGGIFY off with FDB's default chances, and the number
+/// of up-front static symbols registered by the host (`HDR_STATIC_SYMBOLS`).
+pub fn boot_header_with_symbols(static_symbols: u32) -> [u8; HDR_STATIC_SYMBOLS + 4] {
+    let mut h = [0u8; HDR_STATIC_SYMBOLS + 4];
     h[HDR_MAGIC..HDR_MAGIC + 4].copy_from_slice(&MAGIC.to_le_bytes());
     h[HDR_VERSION..HDR_VERSION + 4].copy_from_slice(&VERSION.to_le_bytes());
     h[HDR_BUGGIFY_ACTIVATE_PPM..HDR_BUGGIFY_ACTIVATE_PPM + 4]
         .copy_from_slice(&DEFAULT_ACTIVATE_PPM.to_le_bytes());
     h[HDR_BUGGIFY_FIRE_PPM..HDR_BUGGIFY_FIRE_PPM + 4]
         .copy_from_slice(&DEFAULT_FIRE_PPM.to_le_bytes());
+    h[HDR_STATIC_SYMBOLS..HDR_STATIC_SYMBOLS + 4]
+        .copy_from_slice(&static_symbols.min(SYM_SITES as u32).to_le_bytes());
     h
+}
+
+/// The header bytes the monitor writes into a fresh region at boot when no
+/// up-front static symbols are pre-registered.
+pub fn boot_header() -> [u8; HDR_STATIC_SYMBOLS + 4] {
+    boot_header_with_symbols(0)
 }
 
 /// BUGGIFY's settings in a region's header, which the monitor writes.
@@ -579,8 +714,14 @@ impl BuggifyConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Site {
     pub hash: u64,
-    /// Interned site name in [`Coverage::symbols`], when the heap had room for it.
+    /// Interned site name in [`Coverage::symbols`], when known.
     pub name: Option<SymbolId>,
+    /// Direct-indexed `SYM_SITES` slot (`0..SYM_SITES`) when recorded through
+    /// the numeric `SymbolId` ABI, or `None` for hash-table sites. Always
+    /// written (never skipped) because `Site` crosses positional bincode
+    /// keyframes and worker IPC.
+    #[serde(default)]
+    pub symbol_id: Option<SymbolId>,
     pub kind: u8,
     pub state: u8,
     /// Times BUGGIFY was asked here while the site was active.
@@ -628,6 +769,12 @@ fn u64_at(b: &[u8], off: usize) -> u64 {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct Event {
     pub hash: u64,
+    /// Direct-indexed `SYM_SITES` slot when the event was logged with
+    /// [`EV_FLAG_SYMBOL_ID`], or `None` for hash-addressed events. Always
+    /// written (never skipped) because `Event` crosses positional bincode
+    /// keyframes and worker IPC.
+    #[serde(default)]
+    pub symbol_id: Option<SymbolId>,
     /// The bucket's bit (see [`bucket`]).
     pub bucket: u8,
     /// When it happened, to within a slice: the node's virtual clock as
@@ -952,6 +1099,7 @@ impl Coverage {
             Site {
                 hash,
                 name,
+                symbol_id: None,
                 kind,
                 state,
                 calls,
@@ -959,12 +1107,13 @@ impl Coverage {
             },
         );
     }
-    /// Zero-allocation scan over the site table of a raw guest coverage region,
-    /// invoking `on_probe(hash, hits)` for every hit probe site and
-    /// `on_buggify(hash, active)` for every BUGGIFY site. Returns `true` when
-    /// the region header is valid.
-    pub fn scan_raw_sites(
+    /// Zero-allocation scan over both direct-indexed `SYM_SITES` and hash
+    /// `SITES` tables of a raw guest coverage region, invoking `on_probe(hash, hits)`
+    /// for every hit probe site and `on_buggify(hash, active)` for every BUGGIFY
+    /// site. Returns `true` when the region header is valid.
+    pub fn scan_raw_sites_with_symbols(
         region: &[u8],
+        upfront: &UpfrontCovSymbols,
         mut on_probe: impl FnMut(u64, u64),
         mut on_buggify: impl FnMut(u64, bool),
     ) -> bool {
@@ -973,6 +1122,25 @@ impl Coverage {
             || u32_at(region, HDR_VERSION) != VERSION
         {
             return false;
+        }
+        let names = &region[NAMES_OFFSET..NAMES_OFFSET + NAMES_LEN];
+        for i in 0..SYM_SITES {
+            let e = &region
+                [SYM_SITES_OFFSET + i * SITE_SIZE..SYM_SITES_OFFSET + (i + 1) * SITE_SIZE];
+            let kind = e[SITE_KIND];
+            if kind == 0 {
+                continue;
+            }
+            let hash = sym_site_hash(i as u32, e, names, upfront, false);
+            if kind & KIND_PROBE != 0 {
+                let hits = u64_at(e, SITE_HITS);
+                if hits > 0 {
+                    on_probe(hash, hits);
+                }
+            }
+            if kind & KIND_BUGGIFY != 0 {
+                on_buggify(hash, e[SITE_STATE] == STATE_ACTIVE);
+            }
         }
         for i in 0..SITES {
             let e = &region[SITES_OFFSET + i * SITE_SIZE..SITES_OFFSET + (i + 1) * SITE_SIZE];
@@ -992,6 +1160,16 @@ impl Coverage {
             }
         }
         true
+    }
+
+    /// Zero-allocation scan over a raw guest coverage region when no up-front
+    /// host symbol table is supplied.
+    pub fn scan_raw_sites(
+        region: &[u8],
+        on_probe: impl FnMut(u64, u64),
+        on_buggify: impl FnMut(u64, bool),
+    ) -> bool {
+        Self::scan_raw_sites_with_symbols(region, &UpfrontCovSymbols::empty(), on_probe, on_buggify)
     }
 
     /// Zero-allocation scan over the ready SanCov modules of a validated guest
@@ -1092,21 +1270,40 @@ impl Coverage {
         (mask != 0).then_some((mask, values))
     }
 
-    /// Parses only the control header, site table, event log, stats, and
-    /// BUGGIFY config from `region` (skipping the up to 4 MiB SanCov edge
-    /// counter arena), or `None` when `region` holds no valid header.
+    /// Parses only the control header, site tables, event log, stats, and
+    /// BUGGIFY config from `region` (skipping the SanCov edge counter arena),
+    /// resolving direct-indexed `SYM_SITES` names from `upfront`.
+    pub fn parse_control_with_symbols(
+        region: &[u8],
+        upfront: &UpfrontCovSymbols,
+    ) -> Option<Coverage> {
+        Self::parse_inner(region, false, upfront)
+    }
+
+    /// Parses only the control header, site tables, event log, stats, and
+    /// BUGGIFY config from `region` without an up-front symbol table.
     pub fn parse_control(region: &[u8]) -> Option<Coverage> {
-        Self::parse_inner(region, false)
+        Self::parse_inner(region, false, &UpfrontCovSymbols::empty())
+    }
+
+    /// Parses a region's bytes resolving direct-indexed `SYM_SITES` names from
+    /// `upfront`.
+    pub fn parse_with_symbols(region: &[u8], upfront: &UpfrontCovSymbols) -> Option<Coverage> {
+        Self::parse_inner(region, true, upfront)
     }
 
     /// Parses a region's bytes, or None when the region holds no valid
     /// header (a guest that never got to boot it). The bytes need only run
     /// through the claimed counter space ([`used_len`]).
     pub fn parse(region: &[u8]) -> Option<Coverage> {
-        Self::parse_inner(region, true)
+        Self::parse_inner(region, true, &UpfrontCovSymbols::empty())
     }
 
-    fn parse_inner(region: &[u8], include_edges: bool) -> Option<Coverage> {
+    fn parse_inner(
+        region: &[u8],
+        include_edges: bool,
+        upfront: &UpfrontCovSymbols,
+    ) -> Option<Coverage> {
         if region.len() < CONTROL_LEN
             || u32_at(region, HDR_MAGIC) != MAGIC
             || u32_at(region, HDR_VERSION) != VERSION
@@ -1116,6 +1313,51 @@ impl Coverage {
         let names = &region[NAMES_OFFSET..NAMES_OFFSET + NAMES_LEN];
         let mut symbols = SymbolTable::new();
         let mut sites = BTreeMap::new();
+        for i in 0..SYM_SITES {
+            let e = &region
+                [SYM_SITES_OFFSET + i * SITE_SIZE..SYM_SITES_OFFSET + (i + 1) * SITE_SIZE];
+            let kind = e[SITE_KIND];
+            let state = e[SITE_STATE];
+            let calls = u64_at(e, SITE_CALLS);
+            let hits = u64_at(e, SITE_HITS);
+            if kind == 0 && state == STATE_UNDRAWN && calls == 0 && hits == 0 {
+                continue;
+            }
+            let id = i as u32;
+            let is_max = kind & KIND_MAX != 0;
+            let resolved_name = sym_site_name(id, e, names, upfront);
+            let hash = match &resolved_name {
+                Some(n) => {
+                    if is_max {
+                        max_hash(n.as_bytes())
+                    } else {
+                        name_hash(n.as_bytes())
+                    }
+                }
+                None => {
+                    if is_max {
+                        upfront.max_hash_for(id)
+                    } else {
+                        upfront.probe_hash_for(id)
+                    }
+                }
+            };
+            let name = resolved_name
+                .map(|n| symbols.intern_owned(n))
+                .or_else(|| Some(symbols.intern_owned(format!("sym#{id}"))));
+            sites.insert(
+                hash,
+                Site {
+                    hash,
+                    name,
+                    symbol_id: Some(SymbolId::from_u32(id)),
+                    kind,
+                    state,
+                    calls,
+                    hits,
+                },
+            );
+        }
         for i in 0..SITES {
             let e = &region[SITES_OFFSET + i * SITE_SIZE..SITES_OFFSET + (i + 1) * SITE_SIZE];
             let hash = u64_at(e, SITE_HASH);
@@ -1133,17 +1375,36 @@ impl Coverage {
                     Ok(s) => symbols.intern(s),
                     Err(_) => symbols.intern_owned(String::from_utf8_lossy(b).into_owned()),
                 });
-            sites.insert(
+            let entry = sites.entry(hash).or_insert(Site {
                 hash,
-                Site {
-                    hash,
-                    name,
-                    kind: e[SITE_KIND],
-                    state: e[SITE_STATE],
-                    calls: u64_at(e, SITE_CALLS),
-                    hits: u64_at(e, SITE_HITS),
-                },
-            );
+                name,
+                symbol_id: None,
+                kind: 0,
+                state: STATE_UNDRAWN,
+                calls: 0,
+                hits: 0,
+            });
+            if entry.name.is_none() {
+                entry.name = name;
+            }
+            let kind = e[SITE_KIND];
+            let state = e[SITE_STATE];
+            let calls = u64_at(e, SITE_CALLS);
+            let hits = u64_at(e, SITE_HITS);
+            entry.kind |= kind;
+            if entry.kind & KIND_MAX != 0 {
+                if state != 0 && (entry.state == 0 || hits > entry.hits) {
+                    entry.hits = hits;
+                    entry.calls = calls;
+                    entry.state = 1;
+                }
+            } else {
+                entry.calls = entry.calls.saturating_add(calls);
+                entry.hits = entry.hits.saturating_add(hits);
+                if entry.state == STATE_UNDRAWN {
+                    entry.state = state;
+                }
+            }
         }
         let mut edges = BTreeMap::new();
         if include_edges {
@@ -1167,7 +1428,7 @@ impl Coverage {
             }
         }
         let claimed = u32_at(region, HDR_EVENTS_USED) as usize;
-        let events = logged_events(region, 0..claimed.min(EVENTS)).collect();
+        let events = logged_events(region, 0..claimed.min(EVENTS), upfront).collect();
         Some(Coverage {
             symbols,
             edges,
@@ -1193,12 +1454,51 @@ impl Coverage {
     }
 
     /// Parses only control metadata (sites, events, stats, BUGGIFY) and
+    /// optional guest kernel syscall coverage, resolving direct-indexed
+    /// `SYM_SITES` names from `upfront`.
+    pub fn parse_control_with_syscalls_and_symbols(
+        region: Option<&[u8]>,
+        syscall_bytes: Option<&[u8]>,
+        upfront: &UpfrontCovSymbols,
+    ) -> Option<Coverage> {
+        let mut cov = region.and_then(|r| Coverage::parse_control_with_symbols(r, upfront));
+        let syscalls = syscall_bytes.and_then(SyscallCoverage::parse);
+        match (cov.as_mut(), syscalls) {
+            (Some(c), Some(sc)) => {
+                c.syscalls = sc;
+                cov
+            }
+            (Some(_), None) => cov,
+            (None, Some(sc)) => Some(Coverage {
+                syscalls: sc,
+                ..Coverage::default()
+            }),
+            (None, None) => None,
+        }
+    }
+
+    /// Parses only control metadata (sites, events, stats, BUGGIFY) and
     /// optional guest kernel syscall coverage, skipping SanCov edge arrays.
     pub fn parse_control_with_syscalls(
         region: Option<&[u8]>,
         syscall_bytes: Option<&[u8]>,
     ) -> Option<Coverage> {
-        let mut cov = region.and_then(Coverage::parse_control);
+        Self::parse_control_with_syscalls_and_symbols(
+            region,
+            syscall_bytes,
+            &UpfrontCovSymbols::empty(),
+        )
+    }
+
+    /// Parses a coverage region and optional guest kernel syscall-coverage
+    /// buffer into a single per-node [`Coverage`] snapshot, resolving
+    /// direct-indexed `SYM_SITES` names from `upfront`.
+    pub fn parse_with_syscalls_and_symbols(
+        region: Option<&[u8]>,
+        syscall_bytes: Option<&[u8]>,
+        upfront: &UpfrontCovSymbols,
+    ) -> Option<Coverage> {
+        let mut cov = region.and_then(|r| Coverage::parse_with_symbols(r, upfront));
         let syscalls = syscall_bytes.and_then(SyscallCoverage::parse);
         match (cov.as_mut(), syscalls) {
             (Some(c), Some(sc)) => {
@@ -1220,20 +1520,7 @@ impl Coverage {
         region: Option<&[u8]>,
         syscall_bytes: Option<&[u8]>,
     ) -> Option<Coverage> {
-        let mut cov = region.and_then(Coverage::parse);
-        let syscalls = syscall_bytes.and_then(SyscallCoverage::parse);
-        match (cov.as_mut(), syscalls) {
-            (Some(c), Some(sc)) => {
-                c.syscalls = sc;
-                cov
-            }
-            (Some(_), None) => cov,
-            (None, Some(sc)) => Some(Coverage {
-                syscalls: sc,
-                ..Coverage::default()
-            }),
-            (None, None) => None,
-        }
+        Self::parse_with_syscalls_and_symbols(region, syscall_bytes, &UpfrontCovSymbols::empty())
     }
 
     /// Adds `other`, an earlier boot's coverage, into this one: a module's
@@ -1260,6 +1547,7 @@ impl Coverage {
             let entry = self.sites.entry(*hash).or_insert_with(|| Site {
                 hash: site.hash,
                 name: other_name,
+                symbol_id: site.symbol_id,
                 kind: site.kind,
                 state: STATE_UNDRAWN,
                 calls: 0,
@@ -1267,6 +1555,9 @@ impl Coverage {
             });
             if entry.name.is_none() {
                 entry.name = other_name;
+            }
+            if entry.symbol_id.is_none() {
+                entry.symbol_id = site.symbol_id;
             }
             entry.kind |= site.kind;
             if entry.kind & KIND_MAX != 0 {
@@ -1314,6 +1605,7 @@ impl Coverage {
                 if new_bits & b != 0 {
                     events.push(Event {
                         hash: e.hash,
+                        symbol_id: e.symbol_id,
                         bucket: b,
                         time_ns: e.time_ns,
                     });
@@ -1391,9 +1683,10 @@ pub fn normalize_point_probes(hashes: &[u64]) -> Vec<u64> {
     out
 }
 
-/// Encodes `[count: u32, pad: u32, hashes: [u64; MAX_POINT_PROBES]]` for writing
-/// into [`HDR_POINT_PROBES_COUNT`].
-pub fn encode_point_probes(hashes: &[u64]) -> [u8; POINT_PROBES_BLOCK_LEN] {
+/// Encodes `[count: u32, pad: u32, hashes: [u64; MAX_POINT_PROBES], sym_bitmap: [u64; 16]]`
+/// for writing into [`HDR_POINT_PROBES_COUNT`], arming hash-addressed probes
+/// plus explicit direct-indexed `SymbolId`s.
+pub fn encode_point_probes_with_ids(hashes: &[u64], sym_ids: &[u32]) -> [u8; POINT_PROBES_BLOCK_LEN] {
     let norm = normalize_point_probes(hashes);
     let mut buf = [0u8; POINT_PROBES_BLOCK_LEN];
     buf[0..4].copy_from_slice(&(norm.len() as u32).to_le_bytes());
@@ -1402,7 +1695,39 @@ pub fn encode_point_probes(hashes: &[u64]) -> [u8; POINT_PROBES_BLOCK_LEN] {
         let off = base + i * 8;
         buf[off..off + 8].copy_from_slice(&h.to_le_bytes());
     }
+    let bitmap_base = HDR_POINT_SYM_BITMAP - HDR_POINT_PROBES_COUNT;
+    let mut words = [0u64; POINT_SYM_BITMAP_WORDS];
+    for &id in sym_ids {
+        if (id as usize) < SYM_SITES {
+            words[(id as usize) >> 6] |= 1u64 << (id & 63);
+        }
+    }
+    for (w, word) in words.iter().enumerate() {
+        let off = bitmap_base + w * 8;
+        buf[off..off + 8].copy_from_slice(&word.to_le_bytes());
+    }
     buf
+}
+
+/// Encodes `[count: u32, pad: u32, hashes: [u64; MAX_POINT_PROBES], sym_bitmap: [u64; 16]]`
+/// for writing into [`HDR_POINT_PROBES_COUNT`], arming both hash-addressed and
+/// direct-indexed `SymbolId` probes in one contiguous write.
+pub fn encode_point_probes_with_symbols(
+    hashes: &[u64],
+    upfront: &UpfrontCovSymbols,
+) -> [u8; POINT_PROBES_BLOCK_LEN] {
+    let sym_ids: Vec<u32> = hashes
+        .iter()
+        .filter(|&&h| h != 0)
+        .filter_map(|&h| upfront.id_for_hash(h))
+        .collect();
+    encode_point_probes_with_ids(hashes, &sym_ids)
+}
+
+/// Encodes `[count, pad, hashes..., zero sym_bitmap]` when no up-front symbol
+/// table is present.
+pub fn encode_point_probes(hashes: &[u64]) -> [u8; POINT_PROBES_BLOCK_LEN] {
+    encode_point_probes_with_symbols(hashes, &UpfrontCovSymbols::empty())
 }
 
 /// Reads the active dynamic synchronous probe hashes from a coverage region.
@@ -1417,30 +1742,106 @@ pub fn point_probes_in(region: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-fn event_at(region: &[u8], slot: usize) -> Option<Event> {
+/// Returns whether direct-indexed `SymbolId(id)` is armed for synchronous
+/// schedule points in `region`'s `HDR_POINT_SYM_BITMAP`.
+pub fn point_symbol_armed_in(region: &[u8], id: u32) -> bool {
+    if (id as usize) >= SYM_SITES || region.len() < HDR_POINT_SYM_BITMAP + POINT_SYM_BITMAP_LEN {
+        return false;
+    }
+    let word = u64_at(region, HDR_POINT_SYM_BITMAP + ((id as usize) >> 6) * 8);
+    (word & (1u64 << (id & 63))) != 0
+}
+
+fn sym_site_name(
+    id: u32,
+    entry: &[u8],
+    names: &[u8],
+    upfront: &UpfrontCovSymbols,
+) -> Option<String> {
+    if let Some(name) = upfront.name_for(id) {
+        return Some(name.to_owned());
+    }
+    let name_off = u32_at(entry, SITE_NAME_OFF);
+    let name_len = u16::from_le_bytes([entry[SITE_NAME_LEN], entry[SITE_NAME_LEN + 1]]) as usize;
+    (name_off != NO_NAME && name_len > 0)
+        .then(|| names.get(name_off as usize..name_off as usize + name_len))
+        .flatten()
+        .map(|b| String::from_utf8_lossy(b).into_owned())
+}
+
+fn sym_site_hash(
+    id: u32,
+    entry: &[u8],
+    names: &[u8],
+    upfront: &UpfrontCovSymbols,
+    is_max: bool,
+) -> u64 {
+    if (id as usize) < upfront.static_count() as usize {
+        return if is_max {
+            upfront.max_hash_for(id)
+        } else {
+            upfront.probe_hash_for(id)
+        };
+    }
+    let name_off = u32_at(entry, SITE_NAME_OFF);
+    let name_len = u16::from_le_bytes([entry[SITE_NAME_LEN], entry[SITE_NAME_LEN + 1]]) as usize;
+    if name_off != NO_NAME
+        && name_len > 0
+        && let Some(raw) = names.get(name_off as usize..name_off as usize + name_len)
+    {
+        return if is_max { max_hash(raw) } else { name_hash(raw) };
+    }
+    fallback_symbol_hash(id, is_max)
+}
+
+fn event_at(region: &[u8], slot: usize, upfront: &UpfrontCovSymbols) -> Option<Event> {
     if slot >= EVENTS {
         return None;
     }
     let e = &region[EVENTS_OFFSET + slot * EVENT_SIZE..EVENTS_OFFSET + (slot + 1) * EVENT_SIZE];
-    let hash = u64_at(e, EV_HASH);
-    if hash == 0 {
+    let raw_key = u64_at(e, EV_HASH);
+    if raw_key == 0 {
         return None;
     }
+    let flags = e[EV_FLAGS];
+    let (hash, symbol_id) = if flags & EV_FLAG_SYMBOL_ID != 0 {
+        let id = raw_key.saturating_sub(1);
+        if id >= SYM_SITES as u64 {
+            return None;
+        }
+        let id = id as u32;
+        let sym_entry = &region
+            [SYM_SITES_OFFSET + id as usize * SITE_SIZE..SYM_SITES_OFFSET + (id as usize + 1) * SITE_SIZE];
+        let names = &region[NAMES_OFFSET..NAMES_OFFSET + NAMES_LEN];
+        (
+            sym_site_hash(id, sym_entry, names, upfront, false),
+            Some(SymbolId::from_u32(id)),
+        )
+    } else {
+        (raw_key, None)
+    };
     Some(Event {
         hash,
+        symbol_id,
         bucket: e[EV_BUCKET],
         time_ns: u64_at(e, EV_TIME),
     })
 }
 
-fn logged_events(
-    region: &[u8],
+fn logged_events<'a>(
+    region: &'a [u8],
     slots: std::ops::Range<usize>,
-) -> impl Iterator<Item = Event> + '_ {
-    slots.filter_map(|i| event_at(region, i))
+    upfront: &'a UpfrontCovSymbols,
+) -> impl Iterator<Item = Event> + 'a {
+    slots.filter_map(move |i| event_at(region, i, upfront))
 }
 
-fn scan_slice_probes_in(region: &[u8], start: usize, prev_pending: &[usize]) -> SliceProbes {
+fn scan_slice_probes_in(
+    region: &[u8],
+    start: usize,
+    prev_pending: &[usize],
+    upfront: &UpfrontCovSymbols,
+) -> SliceProbes {
     if region.len() < CONTROL_LEN
         || u32_at(region, HDR_MAGIC) != MAGIC
         || u32_at(region, HDR_VERSION) != VERSION
@@ -1454,10 +1855,16 @@ fn scan_slice_probes_in(region: &[u8], start: usize, prev_pending: &[usize]) -> 
         if slot >= end {
             continue;
         }
-        match event_at(region, slot) {
+        match event_at(region, slot, upfront) {
             Some(ev) => {
-                if ev.bucket.is_power_of_two() && probe_hits_in_region_by_hash(region, ev.hash) > 0
-                {
+                let hit = match ev.symbol_id {
+                    Some(sym_id) => sym_site_offset(sym_id.as_u32()).is_some_and(|off| {
+                        region[off + SITE_KIND] & KIND_PROBE != 0
+                            && u64_at(region, off + SITE_HITS) > 0
+                    }),
+                    None => probe_hits_in_region_by_hash_with_symbols(region, ev.hash, upfront) > 0,
+                };
+                if ev.bucket.is_power_of_two() && hit {
                     published.push(SliceProbe {
                         event: ev,
                         from_pending_slot: Some(slot),
@@ -1468,10 +1875,16 @@ fn scan_slice_probes_in(region: &[u8], start: usize, prev_pending: &[usize]) -> 
         }
     }
     for slot in start..end {
-        match event_at(region, slot) {
+        match event_at(region, slot, upfront) {
             Some(ev) => {
-                if ev.bucket.is_power_of_two() && probe_hits_in_region_by_hash(region, ev.hash) > 0
-                {
+                let hit = match ev.symbol_id {
+                    Some(sym_id) => sym_site_offset(sym_id.as_u32()).is_some_and(|off| {
+                        region[off + SITE_KIND] & KIND_PROBE != 0
+                            && u64_at(region, off + SITE_HITS) > 0
+                    }),
+                    None => probe_hits_in_region_by_hash_with_symbols(region, ev.hash, upfront) > 0,
+                };
+                if ev.bucket.is_power_of_two() && hit {
                     published.push(SliceProbe {
                         event: ev,
                         from_pending_slot: None,
@@ -1496,7 +1909,11 @@ fn unfinished_probe_slots_in(region: &[u8], end: usize) -> Vec<usize> {
     }
     let limit = end.min(EVENTS);
     (0..limit)
-        .filter(|&slot| event_at(region, slot).is_none())
+        .filter(|&slot| {
+            let e = &region
+                [EVENTS_OFFSET + slot * EVENT_SIZE..EVENTS_OFFSET + (slot + 1) * EVENT_SIZE];
+            u64_at(e, EV_HASH) == 0
+        })
         .collect()
 }
 
@@ -1530,28 +1947,70 @@ pub fn site_offset(region: &[u8], hash: u64) -> Option<usize> {
     None
 }
 
+/// Byte offset in a coverage region of direct-indexed `SYM_SITES[id]`.
+#[inline]
+pub const fn sym_site_offset(id: u32) -> Option<usize> {
+    if (id as usize) < SYM_SITES {
+        Some(SYM_SITES_OFFSET + (id as usize) * SITE_SIZE)
+    } else {
+        None
+    }
+}
+
 /// Hit count for the probe site with [`name_hash`] `hash` in raw coverage
-/// `region`, or `0` when the region is uninitialized or the probe has not been
+/// `region` (checking both direct-indexed `SYM_SITES` via `upfront` and hash
+/// `SITES`), or `0` when the region is uninitialized or the probe has not been
 /// hit.
-pub fn probe_hits_in_region_by_hash(region: &[u8], hash: u64) -> u64 {
+pub fn probe_hits_in_region_by_hash_with_symbols(
+    region: &[u8],
+    hash: u64,
+    upfront: &UpfrontCovSymbols,
+) -> u64 {
     if region.len() < CONTROL_LEN
         || u32_at(region, HDR_MAGIC) != MAGIC
         || u32_at(region, HDR_VERSION) != VERSION
     {
         return 0;
     }
-    let Some(off) = site_offset(region, hash) else {
-        return 0;
-    };
-    if region[off + SITE_KIND] & KIND_PROBE == 0 {
-        return 0;
+    let mut total = 0u64;
+    if let Some(id) = upfront.id_for_hash(hash)
+        && let Some(off) = sym_site_offset(id)
+        && region[off + SITE_KIND] & KIND_PROBE != 0
+    {
+        total = total.saturating_add(u64_at(region, off + SITE_HITS));
+    } else {
+        let names = &region[NAMES_OFFSET..NAMES_OFFSET + NAMES_LEN];
+        for i in 0..SYM_SITES {
+            let off = SYM_SITES_OFFSET + i * SITE_SIZE;
+            if region[off + SITE_KIND] & KIND_PROBE == 0 {
+                continue;
+            }
+            let e = &region[off..off + SITE_SIZE];
+            if sym_site_hash(i as u32, e, names, upfront, false) == hash {
+                total = total.saturating_add(u64_at(e, SITE_HITS));
+                break;
+            }
+        }
     }
-    u64_at(region, off + SITE_HITS)
+    if let Some(off) = site_offset(region, hash)
+        && region[off + SITE_KIND] & KIND_PROBE != 0
+    {
+        total = total.saturating_add(u64_at(region, off + SITE_HITS));
+    }
+    total
 }
 
-/// Offsets of the `SITE_STATE` bytes in `region` for every BUGGIFY site that
-/// has already drawn its active/inactive state, so branching in place can
-/// reset them to [`STATE_UNDRAWN`] for the new branch's seed.
+/// Hit count for the probe site with [`name_hash`] `hash` in raw coverage
+/// `region`, or `0` when the region is uninitialized or the probe has not been
+/// hit.
+pub fn probe_hits_in_region_by_hash(region: &[u8], hash: u64) -> u64 {
+    probe_hits_in_region_by_hash_with_symbols(region, hash, &UpfrontCovSymbols::empty())
+}
+
+/// Offsets of the `SITE_STATE` bytes in `region` for every BUGGIFY site (across
+/// both direct-indexed `SYM_SITES` and hash `SITES`) that has already drawn its
+/// active/inactive state, so branching in place can reset them to
+/// [`STATE_UNDRAWN`] for the new branch's seed.
 pub fn drawn_buggify_state_offsets(region: &[u8]) -> Vec<usize> {
     if region.len() < CONTROL_LEN
         || u32_at(region, HDR_MAGIC) != MAGIC
@@ -1560,6 +2019,14 @@ pub fn drawn_buggify_state_offsets(region: &[u8]) -> Vec<usize> {
         return Vec::new();
     }
     let mut out = Vec::new();
+    for i in 0..SYM_SITES {
+        let off = SYM_SITES_OFFSET + i * SITE_SIZE;
+        if region[off + SITE_KIND] & KIND_BUGGIFY != 0
+            && region[off + SITE_STATE] != STATE_UNDRAWN
+        {
+            out.push(off + SITE_STATE);
+        }
+    }
     for i in 0..SITES {
         let off = SITES_OFFSET + i * SITE_SIZE;
         if u64_at(region, off + SITE_HASH) != 0
@@ -1689,6 +2156,17 @@ pub fn seed_probe_sites(region: &mut [u8], carry: &mut Coverage) -> bool {
     let symbols = &carry.symbols;
     for site in carry.sites.values_mut() {
         if site.kind & KIND_PROBE == 0 || site.hits == 0 || site.hash == 0 {
+            continue;
+        }
+        if let Some(sym_id) = site.symbol_id
+            && let Some(off) = sym_site_offset(sym_id.as_u32())
+        {
+            let prev = u64_at(region, off + SITE_HITS);
+            region[off + SITE_KIND] |= KIND_PROBE;
+            region[off + SITE_HITS..off + SITE_HITS + 8]
+                .copy_from_slice(&prev.saturating_add(site.hits).to_le_bytes());
+            site.hits = 0;
+            seeded = true;
             continue;
         }
         let start = first_site(site.hash);
@@ -1901,16 +2379,29 @@ impl crate::Machine {
     /// Reads probe events published during this slice, including previously
     /// claimed `prev_pending` slots that received a non-zero `EV_HASH` during
     /// this slice, and returns any still-unfinished claims for the next slice.
-    pub(crate) fn slice_probes(&self, start: usize, prev_pending: &[usize]) -> SliceProbes {
+    pub(crate) fn slice_probes_with_symbols(
+        &self,
+        start: usize,
+        prev_pending: &[usize],
+        upfront: &UpfrontCovSymbols,
+    ) -> SliceProbes {
         let Some(region) = self.coverage_control_slice() else {
             return SliceProbes::default();
         };
-        scan_slice_probes_in(region, start, prev_pending)
+        scan_slice_probes_in(region, start, prev_pending, upfront)
+    }
+
+    pub(crate) fn slice_probes(&self, start: usize, prev_pending: &[usize]) -> SliceProbes {
+        self.slice_probes_with_symbols(start, prev_pending, &UpfrontCovSymbols::empty())
     }
 
     /// Reads hit counts for probes identified by [`name_hash`] straight from
     /// guest RAM without copying the coverage region or reading syscall tables.
-    pub fn probe_hits_by_hash(&self, hashes: &[u64]) -> Vec<u64> {
+    pub fn probe_hits_by_hash_with_symbols(
+        &self,
+        hashes: &[u64],
+        upfront: &UpfrontCovSymbols,
+    ) -> Vec<u64> {
         if hashes.is_empty() {
             return Vec::new();
         }
@@ -1919,8 +2410,14 @@ impl crate::Machine {
         };
         hashes
             .iter()
-            .map(|&h| probe_hits_in_region_by_hash(region, h))
+            .map(|&h| probe_hits_in_region_by_hash_with_symbols(region, h, upfront))
             .collect()
+    }
+
+    /// Reads hit counts for probes identified by [`name_hash`] straight from
+    /// guest RAM without copying the coverage region or reading syscall tables.
+    pub fn probe_hits_by_hash(&self, hashes: &[u64]) -> Vec<u64> {
+        self.probe_hits_by_hash_with_symbols(hashes, &UpfrontCovSymbols::empty())
     }
 
     /// The machine's coverage, parsed from its coverage region and guest
@@ -2093,7 +2590,8 @@ mod tests {
     impl Guest {
         fn booted() -> Guest {
             let mut r = vec![0u8; REGION_SIZE as usize];
-            r[..HDR_BUGGIFY_SEED + 8].copy_from_slice(&boot_header());
+            let hdr = boot_header();
+            r[..hdr.len()].copy_from_slice(&hdr);
             Guest(r)
         }
 
@@ -2255,9 +2753,9 @@ mod tests {
         assert_eq!(
             cov.events,
             [
-                Event { hash: 7, bucket: 1, time_ns: 100 },
-                Event { hash: 7, bucket: 2, time_ns: 250 },
-                Event { hash: 9, bucket: 1, time_ns: 260 },
+                Event { hash: 7, symbol_id: None, bucket: 1, time_ns: 100 },
+                Event { hash: 7, symbol_id: None, bucket: 2, time_ns: 250 },
+                Event { hash: 9, symbol_id: None, bucket: 1, time_ns: 260 },
             ]
         );
         assert_eq!(cov.stats.events_dropped, 0);
@@ -2352,7 +2850,8 @@ mod tests {
     #[test]
     fn buggify_header_encodes_at_its_offsets() {
         let mut r = vec![0u8; REGION_SIZE as usize];
-        r[..HDR_BUGGIFY_SEED + 8].copy_from_slice(&boot_header());
+        let hdr = boot_header();
+        r[..hdr.len()].copy_from_slice(&hdr);
         let cfg = BuggifyConfig {
             enabled: true,
             seed: 0x0102_0304_0506_0708,
@@ -2771,7 +3270,8 @@ mod tests {
 
         let mut ctrl = vec![0u8; CONTROL_LEN];
         assert!(!needs_counter_snapshot(&ctrl));
-        ctrl[..HDR_BUGGIFY_SEED + 8].copy_from_slice(&boot_header());
+        let hdr = boot_header();
+        ctrl[..hdr.len()].copy_from_slice(&hdr);
         assert!(!needs_counter_snapshot(&ctrl));
         ctrl[HDR_LEASE_GENERATION..HDR_LEASE_GENERATION + 8].copy_from_slice(&1u64.to_le_bytes());
         assert!(needs_counter_snapshot(&ctrl));
@@ -2783,7 +3283,7 @@ mod tests {
         // Regions larger than 4 MiB parse counter modules past the 4 MiB mark.
         let large_size = 8usize << 20;
         let mut large = vec![0u8; large_size];
-        large[..HDR_BUGGIFY_SEED + 8].copy_from_slice(&boot_header());
+        large[..hdr.len()].copy_from_slice(&hdr);
         let mod_off = 5usize << 20;
         let mod_len = 8192usize;
         let used = (mod_off + mod_len) as u32;
@@ -2810,7 +3310,8 @@ mod tests {
         assert_eq!(Coverage::read_raw_state_slots(&region), None);
         assert_eq!(Coverage::parse_control(&region), None);
 
-        region[..HDR_BUGGIFY_SEED + 8].copy_from_slice(&boot_header());
+        let hdr = boot_header();
+        region[..hdr.len()].copy_from_slice(&hdr);
         // Zero mask returns None even with valid header.
         assert_eq!(Coverage::read_raw_state_slots(&region), None);
 
@@ -2930,7 +3431,8 @@ mod tests {
 
         // Slice 1: guest advances HDR_EVENTS_USED to 1 before storing EV_HASH.
         region[HDR_EVENTS_USED..HDR_EVENTS_USED + 4].copy_from_slice(&1u32.to_le_bytes());
-        let s1 = scan_slice_probes_in(&region, 0, &[]);
+        let empty_syms = UpfrontCovSymbols::empty();
+        let s1 = scan_slice_probes_in(&region, 0, &[], &empty_syms);
         assert!(s1.published.is_empty());
         assert_eq!(s1.pending_slots, vec![(0, false)]);
 
@@ -2950,12 +3452,115 @@ mod tests {
         region[e1 + EV_BUCKET] = 1;
         region[e1 + EV_TIME..e1 + EV_TIME + 8].copy_from_slice(&2_000_000u64.to_le_bytes());
 
-        let s2 = scan_slice_probes_in(&region, 1, &[0]);
+        let s2 = scan_slice_probes_in(&region, 1, &[0], &empty_syms);
         assert!(s2.pending_slots.is_empty());
         assert_eq!(s2.published.len(), 2);
         assert_eq!(s2.published[0].event.hash, 0xAA);
         assert_eq!(s2.published[0].from_pending_slot, Some(0));
         assert_eq!(s2.published[1].event.hash, 0xBB);
         assert_eq!(s2.published[1].from_pending_slot, None);
+    }
+
+    #[test]
+    fn direct_symbol_id_sites_events_point_bitmap_and_seed_roundtrip() {
+        let upfront = UpfrontCovSymbols::from_table(SymbolTable::from_known([
+            "boot-ok",
+            "lag-max",
+            "fault-site",
+        ]));
+        let mut region = vec![0u8; CONTROL_LEN];
+        let hdr = boot_header_with_symbols(upfront.static_count());
+        region[..hdr.len()].copy_from_slice(&hdr);
+        assert_eq!(u32_at(&region, HDR_STATIC_SYMBOLS), 3);
+
+        // Direct probe on SymbolId(0) = "boot-ok" without touching NAMES heap.
+        let s0 = SYM_SITES_OFFSET;
+        region[s0 + SITE_KIND] = KIND_PROBE;
+        region[s0 + SITE_HITS..s0 + SITE_HITS + 8].copy_from_slice(&4u64.to_le_bytes());
+
+        // Direct max-probe on SymbolId(1) = "lag-max".
+        let s1 = SYM_SITES_OFFSET + SITE_SIZE;
+        region[s1 + SITE_KIND] = KIND_MAX;
+        region[s1 + SITE_STATE] = 1;
+        region[s1 + SITE_CALLS..s1 + SITE_CALLS + 8].copy_from_slice(&500u64.to_le_bytes());
+        region[s1 + SITE_HITS..s1 + SITE_HITS + 8].copy_from_slice(&99u64.to_le_bytes());
+
+        // Direct BUGGIFY on SymbolId(2) = "fault-site".
+        let s2 = SYM_SITES_OFFSET + 2 * SITE_SIZE;
+        region[s2 + SITE_KIND] = KIND_BUGGIFY;
+        region[s2 + SITE_STATE] = STATE_ACTIVE;
+        region[s2 + SITE_CALLS..s2 + SITE_CALLS + 8].copy_from_slice(&7u64.to_le_bytes());
+
+        // SymbolId event in EVENTS ring (EV_FLAG_SYMBOL_ID, key = id + 1).
+        region[HDR_EVENTS_USED..HDR_EVENTS_USED + 4].copy_from_slice(&1u32.to_le_bytes());
+        let ev0 = EVENTS_OFFSET;
+        region[ev0 + EV_TIME..ev0 + EV_TIME + 8].copy_from_slice(&1234u64.to_le_bytes());
+        region[ev0 + EV_BUCKET] = bucket(4);
+        region[ev0 + EV_FLAGS] = EV_FLAG_SYMBOL_ID;
+        region[ev0 + EV_HASH..ev0 + EV_HASH + 8].copy_from_slice(&1u64.to_le_bytes());
+
+        assert_eq!(u32_at(&region, HDR_NAMES_USED), 0);
+
+        let cov = Coverage::parse_with_symbols(&region, &upfront).expect("valid v4 region");
+        assert_eq!(cov.probes(), BTreeMap::from([("boot-ok".to_string(), 4)]));
+        assert_eq!(cov.max_probes(), BTreeMap::from([("lag-max".to_string(), 99)]));
+        assert_eq!(
+            cov.buggify_sites(),
+            BTreeMap::from([("fault-site".to_string(), true)])
+        );
+        let boot_hash = name_hash(b"boot-ok");
+        assert_eq!(cov.sites[&boot_hash].symbol_id, Some(SymbolId::from_u32(0)));
+        assert_eq!(cov.first_crossings().get(&(boot_hash, bucket(4))), Some(&1234));
+        assert_eq!(
+            probe_hits_in_region_by_hash_with_symbols(&region, boot_hash, &upfront),
+            4
+        );
+        assert_eq!(drawn_buggify_state_offsets(&region), vec![s2 + SITE_STATE]);
+
+        let sp = scan_slice_probes_in(&region, 0, &[], &upfront);
+        assert_eq!(sp.published.len(), 1);
+        assert_eq!(sp.published[0].event.hash, boot_hash);
+
+        // Point-probe bitmap arms SymbolId(0) directly.
+        let block = encode_point_probes_with_symbols(&[boot_hash], &upfront);
+        region[HDR_POINT_PROBES_COUNT..HDR_POINT_PROBES_COUNT + block.len()]
+            .copy_from_slice(&block);
+        assert!(point_symbol_armed_in(&region, 0));
+        assert!(!point_symbol_armed_in(&region, 1));
+
+        // Seed into a fresh reboot region restores SYM_SITES[0] directly.
+        let mut carry = cov;
+        let mut reboot = vec![0u8; CONTROL_LEN];
+        reboot[..hdr.len()].copy_from_slice(&hdr);
+        assert!(seed_probe_sites(&mut reboot, &mut carry));
+        assert_eq!(carry.sites[&boot_hash].hits, 0);
+        let reboot_cov = Coverage::parse_with_symbols(&reboot, &upfront).expect("reboot region");
+        assert_eq!(reboot_cov.probes(), BTreeMap::from([("boot-ok".to_string(), 4)]));
+
+        // Positional bincode roundtrip must work for both `symbol_id: None`
+        // and `symbol_id: Some(...)` because `Site` and `Event` cross
+        // `ClusterKeyframe` and worker IPC.
+        let mut mixed = reboot_cov;
+        mixed.sites.insert(
+            9999,
+            Site {
+                hash: 9999,
+                name: None,
+                symbol_id: None,
+                kind: KIND_PROBE,
+                state: 0,
+                calls: 0,
+                hits: 2,
+            },
+        );
+        mixed.events.push(Event {
+            hash: 9999,
+            symbol_id: None,
+            bucket: 2,
+            time_ns: 456,
+        });
+        let encoded = bincode::serialize(&mixed).expect("bincode serialize Coverage");
+        let decoded: Coverage = bincode::deserialize(&encoded).expect("bincode deserialize Coverage");
+        assert_eq!(decoded, mixed);
     }
 }

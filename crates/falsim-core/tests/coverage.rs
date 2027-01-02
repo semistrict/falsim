@@ -110,6 +110,7 @@ fn spec(root: &Path, args: &[&str]) -> ClusterSpecFile {
         corpus_in: None,
         corpus_out: None,
         trigger_probes: Vec::new(),
+        symbols: Vec::new(),
         ebpf: Vec::new(),
         nodes: vec![NodeSpecFile {
             name: "n1".into(),

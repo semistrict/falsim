@@ -11,19 +11,25 @@ import {
   SKIP,
   _setMarkDevicesForTest,
   always,
+  alwaysId,
   guestTest,
   point,
   sometimes,
+  sometimesId,
   testBegin,
   testEnd,
   unreachable,
+  unreachableId,
 } from "../dist/marks.js";
+import { defineSymbols, normalizeSymbols } from "../dist/symbols.js";
 import {
   CONTROL_LEN,
   CoverageRegion,
   EVENTS_OFFSET,
   EVENT_SIZE,
   EV_BUCKET,
+  EV_FLAGS,
+  EV_FLAG_SYMBOL_ID,
   EV_HASH,
   EV_TIME,
   FdRegionBacking,
@@ -38,8 +44,10 @@ import {
   HDR_NOW_NS,
   HDR_POINT_PROBES,
   HDR_POINT_PROBES_COUNT,
+  HDR_POINT_SYM_BITMAP,
   HDR_STATE_ACTIVE,
   HDR_STATE_SLOTS,
+  HDR_STATIC_SYMBOLS,
   HDR_VERSION,
   KIND_BUGGIFY,
   KIND_MAX,
@@ -57,21 +65,26 @@ import {
   SITE_STATE,
   STATE_ACTIVE,
   STATE_INACTIVE,
+  SYM_SITES_OFFSET,
   VERSION,
   _setCoverageRegionForTest,
   bucket,
   buggify,
   buggifyDraw,
+  buggifyId,
   maxHash,
   nameHash,
   nodeIncarnation,
   probe,
+  probeId,
   probeMax,
+  probeMaxId,
   probeMin,
+  probeMinId,
   stateClear,
   stateTag,
 } from "../dist/cov.js";
-import { GuestError, GuestSimClient, meta, signal } from "../dist/control.js";
+import { GuestError, GuestSimClient, meta, signal, signalId } from "../dist/control.js";
 
 const tempDirs: string[] = [];
 
@@ -87,6 +100,7 @@ function makeInitializedCovBuffer(opts?: {
   firePpm?: number;
   seed?: bigint;
   nowNs?: bigint;
+  staticSymbols?: number;
 }): Uint8Array {
   const buf = new Uint8Array(CONTROL_LEN);
   const view = new DataView(buf.buffer);
@@ -97,6 +111,7 @@ function makeInitializedCovBuffer(opts?: {
   view.setUint32(HDR_BUGGIFY_FIRE_PPM, opts?.firePpm ?? 250_000, true);
   view.setBigUint64(HDR_BUGGIFY_SEED, opts?.seed ?? 42n, true);
   view.setBigUint64(HDR_NOW_NS, opts?.nowNs ?? 123_456_789n, true);
+  view.setUint32(HDR_STATIC_SYMBOLS, opts?.staticSymbols ?? 0, true);
   return buf;
 }
 
@@ -395,6 +410,107 @@ describe("in-guest /dev/falsim-cov region", () => {
     assert.equal(backing.readU32(HDR_VERSION), VERSION);
     backing.close();
   });
+
+  test("up-front canonical SymbolId probes, BUGGIFY, point bitmap, and marks avoid NAMES writes", () => {
+    const SYM = defineSymbols({
+      bootOk: "boot-ok",
+      streak: "streak",
+      minGap: "min-gap",
+      dropMsg: "drop-msg",
+      balInv: "balance-invariant",
+      rareRace: "rare-race",
+      deadBranch: "dead-branch",
+    } as const);
+    assert.deepEqual(normalizeSymbols(SYM), [
+      "boot-ok",
+      "streak",
+      "min-gap",
+      "drop-msg",
+      "balance-invariant",
+      "rare-race",
+      "dead-branch",
+    ]);
+    assert.throws(() => defineSymbols({ a: "dup", b: "dup" }), /duplicate symbol/);
+    assert.throws(() => normalizeSymbols(["ok", "ok"]), /duplicate symbol/);
+
+    const buf = makeInitializedCovBuffer({
+      buggifyEnabled: true,
+      activatePpm: 1_000_000,
+      firePpm: 1_000_000,
+      seed: 99n,
+      nowNs: 77_000_000n,
+      staticSymbols: SYM.names.length,
+    });
+    const view = new DataView(buf.buffer);
+    _setCoverageRegionForTest(CoverageRegion.fromBuffer(buf));
+
+    const dir = makeTempDir("falsim-sym-marks-");
+    const devPath = path.join(dir, "mark");
+    fs.writeFileSync(devPath, "");
+    _setMarkDevicesForTest([devPath]);
+
+    probeId(SYM.bootOk);
+    probeId(SYM.bootOk);
+    probeMaxId(SYM.streak, 9);
+    probeMinId(SYM.minGap, 12);
+    assert.equal(buggifyId(SYM.dropMsg, 1.0), true);
+
+    // Zero bytes written to NAMES for pre-registered static symbols.
+    assert.equal(view.getUint32(HDR_NAMES_USED, true), 0);
+
+    // Direct-indexed SYM_SITES entries.
+    const bootOff = SYM_SITES_OFFSET + SYM.bootOk.id * SITE_SIZE;
+    assert.equal(buf[bootOff + SITE_KIND], KIND_PROBE);
+    assert.equal(view.getBigUint64(bootOff + SITE_HITS, true), 2n);
+
+    const streakOff = SYM_SITES_OFFSET + SYM.streak.id * SITE_SIZE;
+    assert.equal(buf[streakOff + SITE_KIND], KIND_MAX);
+    assert.equal(view.getBigUint64(streakOff + SITE_HITS, true), 9n);
+
+    const minOff = SYM_SITES_OFFSET + SYM.minGap.id * SITE_SIZE;
+    assert.equal(buf[minOff + SITE_KIND], KIND_MAX);
+    assert.equal(view.getBigUint64(minOff + SITE_HITS, true), (1n << 64n) - 1n - 12n);
+
+    const bugOff = SYM_SITES_OFFSET + SYM.dropMsg.id * SITE_SIZE;
+    assert.equal(buf[bugOff + SITE_KIND], KIND_BUGGIFY);
+    assert.equal(buf[bugOff + SITE_STATE], STATE_ACTIVE);
+
+    // Event ring records EV_FLAG_SYMBOL_ID with EV_HASH = id + 1.
+    assert.equal(view.getUint32(HDR_EVENTS_USED, true), 2);
+    assert.equal(view.getBigUint64(EVENTS_OFFSET + EV_HASH, true), BigInt(SYM.bootOk.id + 1));
+    assert.equal(buf[EVENTS_OFFSET + EV_FLAGS], EV_FLAG_SYMBOL_ID);
+
+    // Point symbol bitmap triggers point() for armed symbol ID.
+    view.setBigUint64(HDR_POINT_SYM_BITMAP, 1n << BigInt(SYM.bootOk.id), true);
+    let pointWrites = 0;
+    const origWriteSync = fs.writeSync;
+    fs.writeSync = ((...args: Parameters<typeof fs.writeSync>) => {
+      const bufArg: unknown = args[1];
+      if (bufArg instanceof Uint8Array && bufArg.length === 0) {
+        pointWrites += 1;
+      }
+      return origWriteSync(...args);
+    }) as typeof fs.writeSync;
+    try {
+      probeId(SYM.bootOk);
+      assert.equal(pointWrites, 1);
+    } finally {
+      fs.writeSync = origWriteSync;
+    }
+
+    // Marks emit #<id> tokens when id < HDR_STATIC_SYMBOLS.
+    alwaysId(true, SYM.balInv);
+    alwaysId(false, SYM.balInv, "broke");
+    sometimesId(true, SYM.rareRace);
+    unreachableId(SYM.deadBranch, "oops");
+    const lines = fs.readFileSync(devPath, "utf8").trim().split("\n");
+    assert.deepEqual(lines, [
+      `falsim-sdk 1 always pass #${SYM.balInv.id}`,
+      `falsim-sdk 1 always fail #${SYM.balInv.id} broke`,
+      `falsim-sdk 1 sometimes hit #${SYM.rareRace.id}`,
+      `falsim-sdk 1 unreachable #${SYM.deadBranch.id} oops`,
+    ]);
+  });
 });
 
 describe("in-guest http://falsim control-plane client", () => {
@@ -443,6 +559,10 @@ describe("in-guest http://falsim control-plane client", () => {
 
       assert.equal(received[1].method, "POST");
       assert.deepEqual(JSON.parse(received[1].body), { count: 3 });
+
+      const sid = await signalId({ id: 4, name: "ready" }, { ok: 1 }, { baseUrl });
+      assert.equal(sid.ok, true);
+      assert.equal(received[2].url, "/signal/id/4");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -704,12 +824,14 @@ describe("in-guest http://falsim control-plane client", () => {
     await client.feed({ sinceSeq: 4, waitUntilNs: 90_000_000_000, maxEvents: 2 });
     await client.observe("commit", undefined);
     await client.observe("commit", 7, { node: "db", id: "c1" });
+    await client.observeId({ id: 2, name: "commit" }, 9, { node: "db" });
     await client.ltl({ action: "register", properties: [{ id: "p" }] });
     assert.deepEqual(calls, [
       ["feed", { since_seq: 0 }, 30_000],
       ["feed", { since_seq: 4, wait_until_ns: 90_000_000_000, max_events: 2 }, null],
       ["observe", { key: "commit", value: null }, undefined],
       ["observe", { key: "commit", value: 7, node: "db", id: "c1" }, undefined],
+      ["observe", { key_id: 2, value: 9, node: "db" }, undefined],
       ["ltl", { action: "register", properties: [{ id: "p" }] }, undefined],
     ]);
   });

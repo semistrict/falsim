@@ -261,6 +261,14 @@ export {
 export { registerComposeImportHook } from "./composeLoader.js";
 
 export {
+  defineSymbols,
+  normalizeSymbols,
+  type SymbolDef,
+  type SymbolTableDef,
+  type SymbolsInput,
+} from "./symbols.js";
+
+export {
   COMPOSE_BRAND,
   WORKLOAD_BRAND,
   defineBranch,

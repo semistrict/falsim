@@ -851,6 +851,7 @@ export interface ClusterSpecFile {
   corpus_in?: string;
   corpus_out?: string;
   trigger_probes?: string[];
+  symbols?: string[];
   ebpf?: import("./ebpf.js").EbpfSpec[];
   nodes: NodeSpecFile[];
 }

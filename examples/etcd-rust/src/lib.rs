@@ -7,3 +7,4 @@
 pub mod client;
 pub mod cluster;
 pub mod proxy;
+pub mod symbols;

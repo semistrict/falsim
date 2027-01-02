@@ -2160,6 +2160,22 @@ pub fn prepare_cluster(
             "sched_fuzz_ppm ({effective_sched_fuzz_ppm}) must be in 0..=1_000_000"
         );
     }
+    // Build the canonical up-front symbol table: declared `spec_file.symbols`
+    // keep exact indices `0..spec_file.symbols.len()`, followed by any
+    // declarative eBPF probe/invariant identifiers so eBPF lowers to direct
+    // numeric `bpf_falsim_*_id` kfuncs.
+    for s in &spec_file.symbols {
+        if s.is_empty() || s.contains('\0') {
+            bail!("cluster symbol {s:?} must be non-empty without NUL characters");
+        }
+    }
+    let mut upfront_symbols = SymbolTable::try_from_unique(spec_file.symbols.clone())
+        .context("validating cluster symbols")?;
+    crate::ebpf::collect_spec_symbols(&spec_file.ebpf, &mut upfront_symbols);
+    for n in &spec_file.nodes {
+        crate::ebpf::collect_spec_symbols(&n.ebpf, &mut upfront_symbols);
+    }
+
     let switch_seed = mix64(opts.seed ^ opts.schedule.wrapping_mul(0x9e37_79b9_7f4a_7c15));
     let net_config = NetSwitchConfig {
         recovery_at_ns,
@@ -2178,6 +2194,7 @@ pub fn prepare_cluster(
         nemesis,
         control_ip,
         control_nodes,
+        symbols: upfront_symbols.as_slice().to_vec(),
         buggify_enabled: opts.buggify_enabled,
         edge_pause_ppm: 0,
         edge_pause_adaptive: false,
@@ -2321,7 +2338,8 @@ pub fn prepare_cluster(
         let mut merged_ebpf = spec_file.ebpf.clone();
         merged_ebpf.extend(n.ebpf.iter().cloned());
         let ebpf_cache = home.ebpf_cache();
-        let ebpf_objects = crate::ebpf::compile_specs(&merged_ebpf, &ebpf_cache)
+        let ebpf_objects =
+            crate::ebpf::compile_specs_with_symbols(&merged_ebpf, &upfront_symbols, &ebpf_cache)
             .with_context(|| format!("compiling eBPF programs for node {:?}", n.name))?;
         let job_ebpf: Vec<falsim_init::JobEbpf> = ebpf_objects
             .iter()
@@ -5269,13 +5287,14 @@ pub(crate) fn load_cluster_keyframes(
     Ok(out)
 }
 
-pub(crate) fn judge_cluster_node(
+pub(crate) fn judge_cluster_node_with_symbols(
     role: NodeRole,
     stop_when: StopWhen,
     cluster_stop: ClusterStop,
     status: Option<i32>,
     crashed_by_fault: bool,
     trace: &Trace,
+    symbols: &SymbolTable,
 ) -> Verdict {
     judge_cluster_node_with_assertions(
         role,
@@ -5283,7 +5302,7 @@ pub(crate) fn judge_cluster_node(
         cluster_stop,
         status,
         crashed_by_fault,
-        trace.failed_assertions(),
+        trace.failed_assertions_with_symbols(symbols),
     )
 }
 
@@ -6638,7 +6657,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
                     }
                     self.statuses[node] = Some(status);
                 }
-                if let Some(mark) = event.sdk_mark()
+                if let Some(mark) = event.sdk_mark_with_symbols(&self.symbols)
                     && mark.is_failed_assertion()
                 {
                     self.failed_assertions[node].push(FailedAssertion {
@@ -6648,7 +6667,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
                         text: mark.words(),
                     });
                 }
-                if let Some(prop) = event.property_event() {
+                if let Some(prop) = event.property_event_with_symbols(&self.symbols) {
                     let prop_sym = self.symbols.intern_owned(prop.id);
                     let entry = self
                         .properties
@@ -6849,7 +6868,10 @@ impl ClusterRun {
         let node_names: Vec<String> = node_meta.iter().map(|(n, _)| n.clone()).collect();
 
         let mut cluster = Cluster::boot(cfg, DirtyLog::Off)?;
-        let mut observer = InMemoryJudgeObserver::new(node_meta.len());
+        let mut observer = InMemoryJudgeObserver::new_with_symbols(
+            node_meta.len(),
+            cluster.upfront_symbols().table().clone(),
+        );
         let outcome = crate::explore::run_warm_with_guest_control(
             &mut cluster,
             &mut observer,

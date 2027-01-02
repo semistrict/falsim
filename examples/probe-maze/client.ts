@@ -8,7 +8,8 @@
  */
 
 import dgram from "node:dgram";
-import { probe } from "falsim/guest";
+import { probe, probeId } from "falsim/guest";
+import { SYM, streakSymbol } from "./symbols.ts";
 
 const ROUNDS = 40;
 const DEPTH = process.argv[2] ? Number.parseInt(process.argv[2], 10) : 12;
@@ -74,10 +75,12 @@ try {
         first = pkt.address;
       }
     }
-    probe("round");
+    probeId(SYM.round);
     if (first === REPLICAS[1][0]) {
       streak += 1;
-      probe(`streak-${streak}`);
+      const sym = streakSymbol(streak);
+      if (sym) probeId(sym);
+      else probe(`streak-${streak}`);
     } else {
       streak = 0;
     }

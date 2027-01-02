@@ -124,6 +124,7 @@ fn full_cluster_spec() -> ClusterSpecFile {
         }),
         corpus_in: Some(PathBuf::from("/workspace/corpus-in.json")),
         corpus_out: Some(PathBuf::from("/workspace/corpus-out.json")),
+        symbols: vec!["raft.append_entries".to_string(), "boot.ready".to_string()],
         trigger_probes: vec!["raft.append_entries".to_string(), "syscall:fsync".to_string()],
         ebpf: vec![EbpfSpec::Program(EbpfProgram {
             name: Some("cluster-prog".to_string()),
@@ -365,6 +366,9 @@ x-falsim:
       - n2
   corpus_in: /workspace/corpus-in.json
   corpus_out: /workspace/corpus-out.json
+  symbols:
+    - raft.append_entries
+    - boot.ready
   trigger_probes:
     - raft.append_entries
     - syscall:fsync
@@ -453,6 +457,7 @@ services:
     assert_eq!(spec.packages, vec!["nixpkgs#busybox"]);
     assert_eq!(spec.corpus_in, Some(PathBuf::from("/workspace/corpus-in.json")));
     assert_eq!(spec.corpus_out, Some(PathBuf::from("/workspace/corpus-out.json")));
+    assert_eq!(spec.symbols, vec!["raft.append_entries", "boot.ready"]);
     assert_eq!(
         spec.trigger_probes,
         vec!["raft.append_entries", "syscall:fsync"]

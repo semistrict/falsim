@@ -20,7 +20,7 @@
  *   npx falsim run examples/ebpf-direct-io/index.ts --case bug --write-spec /tmp/ebpf_direct_io.json
  */
 
-import { defineWorkload } from "falsim";
+import { defineSymbols, defineWorkload } from "falsim";
 import {
   and,
   counter,
@@ -37,6 +37,15 @@ import {
   retval,
 } from "falsim/ebpf";
 import compose from "./compose.yaml";
+
+const SYM = defineSymbols({
+  bufferedFallback: "buffered_fallback",
+  fsync: "ebpf_dio_fsync",
+  fsyncCount: "ebpf_dio_fsync_count",
+  bufferedWrite: "ebpf_dio_buffered_write",
+  bufferedWriteBytes: "ebpf_dio_buffered_write_bytes",
+  directIoPageCache: "ebpf_direct_io_page_cache",
+} as const);
 
 const directIoGuard = defineEbpf(
   {
@@ -58,8 +67,8 @@ const directIoGuard = defineEbpf(
       .where(eq(proc, "python3"))
       .do(
         counters.fsyncHits.inc(),
-        probe("ebpf_dio_fsync"),
-        probeMax("ebpf_dio_fsync_count", counters.fsyncHits),
+        probe(SYM.fsync),
+        probeMax(SYM.fsyncCount, counters.fsyncHits),
         slots.fsync.set(counters.fsyncHits),
       ),
 
@@ -69,11 +78,11 @@ const directIoGuard = defineEbpf(
       .where(and(eq(proc, "python3"), gt(retval, 0)))
       .do(
         counters.bufferedWrites.inc(),
-        probe("ebpf_dio_buffered_write"),
-        probeMax("ebpf_dio_buffered_write_bytes", retval),
+        probe(SYM.bufferedWrite),
+        probeMax(SYM.bufferedWriteBytes, retval),
         slots.buffered.set(counters.bufferedWrites),
         fail(
-          "ebpf_direct_io_page_cache",
+          SYM.directIoPageCache,
           "O_DIRECT invariant violated: pid=%lld bytes=%lld hits=%lld",
           pid,
           retval,
@@ -91,6 +100,7 @@ export default defineWorkload((args) => {
   return {
     name: `ebpf-direct-io-${variant}`,
     compose,
+    symbols: SYM,
     services: {
       storage: {
         command: ["python3", "-B", "/build/storage.py", variant, rounds],

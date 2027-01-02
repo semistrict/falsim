@@ -315,6 +315,35 @@ impl SimClient {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    /// Emits `POST /signal/id/<id>` addressed by canonical [`crate::SymbolDef`].
+    pub fn signal_id(&self, sym: crate::SymbolDef, payload: Option<Value>) -> io::Result<Value> {
+        let encoded = match payload {
+            Some(v) => serde_json::to_vec(&v)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?,
+            None => Vec::new(),
+        };
+        let resp = self.request(
+            "POST",
+            &format!("/signal/id/{}", sym.id),
+            Some("application/json"),
+            &encoded,
+        )?;
+        if !(200..300).contains(&resp.status) {
+            let text = String::from_utf8_lossy(&resp.body);
+            return Err(io::Error::other(format!(
+                "POST /signal/id/{} failed ({}): {}",
+                sym.id,
+                resp.status,
+                text.trim()
+            )));
+        }
+        if resp.body.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+    }
+
     /// Emits `POST /signal/<name>` with an optional JSON payload.
     pub fn signal(&self, name: &str, payload: Option<Value>) -> io::Result<Value> {
         let encoded = match payload {

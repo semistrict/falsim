@@ -201,9 +201,13 @@ impl Default for ClusterSnapshot {
 
 impl ClusterSnapshot {
     /// Creates a snapshot whose canonical [`SymbolTable`] is pre-seeded with
-    /// up-front known node names and built-in actor labels.
-    pub fn with_nodes(node_names: &[String]) -> Self {
-        let mut symbols = SymbolTable::with_capacity(node_names.len() + 4);
+    /// up-front known `upfront_symbols` (starting at `SymbolId(0)`), node names,
+    /// and built-in actor labels.
+    pub fn with_nodes_and_symbols(node_names: &[String], upfront_symbols: &[String]) -> Self {
+        let mut symbols = SymbolTable::with_capacity(upfront_symbols.len() + node_names.len() + 4);
+        for name in upfront_symbols {
+            let _ = symbols.intern(name);
+        }
         let empty_sym = symbols.intern("");
         let clock_sym = symbols.intern("clock");
         let _ = symbols.intern("network");
@@ -227,6 +231,12 @@ impl ClusterSnapshot {
             ebpf_counters: BTreeMap::new(),
             latest_asserts: BTreeMap::new(),
         }
+    }
+
+    /// Creates a snapshot whose canonical [`SymbolTable`] is pre-seeded with
+    /// up-front known node names and built-in actor labels.
+    pub fn with_nodes(node_names: &[String]) -> Self {
+        Self::with_nodes_and_symbols(node_names, &[])
     }
 
     /// Name of the actor (`node`, `"network"`, `"cluster"`, `"clock"`) that
@@ -412,6 +422,62 @@ impl<'a> SnapshotView<'a> {
     /// current transition.
     pub fn current_node(&self) -> &'a str {
         self.snapshot.current_node_name()
+    }
+
+    /// Canonical [`SymbolId`] of the actor that produced the current transition.
+    pub fn current_node_id(&self) -> SymbolId {
+        self.snapshot.current_node
+    }
+
+    /// Resolves a string into its canonical [`SymbolId`] in this snapshot's
+    /// symbol table, if present.
+    pub fn symbol(&self, name: &str) -> Option<SymbolId> {
+        self.snapshot.symbols.get(name)
+    }
+
+    /// Structured observation lookup by canonical `(node, key)` [`SymbolId`]s
+    /// with zero string hashing on the hot path.
+    pub fn obs_id(&self, node: SymbolId, key: SymbolId) -> Option<&'a Value> {
+        let node_name = self.snapshot.symbols.resolve(node).unwrap_or("");
+        let key_name = self.snapshot.symbols.resolve(key).unwrap_or("");
+        match self.snapshot.obs.get(&(node, key)) {
+            Some(sv) => {
+                self.push_fact(LtlFact {
+                    node: node_name.to_string(),
+                    step: sv.step,
+                    ns: sv.ns,
+                    key: format!("obs.{key_name}"),
+                    value: sv.value.clone(),
+                });
+                Some(&sv.value)
+            }
+            None => {
+                self.push_fact(LtlFact {
+                    node: node_name.to_string(),
+                    step: self.snapshot.current_step,
+                    ns: self.snapshot.now_ns,
+                    key: format!("obs.{key_name}"),
+                    value: Value::Null,
+                });
+                None
+            }
+        }
+    }
+
+    pub fn obs_i64_id(&self, node: SymbolId, key: SymbolId) -> Option<i64> {
+        self.obs_id(node, key).and_then(Value::as_i64)
+    }
+
+    pub fn obs_u64_id(&self, node: SymbolId, key: SymbolId) -> Option<u64> {
+        self.obs_id(node, key).and_then(Value::as_u64)
+    }
+
+    pub fn obs_bool_id(&self, node: SymbolId, key: SymbolId) -> Option<bool> {
+        self.obs_id(node, key).and_then(Value::as_bool)
+    }
+
+    pub fn obs_str_id(&self, node: SymbolId, key: SymbolId) -> Option<&'a str> {
+        self.obs_id(node, key).and_then(Value::as_str)
     }
 
     /// Guest step number for the current transition, when originating from a node.

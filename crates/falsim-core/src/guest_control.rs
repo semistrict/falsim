@@ -215,6 +215,12 @@ impl GuestControlResponse {
 /// so every `http://falsim/sim/<op>` guest control call goes through one
 /// authoritative dispatcher.
 pub(crate) trait GuestControlTarget {
+    fn node_name_by_id(&self, _id: u32) -> Option<String> {
+        None
+    }
+    fn symbol_name_by_id(&self, _id: u32) -> Option<String> {
+        None
+    }
     fn node_zones(&self) -> Result<Vec<(String, Option<String>)>>;
     fn partition(&mut self, a: &[String], b: Option<&[String]>, symmetric: bool) -> Result<usize>;
     fn heal(&mut self, a: Option<&[String]>, b: Option<&[String]>) -> Result<()>;
@@ -328,6 +334,14 @@ pub(crate) trait GuestControlTarget {
 }
 
 impl GuestControlTarget for ClusterSession {
+    fn node_name_by_id(&self, id: u32) -> Option<String> {
+        self.node_names().get(id as usize).cloned()
+    }
+
+    fn symbol_name_by_id(&self, id: u32) -> Option<String> {
+        self.upfront_symbol_name(id).map(str::to_owned)
+    }
+
     fn node_zones(&self) -> Result<Vec<(String, Option<String>)>> {
         let status = self.status()?;
         Ok(status
@@ -797,6 +811,120 @@ fn optional_string_vec(
     Ok(Some(out))
 }
 
+fn resolve_node_arg<T: GuestControlTarget>(
+    session: &T,
+    body: &Value,
+    name_key: &str,
+    id_key: &str,
+) -> std::result::Result<String, (u16, Value)> {
+    if let Some(id_val) = body.get(id_key)
+        && !id_val.is_null()
+    {
+        let Some(id_u64) = id_val.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+            return Err((
+                400,
+                json!({ "ok": false, "error": format!("field {id_key:?} must be an unsigned 32-bit node id") }),
+            ));
+        };
+        return session.node_name_by_id(id_u64).ok_or_else(|| {
+            (
+                400,
+                json!({ "ok": false, "error": format!("unknown node id {id_u64} in field {id_key:?}") }),
+            )
+        });
+    }
+    required_string(body, name_key)
+}
+
+fn resolve_optional_node_arg<T: GuestControlTarget>(
+    session: &T,
+    body: &Value,
+    name_key: &str,
+    id_key: &str,
+) -> std::result::Result<Option<String>, (u16, Value)> {
+    if let Some(id_val) = body.get(id_key)
+        && !id_val.is_null()
+    {
+        let Some(id_u64) = id_val.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+            return Err((
+                400,
+                json!({ "ok": false, "error": format!("field {id_key:?} must be an unsigned 32-bit node id") }),
+            ));
+        };
+        return session
+            .node_name_by_id(id_u64)
+            .map(Some)
+            .ok_or_else(|| {
+                (
+                    400,
+                    json!({ "ok": false, "error": format!("unknown node id {id_u64} in field {id_key:?}") }),
+                )
+            });
+    }
+    Ok(body.get(name_key).and_then(Value::as_str).map(str::to_owned))
+}
+
+fn resolve_optional_node_list<T: GuestControlTarget>(
+    session: &T,
+    body: &Value,
+    names_key: &str,
+    ids_key: &str,
+) -> std::result::Result<Option<Vec<String>>, (u16, Value)> {
+    if let Some(val) = body.get(ids_key)
+        && !val.is_null()
+    {
+        let arr = val.as_array().ok_or_else(|| {
+            (
+                400,
+                json!({ "ok": false, "error": format!("field {ids_key:?} must be an array of node ids") }),
+            )
+        })?;
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(id) = item.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                return Err((
+                    400,
+                    json!({ "ok": false, "error": format!("field {ids_key:?} entries must be unsigned 32-bit node ids") }),
+                ));
+            };
+            let name = session.node_name_by_id(id).ok_or_else(|| {
+                (
+                    400,
+                    json!({ "ok": false, "error": format!("unknown node id {id} in field {ids_key:?}") }),
+                )
+            })?;
+            out.push(name);
+        }
+        return Ok(Some(out));
+    }
+    optional_string_vec(body, names_key)
+}
+
+fn resolve_symbol_arg<T: GuestControlTarget>(
+    session: &T,
+    body: &Value,
+    name_key: &str,
+    id_key: &str,
+) -> std::result::Result<String, (u16, Value)> {
+    if let Some(id_val) = body.get(id_key)
+        && !id_val.is_null()
+    {
+        let Some(id) = id_val.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+            return Err((
+                400,
+                json!({ "ok": false, "error": format!("field {id_key:?} must be an unsigned 32-bit symbol id") }),
+            ));
+        };
+        return session.symbol_name_by_id(id).ok_or_else(|| {
+            (
+                400,
+                json!({ "ok": false, "error": format!("unknown symbol id {id} in field {id_key:?}") }),
+            )
+        });
+    }
+    required_string(body, name_key)
+}
+
 fn duration_ns_field(
     body: &Value,
     ns_key: &str,
@@ -890,8 +1018,11 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
     }
 
     if op == "observe" {
-        let node = body.get("node").and_then(Value::as_str);
-        let key = match required_string(&body, "key") {
+        let node = match resolve_optional_node_arg(session, &body, "node", "node_id") {
+            Ok(v) => v,
+            Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
+        };
+        let key = match resolve_symbol_arg(session, &body, "key", "key_id") {
             Ok(v) => v,
             Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
         };
@@ -906,7 +1037,7 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
         }
         let id = body.get("id").and_then(Value::as_str).map(str::to_string);
         return session
-            .sim_observe(sig, node, key, value, id)
+            .sim_observe(sig, node.as_deref(), key, value, id)
             .err()
             .map(|e| {
                 let (status, val) = err_resp(e);
@@ -925,7 +1056,7 @@ pub(crate) fn dispatch_guest_control_on<T: GuestControlTarget>(
     }
 
     if op == "cat" {
-        let node = match required_string(&body, "node") {
+        let node = match resolve_node_arg(session, &body, "node", "node_id") {
             Ok(v) => v,
             Err((status, val)) => return Some(GuestControlResponse::json(status, val)),
         };
@@ -977,17 +1108,17 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
         ),
         // --- Network control ---
         "partition" => {
-            let a = match optional_string_vec(&body, "a") {
+            let a = match resolve_optional_node_list(session, &body, "a", "a_ids") {
                 Ok(Some(v)) if !v.is_empty() => v,
                 Ok(_) => {
                     return (
                         400,
-                        json!({ "ok": false, "error": "partition requires non-empty `a` node list" }),
+                        json!({ "ok": false, "error": "partition requires non-empty `a` or `a_ids` node list" }),
                     );
                 }
                 Err(e) => return e,
             };
-            let b = match optional_string_vec(&body, "b") {
+            let b = match resolve_optional_node_list(session, &body, "b", "b_ids") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1001,11 +1132,11 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "heal" => {
-            let a = match optional_string_vec(&body, "a") {
+            let a = match resolve_optional_node_list(session, &body, "a", "a_ids") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let b = match optional_string_vec(&body, "b") {
+            let b = match resolve_optional_node_list(session, &body, "b", "b_ids") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1069,11 +1200,11 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "set-link" | "set_link" => {
-            let from = match required_string(&body, "from") {
+            let from = match resolve_node_arg(session, &body, "from", "from_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let to = match required_string(&body, "to") {
+            let to = match resolve_node_arg(session, &body, "to", "to_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1106,11 +1237,11 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "clog-link" | "clog_link" => {
-            let from = match required_string(&body, "from") {
+            let from = match resolve_node_arg(session, &body, "from", "from_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let to = match required_string(&body, "to") {
+            let to = match resolve_node_arg(session, &body, "to", "to_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1132,11 +1263,11 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "unclog-link" | "unclog_link" => {
-            let from = match required_string(&body, "from") {
+            let from = match resolve_node_arg(session, &body, "from", "from_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let to = match required_string(&body, "to") {
+            let to = match resolve_node_arg(session, &body, "to", "to_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1150,7 +1281,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "clog-node" | "clog_node" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1172,8 +1303,11 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "unclog" => {
-            let node = body.get("node").and_then(Value::as_str);
-            match session.unclog(node) {
+            let node = match resolve_optional_node_arg(session, &body, "node", "node_id") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            match session.unclog(node.as_deref()) {
                 Ok(()) => (200, json!({ "ok": true })),
                 Err(e) => err_resp(e),
             }
@@ -1181,7 +1315,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
 
         // --- Node & fault control ---
         "crash" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1194,7 +1328,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "restart" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1207,7 +1341,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "replace" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1225,7 +1359,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "pause" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1235,7 +1369,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "resume" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1245,7 +1379,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "step-clock" | "step_clock" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1265,7 +1399,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "set-clock-drift" | "set_clock_drift" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1290,7 +1424,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "set-disk-faults" | "set_disk_faults" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1310,7 +1444,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "stall-disk" | "stall_disk" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1328,7 +1462,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "unstall-disk" | "unstall_disk" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1338,7 +1472,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "set-disk-error" | "set_disk_error" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1378,7 +1512,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "hid" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1404,7 +1538,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "send-input" | "send_input" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1450,8 +1584,14 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             Err(e) => err_resp(e),
         },
         "coverage" => {
-            let node = body.get("node").and_then(Value::as_str);
-            match session.coverage().and_then(|cov| coverage_json(cov, node)) {
+            let node = match resolve_optional_node_arg(session, &body, "node", "node_id") {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            match session
+                .coverage()
+                .and_then(|cov| coverage_json(cov, node.as_deref()))
+            {
                 Ok(val) => (200, val),
                 Err(e) => err_resp(e),
             }
@@ -1476,7 +1616,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "logs" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1499,7 +1639,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "ps" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1511,7 +1651,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "events" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1530,7 +1670,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "files" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1558,7 +1698,7 @@ fn dispatch_guest_control_json<T: GuestControlTarget>(
             }
         }
         "disk-stats" | "disk_stats" => {
-            let node = match required_string(&body, "node") {
+            let node = match resolve_node_arg(session, &body, "node", "node_id") {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -3240,6 +3380,20 @@ mod tests {
                 ("n2".into(), Some("z2".into())),
             ])
         }
+        fn node_name_by_id(&self, id: u32) -> Option<String> {
+            match id {
+                0 => Some("n1".into()),
+                1 => Some("n2".into()),
+                _ => None,
+            }
+        }
+        fn symbol_name_by_id(&self, id: u32) -> Option<String> {
+            match id {
+                0 => Some("committed_rev".into()),
+                1 => Some("read_rev".into()),
+                _ => None,
+            }
+        }
         fn partition(
             &mut self,
             a: &[String],
@@ -3558,5 +3712,58 @@ mod tests {
         assert_eq!(since_a_arr.len(), 1);
         assert_eq!(since_a_arr[0]["name"], json!("B"));
         assert_eq!(since_a_arr[0]["seq"], json!(3));
+
+        // Canonical numeric IDs work across /sim/observe, /sim/crash, and
+        // /sim/partition, and fail closed with HTTP 400 on unknown IDs.
+        target.calls.clear();
+        let obs_ok = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("observe", json!({ "node_id": 1, "key_id": 0, "value": 42 })),
+        );
+        assert!(obs_ok.is_none(), "valid observe parks/succeeds via sim_observe");
+        assert!(
+            target
+                .calls
+                .iter()
+                .any(|c| c.contains("committed_rev")),
+            "calls={:?}",
+            target.calls
+        );
+
+        let obs_bad_key = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("observe", json!({ "key_id": 99, "value": 42 })),
+        )
+        .expect("immediate response");
+        assert_eq!(obs_bad_key.status, 400);
+
+        let obs_bad_node = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("observe", json!({ "node_id": 9, "key_id": 0, "value": 42 })),
+        )
+        .expect("immediate response");
+        assert_eq!(obs_bad_node.status, 400);
+
+        let part_ok = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("partition", json!({ "a_ids": [0], "b_ids": [1] })),
+        )
+        .expect("immediate response");
+        assert_eq!(part_ok.status, 200);
+        assert!(
+            target
+                .calls
+                .iter()
+                .any(|c| c == r#"partition:["n1"]:Some(["n2"]):true"#),
+            "calls={:?}",
+            target.calls
+        );
+
+        let part_bad = dispatch_guest_control_on(
+            &mut target,
+            &ctl_sig("partition", json!({ "a_ids": [7] })),
+        )
+        .expect("immediate response");
+        assert_eq!(part_bad.status, 400);
     }
 }
