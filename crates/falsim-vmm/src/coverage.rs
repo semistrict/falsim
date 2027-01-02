@@ -66,6 +66,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use falsim_trace::{SymbolId, SymbolTable};
 use serde::{Deserialize, Serialize};
 
 use crate::syscall_names::{errno_name, syscall_name};
@@ -575,26 +576,17 @@ impl BuggifyConfig {
 }
 
 /// One site as a region's table holds it.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Site {
     pub hash: u64,
-    /// The name, when the heap had room for it.
-    pub name: Option<String>,
+    /// Interned site name in [`Coverage::symbols`], when the heap had room for it.
+    pub name: Option<SymbolId>,
     pub kind: u8,
     pub state: u8,
     /// Times BUGGIFY was asked here while the site was active.
     pub calls: u64,
     /// Times the probe was hit.
     pub hits: u64,
-}
-
-impl Site {
-    /// The name, or the hash in hex where no name was stored.
-    pub fn label(&self) -> String {
-        self.name
-            .clone()
-            .unwrap_or_else(|| format!("#{:016x}", self.hash))
-    }
 }
 
 /// What the guest's SDKs counted that did not fit, and how its sanitizer
@@ -911,6 +903,9 @@ impl SyscallCoverage {
 /// otherwise wipe; see [`Coverage::absorb`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Coverage {
+    /// Canonical table of site names referenced by [`Site::name`].
+    #[serde(default)]
+    pub symbols: SymbolTable,
     /// Each module's counters, by its key: one byte per edge, in the order
     /// of the binary's counter section.
     pub edges: BTreeMap<u64, Vec<u8>>,
@@ -927,6 +922,43 @@ pub struct Coverage {
 }
 
 impl Coverage {
+    /// Resolves `site`'s interned name from [`Self::symbols`].
+    #[inline]
+    pub fn site_name(&self, site: &Site) -> Option<&str> {
+        site.name.and_then(|id| self.symbols.resolve(id))
+    }
+
+    /// Returns `site`'s name, or its hash in hex when no name was stored.
+    pub fn site_label(&self, site: &Site) -> String {
+        self.site_name(site)
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("#{:016x}", site.hash))
+    }
+
+    /// Inserts or replaces a site with an optional string name, interning the
+    /// name into [`Self::symbols`].
+    pub fn insert_named_site(
+        &mut self,
+        hash: u64,
+        name: Option<&str>,
+        kind: u8,
+        state: u8,
+        calls: u64,
+        hits: u64,
+    ) {
+        let name = name.map(|n| self.symbols.intern(n));
+        self.sites.insert(
+            hash,
+            Site {
+                hash,
+                name,
+                kind,
+                state,
+                calls,
+                hits,
+            },
+        );
+    }
     /// Zero-allocation scan over the site table of a raw guest coverage region,
     /// invoking `on_probe(hash, hits)` for every hit probe site and
     /// `on_buggify(hash, active)` for every BUGGIFY site. Returns `true` when
@@ -1082,6 +1114,7 @@ impl Coverage {
             return None;
         }
         let names = &region[NAMES_OFFSET..NAMES_OFFSET + NAMES_LEN];
+        let mut symbols = SymbolTable::new();
         let mut sites = BTreeMap::new();
         for i in 0..SITES {
             let e = &region[SITES_OFFSET + i * SITE_SIZE..SITES_OFFSET + (i + 1) * SITE_SIZE];
@@ -1096,7 +1129,10 @@ impl Coverage {
             let name = (name_off != NO_NAME && name_len > 0)
                 .then(|| names.get(name_off as usize..name_off as usize + name_len))
                 .flatten()
-                .map(|b| String::from_utf8_lossy(b).into_owned());
+                .map(|b| match std::str::from_utf8(b) {
+                    Ok(s) => symbols.intern(s),
+                    Err(_) => symbols.intern_owned(String::from_utf8_lossy(b).into_owned()),
+                });
             sites.insert(
                 hash,
                 Site {
@@ -1133,6 +1169,7 @@ impl Coverage {
         let claimed = u32_at(region, HDR_EVENTS_USED) as usize;
         let events = logged_events(region, 0..claimed.min(EVENTS)).collect();
         Some(Coverage {
+            symbols,
             edges,
             sites,
             events,
@@ -1219,13 +1256,18 @@ impl Coverage {
     /// `self` without copying or saturating SanCov edge counter arrays.
     pub fn absorb_control(&mut self, other: &Coverage) {
         for (hash, site) in &other.sites {
+            let other_name = other.site_name(site).map(|n| self.symbols.intern(n));
             let entry = self.sites.entry(*hash).or_insert_with(|| Site {
+                hash: site.hash,
+                name: other_name,
+                kind: site.kind,
+                state: STATE_UNDRAWN,
                 calls: 0,
                 hits: 0,
-                state: STATE_UNDRAWN,
-                ..site.clone()
             });
-            entry.name = entry.name.take().or_else(|| site.name.clone());
+            if entry.name.is_none() {
+                entry.name = other_name;
+            }
             entry.kind |= site.kind;
             if entry.kind & KIND_MAX != 0 {
                 if site.state != 0 {
@@ -1308,7 +1350,7 @@ impl Coverage {
         self.sites
             .values()
             .filter(|s| s.kind & KIND_PROBE != 0 && s.hits > 0)
-            .map(|s| (s.label(), s.hits))
+            .map(|s| (self.site_label(s), s.hits))
             .collect()
     }
 
@@ -1325,7 +1367,7 @@ impl Coverage {
         self.sites
             .values()
             .filter(|s| s.kind & KIND_MAX != 0 && s.state != 0)
-            .map(|s| (s.label(), s.hits))
+            .map(|s| (self.site_label(s), s.hits))
             .collect()
     }
 
@@ -1334,7 +1376,7 @@ impl Coverage {
         self.sites
             .values()
             .filter(|s| s.kind & KIND_BUGGIFY != 0 && s.state != STATE_UNDRAWN)
-            .map(|s| (s.label(), s.state == STATE_ACTIVE))
+            .map(|s| (self.site_label(s), s.state == STATE_ACTIVE))
             .collect()
     }
 }
@@ -1644,6 +1686,7 @@ pub fn seed_probe_sites(region: &mut [u8], carry: &mut Coverage) -> bool {
         return false;
     }
     let mut seeded = false;
+    let symbols = &carry.symbols;
     for site in carry.sites.values_mut() {
         if site.kind & KIND_PROBE == 0 || site.hits == 0 || site.hash == 0 {
             continue;
@@ -1665,7 +1708,7 @@ pub fn seed_probe_sites(region: &mut [u8], carry: &mut Coverage) -> bool {
         if is_new {
             region[off + SITE_HASH..off + SITE_HASH + 8]
                 .copy_from_slice(&site.hash.to_le_bytes());
-            let (name_off, name_len) = match &site.name {
+            let (name_off, name_len) = match site.name.and_then(|id| symbols.resolve(id)) {
                 Some(name) if !name.is_empty() => {
                     let raw = name.as_bytes();
                     let len = raw.len().min(0xffff);
@@ -2467,17 +2510,7 @@ mod tests {
         }
         let h = name_hash(b"overflow-probe");
         let mut carry = Coverage::default();
-        carry.sites.insert(
-            h,
-            Site {
-                hash: h,
-                name: Some("overflow-probe".into()),
-                kind: KIND_PROBE,
-                state: STATE_UNDRAWN,
-                calls: 0,
-                hits: 7,
-            },
-        );
+        carry.insert_named_site(h, Some("overflow-probe"), KIND_PROBE, STATE_UNDRAWN, 0, 7);
         assert!(!seed_probe_sites(&mut boot2.0, &mut carry));
         assert_eq!(
             carry.sites[&h].hits, 7,

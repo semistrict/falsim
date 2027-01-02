@@ -12,6 +12,7 @@ use std::convert::Infallible;
 use std::hash::{Hash, Hasher};
 
 use crate::net_log::NetEvent;
+use crate::symbol::SymbolId;
 use crate::{Event, Trace};
 
 use super::dsl::{LtlProperty, RustDomain, ThunkFn};
@@ -79,6 +80,9 @@ struct ActiveProperty {
 #[derive(Clone, Debug)]
 pub struct LtlMonitor {
     node_names: Vec<String>,
+    node_ids: Vec<SymbolId>,
+    network_sym: SymbolId,
+    cluster_sym: SymbolId,
     snapshot: ClusterSnapshot,
     properties: Vec<ActiveProperty>,
     needs_full_trace: bool,
@@ -93,6 +97,13 @@ impl LtlMonitor {
         properties: Vec<LtlProperty>,
         stop_on_first_violation: bool,
     ) -> Self {
+        let mut snapshot = ClusterSnapshot::with_nodes(&node_names);
+        let node_ids: Vec<SymbolId> = node_names
+            .iter()
+            .map(|name| snapshot.symbols.intern(name))
+            .collect();
+        let network_sym = snapshot.symbols.intern("network");
+        let cluster_sym = snapshot.symbols.intern("cluster");
         let mut active = Vec::with_capacity(properties.len());
         let mut needs_full_trace = false;
         for prop in properties {
@@ -125,7 +136,10 @@ impl LtlMonitor {
         }
         Self {
             node_names,
-            snapshot: ClusterSnapshot::default(),
+            node_ids,
+            network_sym,
+            cluster_sym,
+            snapshot,
             properties: active,
             needs_full_trace,
             stop_on_first_violation,
@@ -225,9 +239,10 @@ impl LtlMonitor {
         if self.finalized {
             return;
         }
+        let node = node.into();
         self.snapshot.apply_event(
             ns,
-            node.into(),
+            node,
             step,
             SnapshotEvent::ObsUpdate {
                 key: key.into(),
@@ -248,7 +263,8 @@ impl LtlMonitor {
         if self.finalized {
             return;
         }
-        self.snapshot.apply_event(ns, node.into(), step, ev);
+        let node = node.into();
+        self.snapshot.apply_event(ns, node, step, ev);
         self.step_all(VirtualTime(self.snapshot.now_ns));
     }
 
@@ -278,10 +294,10 @@ impl LtlMonitor {
             self.advance_time(canonical_ns);
             return;
         }
-        let node_name = self.resolve_node(node_idx);
+        let node_sym = self.resolve_node_sym(node_idx);
         for snap_ev in events {
             self.snapshot
-                .apply_event(canonical_ns, node_name.clone(), Some(ev.step), snap_ev);
+                .apply_event_sym(canonical_ns, node_sym, Some(ev.step), snap_ev);
             self.step_all(VirtualTime(self.snapshot.now_ns));
         }
     }
@@ -298,7 +314,7 @@ impl LtlMonitor {
             return;
         };
         self.snapshot
-            .apply_event(ns, "network".to_string(), None, snap_ev);
+            .apply_event_sym(ns, self.network_sym, None, snap_ev);
         self.step_all(VirtualTime(self.snapshot.now_ns));
     }
 
@@ -307,10 +323,10 @@ impl LtlMonitor {
         if self.finalized {
             return;
         }
-        let node_name = self.resolve_node(node_idx);
-        self.snapshot.apply_event(
+        let node_sym = self.resolve_node_sym(node_idx);
+        self.snapshot.apply_event_sym(
             ns,
-            node_name,
+            node_sym,
             None,
             SnapshotEvent::Signal {
                 name: name.to_string(),
@@ -325,10 +341,10 @@ impl LtlMonitor {
         if self.finalized {
             return;
         }
-        let node_name = self.resolve_node(node_idx);
-        self.snapshot.apply_event(
+        let node_sym = self.resolve_node_sym(node_idx);
+        self.snapshot.apply_event_sym(
             ns,
-            node_name,
+            node_sym,
             None,
             SnapshotEvent::EbpfUpdate {
                 key: key.to_string(),
@@ -343,9 +359,9 @@ impl LtlMonitor {
         if self.finalized {
             return;
         }
-        self.snapshot.apply_event(
+        self.snapshot.apply_event_sym(
             cluster_ns,
-            "cluster".to_string(),
+            self.cluster_sym,
             None,
             SnapshotEvent::Quiescent,
         );
@@ -526,11 +542,12 @@ impl LtlMonitor {
         monitor.finalize(end_ns)
     }
 
-    fn resolve_node(&self, node_idx: usize) -> String {
-        self.node_names
-            .get(node_idx)
-            .cloned()
-            .unwrap_or_else(|| format!("node{node_idx}"))
+    fn resolve_node_sym(&mut self, node_idx: usize) -> SymbolId {
+        if let Some(&sym) = self.node_ids.get(node_idx) {
+            return sym;
+        }
+        let fallback = format!("node{node_idx}");
+        self.snapshot.symbols.intern(&fallback)
     }
 
     fn step_all(&mut self, time: VirtualTime) {

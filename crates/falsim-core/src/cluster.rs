@@ -24,7 +24,7 @@ use falsim_trace::manifest::{MANIFEST_VERSION, Manifest, RunId, RunOutcome, Sour
 use falsim_trace::schedule::StallMax;
 use falsim_trace::stop::Stop as TraceStop;
 use falsim_trace::verdict::{FailedAssertion, Reason, Verdict};
-use falsim_trace::{Event, EventKind, Trace};
+use falsim_trace::{Event, EventKind, SymbolId, SymbolTable, Trace};
 use falsim_vmm::coverage::Coverage;
 use falsim_vmm::cluster::{
     Cluster, ClusterConfig, ClusterKeyframe, ClusterNodeConfig, ClusterObserver, ClusterStop,
@@ -5868,10 +5868,10 @@ pub(crate) enum LifecycleResetKind {
 }
 
 /// One per-`(node, id)` best Antithesis guidance observation recorded in a branch.
-#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct GuidanceBranchObs {
     pub(crate) node: u16,
-    pub(crate) id: String,
+    pub(crate) id: SymbolId,
     pub(crate) kind: falsim_trace::sdk::GuidanceKind,
     pub(crate) maximize: bool,
     pub(crate) best_score: u64,
@@ -5971,6 +5971,7 @@ impl SyscallTriggerWatch {
 
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
+    pub(crate) symbols: SymbolTable,
     pub(crate) audits: crate::explore::audit::Log,
     pub(crate) interventions: crate::intervention::Controller,
     pub(crate) probe_trace: Option<crate::explore::order::Trace>,
@@ -5981,15 +5982,15 @@ pub(crate) struct InMemoryJudgeObserver {
     /// before equal-time post-restart probes (#1560, #1574).
     pub(crate) lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
     /// Best live Antithesis guidance score per `(node, id)` in this branch.
-    pub(crate) guidance: BTreeMap<(u16, String), GuidanceBranchObs>,
+    pub(crate) guidance: BTreeMap<(u16, SymbolId), GuidanceBranchObs>,
     /// Per-property catalog declarations and evaluations observed in this branch.
-    pub(crate) properties: BTreeMap<String, PropertyBranchObs>,
+    pub(crate) properties: BTreeMap<SymbolId, PropertyBranchObs>,
     init_marks: Vec<falsim_trace::InitMarks>,
     node_slice_ns: Vec<u64>,
     trace: Option<DivergenceTraceCapture>,
     /// Optional non-barrier guest signal name (`http://falsim/signal/<name>`)
     /// that stops the warm-root boot immediately at the matching round.
-    stop_on_signal: Option<String>,
+    stop_on_signal: Option<SymbolId>,
     signal_matched: bool,
     /// Optional per-round watcher for `syscall:<name>` trigger patterns.
     syscall_trigger_watch: Option<SyscallTriggerWatch>,
@@ -6027,7 +6028,12 @@ impl InMemoryJudgeObserver {
     }
 
     pub(crate) fn new(nodes: usize) -> Self {
+        Self::new_with_symbols(nodes, SymbolTable::new())
+    }
+
+    pub(crate) fn new_with_symbols(nodes: usize, symbols: SymbolTable) -> Self {
         Self {
+            symbols,
             probe_trace: None,
             statuses: vec![None; nodes],
             failed_assertions: vec![Vec::new(); nodes],
@@ -6083,22 +6089,25 @@ impl InMemoryJudgeObserver {
         }
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "warm-root restoration carries observer symbol table and per-branch state"
+    )]
     pub(crate) fn from_warm_root(
+        symbols: SymbolTable,
         statuses: Vec<Option<i32>>,
         failed_assertions: Vec<Vec<FailedAssertion>>,
         lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
         node_slice_ns: Vec<u64>,
         guidance: Vec<GuidanceBranchObs>,
-        properties: BTreeMap<String, PropertyBranchObs>,
+        properties: BTreeMap<SymbolId, PropertyBranchObs>,
         signals: Vec<falsim_vmm::control::ControlSignal>,
     ) -> Self {
         let nodes = statuses.len();
         let next_mark_signal_seq = Self::next_mark_seq_from(&signals);
-        let guidance_map = guidance
-            .into_iter()
-            .map(|g| ((g.node, g.id.clone()), g))
-            .collect();
+        let guidance_map = guidance.into_iter().map(|g| ((g.node, g.id), g)).collect();
         Self {
+            symbols,
             probe_trace: None,
             statuses,
             failed_assertions,
@@ -6190,10 +6199,9 @@ impl InMemoryJudgeObserver {
     }
 
     fn keep_signal(&mut self, signal: falsim_vmm::control::ControlSignal) {
-        if self
-            .stop_on_signal
-            .as_deref()
-            .is_some_and(|name| crate::explore::matches_warm_signal(name, &signal))
+        if let Some(want) = self.stop_on_signal
+            && self.symbols.get(&signal.name) == Some(want)
+            && crate::explore::matches_warm_signal(&self.symbols[want], &signal)
         {
             self.signal_matched = true;
         }
@@ -6276,7 +6284,7 @@ impl InMemoryJudgeObserver {
     }
 
     pub(crate) fn set_stop_on_signal(&mut self, name: Option<String>) {
-        self.stop_on_signal = name;
+        self.stop_on_signal = name.map(|s| self.symbols.intern_owned(s));
         self.signal_matched = false;
     }
 
@@ -6641,9 +6649,10 @@ impl ClusterObserver for InMemoryJudgeObserver {
                     });
                 }
                 if let Some(prop) = event.property_event() {
+                    let prop_sym = self.symbols.intern_owned(prop.id);
                     let entry = self
                         .properties
-                        .entry(prop.id)
+                        .entry(prop_sym)
                         .or_insert(PropertyBranchObs {
                             kind: prop.kind,
                             must_hit: prop.must_hit,
@@ -6675,8 +6684,9 @@ impl ClusterObserver for InMemoryJudgeObserver {
                 if let Some(g) = event.antithesis_guidance() {
                     let at_ns = self.node_slice_ns.get(node).copied().unwrap_or(0);
                     let node_u16 = node as u16;
+                    let id_sym = self.symbols.intern_owned(g.id);
                     self.guidance
-                        .entry((node_u16, g.id.clone()))
+                        .entry((node_u16, id_sym))
                         .and_modify(|cur| {
                             cur.hits = cur.hits.saturating_add(1);
                             if g.score > cur.best_score
@@ -6689,7 +6699,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
                         })
                         .or_insert(GuidanceBranchObs {
                             node: node_u16,
-                            id: g.id,
+                            id: id_sym,
                             kind: g.kind,
                             maximize: g.maximize,
                             best_score: g.score,
@@ -9791,27 +9801,34 @@ mod keyframe_file_tests {
             obs.node_record(0, 10 + i as u64, &judge_mark(10, payload));
         }
 
-        let lag = &obs.guidance[&(0, "lag".into())];
+        let lag_sym = obs.symbols.get("lag").unwrap();
+        let headroom_sym = obs.symbols.get("headroom").unwrap();
+        let all_ok_sym = obs.symbols.get("all_ok").unwrap();
+        let inv_a_sym = obs.symbols.get("inv_a").unwrap();
+        let opt_a_sym = obs.symbols.get("opt_a").unwrap();
+        let some_a_sym = obs.symbols.get("some_a").unwrap();
+
+        let lag = &obs.guidance[&(0, lag_sym)];
         assert_eq!(lag.best_value, -1.0);
         assert_eq!(lag.at_ns, 200);
         assert_eq!(lag.hits, 3);
 
-        let headroom = &obs.guidance[&(1, "headroom".into())];
+        let headroom = &obs.guidance[&(1, headroom_sym)];
         assert_eq!(headroom.best_value, 1.0);
         assert!(!headroom.maximize);
         assert_eq!(headroom.hits, 2);
 
-        let all_ok = &obs.guidance[&(0, "all_ok".into())];
+        let all_ok = &obs.guidance[&(0, all_ok_sym)];
         assert_eq!(all_ok.kind, falsim_trace::sdk::GuidanceKind::Boolean);
         assert_eq!(all_ok.best_value, 2.0);
         assert_eq!(all_ok.best_score, 2);
 
-        let inv_a = &obs.properties["inv_a"];
+        let inv_a = &obs.properties[&inv_a_sym];
         assert_eq!(inv_a.kind, falsim_trace::sdk::PropertyKind::Always);
         assert!(inv_a.registered && inv_a.must_hit);
         assert_eq!((inv_a.hits, inv_a.true_hits, inv_a.false_hits), (1, 1, 0));
 
-        let opt_a = &obs.properties["opt_a"];
+        let opt_a = &obs.properties[&opt_a_sym];
         assert_eq!(
             opt_a.kind,
             falsim_trace::sdk::PropertyKind::AlwaysOrUnreachable
@@ -9819,24 +9836,25 @@ mod keyframe_file_tests {
         assert!(opt_a.registered && !opt_a.must_hit);
         assert_eq!(opt_a.hits, 0);
 
-        let some_a = &obs.properties["some_a"];
+        let some_a = &obs.properties[&some_a_sym];
         assert_eq!(some_a.kind, falsim_trace::sdk::PropertyKind::Sometimes);
         assert!(some_a.registered && some_a.must_hit);
         assert_eq!((some_a.hits, some_a.true_hits, some_a.false_hits), (1, 0, 1));
 
         // Carrying observer state across warm-root restore preserves guidance & properties.
         let restored = InMemoryJudgeObserver::from_warm_root(
+            obs.symbols.clone(),
             obs.statuses.clone(),
             obs.failed_assertions.clone(),
             obs.lifecycle_resets.clone(),
             obs.node_slice_ns().to_vec(),
-            obs.guidance.values().cloned().collect(),
+            obs.guidance.values().copied().collect(),
             obs.properties.clone(),
             obs.signals().to_vec(),
         );
         assert_eq!(restored.guidance.len(), 3);
         assert_eq!(restored.properties.len(), 3);
-        assert_eq!(restored.guidance[&(0, "lag".into())].best_value, -1.0);
+        assert_eq!(restored.guidance[&(0, lag_sym)].best_value, -1.0);
     }
 
     #[test]

@@ -51,6 +51,7 @@ pub mod slices;
 pub mod stop;
 pub mod summary;
 pub mod switches;
+pub mod symbol;
 pub mod time_report;
 pub mod verdict;
 pub mod writes;
@@ -67,6 +68,7 @@ pub use event::{
     TRACE_RECORD_MAX, signal_name, stamp_into, stamped,
 };
 pub use lines::Line;
+pub use symbol::{SymbolError, SymbolId, SymbolTable};
 /// Init's marks, which every trace holds, for readers that do not depend
 /// on the init themselves.
 pub use falsim_init::Mark;

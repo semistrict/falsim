@@ -10,8 +10,9 @@
 //! the exact same packet deliveries and fault timings every time.
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
+use falsim_trace::{SymbolId, SymbolTable};
 use serde::{Deserialize, Serialize};
 
 /// Minimum link latency (10 µs) enforced for strict discrete-event lookahead
@@ -965,10 +966,78 @@ pub fn transport(frame: &[u8]) -> Option<Transport<'_>> {
     }
 }
 
+/// Pre-indexed probe and signal fault triggers built up-front from
+/// [`NetSwitchConfig`] so runtime dispatch uses O(1) [`SymbolId`] indexing
+/// instead of re-hashing or scanning `BTreeMap<String, _>` on every event.
+#[derive(Clone, Debug, Default)]
+struct FaultTriggers {
+    symbols: SymbolTable,
+    probe_by_hash: HashMap<u64, SymbolId>,
+    probe_actions: Vec<Option<Vec<(u64, FaultKind)>>>,
+    signal_actions: Vec<Option<Vec<(u64, FaultKind)>>>,
+    signal_count: usize,
+}
+
+impl FaultTriggers {
+    fn from_config(config: &NetSwitchConfig) -> Self {
+        let mut triggers = Self::default();
+        if config.probe_faults.is_empty() && config.signal_faults.is_empty() {
+            return triggers;
+        }
+        triggers.symbols = SymbolTable::with_capacity(
+            config.probe_faults.len() + config.signal_faults.len(),
+        );
+        for (name, actions) in &config.probe_faults {
+            let sym = triggers.symbols.intern(name);
+            if triggers.probe_actions.len() <= sym.index() {
+                triggers.probe_actions.resize(sym.index() + 1, None);
+            }
+            triggers.probe_actions[sym.index()] = Some(actions.clone());
+            // Keep first lexicographical entry on hash collision, matching
+            // `BTreeMap::iter().find(...)` order.
+            let h = crate::coverage::name_hash(name.as_bytes());
+            triggers.probe_by_hash.entry(h).or_insert(sym);
+        }
+        for (name, actions) in &config.signal_faults {
+            let sym = triggers.symbols.intern(name);
+            if triggers.signal_actions.len() <= sym.index() {
+                triggers.signal_actions.resize(sym.index() + 1, None);
+            }
+            triggers.signal_actions[sym.index()] = Some(actions.clone());
+            triggers.signal_count += 1;
+        }
+        triggers
+    }
+
+    fn clear(&mut self) {
+        self.symbols = SymbolTable::new();
+        self.probe_by_hash.clear();
+        self.probe_actions.clear();
+        self.signal_actions.clear();
+        self.signal_count = 0;
+    }
+
+    #[inline]
+    fn actions_for_probe_hash(&self, hash: u64) -> Option<&[(u64, FaultKind)]> {
+        let &sym = self.probe_by_hash.get(&hash)?;
+        self.probe_actions.get(sym.index())?.as_deref()
+    }
+
+    #[inline]
+    fn actions_for_signal(&self, name: &str) -> Option<&[(u64, FaultKind)]> {
+        if self.signal_count == 0 {
+            return None;
+        }
+        let sym = self.symbols.get(name)?;
+        self.signal_actions.get(sym.index())?.as_deref()
+    }
+}
+
 /// Deterministic L2 Ethernet switch and fault injector.
 #[derive(Clone, Debug)]
 pub struct NetSwitch {
     config: NetSwitchConfig,
+    triggers: FaultTriggers,
     macs: Vec<[u8; 6]>,
     /// Per-destination min-heaps of in-flight frames (`in_flight[dst]`).
     in_flight: Vec<BinaryHeap<Reverse<InFlightFrame>>>,
@@ -1109,8 +1178,10 @@ impl NetSwitch {
             config.buggify_enabled,
         );
         control.recovery_at_ns = config.recovery_at_ns;
+        let triggers = FaultTriggers::from_config(&config);
         NetSwitch {
             config,
+            triggers,
             macs,
             in_flight: (0..node_count).map(|_| BinaryHeap::new()).collect(),
             blocked: BTreeSet::new(),
@@ -1200,8 +1271,10 @@ impl NetSwitch {
             state.control,
         );
         control.recovery_at_ns = config.recovery_at_ns;
+        let triggers = FaultTriggers::from_config(&config);
         NetSwitch {
             config,
+            triggers,
             macs,
             in_flight,
             blocked: state.blocked,
@@ -1537,6 +1610,7 @@ impl NetSwitch {
         self.dynamic_faults.clear();
         self.config.signal_faults.clear();
         self.config.probe_faults.clear();
+        self.triggers.clear();
         self.nemesis_enabled = false;
         self.next_nemesis_ns = u64::MAX;
     }
@@ -1679,7 +1753,7 @@ impl NetSwitch {
         slice_ns: u64,
         events: &[crate::coverage::Event],
     ) {
-        if self.config.probe_faults.is_empty() || events.is_empty() {
+        if self.triggers.probe_by_hash.is_empty() || events.is_empty() {
             return;
         }
         let end = self
@@ -1691,12 +1765,7 @@ impl NetSwitch {
             return;
         }
         for ev in events {
-            let Some(actions) = self
-                .config
-                .probe_faults
-                .iter()
-                .find(|(name, _)| crate::coverage::name_hash(name.as_bytes()) == ev.hash)
-                .map(|(_, actions)| actions.clone())
+            let Some(actions) = self.triggers.actions_for_probe_hash(ev.hash).map(<[_]>::to_vec)
             else {
                 continue;
             };
@@ -1716,6 +1785,9 @@ impl NetSwitch {
     }
 
     fn schedule_signals(&mut self, signals: &[crate::control::ControlSignal]) {
+        if self.triggers.signal_count == 0 {
+            return;
+        }
         let end = self
             .config
             .recovery_at_ns
@@ -1725,7 +1797,8 @@ impl NetSwitch {
             if sig.barrier || sig.ns >= end {
                 continue;
             }
-            let Some(actions) = self.config.signal_faults.get(&sig.name).cloned() else {
+            let Some(actions) = self.triggers.actions_for_signal(&sig.name).map(<[_]>::to_vec)
+            else {
                 continue;
             };
             for (delay, mut kind) in actions {

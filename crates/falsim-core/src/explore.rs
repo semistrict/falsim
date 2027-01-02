@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use falsim_trace::cluster::{ClusterSpecFile, ClusterVerdict};
 use falsim_trace::verdict::Verdict;
+use falsim_trace::{SymbolId, SymbolTable};
 use falsim_vmm::cluster::{
     BranchConfig, Cluster, ClusterCheckpointId, ClusterConfig, ClusterNodeConfig, ClusterOutcome,
     ClusterStop, NodeRole, StopWhen,
@@ -751,8 +752,12 @@ struct RunCoverage {
     /// Black-box [`NetSwitch`] exchange/topology signatures: `(sig_hash, first_ns, focus_node)`.
     #[serde(default)]
     switch_sigs: Vec<(u64, u64, u16)>,
-    /// Site names by hash.
-    names: Vec<(u64, String)>,
+    /// Newly interned symbols appended by the worker since its previous IPC
+    /// response (empty on steady-state branches).
+    #[serde(default)]
+    new_symbols: Vec<String>,
+    /// Newly observed site names by hash, referencing the worker's symbol table.
+    names: Vec<(u64, SymbolId)>,
     buggify_sites: Vec<DrawnSite>,
     /// Guest architecture tags per node (`(node, arch)`) for formatting syscall names.
     #[serde(default)]
@@ -765,7 +770,7 @@ struct RunCoverage {
     guidance: Vec<GuidanceBranchObs>,
     /// Per-property catalog declarations and live evaluations observed in this branch.
     #[serde(default)]
-    properties: Vec<(String, PropertyBranchObs)>,
+    properties: Vec<(SymbolId, PropertyBranchObs)>,
     /// Deterministic `libvoidstar.so` edge pauses injected during this branch.
     #[serde(default)]
     edge_pauses: u64,
@@ -828,19 +833,43 @@ impl RunCoverage {
         }
         Ok(())
     }
+    /// Validates every symbol ID in this coverage payload against `symbols`.
+    fn validate_symbols(&self, symbols: &SymbolTable) -> Result<()> {
+        for &(_, sym) in &self.names {
+            symbols
+                .resolve_checked(sym)
+                .context("validating probe name symbol")?;
+        }
+        for g in &self.guidance {
+            symbols
+                .resolve_checked(g.id)
+                .context("validating guidance symbol")?;
+        }
+        for &(sym, _) in &self.properties {
+            symbols
+                .resolve_checked(sym)
+                .context("validating property symbol")?;
+        }
+        Ok(())
+    }
 }
 
 /// Extracts per-branch peak `probe_max` values keyed by probe name (or `#hex`
 /// when nameless) from `coverage.max_values` BEFORE Antithesis guidance scores
 /// are appended to `max_values`.
+#[cfg(test)]
 fn extract_branch_max_probes(
     max_values: &[(u16, u64, u64, u64)],
-    names: &[(u64, String)],
+    names: &[(u64, SymbolId)],
+    symbols: &SymbolTable,
 ) -> BTreeMap<String, u64> {
     if max_values.is_empty() {
         return BTreeMap::new();
     }
-    let name_map: FxHashMap<u64, &str> = names.iter().map(|(h, n)| (*h, n.as_str())).collect();
+    let name_map: FxHashMap<u64, &str> = names
+        .iter()
+        .filter_map(|&(h, sym)| symbols.resolve(sym).map(|s| (h, s)))
+        .collect();
     let mut out: BTreeMap<String, u64> = BTreeMap::new();
     for &(_node, hash, value, _at_ns) in max_values {
         let label = name_map
@@ -1160,9 +1189,9 @@ struct RunTrace {
     reached_fork_boundary: bool,
     /// Actual cluster virtual timestamp at which tracing began.
     actual_fork_ns: u64,
-    /// Probe crossings at `time_ns >= actual_fork_ns`: `(time_ns, node, label, bucket)`,
+    /// Probe crossings at `time_ns >= actual_fork_ns`: `(time_ns, node, label_sym, bucket)`,
     /// stably ordered by `(time_ns, node)` to preserve per-node emission order (#1575).
-    probes: Vec<(u64, u16, String, u8)>,
+    probes: Vec<(u64, u16, SymbolId, u8)>,
     /// Sanitizer edges executed AFTER `actual_fork_ns` against zeroed post-fork
     /// counters: `(node, module, index)` (#1557, #1573).
     edges: Vec<(u16, u64, u32)>,
@@ -1180,6 +1209,45 @@ struct RunTrace {
     /// Whether post-fork network or console event capture hit its cap (#1565).
     net_truncated: bool,
     log_truncated: bool,
+}
+
+impl RunTrace {
+    fn validate_symbols(&self, symbols: &SymbolTable) -> Result<()> {
+        for &(_, _, sym, _) in &self.probes {
+            symbols
+                .resolve_checked(sym)
+                .context("validating trace probe symbol")?;
+        }
+        Ok(())
+    }
+}
+
+/// Builds the up-front canonical [`SymbolTable`] shared between coordinator
+/// and workers before warm boot, pre-seeding node names and configured fault
+/// and warmup triggers so every worker starts with identical IDs.
+fn initial_worker_symbols(
+    config: &ClusterConfig,
+    warm_until_signal: Option<&str>,
+) -> SymbolTable {
+    let mut symbols = SymbolTable::with_capacity(
+        config.nodes.len()
+            + config.network.probe_faults.len()
+            + config.network.signal_faults.len()
+            + usize::from(warm_until_signal.is_some()),
+    );
+    for node in &config.nodes {
+        let _ = symbols.intern(&node.name);
+    }
+    for name in config.network.probe_faults.keys() {
+        let _ = symbols.intern(name);
+    }
+    for name in config.network.signal_faults.keys() {
+        let _ = symbols.intern(name);
+    }
+    if let Some(sig) = warm_until_signal {
+        let _ = symbols.intern(sig);
+    }
+    symbols
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1215,6 +1283,8 @@ fn apply_executed_lineage(
 #[derive(Serialize, Deserialize)]
 enum ExploreReq {
     Init {
+        /// Up-front canonical symbol table (node names, fault triggers, warm signal).
+        symbols: SymbolTable,
         nodes: Vec<ClusterNodeConfig>,
         network_json: String,
         stop_when: StopWhen,
@@ -1279,8 +1349,10 @@ enum ExploreResp {
         root_ns: u64,
         root_step: u64,
         boot_ms: u64,
+        /// Symbols newly interned during warm-up boot beyond `ExploreReq::Init::symbols`.
+        new_symbols: Vec<String>,
         root_guidance: Vec<GuidanceBranchObs>,
-        root_properties: Vec<(String, PropertyBranchObs)>,
+        root_properties: Vec<(SymbolId, PropertyBranchObs)>,
         root_edge_pauses: u64,
         root_sched_fuzz_events: u64,
     },
@@ -1897,6 +1969,10 @@ impl Sampler {
     /// Also returns `point_first_ns` for any point whose earliest hit time
     /// preceded its final-bucket timestamp so organic rarity tracks first-hit
     /// inheritance without duplicating single-bucket edges.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "sampler finalization combines cluster state, triggers, probe trace, and worker symbol table"
+    )]
     fn finish(
         mut self,
         cluster: &Cluster,
@@ -1905,6 +1981,8 @@ impl Sampler {
         trigger_window: (u64, u64),
         watched_syscall_hits: &[(u16, u64, u8, u64)],
         probe_trace: Option<&order::Trace>,
+        symbols: &mut SymbolTable,
+        sent_hash_names: &HashSet<u64>,
     ) -> Result<RunCoverage> {
         let now = cluster.cluster_ns();
         // Final zero-alloc scan captures any edges, probes, syscalls, carries,
@@ -2188,7 +2266,7 @@ impl Sampler {
         features.sort_unstable();
         module_edges.sort_unstable_by_key(|m| (m.node, m.module));
         point_first_ns.sort_unstable();
-        let mut names = BTreeMap::new();
+        let mut names: BTreeMap<u64, SymbolId> = BTreeMap::new();
         let mut max_values = Vec::new();
         let mut syscall_arches = Vec::new();
         let mut syscalls_dropped = 0u64;
@@ -2221,9 +2299,12 @@ impl Sampler {
             syscalls_dropped = syscalls_dropped.saturating_add(cov.syscalls.total_dropped());
             for site in cov.sites.values() {
                 if site.kind & (KIND_PROBE | KIND_MAX) != 0
-                    && let Some(name) = &site.name
+                    && !sent_hash_names.contains(&site.hash)
+                    && let Some(name) = cov.site_name(site)
                 {
-                    names.entry(site.hash).or_insert_with(|| name.clone());
+                    names
+                        .entry(site.hash)
+                        .or_insert_with(|| symbols.intern(name));
                 }
                 if site.kind & KIND_MAX != 0 && site.state != 0 {
                     max_values.push((node as u16, site.hash, site.hits, site.calls.min(now)));
@@ -2236,7 +2317,7 @@ impl Sampler {
                         || cov
                             .sites
                             .get(&ev.hash)
-                            .and_then(|s| s.name.as_deref())
+                            .and_then(|s| cov.site_name(s))
                             .is_some_and(|name| {
                                 glob_trigger_patterns.iter().any(|p| glob_match(p, name))
                             });
@@ -2286,6 +2367,7 @@ impl Sampler {
             cross_node_pairs,
             probe_pairs: Vec::new(),
             switch_sigs,
+            new_symbols: Vec::new(),
             names: names.into_iter().collect(),
             buggify_sites,
             syscall_arches,
@@ -3064,6 +3146,12 @@ fn run_sampled(
 
 /// A worker's cluster, warm at its root checkpoint.
 struct WarmCluster {
+    /// Worker-local monotonic symbol table seeded from `ExploreReq::Init::symbols`.
+    symbols: SymbolTable,
+    /// Number of symbols from [`Self::symbols`] already synchronized to the coordinator.
+    sent_symbols: usize,
+    /// Coverage site hashes whose `(hash, SymbolId)` mapping has already been sent.
+    sent_hash_names: HashSet<u64>,
     parked: Vec<alternatives::Parked>,
     unfinished: alternatives::Observed,
     cluster: Cluster,
@@ -3283,6 +3371,7 @@ fn build_run_trace(
     actual_fork_ns: u64,
     baseline_probe_counts: &[usize],
     observer: &mut InMemoryJudgeObserver,
+    symbols: &mut SymbolTable,
 ) -> Result<RunTrace> {
     let captured = observer.take_trace().unwrap_or_default();
     let raw_nemesis = cluster.take_recorded_nemesis_faults();
@@ -3308,7 +3397,7 @@ fn build_run_trace(
         .filter_map(|(ns, kind)| BranchFault::from_fault_kind(&kind).map(|bf| (ns, bf)))
         .collect();
     let coverage = cluster.coverage()?;
-    let mut probes: Vec<(u64, u16, String, u8)> = Vec::new();
+    let mut probes: Vec<(u64, u16, SymbolId, u8)> = Vec::new();
     let mut edges: Vec<(u16, u64, u32)> = Vec::new();
     let mut probes_truncated = false;
     let mut edges_truncated = false;
@@ -3330,12 +3419,11 @@ fn build_run_trace(
             if ev.time_ns < actual_fork_ns {
                 continue;
             }
-            let label = cov
-                .sites
-                .get(&ev.hash)
-                .map(|s| s.label())
-                .unwrap_or_else(|| format!("#{:016x}", ev.hash));
-            probes.push((ev.time_ns, node16, label, ev.bucket));
+            let sym = match cov.sites.get(&ev.hash).and_then(|s| cov.site_name(s)) {
+                Some(name) => symbols.intern(name),
+                None => symbols.intern_owned(format!("#{:016x}", ev.hash)),
+            };
+            probes.push((ev.time_ns, node16, sym, ev.bucket));
         }
         // Active edge counters (and carried pre-fork edges) were zeroed at
         // `actual_fork_ns` (#1573), so every non-zero counter is a post-fork
@@ -3365,6 +3453,32 @@ fn build_run_trace(
         net_truncated: captured.net_truncated,
         log_truncated: captured.log_truncated,
     })
+}
+
+fn remap_observer_symbols(
+    symbols: &mut SymbolTable,
+    observer: &InMemoryJudgeObserver,
+) -> (Vec<GuidanceBranchObs>, Vec<(SymbolId, PropertyBranchObs)>) {
+    let remap: Vec<SymbolId> = observer
+        .symbols
+        .as_slice()
+        .iter()
+        .map(|s| symbols.intern(s))
+        .collect();
+    let guidance = observer
+        .guidance
+        .values()
+        .map(|g| GuidanceBranchObs {
+            id: remap[g.id.index()],
+            ..*g
+        })
+        .collect();
+    let properties = observer
+        .properties
+        .iter()
+        .map(|(&sym, prop)| (remap[sym.index()], prop.clone()))
+        .collect();
+    (guidance, properties)
 }
 
 impl WarmCluster {
@@ -3791,9 +3905,10 @@ impl WarmCluster {
         );
         let ltl_results = observer.finalize_ltl_with_cutoff(outcome.cluster_ns, budget_cutoff);
         for res in &ltl_results {
+            let prop_sym = observer.symbols.intern(&res.id);
             let entry = observer
                 .properties
-                .entry(res.id.clone())
+                .entry(prop_sym)
                 .or_insert(PropertyBranchObs {
                     kind: falsim_trace::sdk::PropertyKind::Ltl,
                     must_hit: res.has_implication && res.require_antecedent,
@@ -3827,6 +3942,7 @@ impl WarmCluster {
                 actual_fork_ns,
                 &baseline_probe_counts,
                 &mut observer,
+                &mut self.symbols,
             )?),
             None => None,
         };
@@ -3839,6 +3955,8 @@ impl WarmCluster {
             trial.observed.trigger_window(eff_trigger_window),
             &watched_syscall_hits,
             observer.probe_trace.as_ref(),
+            &mut self.symbols,
+            &self.sent_hash_names,
         )?;
         if let Some(trace) = observer.probe_trace.take() {
             coverage.probe_pairs = trace.pairs(&observer.lifecycle_resets);
@@ -3847,16 +3965,15 @@ impl WarmCluster {
         coverage.sched_fuzz_events = coverage
             .sched_fuzz_events
             .saturating_sub(self.root_sched_fuzz_baseline);
-        let branch_max_probes = extract_branch_max_probes(&coverage.max_values, &coverage.names);
-        for g in observer.guidance.values() {
+        let (obs_guidance, obs_properties) = remap_observer_symbols(&mut self.symbols, &observer);
+        for g in obs_guidance {
+            let g_hash = guidance_hash(&self.symbols[g.id]);
             coverage
                 .max_values
-                .push((g.node, guidance_hash(&g.id), g.best_score, g.at_ns));
-            coverage.guidance.push(g.clone());
+                .push((g.node, g_hash, g.best_score, g.at_ns));
+            coverage.guidance.push(g);
         }
-        coverage
-            .properties
-            .extend(observer.properties.iter().map(|(k, v)| (k.clone(), v.clone())));
+        coverage.properties.extend(obs_properties);
         for ob in ltl_obligations {
             coverage.features.push((
                 Feature {
@@ -3903,6 +4020,11 @@ impl WarmCluster {
             trial.observed.mismatch = true;
         }
         trial.observed.virtual_endpoint = self.stop_when == StopWhen::All;
+        coverage.new_symbols = self.symbols.delta_since(self.sent_symbols).to_vec();
+        self.sent_symbols = self.symbols.len();
+        for &(hash, _) in &coverage.names {
+            self.sent_hash_names.insert(hash);
+        }
         Ok(RunResult {
             alternatives: std::mem::take(trial.observed),
             outcome: BranchOutcome {
@@ -3925,7 +4047,7 @@ impl WarmCluster {
                 at_ms: 0,
                 budget_cutoff: bounded_by_budget && outcome.stop == ClusterStop::TimedOut,
                 error: None,
-                max_probes: branch_max_probes,
+                max_probes: BTreeMap::new(),
             },
             coverage,
             trace,
@@ -3940,7 +4062,7 @@ pub use verification::{FailureVerification, ShardVerification};
 mod warm_cache;
 pub(crate) use warm_cache::{has_warm_roots, scan_warm_roots};
 
-const WARM_ROOT_CACHE_VERSION: u32 = 2;
+const WARM_ROOT_CACHE_VERSION: u32 = 3;
 static WARM_ROOT_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -3957,9 +4079,11 @@ struct WarmRootMeta {
     lifecycle_resets: Vec<(u64, usize, LifecycleResetKind)>,
     node_slice_ns: Vec<u64>,
     #[serde(default)]
+    symbols: SymbolTable,
+    #[serde(default)]
     guidance: Vec<GuidanceBranchObs>,
     #[serde(default)]
-    properties: BTreeMap<String, PropertyBranchObs>,
+    properties: BTreeMap<SymbolId, PropertyBranchObs>,
     #[serde(default)]
     edge_pauses: u64,
     #[serde(default)]
@@ -4424,7 +4548,8 @@ fn save_warm_root(
         failed_assertions: root_observer.failed_assertions.clone(),
         lifecycle_resets: root_observer.lifecycle_resets.clone(),
         node_slice_ns: root_observer.node_slice_ns().to_vec(),
-        guidance: root_observer.guidance.values().cloned().collect(),
+        symbols: root_observer.symbols.clone(),
+        guidance: root_observer.guidance.values().copied().collect(),
         properties: root_observer.properties.clone(),
         edge_pauses: cluster.total_edge_pauses().unwrap_or(0),
         sched_fuzz_events: cluster.total_sched_fuzz_events().unwrap_or(0),
@@ -4551,6 +4676,7 @@ fn load_warm_root(
     expected_key: &str,
     edge_buckets: EdgeBuckets,
     edge_node_mask: Vec<bool>,
+    init_symbols: SymbolTable,
 ) -> std::result::Result<(WarmCluster, u64), WarmRootLoadError> {
     let boot_started = Instant::now();
     let stop_when = config.stop_when;
@@ -4640,13 +4766,35 @@ fn load_warm_root(
     // while publishing `meta.sched_fuzz_events` so the campaign total keeps
     // pre-crash warm-up perturbations identical to a cold boot.
     let root_sched_fuzz_baseline = cluster.total_sched_fuzz_events().unwrap_or(0);
+    let sent_symbols = init_symbols.len();
+    let mut symbols = init_symbols;
+    let meta_remap: Vec<SymbolId> = meta
+        .symbols
+        .as_slice()
+        .iter()
+        .map(|s| symbols.intern(s))
+        .collect();
+    let guidance: Vec<GuidanceBranchObs> = meta
+        .guidance
+        .into_iter()
+        .map(|g| GuidanceBranchObs {
+            id: meta_remap[g.id.index()],
+            ..g
+        })
+        .collect();
+    let properties: BTreeMap<SymbolId, PropertyBranchObs> = meta
+        .properties
+        .into_iter()
+        .map(|(sym, prop)| (meta_remap[sym.index()], prop))
+        .collect();
     let mut root_observer = InMemoryJudgeObserver::from_warm_root(
+        symbols.clone(),
         meta.statuses,
         meta.failed_assertions,
         meta.lifecycle_resets,
         meta.node_slice_ns,
-        meta.guidance,
-        meta.properties,
+        guidance,
+        properties,
         meta.signals,
     );
     root_observer.set_node_names(node_meta.iter().map(|(n, _)| n.clone()).collect());
@@ -4666,6 +4814,9 @@ fn load_warm_root(
     let node_names: Vec<String> = node_meta.iter().map(|(n, _)| n.clone()).collect();
     Ok((
         WarmCluster {
+            symbols,
+            sent_symbols,
+            sent_hash_names: HashSet::new(),
             cluster,
             root,
             root_ns,
@@ -4712,11 +4863,22 @@ impl WarmCluster {
         warm_root: Option<(&Path, &str)>,
         save_warm_root_target: Option<(&Path, &str)>,
         ltl: Vec<falsim_trace::ltl::LtlProperty>,
+        init_symbols: Option<SymbolTable>,
     ) -> Result<(WarmCluster, u64)> {
+        let symbols = init_symbols
+            .unwrap_or_else(|| initial_worker_symbols(&config, warm_until_signal));
         if let Some((dir, expected_key)) = warm_root {
-            return load_warm_root(config, dir, expected_key, edge_buckets, edge_node_mask)
-                .map_err(WarmRootLoadError::into_anyhow);
+            return load_warm_root(
+                config,
+                dir,
+                expected_key,
+                edge_buckets,
+                edge_node_mask,
+                symbols,
+            )
+            .map_err(WarmRootLoadError::into_anyhow);
         }
+        let sent_symbols = symbols.len();
         crate::cluster_session::branch_sources(&mut config)?;
         let stop_when = config.stop_when;
         let node_meta: Vec<(String, NodeRole)> = config
@@ -4730,7 +4892,7 @@ impl WarmCluster {
         // storms during kernel + service startup, enabling dirty logging only
         // once the warm root is reached.
         let mut cluster = Cluster::boot(config, DirtyLog::Off)?;
-        let mut root_observer = InMemoryJudgeObserver::new(node_meta.len());
+        let mut root_observer = InMemoryJudgeObserver::new_with_symbols(node_meta.len(), symbols);
         root_observer.set_ltl(node_names.clone(), ltl);
         if let Some(sig) = warm_until_signal {
             root_observer.set_stop_on_signal(Some(sig.to_string()));
@@ -4800,8 +4962,12 @@ impl WarmCluster {
             );
             falsim_vmm::profile_stats::STATS.reset();
         }
+        let symbols = root_observer.symbols.clone();
         Ok((
             WarmCluster {
+                symbols,
+                sent_symbols,
+                sent_hash_names: HashSet::new(),
                 cluster,
                 root,
                 root_ns,
@@ -4877,6 +5043,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
     let mut stdout = BufWriter::new(std::io::stdout().lock());
 
     let Some(ExploreReq::Init {
+        symbols,
         nodes,
         network_json,
         stop_when,
@@ -4916,6 +5083,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 expected_key.as_str(),
                 edge_buckets,
                 edge_node_mask,
+                symbols,
             )
         } else {
             let save_ref = save_warm_root
@@ -4930,6 +5098,7 @@ pub fn run_explore_worker_stdio() -> Result<()> {
                 None,
                 save_ref,
                 Vec::new(),
+                Some(symbols),
             )
             .map_err(WarmRootLoadError::Runtime)
         }
@@ -4945,6 +5114,11 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             return Ok(());
         }
     };
+    let root_observer_snapshot = warm.root_observer.clone();
+    let (root_guidance, root_properties) =
+        remap_observer_symbols(&mut warm.symbols, &root_observer_snapshot);
+    let ready_new_symbols = warm.symbols.delta_since(warm.sent_symbols).to_vec();
+    warm.sent_symbols = warm.symbols.len();
     write_frame(
         &mut stdout,
         &ExploreResp::Ready {
@@ -4960,13 +5134,9 @@ pub fn run_explore_worker_stdio() -> Result<()> {
             root_ns: warm.root_ns,
             root_step: warm.cluster.cluster_step(),
             boot_ms,
-            root_guidance: warm.root_observer.guidance.values().cloned().collect(),
-            root_properties: warm
-                .root_observer
-                .properties
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect(),
+            new_symbols: ready_new_symbols,
+            root_guidance,
+            root_properties,
             root_edge_pauses: warm.root_edge_pauses,
             root_sched_fuzz_events: warm.root_sched_fuzz_events,
         },
@@ -5058,6 +5228,9 @@ pub fn run_explore_worker_stdio() -> Result<()> {
 }
 
 struct WorkerHandle {
+    /// Mirror of the worker's monotonic [`SymbolTable`], kept in lockstep via
+    /// incremental deltas on `Ready` and `Run` responses.
+    symbols: SymbolTable,
     operation_seeds: Option<String>,
     child: Child,
     stdin: Option<BufWriter<ChildStdin>>,
@@ -5066,7 +5239,7 @@ struct WorkerHandle {
     boot_ms: u64,
     root_ns: u64,
     root_guidance: Vec<GuidanceBranchObs>,
-    root_properties: Vec<(String, PropertyBranchObs)>,
+    root_properties: Vec<(SymbolId, PropertyBranchObs)>,
     root_edge_pauses: u64,
     root_sched_fuzz_events: u64,
 }
@@ -5132,11 +5305,13 @@ impl WorkerHandle {
             .take()
             .context("capturing explore worker stdout")
             .map_err(WorkerInitError::Fatal)?;
+        let init_symbols = initial_worker_symbols(base_config, warm_until_signal.as_deref());
         // Wrap `child` in `WorkerHandle` immediately so any init failure
         // (serialization error, broken pipe, ExploreResp::Error, or EOF)
         // tears down and reaps the child in `Drop` instead of leaving zombies
         // (#1426).
         let mut handle = Self {
+            symbols: init_symbols.clone(),
             child,
             stdin: Some(BufWriter::new(stdin)),
             stdout: BufReader::new(stdout),
@@ -5155,6 +5330,7 @@ impl WorkerHandle {
         write_frame(
             handle.stdin.as_mut().expect("worker stdin open"),
             &ExploreReq::Init {
+                symbols: init_symbols,
                 nodes: base_config.nodes.clone(),
                 network_json,
                 stop_when: base_config.stop_when,
@@ -5175,12 +5351,30 @@ impl WorkerHandle {
                 operation_seeds,
                 boot_ms,
                 root_ns,
+                new_symbols,
                 root_guidance,
                 root_properties,
                 root_edge_pauses,
                 root_sched_fuzz_events,
                 ..
             }) => {
+                for s in new_symbols {
+                    let _ = handle.symbols.intern_owned(s);
+                }
+                for g in &root_guidance {
+                    handle
+                        .symbols
+                        .resolve_checked(g.id)
+                        .context("validating warm-root guidance symbol")
+                        .map_err(WorkerInitError::Fatal)?;
+                }
+                for &(sym, _) in &root_properties {
+                    handle
+                        .symbols
+                        .resolve_checked(sym)
+                        .context("validating warm-root property symbol")
+                        .map_err(WorkerInitError::Fatal)?;
+                }
                 handle.ready = true;
                 handle.operation_seeds = operation_seeds;
                 handle.boot_ms = boot_ms;
@@ -5295,6 +5489,17 @@ impl WorkerHandle {
                     run.coverage
                         .validate()
                         .context("validating explore worker coverage response")?;
+                    for s in &run.coverage.new_symbols {
+                        let _ = self.symbols.intern(s);
+                    }
+                    run.coverage
+                        .validate_symbols(&self.symbols)
+                        .context("validating explore worker coverage symbols")?;
+                    if let Some(trace) = &run.trace {
+                        trace
+                            .validate_symbols(&self.symbols)
+                            .context("validating explore worker trace symbols")?;
+                    }
                 }
                 Ok(*res)
             }
@@ -7012,10 +7217,15 @@ struct Search<'a> {
     /// Per-worker LRU of `(parent, at_ns)` checkpoints hot in each worker's
     /// RAM (`KEPT_FORKS` capacity), used to discount replay cost on cache hits.
     worker_cache: Vec<Vec<(usize, u64)>>,
-    names: BTreeMap<u64, String>,
+    /// Canonical coordinator symbol table for probe, guidance, property, and
+    /// failure signature names.
+    symbols: SymbolTable,
+    /// Per-worker local [`SymbolId`] -> coordinator canonical [`SymbolId`] maps.
+    worker_remaps: BTreeMap<usize, Vec<SymbolId>>,
+    names: BTreeMap<u64, SymbolId>,
     guidance_hashes: BTreeMap<u64, falsim_trace::sdk::GuidanceKind>,
-    guidance: BTreeMap<String, (u64, GuidanceSummary)>,
-    properties: BTreeMap<String, PropertySummary>,
+    guidance: BTreeMap<SymbolId, (u64, GuidanceSummary)>,
+    properties: BTreeMap<SymbolId, PropertySummary>,
     edge_pauses: u64,
     sched_fuzz_events: u64,
     saw_state_slots: bool,
@@ -7033,7 +7243,7 @@ struct Search<'a> {
     sancov: RegionStats,
     failed: bool,
     stop_dispatch: bool,
-    failure_sig_counts: HashMap<String, usize>,
+    failure_sig_counts: HashMap<SymbolId, usize>,
     aborted_reason: Option<String>,
     #[cfg(test)]
     last_pick_agg_visits: usize,
@@ -7122,6 +7332,8 @@ impl<'a> Search<'a> {
             op_attempts: HashMap::new(),
             op_wins: HashMap::new(),
             worker_cache: (0..first_wave.max(1)).map(|_| Vec::new()).collect(),
+            symbols: SymbolTable::from_known(&cfg.trigger_probes),
+            worker_remaps: BTreeMap::new(),
             names: BTreeMap::new(),
             guidance_hashes: BTreeMap::new(),
             guidance: BTreeMap::new(),
@@ -8749,11 +8961,44 @@ impl<'a> Search<'a> {
             .collect()
     }
 
-    fn merge_guidance(&mut self, obs: &[GuidanceBranchObs]) {
+    fn register_worker_symbols(&mut self, wid: usize, table: &SymbolTable) {
+        let mut remap = Vec::with_capacity(table.len());
+        self.symbols.absorb_delta(table.as_slice(), &mut remap);
+        self.worker_remaps.insert(wid, remap);
+    }
+
+    fn sync_worker_delta(&mut self, wid: usize, delta: &[String]) {
+        if delta.is_empty() {
+            return;
+        }
+        let remap = self.worker_remaps.entry(wid).or_default();
+        self.symbols.absorb_delta(delta, remap);
+    }
+
+    #[inline]
+    fn remap_worker_sym(&self, wid: usize, local: SymbolId) -> SymbolId {
+        self.worker_remaps
+            .get(&wid)
+            .and_then(|m| m.get(local.index()).copied())
+            .unwrap_or(local)
+    }
+
+    fn probe_label(&self, hash: u64) -> String {
+        self.names
+            .get(&hash)
+            .and_then(|&sym| self.symbols.resolve(sym))
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("#{hash:016x}"))
+    }
+
+    fn merge_guidance(&mut self, wid: usize, obs: &[GuidanceBranchObs]) {
         for g in obs {
-            self.guidance_hashes.insert(guidance_hash(&g.id), g.kind);
+            let sym = self.remap_worker_sym(wid, g.id);
+            if let Some(name) = self.symbols.resolve(sym) {
+                self.guidance_hashes.insert(guidance_hash(name), g.kind);
+            }
             self.guidance
-                .entry(g.id.clone())
+                .entry(sym)
                 .and_modify(|(best_score, summary)| {
                     summary.hits = summary.hits.saturating_add(g.hits);
                     if g.best_score > *best_score {
@@ -8778,20 +9023,26 @@ impl<'a> Search<'a> {
     /// Keeps the temporal properties that a branch discarded at the campaign
     /// cutoff had left open. Unless another branch decides them, the campaign
     /// has not checked them and must not pass.
-    fn note_undecided(&mut self, props: &[(String, PropertyBranchObs)]) {
+    fn note_undecided(&mut self, wid: usize, props: &[(SymbolId, PropertyBranchObs)]) {
         let undecided: Vec<_> = props
             .iter()
             .filter(|(_, p)| p.inconclusive_hits > 0)
             .cloned()
             .collect();
-        self.merge_properties(&undecided, true);
+        self.merge_properties(wid, &undecided, true);
     }
 
-    fn merge_properties(&mut self, props: &[(String, PropertyBranchObs)], count_branch: bool) {
-        for (id, prop) in props {
+    fn merge_properties(
+        &mut self,
+        wid: usize,
+        props: &[(SymbolId, PropertyBranchObs)],
+        count_branch: bool,
+    ) {
+        for (local_sym, prop) in props {
+            let sym = self.remap_worker_sym(wid, *local_sym);
             let entry = self
                 .properties
-                .entry(id.clone())
+                .entry(sym)
                 .or_insert_with(|| PropertySummary {
                     kind: prop.kind,
                     must_hit: prop.must_hit,
@@ -8842,13 +9093,14 @@ impl<'a> Search<'a> {
     /// again per branch.
     fn seed_warm_root(
         &mut self,
+        wid: usize,
         root_guidance: &[GuidanceBranchObs],
-        root_properties: &[(String, PropertyBranchObs)],
+        root_properties: &[(SymbolId, PropertyBranchObs)],
         root_edge_pauses: u64,
         root_sched_fuzz_events: u64,
     ) {
-        self.merge_guidance(root_guidance);
-        self.merge_properties(root_properties, false);
+        self.merge_guidance(wid, root_guidance);
+        self.merge_properties(wid, root_properties, false);
         self.edge_pauses = self.edge_pauses.saturating_add(root_edge_pauses);
         self.sched_fuzz_events = self
             .sched_fuzz_events
@@ -9040,8 +9292,9 @@ impl<'a> Search<'a> {
                 self.syscall_arches.entry(node).or_insert(arch);
             }
         }
-        self.merge_guidance(&coverage.guidance);
-        self.merge_properties(&coverage.properties, true);
+        self.sync_worker_delta(wid, &coverage.new_symbols);
+        self.merge_guidance(wid, &coverage.guidance);
+        self.merge_properties(wid, &coverage.properties, true);
         self.edge_pauses = self.edge_pauses.saturating_add(coverage.edge_pauses);
         self.sched_fuzz_events = self
             .sched_fuzz_events
@@ -9535,19 +9788,16 @@ impl<'a> Search<'a> {
                 && (self.secondary_frontier.len() < secondary_cap
                     || self.secondary_runs.get(k).copied().unwrap_or(1) < max_retained_runs)
         });
-        for (hash, name) in coverage.names {
-            self.names.entry(hash).or_insert(name);
+        for (hash, local_sym) in coverage.names {
+            let sym = self.remap_worker_sym(wid, local_sym);
+            self.names.entry(hash).or_insert(sym);
         }
         if outcome.max_probes.is_empty() && !coverage.max_values.is_empty() {
             for &(_node, hash, value, _at_ns) in &coverage.max_values {
                 if self.guidance_hashes.contains_key(&hash) {
                     continue;
                 }
-                let name = self
-                    .names
-                    .get(&hash)
-                    .cloned()
-                    .unwrap_or_else(|| format!("#{hash:016x}"));
+                let name = self.probe_label(hash);
                 outcome
                     .max_probes
                     .entry(name)
@@ -9737,12 +9987,7 @@ impl<'a> Search<'a> {
             for &(node, point) in &non_edge_novelty.points {
                 match point {
                     Point::Probe(hash) => {
-                        new_probes.insert(
-                            self.names
-                                .get(&hash)
-                                .cloned()
-                                .unwrap_or_else(|| format!("#{hash:016x}")),
-                        );
+                        new_probes.insert(self.probe_label(hash));
                     }
                     Point::Syscall { .. } => {
                         if let Some(entry) = point.syscall_entry() {
@@ -9807,7 +10052,7 @@ impl<'a> Search<'a> {
             self.orders.enqueue(id, &coverage.probe_pairs, continuation);
             let new_probe_orders = new_orders
                 .iter()
-                .map(|p| p.describe(|h| self.names.get(&h).cloned().unwrap_or_else(|| format!("#{h:016x}"))))
+                .map(|p| p.describe(|h| self.probe_label(h)))
                 .collect();
             outcome.corpus_entry = Some(id);
             if total_new_features > 0 || rare_earlier_non_edge || rare_earlier_edge {
@@ -9947,8 +10192,9 @@ impl<'a> Search<'a> {
             self.failed = true;
             if !outcome.budget_cutoff {
                 let sig = failure_signature(&outcome);
+                let sig_sym = self.symbols.intern(&sig);
                 let count = {
-                    let entry = self.failure_sig_counts.entry(sig.clone()).or_insert(0);
+                    let entry = self.failure_sig_counts.entry(sig_sym).or_insert(0);
                     *entry += 1;
                     *entry
                 };
@@ -10003,11 +10249,7 @@ impl<'a> Search<'a> {
             if self.guidance_hashes.contains_key(hash) {
                 continue;
             }
-            let name = self
-                .names
-                .get(hash)
-                .cloned()
-                .unwrap_or_else(|| format!("#{hash:016x}"));
+            let name = self.probe_label(*hash);
             let best = mf.best_value();
             max_probes
                 .entry(name)
@@ -10026,9 +10268,21 @@ impl<'a> Search<'a> {
         let guidance: BTreeMap<String, GuidanceSummary> = self
             .guidance
             .into_iter()
-            .map(|(k, (_, summary))| (k, summary))
+            .filter_map(|(sym, (_, summary))| {
+                self.symbols
+                    .resolve(sym)
+                    .map(|name| (name.to_owned(), summary))
+            })
             .collect();
-        let properties = self.properties;
+        let properties: BTreeMap<String, PropertySummary> = self
+            .properties
+            .into_iter()
+            .filter_map(|(sym, summary)| {
+                self.symbols
+                    .resolve(sym)
+                    .map(|name| (name.to_owned(), summary))
+            })
+            .collect();
         let mut cross_node_pairs = 0usize;
         let mut switch_features = 0usize;
         let mut cross_node_pair_hashes = Vec::new();
@@ -10149,6 +10403,7 @@ impl<'a> Search<'a> {
             probes: self
                 .names
                 .into_values()
+                .filter_map(|sym| self.symbols.resolve(sym).map(str::to_owned))
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect(),
@@ -10653,8 +10908,12 @@ impl ExplorePool {
             self.disk_nodes.clone(),
             self.operations.as_ref(),
         );
+        for (wid, worker) in self.workers.iter().enumerate() {
+            search_state.register_worker_symbols(wid, &worker.symbols);
+        }
         if let Some(w0) = self.workers.first() {
             search_state.seed_warm_root(
+                0,
                 &w0.root_guidance,
                 &w0.root_properties,
                 w0.root_edge_pauses,
@@ -10742,7 +11001,8 @@ impl ExplorePool {
                                     .cloned(),
                             );
                             if discard_budget_only_timeout(&mut r.outcome) {
-                                state.note_undecided(&r.coverage.properties);
+                                state.sync_worker_delta(wid, &r.coverage.new_symbols);
+                                state.note_undecided(wid, &r.coverage.properties);
                                 state.alternatives.observe(
                                     wid,
                                     &job.lineage,
@@ -11064,12 +11324,14 @@ impl ExplorePool {
             let (Some(pass_trace), Some(fail_trace)) = (pass_run.trace, fail_run.trace) else {
                 continue;
             };
+            let symbols = &self.workers[0].symbols;
             return Ok(Some(compute_divergence_diff(
                 fork_at_ns,
                 node_names,
                 passing_lineage,
                 &pass_trace,
                 &fail_trace,
+                symbols,
             )));
         }
         Ok(None)
@@ -11736,6 +11998,7 @@ pub fn replay_minimized_reproducer(
         None,
         None,
         Vec::new(),
+        None,
     )?;
     if let Some(q) = quiesce_at_ns
         && warm.root_ns >= q
@@ -11797,6 +12060,7 @@ pub fn replay_minimized_reproducer_with_record(
         None,
         None,
         Vec::new(),
+        None,
     )?;
     let actual_root_ns = warm.root_ns;
     if let Some(q) = quiesce_at_ns
@@ -13079,6 +13343,7 @@ fn compute_divergence_diff(
     passing_lineage: Vec<LineageStep>,
     passing: &RunTrace,
     failing: &RunTrace,
+    symbols: &SymbolTable,
 ) -> DivergenceDiff {
     let boundary_reached = passing.reached_fork_boundary && failing.reached_fork_boundary;
     let effective_fork_at_ns = if boundary_reached {
@@ -13128,8 +13393,8 @@ fn compute_divergence_diff(
     // 1. Earliest divergent probe crossing in virtual-time order, compared per
     //    node (preserving emission order on tied timestamps, #1575/#1577).
     let first_probe = {
-        let mut pass_by_node: BTreeMap<u16, Vec<&(u64, u16, String, u8)>> = BTreeMap::new();
-        let mut fail_by_node: BTreeMap<u16, Vec<&(u64, u16, String, u8)>> = BTreeMap::new();
+        let mut pass_by_node: BTreeMap<u16, Vec<&(u64, u16, SymbolId, u8)>> = BTreeMap::new();
+        let mut fail_by_node: BTreeMap<u16, Vec<&(u64, u16, SymbolId, u8)>> = BTreeMap::new();
         let mut nodes: BTreeSet<u16> = BTreeSet::new();
         for ev in &passing.probes {
             nodes.insert(ev.1);
@@ -13142,7 +13407,8 @@ fn compute_divergence_diff(
         for list in pass_by_node.values_mut().chain(fail_by_node.values_mut()) {
             list.sort_by_key(|ev| ev.0);
         }
-        let fmt = |(t, n, label, b): &(u64, u16, String, u8), precision: usize| {
+        let fmt = |(t, n, label_sym, b): &(u64, u16, SymbolId, u8), precision: usize| {
+            let label = symbols.resolve(*label_sym).unwrap_or("?");
             format!(
                 "{}:{label} (bucket {b}) @ {:.prec$}ms",
                 node_label(node_names, *n as usize),
@@ -13205,24 +13471,30 @@ fn compute_divergence_diff(
         best.map(|(_, _, d)| d)
     };
 
-    let pass_probe_set: BTreeSet<String> = passing
+    let pass_probe_set: BTreeSet<(u16, SymbolId)> = passing
         .probes
         .iter()
-        .map(|(_, n, label, _)| format!("{}:{label}", node_label(node_names, *n as usize)))
+        .map(|&(_, n, sym, _)| (n, sym))
         .collect();
-    let fail_probe_set: BTreeSet<String> = failing
+    let fail_probe_set: BTreeSet<(u16, SymbolId)> = failing
         .probes
         .iter()
-        .map(|(_, n, label, _)| format!("{}:{label}", node_label(node_names, *n as usize)))
+        .map(|&(_, n, sym, _)| (n, sym))
         .collect();
-    let failing_only_probes: Vec<String> = fail_probe_set
+    let format_probe_pair = |&(n, sym): &(u16, SymbolId)| {
+        let label = symbols.resolve(sym).unwrap_or("?");
+        format!("{}:{label}", node_label(node_names, n as usize))
+    };
+    let mut failing_only_probes: Vec<String> = fail_probe_set
         .difference(&pass_probe_set)
-        .cloned()
+        .map(format_probe_pair)
         .collect();
-    let passing_only_probes: Vec<String> = pass_probe_set
+    failing_only_probes.sort();
+    let mut passing_only_probes: Vec<String> = pass_probe_set
         .difference(&fail_probe_set)
-        .cloned()
+        .map(format_probe_pair)
         .collect();
+    passing_only_probes.sort();
 
     // 2. Post-fork sanitizer edge symmetric difference count (#1557, #1573).
     let pass_edges: BTreeSet<(u16, u64, u32)> = passing.edges.iter().copied().collect();
@@ -15553,12 +15825,17 @@ mod tests {
             inconclusive_hits: open,
         };
         use falsim_trace::sdk::PropertyKind::{Ltl, Sometimes};
-        search.note_undecided(&[
-            ("open".into(), property(Ltl, 1)),
-            ("seen".into(), property(Sometimes, 0)),
-        ]);
+        let open_sym = search.symbols.intern("open");
+        let seen_sym = search.symbols.intern("seen");
+        search.note_undecided(
+            0,
+            &[
+                (open_sym, property(Ltl, 1)),
+                (seen_sym, property(Sometimes, 0)),
+            ],
+        );
         assert_eq!(search.properties.len(), 1);
-        let open = &search.properties["open"];
+        let open = &search.properties[&open_sym];
         assert_eq!((open.inconclusive_hits, open.branches_inconclusive), (1, 1));
     }
 
@@ -15584,6 +15861,7 @@ mod tests {
                 root_step: 42,
                 boot_ms: 120,
                 operation_seeds: None,
+                new_symbols: Vec::new(),
                 root_guidance: Vec::new(),
                 root_properties: Vec::new(),
                 root_edge_pauses: 0,
@@ -15655,7 +15933,7 @@ mod tests {
         forced.trace = Some(RunTrace {
             reached_fork_boundary: true,
             actual_fork_ns: 10_000_000,
-            probes: vec![(10_000_000, 0, "p".into(), 1)],
+            probes: vec![(10_000_000, 0, SymbolId::from_u32(0), 1)],
             edges: vec![(0, 1, 2)],
             nemesis_faults: Vec::new(),
             net_events: vec![
@@ -15754,6 +16032,7 @@ mod tests {
             write_frame(
                 &mut buf,
                 &ExploreReq::Init {
+                    symbols: SymbolTable::new(),
                     nodes: Vec::new(),
                     network_json: "{}".into(),
                     stop_when: StopWhen::All,
@@ -17380,6 +17659,7 @@ mod tests {
         let stdin_eof = child_eof.stdin.take().unwrap();
         let stdout_eof = child_eof.stdout.take().unwrap();
         let mut handle_eof = WorkerHandle {
+            symbols: SymbolTable::new(),
             child: child_eof,
             stdin: Some(BufWriter::new(stdin_eof)),
             stdout: BufReader::new(stdout_eof),
@@ -17413,6 +17693,7 @@ mod tests {
         let stdin_hung = child_hung.stdin.take().unwrap();
         let stdout_hung = child_hung.stdout.take().unwrap();
         let handle_hung = WorkerHandle {
+            symbols: SymbolTable::new(),
             child: child_hung,
             stdin: Some(BufWriter::new(stdin_hung)),
             stdout: BufReader::new(stdout_hung),
@@ -17619,6 +17900,7 @@ mod tests {
             None,
             None,
             Vec::new(),
+            None,
         )
             .expect("warm boot");
         assert!(
@@ -18424,12 +18706,24 @@ mod tests {
     #[test]
     fn compute_divergence_diff_reports_earliest_probe_network_and_log() {
         let node_names = vec!["node0".into(), "node1".into()];
+        let mut symbols = SymbolTable::from_known([
+            "heartbeat",
+            "commit-ok",
+            "election-started",
+            "alpha",
+            "beta",
+        ]);
+        let sym_heartbeat = symbols.intern("heartbeat");
+        let sym_commit_ok = symbols.intern("commit-ok");
+        let sym_election = symbols.intern("election-started");
+        let sym_alpha = symbols.intern("alpha");
+        let sym_beta = symbols.intern("beta");
         let passing = RunTrace {
             reached_fork_boundary: true,
             actual_fork_ns: 100_000_000,
             probes: vec![
-                (110_000_000, 0, "heartbeat".into(), 1),
-                (140_000_000, 0, "commit-ok".into(), 1),
+                (110_000_000, 0, sym_heartbeat, 1),
+                (140_000_000, 0, sym_commit_ok, 1),
             ],
             edges: vec![(0, 1, 10), (0, 1, 11)],
             nemesis_faults: Vec::new(),
@@ -18472,8 +18766,8 @@ mod tests {
             reached_fork_boundary: true,
             actual_fork_ns: 100_000_000,
             probes: vec![
-                (110_000_000, 0, "heartbeat".into(), 1),
-                (131_000_000, 1, "election-started".into(), 1),
+                (110_000_000, 0, sym_heartbeat, 1),
+                (131_000_000, 1, sym_election, 1),
             ],
             edges: vec![(0, 1, 10), (1, 1, 42)],
             nemesis_faults: Vec::new(),
@@ -18519,6 +18813,7 @@ mod tests {
             Vec::new(),
             &passing,
             &failing,
+            &symbols,
         );
         assert!(diff.boundary_reached);
         assert!(!diff.trace_truncated);
@@ -18546,8 +18841,8 @@ mod tests {
         // node1 mismatch at 110ms must beat node0 mismatch at 150ms (#1577).
         let mut earlier_log_pass = passing.clone();
         earlier_log_pass.probes = vec![
-            (115_000_000, 0, "alpha".into(), 1),
-            (115_000_000, 0, "beta".into(), 1),
+            (115_000_000, 0, sym_alpha, 1),
+            (115_000_000, 0, sym_beta, 1),
         ];
         earlier_log_pass.console_lines = vec![
             TracedLogLine {
@@ -18573,8 +18868,8 @@ mod tests {
         };
         let mut earlier_log_fail = failing.clone();
         earlier_log_fail.probes = vec![
-            (115_000_000, 0, "beta".into(), 1),
-            (115_000_000, 0, "alpha".into(), 1),
+            (115_000_000, 0, sym_beta, 1),
+            (115_000_000, 0, sym_alpha, 1),
         ];
         earlier_log_fail.console_lines = vec![
             TracedLogLine {
@@ -18607,6 +18902,7 @@ mod tests {
             Vec::new(),
             &earlier_log_pass,
             &earlier_log_fail,
+            &symbols,
         );
         assert_eq!(diff2.fork_at_ns, 100_000_000, "actual paused fork time must be reported");
         assert_eq!(diff2.earliest_kind.as_deref(), Some("log"));
@@ -18658,6 +18954,7 @@ mod tests {
             Vec::new(),
             &passing,
             &unreached,
+            &symbols,
         );
         assert!(!diff3.boundary_reached);
         assert_eq!(diff3.divergent_edges, 0);
@@ -19493,6 +19790,7 @@ mod tests {
             failed_assertions: vec![Vec::new()],
             lifecycle_resets: Vec::new(),
             node_slice_ns: vec![0],
+            symbols: SymbolTable::new(),
             guidance: Vec::new(),
             properties: BTreeMap::new(),
             edge_pauses: 0,
@@ -19511,6 +19809,7 @@ mod tests {
                 &k_disk,
                 EdgeBuckets::Presence,
                 Vec::new(),
+                SymbolTable::new(),
             ) {
                 Ok(_) => panic!("expected Corrupt error containing {expected_substr:?}"),
                 Err(WarmRootLoadError::Corrupt(e)) => format!("{e:#}"),
@@ -19558,6 +19857,22 @@ mod tests {
         wrong_nodes.statuses = vec![None, None];
         reset_entry(&wrong_nodes, bad_kf_bytes);
         reject("warm-root metadata node count mismatch");
+
+        let mut bad_sym = good_meta.clone();
+        bad_sym.properties.insert(
+            SymbolId::from_u32(77),
+            PropertyBranchObs {
+                kind: falsim_trace::sdk::PropertyKind::Always,
+                must_hit: true,
+                registered: true,
+                hits: 0,
+                true_hits: 0,
+                false_hits: 0,
+                inconclusive_hits: 0,
+            },
+        );
+        reset_entry(&bad_sym, bad_kf_bytes);
+        reject("warm-root metadata contains out-of-range symbol id");
 
         reset_entry(&good_meta, b"other-kf-bytes");
         reject("warm-root keyframe digest mismatch");
@@ -20387,11 +20702,16 @@ mod tests {
         cfg.max_branches = 6;
         cfg.stop_on_failure = false;
         let mut s = Search::new(&cfg, 0, 1, 1);
+        let worker_syms = SymbolTable::from_known(["raft_term", "lag", "all_ready"]);
+        let sym_raft = worker_syms.get("raft_term").unwrap();
+        let sym_lag = worker_syms.get("lag").unwrap();
+        let sym_ready = worker_syms.get("all_ready").unwrap();
+        s.register_worker_symbols(0, &worker_syms);
 
         let make_run = |diff: f64, bool_true: u64, probe_val: u64, at_ns: u64| -> RunResult {
             let num_score = falsim_trace::sdk::f64_to_sortable_u64(diff).unwrap();
             let mut r = result(&[], 1000);
-            r.coverage.names = vec![(42, "raft_term".to_string())];
+            r.coverage.names = vec![(42, sym_raft)];
             r.coverage.max_values = vec![
                 (0, 42, probe_val, at_ns),
                 (0, guidance_hash("lag"), num_score, at_ns),
@@ -20400,7 +20720,7 @@ mod tests {
             r.coverage.guidance = vec![
                 GuidanceBranchObs {
                     node: 0,
-                    id: "lag".into(),
+                    id: sym_lag,
                     kind: falsim_trace::sdk::GuidanceKind::Numeric,
                     maximize: true,
                     best_score: num_score,
@@ -20410,7 +20730,7 @@ mod tests {
                 },
                 GuidanceBranchObs {
                     node: 0,
-                    id: "all_ready".into(),
+                    id: sym_ready,
                     kind: falsim_trace::sdk::GuidanceKind::Boolean,
                     maximize: true,
                     best_score: bool_true,
@@ -20469,10 +20789,22 @@ mod tests {
         cfg.max_branches = 2;
         cfg.stop_on_failure = false;
         let mut s = Search::new(&cfg, 0, 1, 1);
+        let worker_syms = SymbolTable::from_known([
+            "always_unhit",
+            "always_optional",
+            "sometimes_never",
+            "sometimes_hit",
+            "reachable_never",
+            "unreachable_ok",
+        ]);
+        s.register_worker_symbols(0, &worker_syms);
 
-        let make_run = |props: Vec<(String, PropertyBranchObs)>| -> RunResult {
+        let make_run = |props: Vec<(&str, PropertyBranchObs)>| -> RunResult {
             let mut r = result(&[], 1000);
-            r.coverage.properties = props;
+            r.coverage.properties = props
+                .into_iter()
+                .map(|(name, obs)| (worker_syms.get(name).unwrap(), obs))
+                .collect();
             r
         };
 
@@ -20482,7 +20814,7 @@ mod tests {
             j1,
             make_run(vec![
                 (
-                    "always_unhit".into(),
+                    "always_unhit",
                     PropertyBranchObs {
                         kind: PropertyKind::Always,
                         must_hit: true,
@@ -20494,7 +20826,7 @@ mod tests {
                     },
                 ),
                 (
-                    "always_optional".into(),
+                    "always_optional",
                     PropertyBranchObs {
                         kind: PropertyKind::AlwaysOrUnreachable,
                         must_hit: false,
@@ -20506,7 +20838,7 @@ mod tests {
                     },
                 ),
                 (
-                    "sometimes_never".into(),
+                    "sometimes_never",
                     PropertyBranchObs {
                         kind: PropertyKind::Sometimes,
                         must_hit: true,
@@ -20518,7 +20850,7 @@ mod tests {
                     },
                 ),
                 (
-                    "sometimes_hit".into(),
+                    "sometimes_hit",
                     PropertyBranchObs {
                         kind: PropertyKind::Sometimes,
                         must_hit: true,
@@ -20530,7 +20862,7 @@ mod tests {
                     },
                 ),
                 (
-                    "reachable_never".into(),
+                    "reachable_never",
                     PropertyBranchObs {
                         kind: PropertyKind::Reachable,
                         must_hit: true,
@@ -20542,7 +20874,7 @@ mod tests {
                     },
                 ),
                 (
-                    "unreachable_ok".into(),
+                    "unreachable_ok",
                     PropertyBranchObs {
                         kind: PropertyKind::Unreachable,
                         must_hit: false,
@@ -20561,7 +20893,7 @@ mod tests {
         s.take(
             j2,
             make_run(vec![(
-                "sometimes_hit".into(),
+                "sometimes_hit",
                 PropertyBranchObs {
                     kind: PropertyKind::Sometimes,
                     must_hit: true,
@@ -20649,10 +20981,12 @@ mod tests {
     #[test]
     fn divergence_diff_escalates_sub_0_1ms_timestamps_and_deltas() {
         let node_names = vec!["n0".to_string(), "n1".to_string()];
+        let symbols = SymbolTable::from_known(["p1"]);
+        let sym_p1 = symbols.get("p1").unwrap();
         let pass_trace = RunTrace {
             reached_fork_boundary: true,
             actual_fork_ns: 10_000_000_000,
-            probes: vec![(10_169_510_000, 0, "p1".into(), 1)],
+            probes: vec![(10_169_510_000, 0, sym_p1, 1)],
             edges: Vec::new(),
             net_events: vec![TracedNetEvent {
                 ns: 10_169_510_000,
@@ -20670,7 +21004,7 @@ mod tests {
         let fail_trace = RunTrace {
             reached_fork_boundary: true,
             actual_fork_ns: 10_000_000_000,
-            probes: vec![(10_169_532_400, 0, "p1".into(), 1)],
+            probes: vec![(10_169_532_400, 0, sym_p1, 1)],
             edges: Vec::new(),
             net_events: vec![TracedNetEvent {
                 ns: 10_169_532_400,
@@ -20691,6 +21025,7 @@ mod tests {
             Vec::new(),
             &pass_trace,
             &fail_trace,
+            &symbols,
         );
         let net = diff.first_net_event.expect("net divergence");
         assert_ne!(net.passing, net.failing, "sub-0.1ms shift must be distinct");
@@ -20712,6 +21047,7 @@ mod tests {
             Vec::new(),
             &pass_trace,
             &same_ns_fail,
+            &symbols,
         );
         let net2 = diff2.first_net_event.expect("same-ns net divergence");
         assert_ne!(net2.passing, net2.failing);
@@ -21970,13 +22306,16 @@ mod tests {
         // 1. Per-branch extraction takes max across nodes and formats nameless hashes.
         let h_ops = falsim_vmm::coverage::max_hash(b"chaos_ops_completed");
         let h_anon = 0xabcd_0000_0000_0001u64;
+        let syms = SymbolTable::from_known(["chaos_ops_completed"]);
+        let sym_ops = syms.get("chaos_ops_completed").unwrap();
         let extracted = extract_branch_max_probes(
             &[
                 (0, h_ops, 42, 10_000_000),
                 (1, h_ops, 85, 20_000_000),
                 (0, h_anon, 7, 15_000_000),
             ],
-            &[(h_ops, "chaos_ops_completed".into())],
+            &[(h_ops, sym_ops)],
+            &syms,
         );
         assert_eq!(extracted.get("chaos_ops_completed"), Some(&85));
         assert_eq!(extracted.get("#abcd000000000001"), Some(&7));
@@ -21998,22 +22337,22 @@ mod tests {
         };
         assert_eq!(decoded_run.outcome.max_probes, extracted);
 
-        // 3. `Search::finish()` sums per-branch `max_probes` into `max_probes_sum`.
+        // 3. `Search::finish()` populates per-branch `max_probes` from worker
+        //    deltas + canonical symbols and sums them into `max_probes_sum`.
         let mut cfg = config(ExploreMode::Flat);
         cfg.max_branches = 3;
         let mut s = Search::new(&cfg, 0, 1, 1);
-        for val in [30u64, 50, 40] {
+        for (idx, val) in [30u64, 50, 40].into_iter().enumerate() {
             let job = s.next_job().expect("job");
             let mut rr = result(&[], 100);
-            rr.outcome
-                .max_probes
-                .insert("chaos_ops_completed".into(), val);
             rr.coverage
                 .max_values
                 .push((0, h_ops, val, 50_000_000));
-            rr.coverage
-                .names
-                .push((h_ops, "chaos_ops_completed".into()));
+            if idx == 0 {
+                // Only branch 0 transmits the new symbol and hash mapping.
+                rr.coverage.new_symbols.push("chaos_ops_completed".into());
+                rr.coverage.names.push((h_ops, SymbolId::from_u32(0)));
+            }
             s.take(job, rr);
         }
         let res = s.finish();
@@ -22142,7 +22481,7 @@ mod tests {
             let mut search_cfg = config(ExploreMode::Flat);
             search_cfg.max_branches = branch_live_totals.len().max(1);
             let mut s = Search::new(&search_cfg, 100, 1, 2);
-            s.seed_warm_root(&[], &[], 0, published_warm);
+            s.seed_warm_root(0, &[], &[], 0, published_warm);
             for &live_total in branch_live_totals {
                 let job = s.next_job().expect("job");
                 let mut rr = result(&[], 100);
@@ -22156,6 +22495,112 @@ mod tests {
         assert_eq!(run_case(10, 0, &[4]), 14);
         assert_eq!(run_case(10, 10, &[10]), 10);
         assert_eq!(run_case(10, 0, &[0]), 10);
+    }
+
+    #[test]
+    fn worker_symbol_deltas_remap_across_divergent_workers_and_reject_oob_ids() {
+        let mut cfg = config(ExploreMode::Flat);
+        cfg.max_branches = 4;
+        cfg.stop_on_failure = false;
+        let mut s = Search::new(&cfg, 0, 2, 2);
+
+        // Pre-seed shared up-front symbols on both workers.
+        let init_syms = SymbolTable::from_known(["node0", "node1", "shared_probe"]);
+        s.register_worker_symbols(0, &init_syms);
+        s.register_worker_symbols(1, &init_syms);
+
+        let h_shared = falsim_vmm::coverage::name_hash(b"shared_probe");
+        let h_a = falsim_vmm::coverage::name_hash(b"probe_a");
+        let h_b = falsim_vmm::coverage::name_hash(b"probe_b");
+
+        // Worker 0 discovers probe_a then probe_b; worker 1 discovers probe_b then probe_a.
+        let mut r0 = result(
+            &[(
+                Feature {
+                    node: 0,
+                    point: Point::Probe(h_shared),
+                    bucket: 1,
+                },
+                10,
+            )],
+            100,
+        );
+        r0.coverage.new_symbols = vec!["probe_a".into(), "probe_b".into(), "prop_x".into()];
+        r0.coverage.names = vec![
+            (h_shared, SymbolId::from_u32(2)),
+            (h_a, SymbolId::from_u32(3)),
+            (h_b, SymbolId::from_u32(4)),
+        ];
+        r0.coverage.properties = vec![(
+            SymbolId::from_u32(5),
+            PropertyBranchObs {
+                kind: falsim_trace::sdk::PropertyKind::Always,
+                must_hit: true,
+                registered: true,
+                hits: 1,
+                true_hits: 1,
+                false_hits: 0,
+                inconclusive_hits: 0,
+            },
+        )];
+        let j0 = s.next_job().unwrap();
+        s.take_on(0, j0, r0);
+
+        let mut r1 = result(&[], 100);
+        r1.coverage.new_symbols = vec!["probe_b".into(), "prop_x".into(), "probe_a".into()];
+        r1.coverage.names = vec![
+            (h_b, SymbolId::from_u32(3)),
+            (h_a, SymbolId::from_u32(5)),
+        ];
+        r1.coverage.properties = vec![(
+            SymbolId::from_u32(4),
+            PropertyBranchObs {
+                kind: falsim_trace::sdk::PropertyKind::Always,
+                must_hit: true,
+                registered: true,
+                hits: 2,
+                true_hits: 2,
+                false_hits: 0,
+                inconclusive_hits: 0,
+            },
+        )];
+        let j1 = s.next_job().unwrap();
+        s.take_on(1, j1, r1);
+
+        // Steady-state branch from worker 1 sends empty new_symbols and still maps prop_x (id 4).
+        let mut r2 = result(&[], 100);
+        r2.coverage.properties = vec![(
+            SymbolId::from_u32(4),
+            PropertyBranchObs {
+                kind: falsim_trace::sdk::PropertyKind::Always,
+                must_hit: true,
+                registered: true,
+                hits: 3,
+                true_hits: 3,
+                false_hits: 0,
+                inconclusive_hits: 0,
+            },
+        )];
+        let j2 = s.next_job().unwrap();
+        s.take_on(1, j2, r2);
+
+        let res = s.finish();
+        assert_eq!(res.probes, vec!["probe_a", "probe_b", "shared_probe"]);
+        assert_eq!(res.properties["prop_x"].hits, 6);
+        assert_eq!(res.properties["prop_x"].branches_hit, 3);
+
+        // Fail-closed validation rejects out-of-range symbols in both RunCoverage and RunTrace.
+        let mut bad_cov = RunCoverage::default();
+        bad_cov.names.push((h_a, SymbolId::from_u32(99)));
+        assert!(bad_cov.validate_symbols(&init_syms).is_err());
+
+        let bad_trace = RunTrace {
+            reached_fork_boundary: true,
+            actual_fork_ns: 0,
+            probes: vec![(10, 0, SymbolId::from_u32(99), 1)],
+            ..RunTrace::default()
+        };
+        assert!(bad_trace.validate_symbols(&init_syms).is_err());
     }
 
     #[test]
