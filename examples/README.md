@@ -69,8 +69,8 @@ $ nix build github:semistrict/falsim#bank  # as a derivation
 
 `bank` in Java, as a JUnit 5 suite: one teller, two tellers, and a new
 account. The two-tellers test loses a deposit the same way, and fails its
-`assertEquals`. The suite is marked with the Falsim SDK's JUnit extension,
-through a copy of [`sdk/java`](../sdk/java), so `falsim check` sees each
+`assertEquals`. The suite is marked with its bundled JUnit extension
+(`dev/falsim/sdk/`), so `falsim check` sees each
 test's start and result, and JUnit writes its XML reports to `reports/`
 for the `junit` property.
 

@@ -192,7 +192,7 @@ describe("in-guest /dev/falsim marks", () => {
 
 describe("in-guest /dev/falsim-cov region", () => {
   test("nameHash, maxHash, bucket, and buggifyDraw match Rust/Python bit-for-bit", () => {
-    // Exact bit-for-bit parity with `sdk/python/falsim/cov.py` and Rust.
+    // Exact bit-for-bit parity with `crates/falsim-vmm/src/coverage.rs` and Rust.
     assert.equal(nameHash(""), 0xcbf29ce484222325n);
     assert.equal(nameHash("a"), 0xaf63dc4c8601ec8cn);
     assert.equal(nameHash("boot-ok"), 0x2c039fa973096fcan);

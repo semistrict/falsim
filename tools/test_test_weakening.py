@@ -78,9 +78,9 @@ class TestWeakeningTests(unittest.TestCase):
     def test_flags_net_test_and_assertion_removals_while_ignoring_moved_lines(self) -> None:
         net_loss = "\n".join(
             [
-                "diff --git a/sdk/python/tests/test_cov.py b/sdk/python/tests/test_cov.py",
-                "--- a/sdk/python/tests/test_cov.py",
-                "+++ b/sdk/python/tests/test_cov.py",
+                "diff --git a/tools/test_cov.py b/tools/test_cov.py",
+                "--- a/tools/test_cov.py",
+                "+++ b/tools/test_cov.py",
                 "@@ -20,2 +20,0 @@",
                 "-def test_important():",
                 "-    self.assertEqual(1, 1)",
@@ -91,9 +91,9 @@ class TestWeakeningTests(unittest.TestCase):
 
         moved = "\n".join(
             [
-                "diff --git a/sdk/python/tests/test_cov.py b/sdk/python/tests/test_cov.py",
-                "--- a/sdk/python/tests/test_cov.py",
-                "+++ b/sdk/python/tests/test_cov.py",
+                "diff --git a/tools/test_cov.py b/tools/test_cov.py",
+                "--- a/tools/test_cov.py",
+                "+++ b/tools/test_cov.py",
                 "@@ -20,2 +20,0 @@",
                 "-def test_moved():",
                 "-    self.assertEqual(1, 1)",

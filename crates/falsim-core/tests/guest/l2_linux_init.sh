@@ -20,10 +20,9 @@ done < /proc/cpuinfo
 [ "$cpus" = 2 ] || fail "$cpus CPUs came up, not 2"
 
 mount -t ext4 -o dax /dev/pmem0 /falsim
-. /falsim.sh
 
 /l2_linux_sdk 1000
-falsim_sometimes l2-linux-sh-mark true
+printf 'falsim-sdk 1 sometimes hit l2-linux-sh-mark\n' >> /falsim/mark
 # A write that does not append would lose marks, so it is refused.
 if (echo overwritten > /falsim/mark) 2>/dev/null; then fail "the marks were overwritten"; fi
 
@@ -31,7 +30,7 @@ if (echo overwritten > /falsim/mark) 2>/dev/null; then fail "the marks were over
 umount /falsim
 mount -t ext4 -o dax /dev/pmem0 /falsim
 /l2_linux_sdk 24
-falsim_sometimes l2-linux-again true
+printf 'falsim-sdk 1 sometimes hit l2-linux-again\n' >> /falsim/mark
 echo L2_LINUX_OK
 
 # The kernel crashes right after the last marks, at the very end of the log,

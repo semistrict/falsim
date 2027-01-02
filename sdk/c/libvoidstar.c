@@ -569,7 +569,7 @@ VS_NO_COV static void vs_pid_unlock(int32_t *lock)
 	__atomic_store_n(lock, 0, __ATOMIC_RELEASE);
 }
 
-/* Byte-1 POSIX flock on /dev/falsim-cov matching sdk/c/falsim-cov.c and sdk/go/cov_unix.go. */
+/* Byte-1 POSIX flock on /dev/falsim-cov matching sdk/c/falsim-cov.c. */
 VS_NO_COV static int vs_module_lock(int fd, short type)
 {
 	struct vs_flock fl;

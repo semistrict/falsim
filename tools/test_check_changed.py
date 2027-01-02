@@ -20,11 +20,11 @@ class CheckChangedTests(unittest.TestCase):
     def test_parses_ci_yml_path_filters(self) -> None:
         filters = check_changed.parse_ci_path_filters()
         self.assertIn("rust", filters)
-        self.assertIn("python_sdk", filters)
+        self.assertIn("stress", filters)
         self.assertIn("web_ui", filters)
         self.assertIn("release_tools", filters)
         self.assertIn("crates/**", filters["rust"])
-        self.assertIn("sdk/python/**", filters["python_sdk"])
+        self.assertIn("tools/stress/**", filters["stress"])
 
     def test_evaluate_filters_matches_exact_and_recursive_globs(self) -> None:
         filters = check_changed.parse_ci_path_filters()
@@ -33,14 +33,14 @@ class CheckChangedTests(unittest.TestCase):
 
         rust_change = check_changed.evaluate_filters(["crates/falsim-core/src/compose.rs"], filters)
         self.assertTrue(rust_change["rust"])
-        self.assertFalse(rust_change["python_sdk"])
+        self.assertFalse(rust_change["stress"])
         self.assertFalse(rust_change["web_ui"])
 
         proto_change = check_changed.evaluate_filters(
             ["proto/falsim/cluster/v1/cluster.proto"], filters
         )
         self.assertTrue(proto_change["rust"])
-        self.assertTrue(proto_change["python_sdk"])
+        self.assertTrue(proto_change["web_ui"])
 
         ui_change = check_changed.evaluate_filters(["ui/src/lib/handoff.ts"], filters)
         self.assertTrue(ui_change["web_ui"])
@@ -54,8 +54,7 @@ class CheckChangedTests(unittest.TestCase):
             ("crates/falsim-swcount/src/lib.rs", rust),
             ("guest/linux/config-arm64", rust),
             ("tools/ci/build-guest.sh", rust),
-            ("sdk/python/falsim/node.py", vm | {"python-sdk-arm64"}),
-            ("sdk/go/guest.go", vm),
+            ("tools/stress/driver.py", vm),
             ("ui/src/index.ts", {"web-ui-arm64"}),
             ("README.md", set()),
         ]:
@@ -73,7 +72,6 @@ class CheckChangedTests(unittest.TestCase):
         self.assertIn("prose", names)
         self.assertIn("rules", names)
         self.assertNotIn("cargo clippy", names)
-        self.assertNotIn("python-sdk (unit)", names)
         self.assertEqual(ci_also, [])
         self.assertEqual(skipped_notes, [])
 

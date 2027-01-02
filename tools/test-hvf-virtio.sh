@@ -78,5 +78,6 @@ if [ ! -f "$FALSIM_KERNEL" ] || [ ! -f "$FALSIM_INITRD" ] || [ ! -f "$FALSIM_LIN
 fi
 
 export FALSIM_BIN FALSIM_KERNEL FALSIM_INITRD FALSIM_LINUX_BIN FALSIM_TEST_EROFS FALSIM_DETERMINISM_PROBE_EROFS
-echo "=== Running Apple Silicon HVF + Nested L2 VirtIO suites ==="
-uv run --directory "$REPO_ROOT/sdk/python" python "$REPO_ROOT/tools/hvf_virtio_test.py"
+echo "=== Building TypeScript SDK and running Apple Silicon HVF + Nested L2 VirtIO suites ==="
+pnpm run build:sdk
+node "$REPO_ROOT/tools/hvf-virtio-test.mjs"

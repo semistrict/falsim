@@ -530,7 +530,6 @@ fn build_stock_linux_fixture(
         fs::write(&dst, init).expect("write l2 init");
         fs::set_permissions(&dst, fs::Permissions::from_mode(0o755)).expect("chmod l2 init");
     }
-    copy(repo_root().join("sdk/sh/falsim.sh"), l2.0.join("falsim.sh"), 0o644);
 
     let node = TempDir::new("stock-node");
     install_busybox_from_initrd(&guest.initrd, &node.0);

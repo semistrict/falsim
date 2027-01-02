@@ -9,8 +9,6 @@ import { fileURLToPath } from "node:url";
 import { Cluster, type Duration } from "falsim";
 
 const GUEST_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO_ROOT = path.resolve(GUEST_DIR, "..", "..");
-const PY_SDK_DIR = path.join(REPO_ROOT, "sdk", "python", "falsim");
 
 export interface FdbNodeSpec {
   name: string;
@@ -101,7 +99,11 @@ export function createFdbCluster(opts: {
         target: `/build/${opts.clientScript}`,
         readOnly: true,
       },
-      { source: PY_SDK_DIR, target: "/build/falsim", readOnly: true },
+      {
+        source: path.join(GUEST_DIR, "guest_control.py"),
+        target: "/build/guest_control.py",
+        readOnly: true,
+      },
     ],
   });
   return sim;

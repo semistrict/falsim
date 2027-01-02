@@ -1544,8 +1544,6 @@ in
   sdk-copies = pkgs.runCommand "falsim-sdk-copies" { } ''
     cmp ${../sdk/c/falsim.h} ${../examples/bank/falsim.h}
     cmp ${../sdk/c/falsim.h} ${../examples/counter/falsim.h}
-    cmp ${../sdk/java/dev/falsim/sdk/Falsim.java} ${../examples/bank-java/dev/falsim/sdk/Falsim.java}
-    cmp ${../sdk/java/dev/falsim/sdk/FalsimExtension.java} ${../examples/bank-java/dev/falsim/sdk/FalsimExtension.java}
     touch $out
   '';
 
@@ -6284,12 +6282,11 @@ in
     touch $out
   '';
 
-  # checks.sdk-languages: the Falsim SDK's libraries for C, Rust, Go,
-  # shell, Python with its pytest plugin, and Java with its JUnit 5
-  # extension, each built from sdk/ as a program would use it. Outside
-  # Falsim every call does nothing; in a run, each library writes exactly
-  # its lines, a failure made twice written once; and `falsim check`
-  # judges them by itself. Boots the VM, so it needs /dev/kvm.
+  # checks.sdk-languages: the Falsim SDK's libraries for C and Rust, each built
+  # from sdk/ as a program would use it. Outside Falsim every call does
+  # nothing; in a run, each library writes exactly its lines, a failure made
+  # twice written once; and `falsim check` judges them by itself. Boots the VM,
+  # so it needs /dev/kvm.
   sdk-languages =
     pkgs.runCommand "falsim-sdk-languages"
       {
@@ -6320,7 +6317,7 @@ in
             exit 1
           fi
         }
-        for lang in c rust go sh python; do
+        for lang in c rust; do
           once "test-begin $lang demo"
           once "always pass $lang-holds"
           once "always fail $lang-fails $lang said so"
@@ -6328,21 +6325,7 @@ in
           once "unreachable $lang-unreachable reached"
           once "test-end fail $lang demo"
         done
-        once "test-begin test_demo.py::test_passes"
-        once "test-end pass test_demo.py::test_passes"
-        once "test-begin test_demo.py::test_fails"
-        once "test-end fail test_demo.py::test_fails"
-        once "always pass pytest-holds"
-        once "always fail pytest-fails pytest said so"
-        once "test-begin DemoTest.passes"
-        once "test-end pass DemoTest.passes"
-        once "test-begin DemoTest.fails"
-        once "test-end fail DemoTest.fails"
-        once "always pass java-holds"
-        once "always fail java-fails java said so"
-        once "sometimes miss java-sometimes"
-        once "unreachable java-unreachable reached"
-        test "$(wc -l < marks)" = 44
+        test "$(wc -l < marks)" = 12
 
         # check judges the marks without being asked: the first failure
         # is C's, and no run made any sometimes true.
@@ -6350,7 +6333,7 @@ in
           --root ${sdkLanguages.root} -- /bin/sdk-demos > checked.json; then exit 1; fi
         jq -e '.properties == ["same-outcome", "sdk"]' checked.json
         jq -e '.schedules[0].violations[0].why == "always \"c-fails\" failed: c said so"' checked.json
-        jq -e '.sometimes_never == ["c-sometimes", "go-sometimes", "java-sometimes", "python-sometimes", "rust-sometimes", "sh-sometimes"]' checked.json
+        jq -e '.sometimes_never == ["c-sometimes", "rust-sometimes"]' checked.json
         touch $out
       '';
 

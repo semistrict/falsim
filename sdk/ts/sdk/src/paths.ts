@@ -3,7 +3,7 @@
  * Docker build spec normalization, and duration parsing.
  *
  * Every host path field in `@falsim/sdk` flows through `hostPath()`, matching
- * `_host_path()` in `sdk/python/falsim/cluster.py` and the File-Path Bulk I/O
+ * Centralized host path resolution matching the server's `resolve_path` and the File-Path Bulk I/O
  * conventions in `AGENTS.md`.
  */
 

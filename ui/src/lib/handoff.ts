@@ -11,30 +11,26 @@ export interface SessionJournalEntry {
   delayedFault?: [number, Record<string, unknown>];
 }
 
-export function exportJournalAsPythonSdk(
+export function exportJournalAsTypeScriptSdk(
   entries: SessionJournalEntry[],
   specPath?: string,
 ): string {
   const lines: string[] = [
-    "import asyncio",
-    "from falsim import Cluster",
+    'import { Cluster } from "falsim";',
     "",
-    "async def main() -> None:",
-    `    async with Cluster.from_spec(${JSON.stringify(specPath || "<spec.json>")}) as c:`,
+    `await using c = new Cluster({ specPath: ${JSON.stringify(specPath || "<spec.json>")} });`,
+    "await c.start();",
   ];
   const calls = entries.map((e) => e.sdkLine).filter(Boolean) as string[];
   if (calls.length === 0) {
-    lines.push("        await c.advance(ms=500)");
+    lines.push("await c.advance({ ms: 500 });");
   } else {
     for (const call of calls) {
-      lines.push(`        ${call}`);
+      lines.push(`${call};`);
     }
   }
-  lines.push("        result = await c.finish()");
-  lines.push('        print(result.id, result.verdict)');
-  lines.push("");
-  lines.push('if __name__ == "__main__":');
-  lines.push("    asyncio.run(main())");
+  lines.push("const result = await c.finish();");
+  lines.push("console.log(result.id, result.verdict);");
   return lines.join("\n");
 }
 

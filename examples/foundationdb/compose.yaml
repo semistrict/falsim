@@ -80,7 +80,7 @@ services:
     build: .
     volumes:
       - ./stale_peer_client.py:/build/stale_peer_client.py:ro
-      - ../../sdk/python/falsim:/build/falsim:ro
+      - ./guest_control.py:/build/guest_control.py:ro
     command: ["python3", "-u", "/build/stale_peer_client.py", "buggy"]
     networks:
       default:
