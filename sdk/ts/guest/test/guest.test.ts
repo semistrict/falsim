@@ -85,6 +85,18 @@ import {
   stateTag,
 } from "../dist/cov.js";
 import { GuestError, GuestSimClient, meta, signal, signalId } from "../dist/control.js";
+import { Worker } from "node:worker_threads";
+import {
+  Assertion,
+  Buggify,
+  ObsKey,
+  Probe,
+  ResponseSite,
+  Signal,
+  _resetRegisteredSymbolsForTest,
+  _setSyncControlUrlForTest,
+  hasPendingSymbols,
+} from "../dist/objects.js";
 
 const tempDirs: string[] = [];
 
@@ -118,6 +130,7 @@ function makeInitializedCovBuffer(opts?: {
 afterEach(() => {
   _setMarkDevicesForTest(null);
   _setCoverageRegionForTest(null, null);
+  _resetRegisteredSymbolsForTest();
   while (tempDirs.length > 0) {
     fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -866,5 +879,206 @@ describe("in-guest http://falsim control-plane client", () => {
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
     }
+  });
+});
+
+describe("first-class simulation objects with transparent POST /symbols registration", () => {
+  test("Probe, Buggify, Assertion, Signal, ObsKey, and ResponseSite auto-register via meta()", async () => {
+    const table: string[] = [];
+    const requests: Array<{ method: string; url: string; body: unknown }> = [];
+    const buf = makeInitializedCovBuffer({
+      buggifyEnabled: true,
+      activatePpm: 1_000_000,
+      firePpm: 1_000_000,
+      seed: 77n,
+      nowNs: 90_000_000n,
+      staticSymbols: 0,
+    });
+    const view = new DataView(buf.buffer);
+    _setCoverageRegionForTest(CoverageRegion.fromBuffer(buf));
+
+    const dir = makeTempDir("falsim-obj-marks-");
+    const devPath = path.join(dir, "mark");
+    fs.writeFileSync(devPath, "");
+    _setMarkDevicesForTest([devPath]);
+
+    const server = http.createServer((req, res) => {
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const parsed = raw ? (JSON.parse(raw) as Record<string, unknown>) : null;
+        requests.push({ method: req.method ?? "", url: req.url ?? "", body: parsed });
+
+        if (req.url === "/symbols") {
+          const names = (parsed?.symbols as string[]) ?? [];
+          const ids = names.map((name) => {
+            const idx = table.indexOf(name);
+            if (idx >= 0) return idx;
+            table.push(name);
+            return table.length - 1;
+          });
+          // Simulate host VMM updating HDR_STATIC_SYMBOLS before HTTP 200 arrives.
+          view.setUint32(HDR_STATIC_SYMBOLS, table.length, true);
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, ids }));
+          return;
+        }
+        if (req.url === "/meta") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ node: "driver", ip: "10.0.0.1", symbols: table }));
+          return;
+        }
+        if (req.url?.startsWith("/signal/id/")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, seq: 1 }));
+          return;
+        }
+        if (req.url === "/sim/observe") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, seq: 2 }));
+          return;
+        }
+        if (req.url === "/sim/intervention") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ id: 5, decision: "deliver" }));
+          return;
+        }
+        res.writeHead(404);
+        res.end("not found");
+      });
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== "string");
+    const baseUrl = `http://127.0.0.1:${addr.port}`;
+    const sim = new GuestSimClient(baseUrl);
+
+    try {
+      const bootOk = new Probe("boot-ok");
+      const streak = new Probe("streak");
+      const dropReply = new Buggify("drop-reply", 1.0);
+      const balanceOk = new Assertion("balance-ok");
+      const readySig = new Signal("ready");
+      const revKey = new ObsKey("committed_rev");
+      const putReply = new ResponseSite("etcd.put.reply");
+      assert.equal(hasPendingSymbols(), true);
+
+      // meta() transparently flushes all pending objects in one POST /symbols call.
+      const m = await meta({ baseUrl });
+      assert.equal(hasPendingSymbols(), false);
+      assert.deepEqual(m.symbols, [
+        "boot-ok",
+        "streak",
+        "drop-reply",
+        "balance-ok",
+        "ready",
+        "committed_rev",
+        "etcd.put.reply",
+      ]);
+      assert.equal(requests[0].url, "/symbols");
+      assert.equal(requests[1].url, "/meta");
+
+      // Zero-exit probe/buggify/assertion calls use SYM_SITES and #<id> with zero NAMES writes.
+      bootOk.hit();
+      bootOk.hit();
+      streak.max(11);
+      assert.equal(dropReply.fire(), true);
+      balanceOk.always(true);
+      balanceOk.always(false, "drifted");
+      assert.equal(requests.length, 2);
+
+      assert.equal(view.getUint32(HDR_NAMES_USED, true), 0);
+      assert.equal(view.getBigUint64(SYM_SITES_OFFSET + SITE_HITS, true), 2n);
+      assert.equal(view.getBigUint64(SYM_SITES_OFFSET + SITE_SIZE + SITE_HITS, true), 11n);
+      assert.equal(buf[SYM_SITES_OFFSET + 2 * SITE_SIZE + SITE_STATE], STATE_ACTIVE);
+      assert.deepEqual(fs.readFileSync(devPath, "utf8").trim().split("\n"), [
+        "falsim-sdk 1 always pass #3",
+        "falsim-sdk 1 always fail #3 drifted",
+      ]);
+
+      // Control objects send canonical numeric IDs over HTTP.
+      await readySig.send({ step: 1 }, { baseUrl });
+      assert.equal(requests.at(-1)?.url, "/signal/id/4");
+      await revKey.observe(42, { client: sim });
+      assert.deepEqual(requests.at(-1)?.body, { key_id: 5, value: 42 });
+      const armId = await putReply.arm("proxy", { key: "k" }, sim);
+      assert.equal(armId, 5);
+      assert.deepEqual(requests.at(-1)?.body, {
+        action: "arm",
+        node: "proxy",
+        site_id: 6,
+        filter: { key: "k" },
+      });
+      assert.equal(await putReply.point({ key: "k" }, sim), true);
+      assert.deepEqual(requests.at(-1)?.body, {
+        action: "point",
+        site_id: 6,
+        context: { key: "k" },
+      });
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  test("first synchronous hit batches all outstanding objects in one POST /symbols call without meta()", async () => {
+    const worker = new Worker(new URL("./symbolServerWorker.mjs", import.meta.url));
+    const port = await new Promise<number>((resolve, reject) => {
+      worker.once("message", (msg: { type: string; port: number }) => resolve(msg.port));
+      worker.once("error", reject);
+    });
+
+    const buf = makeInitializedCovBuffer({
+      buggifyEnabled: true,
+      activatePpm: 1_000_000,
+      firePpm: 1_000_000,
+      seed: 123n,
+      nowNs: 10_000_000n,
+      staticSymbols: 3,
+    });
+    const view = new DataView(buf.buffer);
+    _setCoverageRegionForTest(CoverageRegion.fromBuffer(buf));
+    _setSyncControlUrlForTest(`http://127.0.0.1:${port}`);
+
+    try {
+      const p1 = new Probe("sync-probe-1");
+      const p2 = new Probe("sync-probe-2");
+      const b1 = new Buggify("sync-bug-1", 1.0);
+      assert.equal(hasPendingSymbols(), true);
+
+      // No meta() or registration call: first hit registers all 3 in one batch.
+      p1.hit();
+      assert.equal(hasPendingSymbols(), false);
+      p2.hit();
+      assert.equal(b1.fire(), true);
+
+      assert.equal(view.getUint32(HDR_NAMES_USED, true), 0);
+      assert.equal(view.getBigUint64(SYM_SITES_OFFSET + SITE_HITS, true), 1n);
+      assert.equal(view.getBigUint64(SYM_SITES_OFFSET + SITE_SIZE + SITE_HITS, true), 1n);
+      assert.equal(buf[SYM_SITES_OFFSET + 2 * SITE_SIZE + SITE_STATE], STATE_ACTIVE);
+
+      worker.postMessage("stop", []);
+      const summary = await new Promise<{
+        requests: Array<{ method: string; url: string; body: unknown }>;
+        table: string[];
+      }>((resolve, reject) => {
+        worker.once("message", resolve);
+        worker.once("error", reject);
+      });
+      assert.equal(summary.requests.length, 1);
+      assert.equal(summary.requests[0].url, "/symbols");
+      assert.deepEqual(summary.table, ["sync-probe-1", "sync-probe-2", "sync-bug-1"]);
+    } finally {
+      await worker.terminate();
+    }
+  });
+
+  test("duplicate object names fail immediately at construction time", () => {
+    const p = new Probe("unique-probe");
+    assert.equal(p.name, "unique-probe");
+    assert.throws(() => new Probe("unique-probe"), /duplicate symbol/);
+    assert.throws(() => new Buggify("unique-probe"), /duplicate symbol/);
+    assert.throws(() => new Assertion("unique-probe"), /duplicate symbol/);
   });
 });

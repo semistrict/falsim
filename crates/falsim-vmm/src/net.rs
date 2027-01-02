@@ -1315,6 +1315,10 @@ impl NetSwitch {
         }
     }
 
+    pub fn control_symbols(&self) -> &[String] {
+        self.control.symbols_slice()
+    }
+
     /// Temporarily suspend recording and retain the accumulated fault trace.
     pub(crate) fn take_nemesis_trace(&mut self) -> Option<Vec<(u64, FaultKind)>> {
         std::mem::take(&mut self.record_nemesis_faults).then(|| self.take_recorded_nemesis_faults())

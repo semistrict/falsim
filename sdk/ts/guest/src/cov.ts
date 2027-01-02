@@ -740,6 +740,11 @@ export function buggify(name: string, p?: number): boolean {
   return region.buggify(name, p);
 }
 
+/** Returns whether `/dev/falsim-cov` (or a test backing) is active in this process. */
+export function isCoverageActive(): boolean {
+  return getRegion() !== null;
+}
+
 /**
  * Internal helper for tests: attach a custom `CoverageRegion` (or `null` to
  * reset and re-probe device paths).

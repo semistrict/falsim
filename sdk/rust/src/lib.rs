@@ -31,11 +31,13 @@
 //! and an active site fires on a share of its calls.
 
 pub mod cov;
+pub mod objects;
 pub mod sim;
 pub use cov::{
     STATE_SLOTS, SYM_SITES, SymbolDef, buggify_id, has_static_symbol, probe_id, probe_max_id,
     probe_min_id, state_clear, state_tag, state_tag_str,
 };
+pub use objects::{Assertion, Buggify, ObsKey, Probe, ResponseSite, Signal, SymbolSlot};
 pub use sim::{DEFAULT_CONTROL_ADDR, HttpResponse, SimClient};
 
 use std::collections::BTreeSet;
@@ -67,6 +69,11 @@ fn device() -> Option<&'static File> {
     DEVICE_FILE
         .get_or_init(|| open_first(OpenOptions::new().append(true), DEVICES))
         .as_ref()
+}
+
+/// Returns whether `/dev/falsim` (or `/falsim/mark`) is open in this process.
+pub(crate) fn is_mark_active() -> bool {
+    device().is_some()
 }
 
 /// The first of `paths` that opens.
@@ -230,15 +237,60 @@ pub fn unreachable_id(sym: SymbolDef, message: impl FnOnce() -> String) {
     unreachable(&tok, message);
 }
 
-/// `always!(cond, "id")` or `always!(cond, "id", "format", args...)`.
+/// `always!(cond, id)` / `always!(cond, "id")` (with optional format message).
+/// Gathered at compile time and registered in one batch before the first check.
+/// Bare identifiers enforce uniqueness across the binary at link time.
 #[macro_export]
 macro_rules! always {
+    ($cond:expr, $id:ident $(,)?) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
+        #[used]
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::always!(@static $cond, ::core::stringify!($id), ::std::string::String::new)
+    }};
+    ($cond:expr, $id:ident, $($message:tt)+) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
+        #[used]
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::always!(@static $cond, ::core::stringify!($id), || ::std::format!($($message)+))
+    }};
+    ($cond:expr, $id:literal $(,)?) => {{
+        $crate::always!(@static $cond, $id, ::std::string::String::new)
+    }};
+    ($cond:expr, $id:literal, $($message:tt)+) => {{
+        $crate::always!(@static $cond, $id, || ::std::format!($($message)+))
+    }};
     ($cond:expr, $id:expr $(,)?) => {
         $crate::always($cond, $id, ::std::string::String::new)
     };
     ($cond:expr, $id:expr, $($message:tt)+) => {
         $crate::always($cond, $id, || ::std::format!($($message)+))
     };
+    (@static $cond:expr, $name:expr, $msg:expr) => {{
+        const FALSIM_NAME: &str = $name;
+        static SYM: $crate::objects::StaticSymbolSlot = $crate::objects::StaticSymbolSlot::new(
+            FALSIM_NAME,
+            $crate::objects::SymbolKind::Assertion,
+        );
+        #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+        #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        #[used]
+        static SYM_INIT: extern "C" fn() = {
+            extern "C" fn init() {
+                SYM.enqueue();
+            }
+            init
+        };
+        ::core::hint::black_box(&SYM_INIT);
+        let cond = $cond;
+        if let ::core::option::Option::Some(id) = SYM.id_or_register() {
+            $crate::always_id(cond, $crate::SymbolDef::new(id, FALSIM_NAME), $msg)
+        } else {
+            $crate::always(cond, FALSIM_NAME, $msg)
+        }
+    }};
 }
 
 /// `always_id!(cond, sym)` or `always_id!(cond, sym, "format", args...)`.
@@ -252,12 +304,47 @@ macro_rules! always_id {
     };
 }
 
-/// `sometimes!(cond, "id")`.
+/// `sometimes!(cond, id)` / `sometimes!(cond, "id")`.
+/// Gathered at compile time and registered in one batch before the first check.
+/// Bare identifiers enforce uniqueness across the binary at link time.
 #[macro_export]
 macro_rules! sometimes {
+    ($cond:expr, $id:ident $(,)?) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
+        #[used]
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::sometimes!(@static $cond, ::core::stringify!($id))
+    }};
+    ($cond:expr, $id:literal $(,)?) => {{
+        $crate::sometimes!(@static $cond, $id)
+    }};
     ($cond:expr, $id:expr $(,)?) => {
         $crate::sometimes($cond, $id)
     };
+    (@static $cond:expr, $name:expr) => {{
+        const FALSIM_NAME: &str = $name;
+        static SYM: $crate::objects::StaticSymbolSlot = $crate::objects::StaticSymbolSlot::new(
+            FALSIM_NAME,
+            $crate::objects::SymbolKind::Assertion,
+        );
+        #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+        #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        #[used]
+        static SYM_INIT: extern "C" fn() = {
+            extern "C" fn init() {
+                SYM.enqueue();
+            }
+            init
+        };
+        ::core::hint::black_box(&SYM_INIT);
+        let cond = $cond;
+        if let ::core::option::Option::Some(id) = SYM.id_or_register() {
+            $crate::sometimes_id(cond, $crate::SymbolDef::new(id, FALSIM_NAME))
+        } else {
+            $crate::sometimes(cond, FALSIM_NAME)
+        }
+    }};
 }
 
 /// `sometimes_id!(cond, sym)`.
@@ -268,16 +355,59 @@ macro_rules! sometimes_id {
     };
 }
 
-/// `unreachable!("id")` or `unreachable!("id", "format", args...)`, called
-/// by its path, `falsim_sdk::unreachable!`, beside the standard one.
+/// `unreachable!(id)` / `unreachable!("id")` (with optional format message),
+/// called by its path `falsim_sdk::unreachable!` beside the standard macro.
+/// Bare identifiers enforce uniqueness across the binary at link time.
 #[macro_export]
 macro_rules! unreachable {
+    ($id:ident $(,)?) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
+        #[used]
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::unreachable!(@static ::core::stringify!($id), ::std::string::String::new)
+    }};
+    ($id:ident, $($message:tt)+) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
+        #[used]
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::unreachable!(@static ::core::stringify!($id), || ::std::format!($($message)+))
+    }};
+    ($id:literal $(,)?) => {{
+        $crate::unreachable!(@static $id, ::std::string::String::new)
+    }};
+    ($id:literal, $($message:tt)+) => {{
+        $crate::unreachable!(@static $id, || ::std::format!($($message)+))
+    }};
     ($id:expr $(,)?) => {
         $crate::unreachable($id, ::std::string::String::new)
     };
     ($id:expr, $($message:tt)+) => {
         $crate::unreachable($id, || ::std::format!($($message)+))
     };
+    (@static $name:expr, $msg:expr) => {{
+        const FALSIM_NAME: &str = $name;
+        static SYM: $crate::objects::StaticSymbolSlot = $crate::objects::StaticSymbolSlot::new(
+            FALSIM_NAME,
+            $crate::objects::SymbolKind::Assertion,
+        );
+        #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+        #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        #[used]
+        static SYM_INIT: extern "C" fn() = {
+            extern "C" fn init() {
+                SYM.enqueue();
+            }
+            init
+        };
+        ::core::hint::black_box(&SYM_INIT);
+        if let ::core::option::Option::Some(id) = SYM.id_or_register() {
+            $crate::unreachable_id($crate::SymbolDef::new(id, FALSIM_NAME), $msg)
+        } else {
+            $crate::unreachable(FALSIM_NAME, $msg)
+        }
+    }};
 }
 
 /// `unreachable_id!(sym)` or `unreachable_id!(sym, "format", args...)`.

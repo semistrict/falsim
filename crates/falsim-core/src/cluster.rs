@@ -5991,6 +5991,9 @@ impl SyscallTriggerWatch {
 #[derive(Clone)]
 pub(crate) struct InMemoryJudgeObserver {
     pub(crate) symbols: SymbolTable,
+    /// Cluster-wide symbol table mirroring `ControlPlane` (`POST /symbols` +
+    /// pre-seeded `spec.symbols`), used to resolve `#<id>` marks on `/dev/falsim`.
+    control_symbols: SymbolTable,
     pub(crate) audits: crate::explore::audit::Log,
     pub(crate) interventions: crate::intervention::Controller,
     pub(crate) probe_trace: Option<crate::explore::order::Trace>,
@@ -6052,6 +6055,7 @@ impl InMemoryJudgeObserver {
 
     pub(crate) fn new_with_symbols(nodes: usize, symbols: SymbolTable) -> Self {
         Self {
+            control_symbols: symbols.clone(),
             symbols,
             probe_trace: None,
             statuses: vec![None; nodes],
@@ -6126,6 +6130,7 @@ impl InMemoryJudgeObserver {
         let next_mark_signal_seq = Self::next_mark_seq_from(&signals);
         let guidance_map = guidance.into_iter().map(|g| ((g.node, g.id), g)).collect();
         Self {
+            control_symbols: symbols.clone(),
             symbols,
             probe_trace: None,
             statuses,
@@ -6510,6 +6515,10 @@ impl InMemoryJudgeObserver {
 }
 
 impl ClusterObserver for InMemoryJudgeObserver {
+    fn on_symbols_updated(&mut self, symbols: &[String]) {
+        self.control_symbols = SymbolTable::from_known(symbols);
+    }
+
     fn trace_event(&mut self, _node: usize, _boot: u32, ns: u64, _event: &Event) {
         self.event_ns = Some(ns);
     }
@@ -6657,7 +6666,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
                     }
                     self.statuses[node] = Some(status);
                 }
-                if let Some(mark) = event.sdk_mark_with_symbols(&self.symbols)
+                if let Some(mark) = event.sdk_mark_with_symbols(&self.control_symbols)
                     && mark.is_failed_assertion()
                 {
                     self.failed_assertions[node].push(FailedAssertion {
@@ -6667,7 +6676,7 @@ impl ClusterObserver for InMemoryJudgeObserver {
                         text: mark.words(),
                     });
                 }
-                if let Some(prop) = event.property_event_with_symbols(&self.symbols) {
+                if let Some(prop) = event.property_event_with_symbols(&self.control_symbols) {
                     let prop_sym = self.symbols.intern_owned(prop.id);
                     let entry = self
                         .properties
@@ -6966,7 +6975,10 @@ impl ClusterRun {
                 .collect();
 
             let mut cluster = Cluster::boot(cfg, DirtyLog::Off)?;
-            let mut observer = InMemoryJudgeObserver::new(node_meta.len());
+            let mut observer = InMemoryJudgeObserver::new_with_symbols(
+                node_meta.len(),
+                cluster.upfront_symbols().table().clone(),
+            );
             let outcome = loop {
                 let mut out = cluster.run(&mut observer, None, deadline)?;
                 if observer.has_pending_guest_rpc() {

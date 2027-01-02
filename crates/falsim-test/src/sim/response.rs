@@ -1,6 +1,6 @@
 //! Cooperative service reply boundaries in guided tests.
-use super::{call, call_async};
-use anyhow::{Result, ensure};
+use super::{call, call_async, flush_pending_symbols, flush_pending_symbols_async};
+use anyhow::{Context, Result, ensure};
 pub use falsim_trace::intervention::ResponseAction;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -58,6 +58,37 @@ pub async fn arm_response_id_async(
     Ok(serde_json::from_value(
         call_async("intervention", arm_id(node, site, filter)?).await?,
     )?)
+}
+
+/// Hold the first response on `node` at a [`crate::ResponseSite`] object,
+/// registering pending symbols transparently if needed.
+pub fn arm_response_site(
+    node: &str,
+    site: &crate::ResponseSite,
+    filter: impl Serialize,
+) -> Result<ResponseArm> {
+    if site.id().is_none() {
+        let _ = flush_pending_symbols()?;
+    }
+    let id = site
+        .id()
+        .with_context(|| format!("ResponseSite {:?} was not bound after registration", site.name()))?;
+    arm_response_id(node, crate::SymbolDef::new(id, site.name()), filter)
+}
+
+/// Async version of [`arm_response_site`].
+pub async fn arm_response_site_async(
+    node: &str,
+    site: &crate::ResponseSite,
+    filter: impl Serialize,
+) -> Result<ResponseArm> {
+    if site.id().is_none() {
+        let _ = flush_pending_symbols_async().await?;
+    }
+    let id = site
+        .id()
+        .with_context(|| format!("ResponseSite {:?} was not bound after registration", site.name()))?;
+    arm_response_id_async(node, crate::SymbolDef::new(id, site.name()), filter).await
 }
 
 /// Async version of [arm_response].
@@ -156,6 +187,33 @@ pub async fn response_point_id_async(
         tokio::time::sleep(duration).await;
     }
     Ok(send)
+}
+
+/// Call after success, before sending a reply, addressed by a
+/// [`crate::ResponseSite`] object (registering pending symbols transparently if
+/// needed).
+pub fn response_point_site(site: &crate::ResponseSite, context: impl Serialize) -> Result<bool> {
+    if site.id().is_none() {
+        let _ = flush_pending_symbols()?;
+    }
+    let id = site
+        .id()
+        .with_context(|| format!("ResponseSite {:?} was not bound after registration", site.name()))?;
+    response_point_id(crate::SymbolDef::new(id, site.name()), context)
+}
+
+/// Async version of [`response_point_site`].
+pub async fn response_point_site_async(
+    site: &crate::ResponseSite,
+    context: impl Serialize,
+) -> Result<bool> {
+    if site.id().is_none() {
+        let _ = flush_pending_symbols_async().await?;
+    }
+    let id = site
+        .id()
+        .with_context(|| format!("ResponseSite {:?} was not bound after registration", site.name()))?;
+    response_point_id_async(crate::SymbolDef::new(id, site.name()), context).await
 }
 
 /// Hold this task's response without blocking the Tokio executor.

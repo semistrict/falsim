@@ -20,8 +20,8 @@
 #define DEPOSITS 20
 #define AMOUNT 10
 
-static const struct falsim_symbol SYM_DEPOSITS_CONCURRENT = { 0, "deposits-concurrent" };
-static const struct falsim_symbol SYM_BALANCE_ADDS_UP = { 1, "balance-adds-up" };
+FALSIM_DEFINE_ASSERTION(deposits_concurrent, "deposits-concurrent");
+FALSIM_DEFINE_ASSERTION(balance_adds_up, "balance-adds-up");
 
 static long balance;
 
@@ -34,7 +34,7 @@ static void deposit(int teller, long amount)
 	/* Another teller is mid-deposit: the case a lock around the read and
 	 * store has to handle, and the only way to lose a deposit without one. */
 	int others = atomic_fetch_add(&depositing, 1);
-	FALSIM_SOMETIMES_ID(others > 0, SYM_DEPOSITS_CONCURRENT);
+	falsim_sometimes(&deposits_concurrent, others > 0);
 
 	long seen = balance;
 	char line[64];
@@ -70,8 +70,8 @@ int main(void)
 	pthread_join(second, NULL);
 
 	printf("balance %ld, expected %ld\n", balance, expected);
-	FALSIM_ALWAYS_ID(balance == expected, SYM_BALANCE_ADDS_UP, "balance %ld, expected %ld",
-			 balance, expected);
+	falsim_always(&balance_adds_up, balance == expected, "balance %ld, expected %ld", balance,
+		      expected);
 	falsim_test_end(TEST, balance == expected ? FALSIM_PASS : FALSIM_FAIL);
 	return balance == expected ? 0 : 1;
 }

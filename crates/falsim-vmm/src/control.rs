@@ -144,6 +144,11 @@ pub struct ControlPlaneState {
     /// Permanent node replacement incarnation counters (`node_idx ->
     /// incarnation`, omitted when 0).
     pub(crate) node_incarnations: BTreeMap<usize, u32>,
+    /// Canonical cluster symbol names registered up-front or dynamically via
+    /// `POST http://falsim/symbols` (always written in positional bincode so
+    /// checkpoints, snapshots, and rewinds restore the exact symbol table).
+    #[serde(default)]
+    pub(crate) symbols: Vec<String>,
 }
 
 impl ControlPlaneState {
@@ -210,6 +215,7 @@ impl ControlPlane {
         symbols: SymbolTable,
         buggify_enabled: bool,
     ) -> ControlPlane {
+        let symbol_names = symbols.as_slice().to_vec();
         ControlPlane {
             recovery_at_ns: None,
             ip,
@@ -218,6 +224,7 @@ impl ControlPlane {
             host_bridge: false,
             state: ControlPlaneState {
                 buggify_enabled,
+                symbols: symbol_names,
                 ..ControlPlaneState::default()
             },
         }
@@ -236,16 +243,26 @@ impl ControlPlane {
         ip: Option<[u8; 4]>,
         nodes: Vec<ControlNodeMeta>,
         symbols: SymbolTable,
-        state: ControlPlaneState,
+        mut state: ControlPlaneState,
     ) -> ControlPlane {
+        let effective = if state.symbols.is_empty() && !symbols.is_empty() {
+            state.symbols = symbols.as_slice().to_vec();
+            symbols
+        } else {
+            SymbolTable::from_known(&state.symbols)
+        };
         ControlPlane {
             recovery_at_ns: None,
             ip,
             nodes,
-            symbols,
+            symbols: effective,
             host_bridge: false,
             state,
         }
+    }
+
+    pub(crate) fn symbols_slice(&self) -> &[String] {
+        &self.state.symbols
     }
 
     pub(crate) fn ip(&self) -> Option<[u8; 4]> {
@@ -843,6 +860,15 @@ impl ControlPlane {
             ));
         }
 
+        if path_only == "/symbols" || path_only == "/symbols/" {
+            let (status, body) = self.handle_register_symbols(&req.body);
+            return HttpAction::Respond(format_http_response(
+                status,
+                "application/json",
+                body.as_bytes(),
+            ));
+        }
+
         if let Some(raw_id) = path_only.strip_prefix("/signal/id/") {
             let trimmed = raw_id.trim_end_matches('/');
             let Ok(sym_u32) = trimmed.parse::<u32>() else {
@@ -1026,6 +1052,87 @@ impl ControlPlane {
                 out.frames.push((now_ns, src_node, ack_f));
             }
         }
+    }
+
+    fn handle_register_symbols(&mut self, body: &[u8]) -> (u16, String) {
+        const MAX_SYMBOL_LEN: usize = 256;
+        let Ok(parsed) = serde_json::from_slice::<serde_json::Value>(body) else {
+            return (
+                400,
+                r#"{"ok":false,"error":"POST /symbols requires a JSON body"}"#.to_owned(),
+            );
+        };
+        let Some(arr) = parsed.get("symbols").and_then(serde_json::Value::as_array) else {
+            return (
+                400,
+                r#"{"ok":false,"error":"POST /symbols requires a \"symbols\" string array"}"#
+                    .to_owned(),
+            );
+        };
+
+        // Stage-then-commit: validate every symbol name, uniqueness within the
+        // batch, and total capacity before mutating `self.symbols` or
+        // `self.state.symbols`.
+        let mut staged_names: Vec<&str> = Vec::with_capacity(arr.len());
+        let mut seen_in_batch: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut new_unique: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        for item in arr {
+            let Some(name) = item.as_str() else {
+                return (
+                    400,
+                    r#"{"ok":false,"error":"each entry in \"symbols\" must be a string"}"#
+                        .to_owned(),
+                );
+            };
+            if name.is_empty()
+                || name.len() > MAX_SYMBOL_LEN
+                || name.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r')
+            {
+                return (
+                    400,
+                    format!(
+                        r#"{{"ok":false,"error":"invalid symbol name (must be 1..={MAX_SYMBOL_LEN} bytes without NUL/CR/LF)"}}"#
+                    ),
+                );
+            }
+            if !seen_in_batch.insert(name) {
+                return (
+                    400,
+                    format!(
+                        r#"{{"ok":false,"error":"duplicate symbol in /symbols batch: {name}"}}"#
+                    ),
+                );
+            }
+            if self.symbols.get(name).is_none() {
+                new_unique.insert(name);
+            }
+            staged_names.push(name);
+        }
+
+        if self.symbols.len().saturating_add(new_unique.len()) > crate::coverage::SYM_SITES {
+            return (
+                400,
+                format!(
+                    r#"{{"ok":false,"error":"symbol table capacity ({}) exceeded"}}"#,
+                    crate::coverage::SYM_SITES
+                ),
+            );
+        }
+
+        // Infallible commit.
+        let mut ids_json = String::from(r#"{"ok":true,"ids":["#);
+        for (idx, name) in staged_names.into_iter().enumerate() {
+            let id = self.symbols.intern(name);
+            if id.as_u32() as usize == self.state.symbols.len() {
+                self.state.symbols.push(name.to_owned());
+            }
+            if idx > 0 {
+                ids_json.push(',');
+            }
+            ids_json.push_str(&id.as_u32().to_string());
+        }
+        ids_json.push_str("]}");
+        (200, ids_json)
     }
 
     fn format_meta_json(&self, src_node: usize, ctrl_ip: [u8; 4]) -> String {
@@ -2181,5 +2288,80 @@ pub(crate) mod tests {
             );
             assert!(bad_out.signals.is_empty());
         }
+
+        // POST /symbols registers new symbols atomically, reuses existing IDs
+        // idempotently, updates /meta, survives snapshot/restore, and rejects
+        // malformed or over-capacity batches without mutating state.
+        let mut reg_out = ControlOutput::default();
+        let req_reg = HttpRequest {
+            path: "/symbols".into(),
+            body: br#"{"symbols":["phase-two","boot-ok","drop-msg"]}"#.to_vec(),
+        };
+        let HttpAction::Respond(resp_reg) =
+            cp.route_http(300, 0, ctrl_ip, 3, &req_reg, &mut reg_out)
+        else {
+            panic!("expected immediate response");
+        };
+        let resp_reg_str = String::from_utf8_lossy(&resp_reg);
+        assert!(resp_reg_str.starts_with("HTTP/1.1 200"), "{resp_reg_str}");
+        let body_idx = resp_reg_str.find("\r\n\r\n").expect("http separator") + 4;
+        let reg_json: serde_json::Value =
+            serde_json::from_str(&resp_reg_str[body_idx..]).expect("valid JSON");
+        assert_eq!(reg_json, serde_json::json!({ "ok": true, "ids": [1, 2, 3] }));
+        assert_eq!(
+            cp.symbols_slice(),
+            &["ready", "phase-two", "boot-ok", "drop-msg"]
+        );
+
+        // Snapshot/restore (including positional bincode) preserves registered symbols.
+        let snap = cp.snapshot();
+        let encoded = bincode::serialize(&snap).expect("bincode serialize ControlPlaneState");
+        let decoded: ControlPlaneState =
+            bincode::deserialize(&encoded).expect("bincode deserialize ControlPlaneState");
+        let restored = ControlPlane::restore(Some(ctrl_ip), Vec::new(), decoded);
+        assert_eq!(
+            restored.symbols_slice(),
+            &["ready", "phase-two", "boot-ok", "drop-msg"]
+        );
+
+        // Duplicate symbol within the same batch fails closed without mutating state.
+        let req_dup_batch = HttpRequest {
+            path: "/symbols".into(),
+            body: br#"{"symbols":["dup-a","dup-a"]}"#.to_vec(),
+        };
+        let HttpAction::Respond(resp_dup_batch) =
+            cp.route_http(305, 0, ctrl_ip, 5, &req_dup_batch, &mut reg_out)
+        else {
+            panic!("expected immediate 400 response");
+        };
+        assert!(
+            String::from_utf8_lossy(&resp_dup_batch).starts_with("HTTP/1.1 400"),
+            "{}",
+            String::from_utf8_lossy(&resp_dup_batch)
+        );
+        assert_eq!(
+            cp.symbols_slice(),
+            &["ready", "phase-two", "boot-ok", "drop-msg"]
+        );
+
+        // Invalid batch (second entry has newline) fails closed without adding "valid-first".
+        let req_bad_batch = HttpRequest {
+            path: "/symbols".into(),
+            body: br#"{"symbols":["valid-first","bad\nname"]}"#.to_vec(),
+        };
+        let HttpAction::Respond(resp_bad_batch) =
+            cp.route_http(310, 0, ctrl_ip, 4, &req_bad_batch, &mut reg_out)
+        else {
+            panic!("expected immediate 400 response");
+        };
+        assert!(
+            String::from_utf8_lossy(&resp_bad_batch).starts_with("HTTP/1.1 400"),
+            "{}",
+            String::from_utf8_lossy(&resp_bad_batch)
+        );
+        assert_eq!(
+            cp.symbols_slice(),
+            &["ready", "phase-two", "boot-ok", "drop-msg"]
+        );
     }
 }

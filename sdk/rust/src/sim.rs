@@ -344,6 +344,43 @@ impl SimClient {
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
     }
 
+    /// Registers a batch of symbol names with the coordinator via
+    /// `POST /symbols` and returns the host-assigned dense numeric IDs in
+    /// matching order.
+    pub fn register_symbols(&self, names: &[&str]) -> io::Result<Vec<u32>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let val = self.post_json("/symbols", &json!({ "symbols": names }))?;
+        let Some(arr) = val.get("ids").and_then(Value::as_array) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("POST /symbols missing ids array: {val}"),
+            ));
+        };
+        if arr.len() != names.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "POST /symbols returned {} ids for {} names",
+                    arr.len(),
+                    names.len()
+                ),
+            ));
+        }
+        let mut out = Vec::with_capacity(arr.len());
+        for item in arr {
+            let Some(n) = item.as_u64().and_then(|v| u32::try_from(v).ok()) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("POST /symbols returned non-u32 id: {item}"),
+                ));
+            };
+            out.push(n);
+        }
+        Ok(out)
+    }
+
     /// Emits `POST /signal/<name>` with an optional JSON payload.
     pub fn signal(&self, name: &str, payload: Option<Value>) -> io::Result<Value> {
         let encoded = match payload {

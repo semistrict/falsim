@@ -11,7 +11,6 @@ mod log;
 mod msg;
 mod rng;
 mod server;
-mod symbols;
 
 use std::net::{IpAddr, SocketAddr};
 use std::process::ExitCode;

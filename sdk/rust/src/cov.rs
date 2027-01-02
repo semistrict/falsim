@@ -651,6 +651,91 @@ pub fn buggify_id(sym: SymbolDef, ppm: Option<u32>) -> bool {
     draw(seed, key, call) % 1_000_000 < u64::from(ppm)
 }
 
+/// Dynamic hash-table fallback for an unregistered [`crate::Probe`] hit.
+pub(crate) fn probe_name(name: &str) {
+    let Some(r) = region() else {
+        return;
+    };
+    let hash = name_hash(name);
+    maybe_probe_point(r, hash);
+    let Some(e) = find(r, hash, name, KIND_PROBE) else {
+        return;
+    };
+    let was = r.u64(e + SITE_HITS).fetch_add(1, Ordering::Relaxed);
+    let b = bucket(was + 1);
+    if b != bucket(was) {
+        log_event(r, hash, b);
+    }
+}
+
+/// Dynamic hash-table fallback for an unregistered [`crate::Probe::max`].
+pub(crate) fn probe_max_name(name: &str, value: u64) {
+    let Some(r) = region() else {
+        return;
+    };
+    let hash = max_hash(name);
+    let Some(e) = find(r, hash, name, KIND_MAX) else {
+        return;
+    };
+    let now = r.u64(NOW_NS).load(Ordering::Relaxed);
+    let hits = r.u64(e + SITE_HITS);
+    let calls = r.u64(e + SITE_CALLS);
+    let cur = hits.load(Ordering::Relaxed);
+    if value > cur {
+        let prev = hits.fetch_max(value, Ordering::Relaxed);
+        if value > prev {
+            calls.fetch_max(now, Ordering::Relaxed);
+            r.u8(e + SITE_STATE).store(1, Ordering::Release);
+        }
+    } else if cur == 0 {
+        let state = r.u8(e + SITE_STATE);
+        if state.load(Ordering::Acquire) == 0 {
+            let _ = calls.compare_exchange(0, now, Ordering::Relaxed, Ordering::Relaxed);
+            state.store(1, Ordering::Release);
+        }
+    }
+}
+
+/// Dynamic hash-table fallback for an unregistered [`crate::Buggify`] draw.
+pub(crate) fn buggify_name(name: &str, ppm: Option<u32>) -> bool {
+    let Some(r) = region() else {
+        return false;
+    };
+    if r.u32(BUGGIFY_ENABLED).load(Ordering::Acquire) == 0 {
+        return false;
+    }
+    let hash = name_hash(name);
+    let Some(e) = find(r, hash, name, KIND_BUGGIFY) else {
+        return false;
+    };
+    let seed = r.u64(BUGGIFY_SEED).load(Ordering::Relaxed);
+    let state = r.u8(e + SITE_STATE);
+    let mut s = state.load(Ordering::Acquire);
+    if s == STATE_UNDRAWN {
+        let activate = r.u32(BUGGIFY_ACTIVATE_PPM).load(Ordering::Relaxed);
+        let drawn = if draw(seed, hash, 0) % 1_000_000 < u64::from(activate) {
+            STATE_ACTIVE
+        } else {
+            STATE_INACTIVE
+        };
+        s = match state.compare_exchange(
+            STATE_UNDRAWN,
+            drawn,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => drawn,
+            Err(now) => now,
+        };
+    }
+    if s != STATE_ACTIVE {
+        return false;
+    }
+    let call = r.u64(e + SITE_CALLS).fetch_add(1, Ordering::Relaxed) + 1;
+    let ppm = ppm.unwrap_or_else(|| r.u32(BUGGIFY_FIRE_PPM).load(Ordering::Relaxed));
+    draw(seed, hash, call) % 1_000_000 < u64::from(ppm)
+}
+
 /// The offset of the table entry for `hash`, made if new and marked as of
 /// `kind`; None when the table is full.
 fn find(r: Region, hash: u64, name: &str, kind: u8) -> Option<usize> {
@@ -694,6 +779,11 @@ fn store_name(r: Region, e: usize, name: &str) {
     r.u32(e + SITE_NAME_OFF).store(off, Ordering::Release);
 }
 
+/// Returns whether `/dev/falsim-cov` (or `/falsim/cov`) is mapped in this process.
+pub(crate) fn is_active() -> bool {
+    region().is_some()
+}
+
 /// Returns this node's permanent replacement incarnation counter from
 /// `/dev/falsim-cov` (`0` outside Falsim, on initial boot, or after ordinary
 /// crash-restarts; incremented by 1 on each `ReplaceNode`). No exit.
@@ -704,74 +794,173 @@ pub fn node_incarnation() -> u32 {
     r.u32(NODE_INCARNATION).load(Ordering::Relaxed)
 }
 
-/// `probe!("id")`: counts a hit of the probe named `id`, a string literal.
-/// No exit.
+/// `probe!(foo)` or `probe!("id")`: counts a hit of the probe named `foo`
+/// (gathered at compile time and registered in one batch before the first hit).
+/// Bare identifiers also emit a unique linker symbol so duplicate names across
+/// the binary fail at link time:
+///
+/// ```compile_fail
+/// falsim_sdk::probe!(duplicate_name);
+/// let _ = falsim_sdk::buggify!(duplicate_name);
+/// ```
 #[macro_export]
 macro_rules! probe {
-    ($id:literal $(,)?) => {{
+    ($id:ident $(,)?) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
+        #[used]
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::probe!(@inner ::core::stringify!($id))
+    }};
+    ($id:literal $(,)?) => {{ $crate::probe!(@inner $id) }};
+    (@inner $name:expr) => {{
+        const FALSIM_NAME: &str = $name;
         #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "falsim_sites"))]
         #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,falsim_sites"))]
         #[used]
-        static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_PROBE, $id);
-        static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_PROBE);
-        // Referenced, so a linker that drops unreferenced sections keeps it.
+        static RECORD: [u8; FALSIM_NAME.len() + 2] =
+            $crate::cov::site_record($crate::cov::KIND_PROBE, FALSIM_NAME);
+        static SYM: $crate::objects::StaticSymbolSlot = $crate::objects::StaticSymbolSlot::new(
+            FALSIM_NAME,
+            $crate::objects::SymbolKind::Probe,
+        );
+        #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+        #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        #[used]
+        static SYM_INIT: extern "C" fn() = {
+            extern "C" fn init() {
+                SYM.enqueue();
+            }
+            init
+        };
+        static SITE: $crate::cov::Site = $crate::cov::Site::new(FALSIM_NAME, $crate::cov::KIND_PROBE);
+        // Referenced, so a linker that drops unreferenced sections keeps them.
         ::core::hint::black_box(&RECORD);
-        SITE.probe()
+        ::core::hint::black_box(&SYM_INIT);
+        if let ::core::option::Option::Some(id) = SYM.id_or_register() {
+            $crate::cov::probe_id($crate::cov::SymbolDef::new(id, FALSIM_NAME));
+        } else {
+            SITE.probe();
+        }
     }};
 }
 
-/// `probe_max!("id", value)`: tracks the maximum `u64` value reached at this
-/// continuous progress probe so guided exploration can climb toward larger
-/// values (lag, queue depth, streak length) without hand-coded threshold
-/// probes. No exit.
+/// `probe_max!(foo, value)` or `probe_max!("id", value)`: tracks the maximum
+/// `u64` value reached at this continuous progress probe so guided exploration
+/// can climb toward larger values without hand-coded threshold probes.
 #[macro_export]
 macro_rules! probe_max {
-    ($id:literal, $val:expr $(,)?) => {{
+    ($id:ident, $val:expr $(,)?) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
+        #[used]
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::probe_max!(@inner ::core::stringify!($id), $val)
+    }};
+    ($id:literal, $val:expr $(,)?) => {{ $crate::probe_max!(@inner $id, $val) }};
+    (@inner $name:expr, $val:expr) => {{
+        const FALSIM_NAME: &str = $name;
         #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "falsim_sites"))]
         #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,falsim_sites"))]
         #[used]
-        static RECORD: [u8; $id.len() + 2] = $crate::cov::site_record($crate::cov::KIND_MAX, $id);
-        static SITE: $crate::cov::Site = $crate::cov::Site::new_max($id);
+        static RECORD: [u8; FALSIM_NAME.len() + 2] =
+            $crate::cov::site_record($crate::cov::KIND_MAX, FALSIM_NAME);
+        static SYM: $crate::objects::StaticSymbolSlot = $crate::objects::StaticSymbolSlot::new(
+            FALSIM_NAME,
+            $crate::objects::SymbolKind::ProbeMax,
+        );
+        #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+        #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        #[used]
+        static SYM_INIT: extern "C" fn() = {
+            extern "C" fn init() {
+                SYM.enqueue();
+            }
+            init
+        };
+        static SITE: $crate::cov::Site = $crate::cov::Site::new_max(FALSIM_NAME);
         ::core::hint::black_box(&RECORD);
-        SITE.probe_max($val)
+        ::core::hint::black_box(&SYM_INIT);
+        let value = $val;
+        if let ::core::option::Option::Some(id) = SYM.id_or_register() {
+            $crate::cov::probe_max_id($crate::cov::SymbolDef::new(id, FALSIM_NAME), value);
+        } else {
+            SITE.probe_max(value);
+        }
     }};
 }
 
-/// `probe_min!("id", value)`: tracks the minimum `u64` value reached at this
-/// continuous progress probe (stored as `u64::MAX - value`). No exit.
+/// `probe_min!(foo, value)` or `probe_min!("id", value)`: tracks the minimum
+/// `u64` value reached at this continuous progress probe (stored as
+/// `u64::MAX - value`).
 #[macro_export]
 macro_rules! probe_min {
+    ($id:ident, $val:expr $(,)?) => {{
+        $crate::probe_max!($id, ::core::primitive::u64::MAX - ($val))
+    }};
     ($id:literal, $val:expr $(,)?) => {{
         $crate::probe_max!($id, ::core::primitive::u64::MAX - ($val))
     }};
 }
 
-/// `buggify!("id")` or `buggify!("id", p)`: whether the BUGGIFY site named
-/// `id` fires here, with the host's default chance or on `p` (0 to 1) of
-/// its calls (the default for a negative `p`). False unless the exploring host turned BUGGIFY on. No exit.
+/// `buggify!(foo)` / `buggify!(foo, p)` (or with string literal `"id"`):
+/// whether the BUGGIFY site fires here, with the host's default chance or on
+/// `p` (0 to 1) of its calls. Gathered at compile time and registered in one
+/// batch before the first activation. Bare identifiers enforce uniqueness at
+/// link time.
 #[macro_export]
 macro_rules! buggify {
-    ($id:literal $(,)?) => {{
-        #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "falsim_sites"))]
-        #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,falsim_sites"))]
+    ($id:ident $(,)?) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
         #[used]
-        static RECORD: [u8; $id.len() + 2] =
-            $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
-        static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_BUGGIFY);
-        // Referenced, so a linker that drops unreferenced sections keeps it.
-        ::core::hint::black_box(&RECORD);
-        SITE.buggify(::std::option::Option::None)
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::buggify!(@inner ::core::stringify!($id), ::core::option::Option::None)
+    }};
+    ($id:ident, $p:expr $(,)?) => {{
+        #[unsafe(export_name = ::core::concat!("__falsim_sym_", ::core::stringify!($id)))]
+        #[used]
+        static FALSIM_SYM_UNIQUE: u8 = 0;
+        ::core::hint::black_box(&FALSIM_SYM_UNIQUE);
+        $crate::buggify!(@inner ::core::stringify!($id), $crate::cov::chance_ppm($p))
+    }};
+    ($id:literal $(,)?) => {{
+        $crate::buggify!(@inner $id, ::core::option::Option::None)
     }};
     ($id:literal, $p:expr $(,)?) => {{
+        $crate::buggify!(@inner $id, $crate::cov::chance_ppm($p))
+    }};
+    (@inner $name:expr, $ppm:expr) => {{
+        const FALSIM_NAME: &str = $name;
         #[cfg_attr(not(target_vendor = "apple"), unsafe(link_section = "falsim_sites"))]
         #[cfg_attr(target_vendor = "apple", unsafe(link_section = "__DATA,falsim_sites"))]
         #[used]
-        static RECORD: [u8; $id.len() + 2] =
-            $crate::cov::site_record($crate::cov::KIND_BUGGIFY, $id);
-        static SITE: $crate::cov::Site = $crate::cov::Site::new($id, $crate::cov::KIND_BUGGIFY);
-        // Referenced, so a linker that drops unreferenced sections keeps it.
+        static RECORD: [u8; FALSIM_NAME.len() + 2] =
+            $crate::cov::site_record($crate::cov::KIND_BUGGIFY, FALSIM_NAME);
+        static SYM: $crate::objects::StaticSymbolSlot = $crate::objects::StaticSymbolSlot::new(
+            FALSIM_NAME,
+            $crate::objects::SymbolKind::Buggify,
+        );
+        #[cfg_attr(target_os = "linux", unsafe(link_section = ".init_array"))]
+        #[cfg_attr(target_os = "macos", unsafe(link_section = "__DATA,__mod_init_func"))]
+        #[used]
+        static SYM_INIT: extern "C" fn() = {
+            extern "C" fn init() {
+                SYM.enqueue();
+            }
+            init
+        };
+        static SITE: $crate::cov::Site =
+            $crate::cov::Site::new(FALSIM_NAME, $crate::cov::KIND_BUGGIFY);
+        // Referenced, so a linker that drops unreferenced sections keeps them.
         ::core::hint::black_box(&RECORD);
-        SITE.buggify($crate::cov::chance_ppm($p))
+        ::core::hint::black_box(&SYM_INIT);
+        let ppm = $ppm;
+        if let ::core::option::Option::Some(id) = SYM.id_or_register() {
+            $crate::cov::buggify_id($crate::cov::SymbolDef::new(id, FALSIM_NAME), ppm)
+        } else {
+            SITE.buggify(ppm)
+        }
     }};
 }
 

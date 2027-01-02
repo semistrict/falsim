@@ -8,14 +8,13 @@ use std::cell::RefCell;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use falsim_sdk::{buggify_id, probe_id};
+use falsim_sdk::{buggify, probe};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::history::{self, Kind, Record};
 use crate::msg::{COLD_KEY, HOT_KEYS, KEYS, Msg, Op, Outcome};
 use crate::rng::Rng;
-use crate::symbols::sym;
 
 const TIMEOUT: Duration = Duration::from_millis(75);
 const SHORT_TIMEOUT: Duration = Duration::from_millis(20);
@@ -70,7 +69,7 @@ async fn drive(cfg: Config) -> std::io::Result<i32> {
     let mut a = workers.pop().expect("two workers");
     tokio::join!(a.work(cfg.ops), b.work(cfg.ops));
     for key in 0..KEYS {
-        probe_id(sym::FINAL_READ);
+        probe!(final_read);
         a.call(Op::Get { key }, FINAL_ATTEMPTS).await;
     }
     let history = history.into_inner();
@@ -102,7 +101,7 @@ impl Worker<'_> {
     async fn work(&mut self, ops: usize) {
         for n in 0..ops {
             if self.start.elapsed() > WORKLOAD_LIMIT {
-                probe_id(sym::WORKLOAD_OUT_OF_TIME);
+                probe!(workload_out_of_time);
                 break;
             }
             // Worker 0 mostly writes and worker 1 mostly reads, as a
@@ -126,7 +125,7 @@ impl Worker<'_> {
                 }
             };
             self.call(op, ATTEMPTS).await;
-            let think = if buggify_id(sym::CLIENT_THINK, None) {
+            let think = if buggify!(client_think) {
                 self.rng.ms(20, 80)
             } else {
                 self.rng.ms(5, 15)
@@ -150,10 +149,10 @@ impl Worker<'_> {
         let mut answer = None;
         for attempt in 0..attempts {
             if attempt > 0 {
-                probe_id(sym::CLIENT_RETRY);
+                probe!(client_retry);
             }
             let _ = self.sock.send_to(&request, self.peers[self.leader]).await;
-            let timeout = if buggify_id(sym::CLIENT_SHORT_TIMEOUT, None) {
+            let timeout = if buggify!(client_short_timeout) {
                 SHORT_TIMEOUT
             } else {
                 TIMEOUT
@@ -164,16 +163,16 @@ impl Worker<'_> {
                     break;
                 }
                 Some(Outcome::NotLeader(Some(l))) if l != self.leader && l < self.peers.len() => {
-                    probe_id(sym::CLIENT_REDIRECTED_TO_LEADER);
+                    probe!(client_redirected_to_leader);
                     self.leader = l;
                 }
                 Some(Outcome::NotLeader(_)) => {
-                    probe_id(sym::CLIENT_NO_LEADER_KNOWN);
+                    probe!(client_no_leader_known);
                     self.leader = (self.leader + 1) % self.peers.len();
                     tokio::time::sleep(Duration::from_millis(5)).await;
                 }
                 None => {
-                    probe_id(sym::CLIENT_TIMEOUT);
+                    probe!(client_timeout);
                     self.leader = (self.leader + 1) % self.peers.len();
                 }
             }
@@ -182,19 +181,19 @@ impl Worker<'_> {
         let (key, kind) = match op {
             Op::Put { key, value } => {
                 if answered_us.is_some() {
-                    probe_id(sym::PUT_ACKNOWLEDGED);
+                    probe!(put_acknowledged);
                 } else {
-                    probe_id(sym::PUT_GAVE_UP);
+                    probe!(put_gave_up);
                 }
                 (key, Kind::Put { value })
             }
             Op::Get { key } => match answer {
                 Some(read) => {
-                    probe_id(sym::GET_ANSWERED);
+                    probe!(get_answered);
                     (key, Kind::Get { read })
                 }
                 None => {
-                    probe_id(sym::GET_GAVE_UP);
+                    probe!(get_gave_up);
                     return;
                 }
             },

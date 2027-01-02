@@ -15,8 +15,9 @@ pub use audit::{AuditVariant, Observation, audit, audit_async, audit_map, audit_
 mod response;
 pub use response::{
     ResponseAction, ResponseArm, ResponseMatch, arm_response, arm_response_async, arm_response_id,
-    arm_response_id_async, response_point, response_point_async, response_point_id,
-    response_point_id_async,
+    arm_response_id_async, arm_response_site, arm_response_site_async, response_point,
+    response_point_async, response_point_id, response_point_id_async, response_point_site,
+    response_point_site_async,
 };
 
 const MAX_RESPONSE: usize = 32 << 20;
@@ -108,13 +109,68 @@ fn decode_response(path: &str, status: StatusCode, bytes: &[u8]) -> Result<Value
     Ok(serde_json::from_slice(bytes)?)
 }
 
-/// Identity and peers of the current guest.
+fn decode_symbol_ids(response: &Value, expected: usize) -> Result<Vec<u32>> {
+    let ids = response
+        .get("ids")
+        .and_then(Value::as_array)
+        .context("/symbols response missing ids array")?;
+    ensure!(
+        ids.len() == expected,
+        "/symbols returned {} ids for {} names",
+        ids.len(),
+        expected
+    );
+    let mut out = Vec::with_capacity(expected);
+    for (idx, val) in ids.iter().enumerate() {
+        let raw = val
+            .as_u64()
+            .and_then(|n| u32::try_from(n).ok())
+            .with_context(|| format!("/symbols returned invalid id at index {idx}: {val}"))?;
+        out.push(raw);
+    }
+    Ok(out)
+}
+
+/// Registers all pending `Probe`, `Buggify`, `Assertion`, `Signal`, `ObsKey`,
+/// and `ResponseSite` objects with `POST http://falsim/symbols` in one batch
+/// request and binds their host-assigned canonical IDs atomically.
+pub(crate) fn flush_pending_symbols() -> Result<usize> {
+    let batch = falsim_sdk::objects::pending_symbol_slots();
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let names: Vec<&str> = batch.iter().map(|s| s.name()).collect();
+    let response = request("/symbols", Some(json!({ "symbols": names })))?;
+    let ids = decode_symbol_ids(&response, batch.len())?;
+    falsim_sdk::objects::commit_symbol_slots(&batch, &ids);
+    Ok(batch.len())
+}
+
+/// Async version of [`flush_pending_symbols`].
+pub(crate) async fn flush_pending_symbols_async() -> Result<usize> {
+    let batch = falsim_sdk::objects::pending_symbol_slots();
+    if batch.is_empty() {
+        return Ok(0);
+    }
+    let names: Vec<&str> = batch.iter().map(|s| s.name()).collect();
+    let response = request_async("/symbols", Some(json!({ "symbols": names }))).await?;
+    let ids = decode_symbol_ids(&response, batch.len())?;
+    falsim_sdk::objects::commit_symbol_slots(&batch, &ids);
+    Ok(batch.len())
+}
+
+/// Identity and peers of the current guest. Transparently registers any pending
+/// simulation objects (`Probe`, `Buggify`, `Assertion`, `ObsKey`, `Signal`,
+/// `ResponseSite`) before reading `/meta`.
 pub fn meta() -> Result<Value> {
+    let _ = flush_pending_symbols()?;
     request("/meta", None)
 }
 
-/// Read guest metadata without blocking the Tokio executor.
+/// Read guest metadata without blocking the Tokio executor. Transparently
+/// registers any pending simulation objects before reading `/meta`.
 pub async fn meta_async() -> Result<Value> {
+    let _ = flush_pending_symbols_async().await?;
     request_async("/meta", None).await
 }
 
@@ -124,11 +180,13 @@ pub(crate) const CHECKPOINT: &str = "falsim-rust-checkpoint";
 /// The simulated switch observes this signal before the guest receives its
 /// acknowledgement, so work following this call belongs to the branch.
 pub fn checkpoint() -> Result<()> {
+    let _ = flush_pending_symbols()?;
     signal(CHECKPOINT, json!({})).map(drop)
 }
 
 /// Asynchronous variant of [`checkpoint`].
 pub async fn checkpoint_async() -> Result<()> {
+    let _ = flush_pending_symbols_async().await?;
     signal_async(CHECKPOINT, json!({})).await.map(drop)
 }
 
@@ -158,11 +216,13 @@ pub async fn signal_id_async(sym: crate::SymbolDef, payload: Value) -> Result<Va
 
 /// Invoke a guest control operation, e.g. `call("status", json!({}))`.
 pub fn call(op: &str, payload: Value) -> Result<Value> {
+    let _ = flush_pending_symbols()?;
     request(&format!("/sim/{op}"), Some(payload))
 }
 
 /// Invoke a guest control operation without blocking the Tokio executor.
 pub async fn call_async(op: &str, payload: Value) -> Result<Value> {
+    let _ = flush_pending_symbols_async().await?;
     request_async(&format!("/sim/{op}"), Some(payload)).await
 }
 
@@ -286,12 +346,14 @@ fn operation_request<T: Serialize>(seeds: &[Vec<T>]) -> Result<(String, Value)> 
 /// A branch can return an empty sequence, including during minimization.
 pub fn operations<T: Serialize + DeserializeOwned>(seeds: &[Vec<T>]) -> Result<Vec<T>> {
     let (path, body) = operation_request(seeds)?;
+    let _ = flush_pending_symbols()?;
     Ok(serde_json::from_value(request(&path, Some(body))?)?)
 }
 
 /// Async version of [`operations`].
 pub async fn operations_async<T: Serialize + DeserializeOwned>(seeds: &[Vec<T>]) -> Result<Vec<T>> {
     let (path, body) = operation_request(seeds)?;
+    let _ = flush_pending_symbols_async().await?;
     let response = request_async(&path, Some(body)).await?;
     Ok(serde_json::from_value(response)?)
 }
@@ -341,12 +403,14 @@ pub struct Branch<T> {
 /// Continue the entire cluster once per value. Each copy gets a recording.
 pub fn branches<T: Serialize + DeserializeOwned>(values: &[T]) -> Result<Branch<T>> {
     let body = branch_request(values)?;
+    let _ = flush_pending_symbols()?;
     Ok(serde_json::from_value(request("/fork", Some(body))?)?)
 }
 
 /// Continue the cluster once per value from a Tokio task.
 pub async fn branches_async<T: Serialize + DeserializeOwned>(values: &[T]) -> Result<Branch<T>> {
     let body = branch_request(values)?;
+    let _ = flush_pending_symbols_async().await?;
     let response = request_async("/fork", Some(body)).await?;
     Ok(serde_json::from_value(response)?)
 }
@@ -373,6 +437,7 @@ pub fn fork_map<I, T: Serialize + DeserializeOwned>(
     f: impl FnOnce(&I) -> T,
 ) -> Result<Vec<T>> {
     let body = callback_request(inputs.len())?;
+    let _ = flush_pending_symbols()?;
     match callbacks(inputs, request("/fork", Some(body))?)? {
         Callbacks::Parent(values) => Ok(values),
         Callbacks::Child(input) => {
@@ -396,6 +461,7 @@ pub async fn fork_map_async<I, T: Serialize + DeserializeOwned>(
     f: impl AsyncFnOnce(&I) -> T,
 ) -> Result<Vec<T>> {
     let body = callback_request(inputs.len())?;
+    let _ = flush_pending_symbols_async().await?;
     let response = request_async("/fork", Some(body)).await?;
     match callbacks(inputs, response)? {
         Callbacks::Parent(values) => Ok(values),

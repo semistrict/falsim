@@ -2,11 +2,9 @@
 import assert from "node:assert/strict";
 import { Cluster, defineWorkload } from "falsim";
 import compose from "./compose.yaml";
-import { SYM } from "./symbols.ts";
 
 export default defineWorkload({
   compose,
-  symbols: SYM,
   seed: 777,
   schedule: 1,
   buggify: true,

@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import mmap
 import os
 import struct
+import urllib.error
+import urllib.request
 
 _CONTROL_LEN = 0x30000
 _MAGIC = int.from_bytes(b"FCOV", "little")
@@ -132,7 +135,7 @@ def _claim_site(m: mmap.mmap, name: str, kind: int) -> tuple[int, int]:
 
 
 def _symbol_draw_key(sym_id: int) -> int:
-    return (sym_id ^ _SYMBOL_DRAW_SALT) & _MASK
+    return ((sym_id + 1) ^ _SYMBOL_DRAW_SALT) & _MASK
 
 
 def _claim_symbol_site(m: mmap.mmap, sym_id: int, name: str | None, kind: int) -> int:
@@ -209,3 +212,75 @@ def buggify(name: str, p: float | None = None) -> bool:
     else:
         fire_ppm = int(min(1.0, p) * 1_000_000 + 0.5)
     return (_draw(seed, h, calls) % 1_000_000) < fire_ppm
+
+
+_SLOTS_BY_NAME: dict[str, _SymbolSlot] = {}
+_PENDING_SLOTS: list[_SymbolSlot] = []
+_REGISTER_UNAVAILABLE = False
+
+
+class _SymbolSlot:
+    __slots__ = ("name", "id")
+
+    def __init__(self, name: str) -> None:
+        self.name = name
+        self.id: int | None = None
+
+
+def _intern_slot(name: str) -> _SymbolSlot:
+    if name in _SLOTS_BY_NAME:
+        raise ValueError(f"duplicate symbol {name!r}; reuse the existing handle instead")
+    slot = _SymbolSlot(name)
+    _SLOTS_BY_NAME[name] = slot
+    _PENDING_SLOTS.append(slot)
+    return slot
+
+
+def _ensure_registered(base_url: str = "http://falsim") -> None:
+    """Lazily registers all pending simulation objects in one batch POST /symbols call."""
+    global _REGISTER_UNAVAILABLE
+    if not _PENDING_SLOTS or _REGISTER_UNAVAILABLE or _open_region() is None:
+        return
+    batch = list(_PENDING_SLOTS)
+    payload = json.dumps({"symbols": [s.name for s in batch]}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url.rstrip('/')}/symbols",
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+    except (OSError, urllib.error.URLError):
+        _REGISTER_UNAVAILABLE = True
+        return
+    ids = data.get("ids")
+    if not isinstance(ids, list) or len(ids) != len(batch):
+        _REGISTER_UNAVAILABLE = True
+        return
+    for slot, sym_id in zip(batch, ids):
+        slot.id = int(sym_id)
+    del _PENDING_SLOTS[: len(batch)]
+
+
+class Buggify:
+    """First-class deterministic BUGGIFY site backed by lazy batch `POST /symbols`."""
+
+    __slots__ = ("_slot", "_default_prob")
+
+    def __init__(self, name: str, default_prob: float | None = None) -> None:
+        self._slot = _intern_slot(name)
+        self._default_prob = default_prob
+
+    @property
+    def name(self) -> str:
+        return self._slot.name
+
+    def fire(self, p: float | None = None) -> bool:
+        if self._slot.id is None:
+            _ensure_registered()
+        prob = self._default_prob if p is None else p
+        if self._slot.id is not None:
+            return buggify_id(self._slot.id, self._slot.name, prob)
+        return buggify(self._slot.name, prob)

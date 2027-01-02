@@ -17,6 +17,49 @@ use serde_json::{Value, json};
 pub use falsim_trace::ltl::*;
 pub use falsim_trace::symbol::SymbolId;
 
+/// Extension methods on [`SnapshotView`] for looking up structured observations
+/// by first-class [`crate::ObsKey`] objects with zero string hashing on the hot
+/// path once registered.
+pub trait SnapshotObsExt {
+    fn obs_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<&Value>;
+    fn obs_i64_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<i64>;
+    fn obs_u64_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<u64>;
+    fn obs_bool_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<bool>;
+    fn obs_str_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<&str>;
+}
+
+impl SnapshotObsExt for SnapshotView<'_> {
+    fn obs_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<&Value> {
+        if let Some(id) = key.id() {
+            let sym = SymbolId::from_u32(id);
+            if self.resolve(sym) == Some(key.name()) {
+                return self.obs_id(node, sym);
+            }
+        }
+        if let Some(sym) = self.symbol(key.name()) {
+            self.obs_id(node, sym)
+        } else {
+            self.obs(self.resolve(node).unwrap_or(""), key.name())
+        }
+    }
+
+    fn obs_i64_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<i64> {
+        self.obs_key(node, key).and_then(Value::as_i64)
+    }
+
+    fn obs_u64_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<u64> {
+        self.obs_key(node, key).and_then(Value::as_u64)
+    }
+
+    fn obs_bool_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<bool> {
+        self.obs_key(node, key).and_then(Value::as_bool)
+    }
+
+    fn obs_str_key(&self, node: SymbolId, key: &crate::ObsKey) -> Option<&str> {
+        self.obs_key(node, key).and_then(Value::as_str)
+    }
+}
+
 /// One deterministically ordered event delivered by `POST /sim/feed`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FeedEvent {
@@ -308,6 +351,41 @@ impl GuestMonitor {
         }
         self.poll_async().await?;
         self.ensure_consumed()
+    }
+
+    /// Emits one structured observation addressed by a first-class
+    /// [`crate::ObsKey`] object (registering pending symbols transparently if
+    /// needed).
+    pub fn observe_key(
+        &mut self,
+        node_id: Option<u32>,
+        key: &crate::ObsKey,
+        value: impl Serialize,
+    ) -> Result<u64> {
+        if key.id().is_none() {
+            let _ = crate::sim::flush_pending_symbols()?;
+        }
+        let id = key
+            .id()
+            .with_context(|| format!("ObsKey {:?} was not bound after registration", key.name()))?;
+        self.observe_id(node_id, crate::SymbolDef::new(id, key.name()), value)
+    }
+
+    /// Async version of [`GuestMonitor::observe_key`].
+    pub async fn observe_key_async(
+        &mut self,
+        node_id: Option<u32>,
+        key: &crate::ObsKey,
+        value: impl Serialize,
+    ) -> Result<u64> {
+        if key.id().is_none() {
+            let _ = crate::sim::flush_pending_symbols_async().await?;
+        }
+        let id = key
+            .id()
+            .with_context(|| format!("ObsKey {:?} was not bound after registration", key.name()))?;
+        self.observe_id_async(node_id, crate::SymbolDef::new(id, key.name()), value)
+            .await
     }
 
     /// Non-blocking drain of every ordered event available from

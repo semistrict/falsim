@@ -207,6 +207,9 @@ pub trait ClusterObserver {
     fn net_tx_frame(&mut self, _ns: u64, _src: usize, _frame: &[u8]) {}
     /// Guest signal or barrier arrival sent to the virtual `http://falsim` endpoint.
     fn control_signal(&mut self, _signal: &crate::control::ControlSignal) {}
+    /// Called whenever the cluster's canonical symbol table changes (via
+    /// `POST http://falsim/symbols` or checkpoint/snapshot restoration).
+    fn on_symbols_updated(&mut self, _symbols: &[String]) {}
     /// Called whenever every live node is idle and the virtual network is
     /// quiescent (no in-flight frames or pending RX), right before jumping
     /// virtual time to the next timer. Return `true` to pause immediately
@@ -8410,10 +8413,13 @@ impl Cluster {
             }
 
             let net_cfg = last.switch_config.clone();
-            let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
-                falsim_trace::SymbolTable::from_known(&net_cfg.symbols),
-            ));
             let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
+            let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+                falsim_trace::SymbolTable::from_known(switch.control_symbols()),
+            ));
+            for node in &mut nodes {
+                node.upfront_symbols = Arc::clone(&upfront_symbols);
+            }
             let mut total_replacements = 0u64;
             for (idx, last_nk) in last.nodes.iter().enumerate() {
                 if last_nk.incarnation > 0 {
@@ -8589,10 +8595,13 @@ impl Cluster {
         }
 
         let net_cfg = last.switch_config.clone();
-        let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
-            falsim_trace::SymbolTable::from_known(&net_cfg.symbols),
-        ));
         let mut switch = NetSwitch::restore(net_cfg, last.switch.clone());
+        let upfront_symbols = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+            falsim_trace::SymbolTable::from_known(switch.control_symbols()),
+        ));
+        for node in &mut nodes {
+            node.upfront_symbols = Arc::clone(&upfront_symbols);
+        }
         let mut total_replacements = 0u64;
         for (idx, last_nk) in last.nodes.iter().enumerate() {
             if last_nk.incarnation > 0 {
@@ -9963,6 +9972,7 @@ impl Cluster {
         self.switch.set_replacements(cp_switch_replacements);
         self.switch.set_dynamic_faults(cp_dynamic_faults);
         self.switch.set_coverage(cp_switch_coverage);
+        self.refresh_symbols_from_switch();
         self.cluster_ns = cp_cluster_ns;
         self.cluster_step = cp_cluster_step;
         self.pending_timed_batch_step = false;
@@ -10130,6 +10140,7 @@ impl Cluster {
             self.switch = NetSwitch::restore(prev_switch_cfg, prev_switch);
             self.switch.set_dynamic_faults(prev_dynamic_faults);
             self.switch.set_coverage(prev_switch_cov);
+            self.refresh_symbols_from_switch();
             self.cluster_step = prev_cluster_step;
             self.pending_timed_batch_step = prev_pending_timed_batch_step;
             for (idx, node) in self.nodes.iter_mut().enumerate() {
@@ -11502,6 +11513,7 @@ impl Cluster {
         }
         self.switch.set_replacements(total_replacements);
         self.switch.set_dynamic_faults(last.dynamic_faults.clone());
+        self.refresh_symbols_from_switch();
         self.cluster_ns = last.cluster_ns;
         self.cluster_step = last.cluster_step;
         self.pending_timed_batch_step = false;
@@ -12232,6 +12244,44 @@ impl Cluster {
                 node.set_static_symbols(count)?;
             }
         }
+        Ok(())
+    }
+
+    /// Synchronizes `Cluster` and `LiveNode` symbol tables from the virtual
+    /// switch without writing into guest RAM (used after checkpoint/snapshot
+    /// restoration where guest RAM already holds the checkpoint's header).
+    fn refresh_symbols_from_switch(&mut self) {
+        let switch_syms = self.switch.control_symbols();
+        if switch_syms == self.upfront_symbols.table().as_slice() {
+            return;
+        }
+        let updated = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+            falsim_trace::SymbolTable::from_known(switch_syms),
+        ));
+        self.upfront_symbols = Arc::clone(&updated);
+        for node in &mut self.nodes {
+            node.upfront_symbols = Arc::clone(&updated);
+        }
+    }
+
+    /// Synchronizes newly registered symbols from `POST http://falsim/symbols`
+    /// onto `Cluster`, every `LiveNode`, every live node's `/dev/falsim-cov`
+    /// `HDR_STATIC_SYMBOLS` header (before the HTTP 200 response packet is
+    /// delivered on the next slice), and the active `ClusterObserver`.
+    fn sync_symbols_from_switch(&mut self, obs: &mut dyn ClusterObserver) -> Result<()> {
+        let switch_syms = self.switch.control_symbols();
+        if switch_syms == self.upfront_symbols.table().as_slice() {
+            return Ok(());
+        }
+        let updated = Arc::new(crate::coverage::UpfrontCovSymbols::from_table(
+            falsim_trace::SymbolTable::from_known(switch_syms),
+        ));
+        self.upfront_symbols = Arc::clone(&updated);
+        for node in &mut self.nodes {
+            node.upfront_symbols = Arc::clone(&updated);
+        }
+        self.push_static_symbols()?;
+        obs.on_symbols_updated(updated.table().as_slice());
         Ok(())
     }
 
@@ -13108,6 +13158,7 @@ impl Cluster {
         limit: Option<crate::Deadline>,
     ) -> Result<ClusterOutcome> {
         self.ensure_not_poisoned()?;
+        obs.on_symbols_updated(self.upfront_symbols.table().as_slice());
         let mut net_events = Vec::new();
         let n = self.nodes.len();
 
@@ -13801,6 +13852,7 @@ impl Cluster {
                 let signals = self.switch.on_tx(tx_cns, src, frame, &mut net_events);
                 self.observe_signals(signals, obs);
             }
+            self.sync_symbols_from_switch(obs)?;
             self.flush_net_events(&mut net_events, obs);
 
             // Advance monotone cluster_ns to the post-round GVT floor.

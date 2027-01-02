@@ -435,6 +435,12 @@ impl<'a> SnapshotView<'a> {
         self.snapshot.symbols.get(name)
     }
 
+    /// Resolves a canonical [`SymbolId`] back to its string in this snapshot's
+    /// symbol table, if present.
+    pub fn resolve(&self, id: SymbolId) -> Option<&'a str> {
+        self.snapshot.symbols.resolve(id)
+    }
+
     /// Structured observation lookup by canonical `(node, key)` [`SymbolId`]s
     /// with zero string hashing on the hot path.
     pub fn obs_id(&self, node: SymbolId, key: SymbolId) -> Option<&'a Value> {

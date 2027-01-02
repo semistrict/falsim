@@ -7,6 +7,8 @@
  * - `http://falsim` guest control plane (`meta`, `signal`, `sim`)
  */
 
+export { Assertion, Buggify, ObsKey, Probe, ResponseSite, Signal } from "./objects.js";
+
 export {
   defineSymbols,
   normalizeSymbols,

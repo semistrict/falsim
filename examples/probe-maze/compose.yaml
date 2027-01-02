@@ -40,7 +40,6 @@ services:
       - "${MAZE_DEPTH:-12}"
     volumes:
       - ./client.ts:/build/client.ts:ro
-      - ./symbols.ts:/build/symbols.ts:ro
       - ../../npm/falsim/package.json:/build/node_modules/falsim/package.json:ro
       - ../../npm/falsim/sdk/package.json:/build/node_modules/falsim/sdk/package.json:ro
       - ../../npm/falsim/sdk/guest:/build/node_modules/falsim/sdk/guest:ro

@@ -20,14 +20,13 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use falsim_sdk::{buggify_id, probe_id, probe_max_id};
+use falsim_sdk::{buggify, probe, probe_max};
 use tokio::net::UdpSocket;
 use tokio::time::Instant;
 
 use crate::log::Log;
 use crate::msg::{Cmd, Entry, Msg, Op, Outcome, PORT};
 use crate::rng::Rng;
-use crate::symbols::sym;
 
 const HEARTBEAT: Duration = Duration::from_millis(20);
 const ELECTION_MIN_MS: u64 = 75;
@@ -295,18 +294,18 @@ impl Node {
     fn on_tick(&mut self, now: Instant) {
         if self.isolated_until.is_some_and(|until| now >= until) {
             self.isolated_until = None;
-            probe_id(sym::ISOLATION_ENDED);
+            probe!(isolation_ended);
         }
-        if !self.isolated() && buggify_id(sym::ISOLATE_FROM_PEERS, Some(20_000)) {
+        if !self.isolated() && buggify!(isolate_from_peers, 0.02) {
             self.isolated_until = Some(now + self.rng.ms(150, 350));
-            probe_id(sym::ISOLATED_FROM_PEERS);
+            probe!(isolated_from_peers);
             if self.role == Role::Leader {
-                probe_id(sym::LEADER_ISOLATED_FROM_PEERS);
+                probe!(leader_isolated_from_peers);
             }
         }
         if self.role == Role::Leader {
-            if buggify_id(sym::SKIP_HEARTBEAT, Some(100_000)) {
-                probe_id(sym::HEARTBEAT_SKIPPED);
+            if buggify!(skip_heartbeat, 0.1) {
+                probe!(heartbeat_skipped);
             } else {
                 self.broadcast(now);
                 if self.bug == Bug::Lease {
@@ -325,7 +324,7 @@ impl Node {
         self.votes = vec![false; self.peers.len()];
         self.votes[self.id] = true;
         self.election_at = now + self.rng.ms(ELECTION_MIN_MS, ELECTION_MAX_MS);
-        probe_id(sym::ELECTION_STARTED);
+        probe!(election_started);
         let msg = Msg::RequestVote {
             term: self.term,
             candidate: self.id,
@@ -357,7 +356,7 @@ impl Node {
             self.voted_for = None;
         }
         if self.role == Role::Leader {
-            probe_id(sym::STEPPED_DOWN);
+            probe!(stepped_down);
             self.election_at = now + self.rng.ms(ELECTION_MIN_MS, ELECTION_MAX_MS);
             for (_, (to, client, seq)) in std::mem::take(&mut self.proposals) {
                 self.reply(to, client, seq, Outcome::NotLeader(leader));
@@ -372,9 +371,9 @@ impl Node {
     }
 
     fn become_leader(&mut self, now: Instant) {
-        probe_id(sym::BECAME_LEADER);
+        probe!(became_leader);
         if self.from_snapshot {
-            probe_id(sym::LEADER_ELECTED_FROM_A_SNAPSHOT);
+            probe!(leader_elected_from_a_snapshot);
         }
         self.role = Role::Leader;
         self.leader = Some(self.id);
@@ -405,7 +404,7 @@ impl Node {
                     0
                 };
                 if behind > 0 {
-                    probe_max_id(sym::FOLLOWER_LAG, behind);
+                    probe_max!(follower_lag, behind);
                 }
                 self.send_append(p, now);
             }
@@ -418,7 +417,7 @@ impl Node {
             self.send_snapshot(to, now);
             return;
         }
-        let batch = if buggify_id(sym::APPEND_ONE_ENTRY, Some(500_000)) {
+        let batch = if buggify!(append_one_entry, 0.5) {
             1
         } else {
             BATCH
@@ -436,8 +435,8 @@ impl Node {
             sent_us: self.us(now),
         };
         self.send(to, &msg);
-        if buggify_id(sym::DUPLICATE_APPEND, Some(100_000)) {
-            probe_id(sym::APPEND_DUPLICATED);
+        if buggify!(duplicate_append, 0.1) {
+            probe!(append_duplicated);
             let delay = self.rng.ms(2, 30);
             self.send_later(to, &msg, delay);
         }
@@ -445,7 +444,7 @@ impl Node {
 
     /// Sends a follower too far behind for the log the state at its base.
     fn send_snapshot(&mut self, to: usize, now: Instant) {
-        probe_id(sym::FOLLOWER_NEEDS_A_SNAPSHOT);
+        probe!(follower_needs_a_snapshot);
         let kv = match self.bug {
             Bug::DeltaSnapshot => &self.base.changed,
             _ => &self.base.kv,
@@ -535,7 +534,7 @@ impl Node {
         // no term from a candidate, whatever term this replica has reached
         // (a stale reply can carry it to the candidate's).
         if self.leader_alive(now) {
-            probe_id(sym::VOTE_IGNORED_LEADER_ALIVE);
+            probe!(vote_ignored_leader_alive);
             return;
         }
         if term > self.term {
@@ -547,11 +546,11 @@ impl Node {
         if granted {
             self.voted_for = Some(candidate);
             self.election_at = now + self.rng.ms(ELECTION_MIN_MS, ELECTION_MAX_MS);
-            probe_id(sym::VOTE_GRANTED);
+            probe!(vote_granted);
         } else if !up_to_date {
-            probe_id(sym::VOTE_DENIED_LOG_BEHIND);
+            probe!(vote_denied_log_behind);
         } else if !free {
-            probe_id(sym::VOTE_DENIED_ALREADY_VOTED);
+            probe!(vote_denied_already_voted);
         }
         let vote = Msg::Vote {
             term: self.term,
@@ -560,8 +559,8 @@ impl Node {
         };
         // Persisting a vote before answering can take a while on a slow
         // disk.
-        if buggify_id(sym::SLOW_VOTE_PERSIST, Some(500_000)) {
-            probe_id(sym::VOTE_REPLY_DELAYED);
+        if buggify!(slow_vote_persist, 0.5) {
+            probe!(vote_reply_delayed);
             let delay = self.rng.ms(50, 125);
             self.send_later(candidate, &vote, delay);
         } else {
@@ -578,7 +577,7 @@ impl Node {
             return;
         }
         if term < self.term {
-            probe_id(sym::STALE_VOTE_REPLY);
+            probe!(stale_vote_reply);
         }
         let counts = match self.bug {
             Bug::StaleVote => term <= self.term,
@@ -597,7 +596,7 @@ impl Node {
     /// and returns true.
     fn accept_leader(&mut self, term: u64, leader: usize, sent_us: u64, now: Instant) -> bool {
         if term < self.term {
-            probe_id(sym::APPEND_FROM_OLD_TERM);
+            probe!(append_from_old_term);
             let msg = Msg::Appended {
                 term: self.term,
                 from: self.id,
@@ -611,10 +610,10 @@ impl Node {
         if self.role == Role::Leader && term == self.term {
             // Two leaders in one term: impossible unless a vote counted
             // twice.
-            probe_id(sym::APPEND_FROM_ANOTHER_LEADER_IN_MY_TERM);
+            probe!(append_from_another_leader_in_my_term);
         }
         if term == self.term && self.leader.is_some_and(|l| l != leader) {
-            probe_id(sym::LEADER_CHANGED_WITHIN_TERM);
+            probe!(leader_changed_within_term);
         }
         if term > self.term || self.role != Role::Follower || self.leader != Some(leader) {
             self.step_down(term, Some(leader), now);
@@ -662,7 +661,7 @@ impl Node {
             prev_term = self.log.term_at(prev_index).expect("the base is held");
         }
         if self.log.term_at(prev_index) != Some(prev_term) {
-            probe_id(sym::APPEND_MISMATCH);
+            probe!(append_mismatch);
             let msg = Msg::Appended {
                 term: self.term,
                 from: self.id,
@@ -676,7 +675,7 @@ impl Node {
         match self.bug {
             Bug::Truncate => {
                 if self.last_index() > matched {
-                    probe_id(sym::LOG_SHORTENED);
+                    probe!(log_shortened);
                 }
                 self.log.truncate_after(prev_index);
                 for e in entries {
@@ -688,7 +687,7 @@ impl Node {
                     let index = prev_index + 1 + i as u64;
                     if index <= self.last_index() {
                         if self.log.term_at(index) != Some(e.term) {
-                            probe_id(sym::LOG_CONFLICT_TRUNCATED);
+                            probe!(log_conflict_truncated);
                             self.log.truncate_after(index - 1);
                             self.log.push(e);
                         }
@@ -726,9 +725,9 @@ impl Node {
         }
         let index = snap.index;
         if index > self.commit {
-            probe_id(sym::SNAPSHOT_INSTALLED);
+            probe!(snapshot_installed);
             if self.log.reset_to_snapshot(index, snap.term) {
-                probe_id(sym::SNAPSHOT_KEPT_THE_LOG_AFTER_IT);
+                probe!(snapshot_kept_the_log_after_it);
             }
             self.kv = snap.kv.clone();
             self.sessions = snap.sessions.clone();
@@ -775,10 +774,10 @@ impl Node {
             self.advance_commit(now);
             self.serve_reads(now);
         } else {
-            probe_id(sym::FOLLOWER_BEHIND);
+            probe!(follower_behind);
             if index <= self.matched[from] {
                 // It had acknowledged entries it no longer has.
-                probe_id(sym::FOLLOWER_LOST_ACKNOWLEDGED_ENTRIES);
+                probe!(follower_lost_acknowledged_entries);
             }
             self.next[from] = index.clamp(1, self.last_index() + 1);
             self.send_append(from, now);
@@ -822,7 +821,7 @@ impl Node {
             let replicas = self.matched.iter().filter(|m| **m >= index).count();
             if replicas >= self.majority() {
                 self.commit = index;
-                probe_id(sym::COMMIT_ADVANCED);
+                probe!(commit_advanced);
                 break;
             }
         }
@@ -843,7 +842,7 @@ impl Node {
             } = entry.cmd
             {
                 if self.sessions.get(&client).is_some_and(|last| *last >= seq) {
-                    probe_id(sym::DUPLICATE_PUT_SKIPPED);
+                    probe!(duplicate_put_skipped);
                 } else {
                     self.kv.insert(key, value);
                     self.sessions.insert(client, seq);
@@ -896,13 +895,13 @@ impl Node {
         {
             self.log.compact_to(older.index);
             self.base = older;
-            probe_id(sym::LOG_COMPACTED);
+            probe!(log_compacted);
             if self.role == Role::Leader
                 && (0..self.peers.len()).any(|p| {
                     p != self.id && self.acked_sent_us[p] > 0 && self.matched[p] < self.log.base()
                 })
             {
-                probe_id(sym::COMPACTED_PAST_A_FOLLOWER);
+                probe!(compacted_past_a_follower);
             }
         }
     }
@@ -913,14 +912,14 @@ impl Node {
         }
         let lease = self.lease_until.is_some_and(|until| now < until);
         if !(lease && self.commit >= self.term_start && self.applied >= self.commit) {
-            probe_id(sym::READ_WAITS_FOR_LEASE);
+            probe!(read_waits_for_lease);
             return;
         }
         let out_of_touch = self.out_of_touch(now);
         for r in std::mem::take(&mut self.reads) {
-            probe_id(sym::LEASE_READ);
+            probe!(lease_read);
             if out_of_touch {
-                probe_id(sym::READ_SERVED_OUT_OF_TOUCH);
+                probe!(read_served_out_of_touch);
             }
             let value = self.kv.get(&r.key).copied();
             self.reply(r.to, r.client, r.seq, Outcome::Done(value));
@@ -929,14 +928,14 @@ impl Node {
 
     fn on_request(&mut self, from: SocketAddr, client: u32, seq: u64, op: Op, now: Instant) {
         if self.role != Role::Leader {
-            probe_id(sym::CLIENT_REDIRECTED);
+            probe!(client_redirected);
             self.reply(from, client, seq, Outcome::NotLeader(self.leader));
             return;
         }
         match op {
             Op::Put { key, value } => {
                 if self.sessions.get(&client).is_some_and(|last| *last >= seq) {
-                    probe_id(sym::PUT_ALREADY_APPLIED);
+                    probe!(put_already_applied);
                     self.reply(from, client, seq, Outcome::Done(None));
                     return;
                 }

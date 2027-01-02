@@ -321,6 +321,9 @@ export class GuestClient {
 
   /** Fetches this node's identity and cluster peer list from `GET /meta`. */
   async meta(opts: { timeoutMs?: number | null } = {}): Promise<GuestMeta> {
+    if (beforeMetaHook) {
+      await beforeMetaHook({ baseUrl: this.baseUrl, timeoutMs: opts.timeoutMs });
+    }
     const res = await httpRequest(this.baseUrl, "GET", "/meta", {
       timeoutMs: opts.timeoutMs ?? 30_000,
     });
@@ -420,6 +423,47 @@ export class GuestClient {
     }
     return JSON.parse(res.body.toString("utf8")) as Record<string, unknown>;
   }
+
+  /**
+   * Registers a batch of canonical symbol names via `POST /symbols` and returns
+   * the host-assigned dense numeric IDs in matching order.
+   */
+  async registerSymbols(
+    names: readonly string[],
+    opts: { timeoutMs?: number | null } = {},
+  ): Promise<number[]> {
+    if (names.length === 0) {
+      return [];
+    }
+    const body = Buffer.from(JSON.stringify({ symbols: names }), "utf8");
+    const res = await httpRequest(this.baseUrl, "POST", "/symbols", {
+      body,
+      contentType: "application/json",
+      timeoutMs: opts.timeoutMs ?? 30_000,
+    });
+    const text = res.body.toString("utf8");
+    if (res.status !== 200) {
+      throw new GuestError(`POST /symbols failed (${res.status}): ${text}`, res.status);
+    }
+    const parsed = JSON.parse(text) as { ids?: unknown };
+    if (
+      !Array.isArray(parsed.ids) ||
+      parsed.ids.length !== names.length ||
+      parsed.ids.some((v) => typeof v !== "number" || !Number.isInteger(v) || v < 0)
+    ) {
+      throw new GuestError(`POST /symbols returned malformed ids payload: ${text}`);
+    }
+    return parsed.ids as number[];
+  }
+}
+
+let beforeMetaHook: ((opts: ControlCallOptions) => Promise<void>) | null = null;
+
+/** Internal hook letting `objects.ts` flush pending symbols before `GET /meta`. */
+export function _setBeforeMetaHook(
+  hook: ((opts: ControlCallOptions) => Promise<void>) | null,
+): void {
+  beforeMetaHook = hook;
 }
 
 /** Fetches this guest node's identity and peer list from `http://falsim/meta`. */
@@ -836,6 +880,9 @@ export class GuestSimClient {
     payload: Record<string, unknown> = {},
     opts: { timeoutMs?: number | null } = {},
   ): Promise<T> {
+    if (beforeMetaHook) {
+      await beforeMetaHook({ baseUrl: this.baseUrl, timeoutMs: opts.timeoutMs });
+    }
     const body = Buffer.from(JSON.stringify(payload), "utf8");
     const res = await httpRequest(this.baseUrl, "POST", `/sim/${op}`, {
       body,
@@ -1108,6 +1155,9 @@ export class GuestSimClient {
     reqBody: Record<string, unknown>,
     timeoutMs?: number | null,
   ): Promise<T> {
+    if (beforeMetaHook) {
+      await beforeMetaHook({ baseUrl: this.baseUrl, timeoutMs });
+    }
     const res = await httpRequest(this.baseUrl, "POST", "/fork", {
       body: Buffer.from(JSON.stringify(reqBody), "utf8"),
       contentType: "application/json",

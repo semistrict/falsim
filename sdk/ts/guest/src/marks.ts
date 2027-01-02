@@ -195,6 +195,11 @@ export async function guestTest<T>(name: string, fn: () => Promise<T> | T): Prom
   }
 }
 
+/** Returns whether `/dev/falsim` (or a test mark device) is active in this process. */
+export function isMarkDeviceActive(): boolean {
+  return getDeviceFd() !== null;
+}
+
 /**
  * Internal helper for unit tests to reset cached device state and optionally
  * redirect mark writes to custom paths.

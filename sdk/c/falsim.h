@@ -37,12 +37,17 @@
 #ifndef FALSIM_SDK_H
 #define FALSIM_SDK_H
 
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #define FALSIM_DEVICE "/dev/falsim"
@@ -967,6 +972,432 @@ static inline void falsim_say_id(const char *kind, const char *tok, const char *
 			falsim_say_id("unreachable",                                   \
 				      falsim_mark_symbol_token((sym),                  \
 							       falsim_sym_buf_),       \
+				      "" __VA_ARGS__);                                 \
+	} while (0)
+
+/*
+ * First-class simulation objects (`falsim_probe`, `falsim_buggify`,
+ * `falsim_assertion`) backed by transparent startup registration via
+ * `POST http://falsim/symbols`.
+ */
+#define FALSIM_SYM_UNREGISTERED 0xffffffffu
+
+struct falsim_sym_slot {
+	const char *name;
+	uint32_t id;
+	struct falsim_sym_slot *next;
+};
+
+struct falsim_probe {
+	struct falsim_sym_slot slot;
+	unsigned char *cached;
+};
+
+struct falsim_buggify {
+	struct falsim_sym_slot slot;
+	unsigned char *cached;
+	long default_ppm;
+};
+
+struct falsim_assertion {
+	struct falsim_sym_slot slot;
+	int sent;
+};
+
+static inline struct falsim_sym_slot **falsim_sym_head_(void)
+{
+	static struct falsim_sym_slot *head;
+
+	return &head;
+}
+
+static inline void falsim_sym_enqueue_(struct falsim_sym_slot *slot)
+{
+	struct falsim_sym_slot **head = falsim_sym_head_();
+
+	for (struct falsim_sym_slot *cur = *head; cur != NULL; cur = cur->next) {
+		if (strcmp(cur->name, slot->name) == 0) {
+			fprintf(stderr, "falsim: duplicate symbol '%s'\n", slot->name);
+			abort();
+		}
+	}
+	slot->next = *head;
+	*head = slot;
+}
+
+#define FALSIM_DEFINE_PROBE(var, name_lit)                                             \
+	FALSIM_SITE_RECORD("\x01", name_lit);                                          \
+	static struct falsim_probe var = { { (name_lit), FALSIM_SYM_UNREGISTERED, NULL }, NULL }; \
+	__attribute__((constructor)) static void falsim_init_##var##_(void)            \
+	{                                                                              \
+		falsim_sym_enqueue_(&(var).slot);                                      \
+	}
+
+#define FALSIM_DEFINE_BUGGIFY(var, name_lit)                                           \
+	FALSIM_SITE_RECORD("\x02", name_lit);                                          \
+	static struct falsim_buggify var = { { (name_lit), FALSIM_SYM_UNREGISTERED, NULL }, NULL, \
+					     -1 };                                     \
+	__attribute__((constructor)) static void falsim_init_##var##_(void)            \
+	{                                                                              \
+		falsim_sym_enqueue_(&(var).slot);                                      \
+	}
+
+#define FALSIM_DEFINE_BUGGIFY_WITH_PROB(var, name_lit, prob)                           \
+	FALSIM_SITE_RECORD("\x02", name_lit);                                          \
+	static struct falsim_buggify var = { { (name_lit), FALSIM_SYM_UNREGISTERED, NULL }, NULL, \
+					     (long)((prob) * 1000000.0 + 0.5) };       \
+	__attribute__((constructor)) static void falsim_init_##var##_(void)            \
+	{                                                                              \
+		falsim_sym_enqueue_(&(var).slot);                                      \
+	}
+
+#define FALSIM_DEFINE_ASSERTION(var, name_lit)                                         \
+	static struct falsim_assertion var = { { (name_lit), FALSIM_SYM_UNREGISTERED, NULL }, 0 }; \
+	__attribute__((constructor)) static void falsim_init_##var##_(void)            \
+	{                                                                              \
+		falsim_sym_enqueue_(&(var).slot);                                      \
+	}
+
+static inline int falsim_write_all_(int fd, const char *buf, size_t len)
+{
+	size_t off = 0;
+
+	while (off < len) {
+		ssize_t n = write(fd, buf + off, len - off);
+
+		if (n <= 0)
+			return -1;
+		off += (size_t)n;
+	}
+	return 0;
+}
+
+/*
+ * Registers all pending `FALSIM_DEFINE_*` objects in this translation unit
+ * with `POST http://falsim/symbols` in one HTTP request and binds their
+ * host-assigned canonical IDs atomically.
+ *
+ * Returns the number of symbols registered (>= 0), or -1 if `http://falsim`
+ * is unreachable (in which case every object falls back transparently to its
+ * string name).
+ */
+static inline int falsim_register_symbols(void)
+{
+	struct falsim_sym_slot *slots[FALSIM_COV_SYM_SITES];
+	size_t count = 0;
+
+	for (struct falsim_sym_slot *cur = *falsim_sym_head_(); cur != NULL; cur = cur->next) {
+		if (__atomic_load_n(&cur->id, __ATOMIC_ACQUIRE) != FALSIM_SYM_UNREGISTERED)
+			continue;
+		if (count >= FALSIM_COV_SYM_SITES)
+			break;
+		slots[count++] = cur;
+	}
+	if (count == 0)
+		return 0;
+
+	/* Reverse so registration order matches source declaration order. */
+	for (size_t i = 0; i < count / 2; i++) {
+		struct falsim_sym_slot *tmp = slots[i];
+
+		slots[i] = slots[count - 1 - i];
+		slots[count - 1 - i] = tmp;
+	}
+
+	/* Stage JSON body: {"symbols":["...",...]} */
+	size_t body_cap = 32;
+
+	for (size_t i = 0; i < count; i++)
+		body_cap += strlen(slots[i]->name) * 2 + 4;
+	char *body = (char *)malloc(body_cap);
+
+	if (!body)
+		return -1;
+	size_t body_len = 0;
+
+	memcpy(body, "{\"symbols\":[", 12);
+	body_len = 12;
+	for (size_t i = 0; i < count; i++) {
+		if (i > 0)
+			body[body_len++] = ',';
+		body[body_len++] = '"';
+		for (const char *p = slots[i]->name; *p; p++) {
+			if (*p == '"' || *p == '\\')
+				body[body_len++] = '\\';
+			body[body_len++] = *p;
+		}
+		body[body_len++] = '"';
+	}
+	body[body_len++] = ']';
+	body[body_len++] = '}';
+	body[body_len] = '\0';
+
+	/* Resolve target IP:port (defaults to the simulated switch at 10.0.0.254:80). */
+	const char *env_addr = getenv("FALSIM_CONTROL_ADDR");
+	char ip_buf[64] = "10.0.0.254";
+	int port = 80;
+
+	if (env_addr && *env_addr) {
+		const char *colon = strchr(env_addr, ':');
+
+		if (colon && (size_t)(colon - env_addr) < sizeof(ip_buf)) {
+			memcpy(ip_buf, env_addr, (size_t)(colon - env_addr));
+			ip_buf[colon - env_addr] = '\0';
+			port = atoi(colon + 1);
+		} else if (strlen(env_addr) < sizeof(ip_buf)) {
+			strcpy(ip_buf, env_addr);
+		}
+	}
+
+	struct sockaddr_in sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sin_family = AF_INET;
+	sa.sin_port = htons((uint16_t)port);
+	if (inet_pton(AF_INET, ip_buf, &sa.sin_addr) != 1) {
+		free(body);
+		return -1;
+	}
+
+	int fd = socket(AF_INET, SOCK_STREAM, 0);
+
+	if (fd < 0) {
+		free(body);
+		return -1;
+	}
+	struct timeval tv;
+
+	tv.tv_sec = 2;
+	tv.tv_usec = 0;
+	(void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+	(void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+
+	if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+		close(fd);
+		free(body);
+		return -1;
+	}
+
+	char hdr[256];
+	int hdr_len = snprintf(hdr, sizeof(hdr),
+			       "POST /symbols HTTP/1.1\r\n"
+			       "Host: falsim\r\n"
+			       "Content-Type: application/json\r\n"
+			       "Content-Length: %zu\r\n"
+			       "Connection: close\r\n\r\n",
+			       body_len);
+
+	if (hdr_len <= 0 || (size_t)hdr_len >= sizeof(hdr) ||
+	    falsim_write_all_(fd, hdr, (size_t)hdr_len) != 0 ||
+	    falsim_write_all_(fd, body, body_len) != 0) {
+		close(fd);
+		free(body);
+		return -1;
+	}
+	free(body);
+
+	char resp[16384];
+	size_t resp_len = 0;
+
+	while (resp_len + 1 < sizeof(resp)) {
+		ssize_t n = read(fd, resp + resp_len, sizeof(resp) - 1 - resp_len);
+
+		if (n <= 0)
+			break;
+		resp_len += (size_t)n;
+	}
+	close(fd);
+	resp[resp_len] = '\0';
+
+	if (strncmp(resp, "HTTP/1.1 200", 12) != 0 && strncmp(resp, "HTTP/1.0 200", 12) != 0)
+		return -1;
+	const char *ids_pos = strstr(resp, "\"ids\"");
+
+	if (!ids_pos)
+		return -1;
+	const char *p = strchr(ids_pos, '[');
+
+	if (!p)
+		return -1;
+	p++;
+
+	uint32_t ids[FALSIM_COV_SYM_SITES];
+	size_t parsed = 0;
+
+	while (*p && parsed < count) {
+		while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',')
+			p++;
+		if (*p < '0' || *p > '9')
+			break;
+		char *end = NULL;
+		unsigned long v = strtoul(p, &end, 10);
+
+		if (end == p || v >= FALSIM_COV_SYM_SITES)
+			return -1;
+		ids[parsed++] = (uint32_t)v;
+		p = end;
+	}
+	while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r')
+		p++;
+	if (parsed != count || *p != ']')
+		return -1;
+
+	/* Stage-then-commit: bind every slot atomically once validated. */
+	for (size_t i = 0; i < count; i++)
+		__atomic_store_n(&slots[i]->id, ids[i], __ATOMIC_RELEASE);
+	return (int)count;
+}
+
+/*
+ * Lazily registers all pending `FALSIM_DEFINE_*` objects in this translation
+ * unit in one batch `POST http://falsim/symbols` request before the first hit,
+ * activation, or assertion. Outside Falsim, or when `http://falsim` is
+ * unreachable, latches unavailable so subsequent calls fall back immediately.
+ */
+static inline void falsim_ensure_registered_(uint32_t *slot_id)
+{
+	if (__atomic_load_n(slot_id, __ATOMIC_ACQUIRE) != FALSIM_SYM_UNREGISTERED)
+		return;
+	if (!falsim_cov() && falsim_fd() < 0 && !getenv("FALSIM_CONTROL_ADDR"))
+		return;
+
+	/* 0 = idle, 1 = registering, 2 = unavailable */
+	static int state;
+	int cur = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+
+	while (cur == 1) {
+		cur = __atomic_load_n(&state, __ATOMIC_ACQUIRE);
+	}
+	if (cur == 2 || __atomic_load_n(slot_id, __ATOMIC_ACQUIRE) != FALSIM_SYM_UNREGISTERED)
+		return;
+	int expected = 0;
+
+	if (!__atomic_compare_exchange_n(&state, &expected, 1, 0, __ATOMIC_ACQ_REL,
+					 __ATOMIC_ACQUIRE)) {
+		while (__atomic_load_n(&state, __ATOMIC_ACQUIRE) == 1)
+			;
+		return;
+	}
+	int rc = falsim_register_symbols();
+
+	__atomic_store_n(&state, rc < 0 ? 2 : 0, __ATOMIC_RELEASE);
+}
+
+static inline void falsim_probe_hit(struct falsim_probe *p)
+{
+	falsim_ensure_registered_(&p->slot.id);
+	uint32_t id = __atomic_load_n(&p->slot.id, __ATOMIC_ACQUIRE);
+
+	if (id != FALSIM_SYM_UNREGISTERED) {
+		struct falsim_symbol sym = { id, p->slot.name };
+
+		falsim_probe_id(sym);
+	} else {
+		falsim_probe_at(&p->cached, p->slot.name, falsim_hash(p->slot.name));
+	}
+}
+
+static inline void falsim_probe_max_val(struct falsim_probe *p, uint64_t value)
+{
+	falsim_ensure_registered_(&p->slot.id);
+	uint32_t id = __atomic_load_n(&p->slot.id, __ATOMIC_ACQUIRE);
+
+	if (id != FALSIM_SYM_UNREGISTERED) {
+		struct falsim_symbol sym = { id, p->slot.name };
+
+		falsim_probe_max_id(sym, value);
+	} else {
+		falsim_probe_max_at(&p->cached, p->slot.name, falsim_max_hash(p->slot.name), value);
+	}
+}
+
+static inline void falsim_probe_min_val(struct falsim_probe *p, uint64_t value)
+{
+	falsim_probe_max_val(p, UINT64_MAX - value);
+}
+
+static inline int falsim_buggify_fire_ppm(struct falsim_buggify *b, long ppm)
+{
+	falsim_ensure_registered_(&b->slot.id);
+	uint32_t id = __atomic_load_n(&b->slot.id, __ATOMIC_ACQUIRE);
+
+	if (id != FALSIM_SYM_UNREGISTERED) {
+		struct falsim_symbol sym = { id, b->slot.name };
+
+		return falsim_buggify_id(sym, ppm);
+	}
+	return falsim_buggify_at(&b->cached, b->slot.name, falsim_hash(b->slot.name), ppm);
+}
+
+static inline int falsim_buggify_fire(struct falsim_buggify *b)
+{
+	return falsim_buggify_fire_ppm(b, b->default_ppm);
+}
+
+static inline int falsim_buggify_fire_prob(struct falsim_buggify *b, double p)
+{
+	return falsim_buggify_fire_ppm(b, (long)(p * 1000000.0 + 0.5));
+}
+
+static inline const char *falsim_assertion_token_(struct falsim_assertion *a, char buf[16])
+{
+	falsim_ensure_registered_(&a->slot.id);
+	uint32_t id = __atomic_load_n(&a->slot.id, __ATOMIC_ACQUIRE);
+
+	if (id != FALSIM_SYM_UNREGISTERED) {
+		struct falsim_symbol sym = { id, a->slot.name };
+
+		return falsim_mark_symbol_token(sym, buf);
+	}
+	return a->slot.name;
+}
+
+#define falsim_always(a, cond, ...)                                                    \
+	do {                                                                           \
+		struct falsim_assertion *falsim_a_ = (a);                              \
+		char falsim_sym_buf_[16];                                              \
+		if (cond) {                                                            \
+			if (falsim_first(&falsim_a_->sent, FALSIM_SENT_PASS))          \
+				falsim_say_id(                                         \
+					"always pass",                                 \
+					falsim_assertion_token_(falsim_a_,             \
+								falsim_sym_buf_),      \
+					"");                                           \
+		} else if (falsim_first(&falsim_a_->sent, FALSIM_SENT_FAIL)) {         \
+			falsim_say_id("always fail",                                   \
+				      falsim_assertion_token_(falsim_a_,               \
+							      falsim_sym_buf_),        \
+				      "" __VA_ARGS__);                                 \
+		}                                                                      \
+	} while (0)
+
+#define falsim_sometimes(a, cond)                                                      \
+	do {                                                                           \
+		struct falsim_assertion *falsim_a_ = (a);                              \
+		char falsim_sym_buf_[16];                                              \
+		if (cond) {                                                            \
+			if (falsim_first(&falsim_a_->sent, FALSIM_SENT_PASS))          \
+				falsim_say_id(                                         \
+					"sometimes hit",                               \
+					falsim_assertion_token_(falsim_a_,             \
+								falsim_sym_buf_),      \
+					"");                                           \
+		} else if (falsim_first(&falsim_a_->sent, FALSIM_SENT_FAIL)) {         \
+			falsim_say_id("sometimes miss",                                \
+				      falsim_assertion_token_(falsim_a_,               \
+							      falsim_sym_buf_),        \
+				      "");                                             \
+		}                                                                      \
+	} while (0)
+
+#define falsim_unreachable(a, ...)                                                     \
+	do {                                                                           \
+		struct falsim_assertion *falsim_a_ = (a);                              \
+		char falsim_sym_buf_[16];                                              \
+		if (falsim_first(&falsim_a_->sent, FALSIM_SENT_FAIL))                  \
+			falsim_say_id("unreachable",                                   \
+				      falsim_assertion_token_(falsim_a_,               \
+							      falsim_sym_buf_),        \
 				      "" __VA_ARGS__);                                 \
 	} while (0)
 

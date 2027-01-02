@@ -43,7 +43,7 @@ cargo test --locked --test credits -- --ignored --exact double_counts --nocaptur
 With nextest, use
 `cargo nextest run --locked --run-ignored only -E 'test(=double_counts)'`.
 
-Look for `credit-counted-once`. The test prints a report path and a
+Look for `credit_counted_once`. The test prints a report path and a
 `replay-repro` command. Run that command from this directory before rebuilding
 the test binary. Expect `REPRODUCED` with the same assertion name.
 

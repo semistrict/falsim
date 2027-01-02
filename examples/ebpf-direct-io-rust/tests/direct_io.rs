@@ -7,7 +7,6 @@ use falsim_test::{
 
 define_symbols! {
     mod sym {
-        BUFFERED_FALLBACK = "buffered_fallback",
         RUST_FSYNC = "rust_fsync",
         BUFFERED_WRITE = "buffered_write",
         BUFFERED_WRITE_BYTES = "buffered_write_bytes",
@@ -25,13 +24,13 @@ mod guard {
     };
     use falsim_ebpf::{always_id, current_comm, fail_id, probe_id, probe_max_id};
 
-    // Match the indices registered via `Suite::symbols(sym::ALL)`.
-    const SYM_RUST_FSYNC: u32 = 1;
-    const SYM_BUFFERED_WRITE: u32 = 2;
-    const SYM_BUFFERED_WRITE_BYTES: u32 = 3;
-    const SYM_RUST_DIRECT_IO: u32 = 4;
-    const SYM_COMM_UNAVAILABLE: u32 = 5;
-    const SYM_RETVAL_UNAVAILABLE: u32 = 6;
+    // Match the kernel-hook indices registered via `Suite::symbols(sym::ALL)`.
+    const SYM_RUST_FSYNC: u32 = 0;
+    const SYM_BUFFERED_WRITE: u32 = 1;
+    const SYM_BUFFERED_WRITE_BYTES: u32 = 2;
+    const SYM_RUST_DIRECT_IO: u32 = 3;
+    const SYM_COMM_UNAVAILABLE: u32 = 4;
+    const SYM_RETVAL_UNAVAILABLE: u32 = 5;
 
     #[inline(always)]
     fn is_worker() -> bool {

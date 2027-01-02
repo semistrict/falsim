@@ -10,14 +10,12 @@
 
 import { defineWorkload } from "falsim";
 import compose from "./compose.yaml";
-import { SYM } from "./symbols.ts";
 
 export default defineWorkload((args) => {
   const depth = typeof args.flags.depth === "string" ? Number.parseInt(args.flags.depth, 10) : 12;
 
   return {
     compose,
-    symbols: SYM,
     services: {
       client: {
         command: ["node", "/build/client.ts", String(depth)],

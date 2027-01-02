@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use anyhow::Result;
 use bytes::Bytes;
-use falsim_test::sim;
+use falsim_test::{ResponseSite, sim};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
@@ -19,13 +19,12 @@ use serde_json::Value;
 use tokio::net::TcpListener;
 
 use crate::client::parse_i64_field;
-use crate::symbols::sym;
 
 /// Environment variable set on the `proxy` guest node to enable `reply_proxy`.
 pub const ENV_VAR: &str = "ETCD_REPLY_PROXY";
 
 /// Falsim response-point site name for parked etcd `PUT` replies.
-pub const REPLY_SITE: &str = sym::REPLY_SITE.name;
+pub const REPLY_SITE: &str = "etcd.put.reply";
 
 /// Context published to the driver when a committed `PUT` reply is held.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -37,6 +36,7 @@ pub struct PutReplyHit {
 
 async fn proxy_request(
     client: Client,
+    reply_site: ResponseSite,
     req: Request<Incoming>,
 ) -> std::result::Result<Response<Full<Bytes>>, io::Error> {
     let method = req.method().clone();
@@ -90,7 +90,7 @@ async fn proxy_request(
         // Park after etcd committed the write to Raft and before returning
         // `200 OK` to the client. Returning Err aborts the connection without
         // writing any HTTP response bytes.
-        if !sim::response_point_id_async(sym::REPLY_SITE, ctx)
+        if !sim::response_point_site_async(&reply_site, ctx)
             .await
             .map_err(io::Error::other)?
         {
@@ -110,6 +110,7 @@ async fn proxy_request(
 
 /// Listens on `0.0.0.0:2379` and forwards requests to the `x-etcd-target` node.
 pub async fn serve() -> Result<()> {
+    let reply_site = ResponseSite::new(REPLY_SITE);
     let client = Client::builder()
         .connect_timeout(Duration::from_secs(2))
         .build()?;
@@ -117,13 +118,14 @@ pub async fn serve() -> Result<()> {
     loop {
         let (stream, _) = listener.accept().await?;
         let client = client.clone();
+        let reply_site = reply_site.clone();
         tokio::spawn(async move {
             let io = TokioIo::new(stream);
             if let Err(err) = http1::Builder::new()
                 .keep_alive(false)
                 .serve_connection(
                     io,
-                    service_fn(move |req| proxy_request(client.clone(), req)),
+                    service_fn(move |req| proxy_request(client.clone(), reply_site.clone(), req)),
                 )
                 .await
             {

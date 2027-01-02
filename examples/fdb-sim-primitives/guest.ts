@@ -2,13 +2,17 @@ import assert from "node:assert/strict";
 import dgram from "node:dgram";
 import { on, once } from "node:events";
 import { setTimeout as sleep } from "node:timers/promises";
-import { buggifyId, meta, probeId, sim } from "falsim/guest";
-import { BUGGIFY_SITES, SYM } from "./symbols.ts";
+import { Buggify, Probe, meta, sim } from "falsim/guest";
+
+const bootOk = new Probe("boot-ok");
+const udpRecv = new Probe("udp-recv");
+const sentClogged = new Probe("sent-clogged");
+const buggifySites = Array.from({ length: 24 }, (_, i) => new Buggify(`site-${i}`, 1));
 
 const info = await meta();
 const socket = dgram.createSocket("udp4");
 const deadline = AbortSignal.timeout(20_000);
-probeId(SYM.bootOk);
+bootOk.hit();
 
 async function echo() {
   assert.equal(info.zone, "az-b");
@@ -17,7 +21,7 @@ async function echo() {
   for await (const [data, peer] of packets) {
     const msg = data.toString();
     if (msg === "done") return;
-    if (msg !== "ready") probeId(SYM.udpRecv);
+    if (msg !== "ready") udpRecv.hit();
     socket.send(data, peer.port, peer.address);
   }
 }
@@ -46,10 +50,10 @@ async function testFaults() {
       ["n2", "az-b", "us-east"],
     ],
   );
-  const active = BUGGIFY_SITES.filter((site) => buggifyId(site, 1));
-  assert.ok(active.length > 0 && active.length < BUGGIFY_SITES.length);
+  const active = buggifySites.filter((site) => site.fire());
+  assert.ok(active.length > 0 && active.length < buggifySites.length);
   assert.equal((await sim.setBuggify(false)).buggify_enabled, false);
-  assert.equal(buggifyId(active[0], 1), false);
+  assert.equal(active[0].fire(), false);
   const { n1: coverage } = (await sim.coverage("n1")).nodes as Record<
     string,
     Record<string, unknown>
@@ -76,7 +80,7 @@ async function testFaults() {
   await sim.network.clogLink("n1", "n2", 5000);
   await send("msg-1");
   await send("msg-2");
-  probeId(SYM.sentClogged);
+  sentClogged.hit();
   await sleep(200);
   assert.deepEqual(replies, ["ready"]);
   const stats = (await sim.status()).stats as { dropped_frames: number; clogs: number };
