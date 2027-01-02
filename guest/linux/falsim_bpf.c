@@ -59,6 +59,9 @@
 #define FALSIM_COV_STATE_SLOTS		32U
 #define FALSIM_COV_HDR_STATE_ACTIVE	128U
 #define FALSIM_COV_HDR_STATE_SLOTS	160U
+#define FALSIM_COV_MAX_POINT_PROBES	16U
+#define FALSIM_COV_HDR_POINT_PROBES_CNT	416U
+#define FALSIM_COV_HDR_POINT_PROBES	424U
 
 #define FALSIM_COV_SITES_OFFSET		0x1000U
 #define FALSIM_COV_SITE_SIZE		32U
@@ -240,6 +243,30 @@ static notrace void falsim_cov_log_event(u8 *cov, u64 hash, u8 bucket)
 	smp_store_release((u64 *)(ev + FALSIM_EV_HASH), hash);
 }
 
+static notrace void falsim_cov_maybe_probe_point(u8 *cov, u64 hash)
+{
+	u32 count, i;
+
+	if (!falsim_running)
+		return;
+	count = READ_ONCE(*(const u32 *)(cov + FALSIM_COV_HDR_POINT_PROBES_CNT));
+	if (!count)
+		return;
+	if (count > FALSIM_COV_MAX_POINT_PROBES)
+		count = FALSIM_COV_MAX_POINT_PROBES;
+	for (i = 0; i < count; i++) {
+		u64 target = READ_ONCE(
+			*(const u64 *)(cov + FALSIM_COV_HDR_POINT_PROBES + i * 8U));
+		if (target == hash) {
+			if (atomic_cmpxchg(&falsim_bpf_point_busy, 0, 1) == 0) {
+				falsim_yield();
+				atomic_set(&falsim_bpf_point_busy, 0);
+			}
+			return;
+		}
+	}
+}
+
 static notrace int falsim_cov_record_probe(const char *name, size_t max_len)
 {
 	u8 *cov = READ_ONCE(falsim_cov_base);
@@ -259,6 +286,7 @@ static notrace int falsim_cov_record_probe(const char *name, size_t max_len)
 		return -ENAMETOOLONG;
 
 	hash = falsim_cov_hash(name, len);
+	falsim_cov_maybe_probe_point(cov, hash);
 	e = falsim_cov_site(cov, hash, name, len, FALSIM_KIND_PROBE);
 	if (!e)
 		return -ENOSPC;
@@ -403,7 +431,9 @@ __bpf_kfunc_start_defs();
  * @name__str: Constant NUL-terminated probe name (from BPF .rodata).
  *
  * Updates the site table and bucket-crossing event log locklessly with zero
- * VM exits, feeding directly into coverage guidance and trigger_probes.
+ * VM exits on ordinary runs, taking a synchronous falsim_yield() only when
+ * SetProbePoints arms this probe's hash in HDR_POINT_PROBES. Feeds directly
+ * into coverage guidance, trigger_probes, and probe-ordering exploration.
  */
 __bpf_kfunc notrace int bpf_falsim_probe(const char *name__str)
 {

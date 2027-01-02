@@ -307,7 +307,7 @@ fn run() -> Result<()> {
         prepare_uid_range(&job)?;
     }
 
-    let ebpf_guards = ebpf::load_and_attach(&job.ebpf)?;
+    let ebpf_guards = ebpf::load_and_attach(&job.ebpf, root, swcount_active)?;
 
     if let Some(program) = &job.boot {
         return boot(program, &job, root, swcount_active, ebpf_guards);

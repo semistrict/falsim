@@ -28,12 +28,15 @@
  *   per-branch BPF load, verification, or JIT overhead.
  *
  * Concurrency & overhead:
- *   - `bpf_falsim_probe*`, `bpf_falsim_probe_max*`, and `bpf_falsim_state_*`
- *     write locklessly to the /dev/falsim-cov control region using hardware
- *     atomics with zero VM exits. They are concurrency-safe with other kernel
- *     eBPF programs in any context (syscall, page fault, softirq, hardirq, KVM
- *     ioctl) and with userspace SDKs that use lockless atomics (C, Rust,
- *     and libvoidstar).
+ *   - `bpf_falsim_probe*` writes locklessly to the /dev/falsim-cov control
+ *     region using hardware atomics with zero VM exits on ordinary runs, and
+ *     takes a synchronous `falsim_yield()` only when guided exploration arms
+ *     that probe hash in `HDR_POINT_PROBES` via `SetProbePoints`.
+ *   - `bpf_falsim_probe_max*` and `bpf_falsim_state_*` write locklessly to
+ *     /dev/falsim-cov using hardware atomics with zero VM exits. All of these
+ *     kfuncs are concurrency-safe with other kernel eBPF programs in any
+ *     context (syscall, page fault, softirq, hardirq, KVM ioctl) and with
+ *     userspace SDKs that use lockless atomics (C, Rust, and libvoidstar).
  *   - `bpf_falsim_fail` and `bpf_falsim_fail_buf` emit a synchronous
  *     `falsim-sdk 1 always fail <id> <msg>` mark (one VM exit) using a
  *     dedicated kernel mark buffer so ordinary trace emission never blocks or
@@ -75,15 +78,18 @@
 #define FALSIM_BPF_FAIL_MSG_MAX 160U
 
 /*
- * Record a named probe hit in /dev/falsim-cov (zero VM exits).
- * Integrates automatically with coverage guidance and `trigger_probes`.
+ * Record a named probe hit in /dev/falsim-cov (zero VM exits on ordinary runs;
+ * takes a synchronous falsim_yield() when SetProbePoints arms this probe hash).
+ * Integrates automatically with coverage guidance, `trigger_probes`, and
+ * probe-ordering exploration.
  * Returns 0 on success, -ENODEV if /dev/falsim-cov is absent, -EINVAL if empty,
  * -ENAMETOOLONG if longer than FALSIM_BPF_NAME_MAX, or -ENOSPC if full.
  */
 extern int bpf_falsim_probe(const char *name__str) __ksym;
 
 /*
- * Record a named probe hit from a BPF stack or writable map buffer (zero exits).
+ * Record a named probe hit from a BPF stack or writable map buffer (zero exits
+ * unless armed in HDR_POINT_PROBES).
  * Stops at the first NUL byte or `name__sz`; returns -ENAMETOOLONG if the
  * resulting name exceeds FALSIM_BPF_NAME_MAX.
  */

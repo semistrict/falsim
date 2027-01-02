@@ -128,6 +128,26 @@ static void emit_setup_complete(void)
 	}
 }
 
+static volatile int uprobe_sink;
+
+__attribute__((noinline))
+int uprobe_stage_one(int x)
+{
+	int v = x + 1;
+	asm volatile("" : "+r"(v));
+	uprobe_sink += v;
+	return v;
+}
+
+__attribute__((noinline))
+int uprobe_stage_two(int x)
+{
+	int v = x * 3;
+	asm volatile("" : "+r"(v));
+	uprobe_sink += v;
+	return v;
+}
+
 int main(int argc, char **argv)
 {
 	const char *mode = argc > 1 ? argv[1] : "basic";
@@ -191,6 +211,27 @@ int main(int argc, char **argv)
 		sync();
 		sync();
 		FALSIM_PROBE("decl_guest_raw_obj_done");
+		return 0;
+	}
+
+	if (strcmp(mode, "uprobe") == 0) {
+		int sum = 0;
+		for (int i = 0; i < 4; i++)
+			sum += uprobe_stage_one(i);
+		(void)uprobe_stage_two(sum);
+		FALSIM_PROBE("decl_guest_uprobe_done");
+		return 0;
+	}
+
+	if (strcmp(mode, "uprobe_disarm") == 0) {
+		int sum = 0;
+		for (int i = 0; i < 4; i++)
+			sum += uprobe_stage_one(i);
+		usleep(20000);
+		for (int i = 0; i < 4; i++)
+			sum += uprobe_stage_one(i + 10);
+		(void)uprobe_stage_two(sum);
+		FALSIM_PROBE("decl_guest_uprobe_disarm_done");
 		return 0;
 	}
 
